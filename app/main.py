@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +13,14 @@ from app.core.logging import init_logging
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     init_logging()
+    import app.models  # noqa: F401
+
+    data_dir = Path("data")
+    data_dir.mkdir(exist_ok=True)
+
+    from app.core.database import init_db
+
+    await init_db()
     yield
 
 
