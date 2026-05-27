@@ -1,5 +1,5 @@
 from functools import lru_cache
-
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,10 +12,21 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     cors_origins: list[str] = ["*"]
     api_prefix: str = "/api/v1"
+    database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"
+    jwt_secret: str = "change-me-to-a-random-secret"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+    refresh_token_expire_days: int = 7
 
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @model_validator(mode="after")
+    def validate_jwt_secret(self) -> "Settings":
+        if self.is_production and self.jwt_secret == "change-me-to-a-random-secret":
+            raise ValueError("JWT_SECRET must be set in production")
+        return self
 
 
 @lru_cache

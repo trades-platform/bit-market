@@ -12,3 +12,7 @@ build/
 .ruff_cache/
 openspec/
 .claude/
+frontend/node_modules/
+frontend/dist/
+data/
+*.db
