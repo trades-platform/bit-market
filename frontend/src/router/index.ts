@@ -1,7 +1,5 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router"
 
-const publicRoutes = new Set(["login", "not-found"])
-
 const routes: RouteRecordRaw[] = [
   {
     path: "/login",
@@ -12,12 +10,46 @@ const routes: RouteRecordRaw[] = [
   {
     path: "/",
     name: "home",
-    component: () => import("../views/HomeView.vue"),
+    component: { render: () => null },
+    beforeEnter: () => {
+      const token = localStorage.getItem("access_token")
+      return token ? { name: "dashboard" } : { name: "login" }
+    },
   },
   {
     path: "/dashboard",
     name: "dashboard",
     component: () => import("../views/DashboardView.vue"),
+  },
+  {
+    path: "/etf",
+    name: "etf",
+    component: () => import("../views/EtfView.vue"),
+  },
+  {
+    path: "/stock/cn",
+    name: "stock-cn",
+    component: () => import("../views/StockCnView.vue"),
+  },
+  {
+    path: "/stock/hk",
+    name: "stock-hk",
+    component: () => import("../views/StockHkView.vue"),
+  },
+  {
+    path: "/stock/us",
+    name: "stock-us",
+    component: () => import("../views/StockUsView.vue"),
+  },
+  {
+    path: "/futures",
+    name: "futures",
+    component: () => import("../views/FuturesView.vue"),
+  },
+  {
+    path: "/admin",
+    name: "admin",
+    component: () => import("../views/AdminView.vue"),
   },
   {
     path: "/:pathMatch(.*)*",
@@ -32,16 +64,28 @@ const router = createRouter({
   routes,
 })
 
-router.beforeEach((to) => {
-  const token = localStorage.getItem("access_token")
-  const isAuthenticated = !!token
+function isTokenExpired(token: string): boolean {
+  try {
+    const payload = JSON.parse(atob(token.split(".")[1]))
+    return payload.exp * 1000 < Date.now()
+  } catch {
+    return true
+  }
+}
 
-  if (!to.meta.public && !isAuthenticated) {
-    return { name: "login", query: { redirect: to.fullPath } }
+router.beforeEach((to) => {
+  if (to.name === "login") {
+    const token = localStorage.getItem("access_token")
+    if (token && !isTokenExpired(token)) return { name: "dashboard" }
+    return
   }
 
-  if (to.name === "login" && isAuthenticated) {
-    return { name: "dashboard" }
+  if (to.meta.public) return
+
+  const token = localStorage.getItem("access_token")
+  if (!token || isTokenExpired(token)) {
+    localStorage.removeItem("access_token")
+    return { name: "login", query: { redirect: to.fullPath } }
   }
 })
 

@@ -30,10 +30,13 @@ async function handleLogin() {
   loading.value = true
   try {
     await authStore.login(username.value, password.value)
-    const redirect = (route.query.redirect as string) || "/dashboard"
-    router.push(redirect)
-  } catch {
-    serverError.value = "Invalid username or password"
+    const raw = (route.query.redirect as string) || "/dashboard"
+    const redirect = raw.startsWith("/") && !raw.startsWith("//") ? raw : "/dashboard"
+    await router.push(redirect)
+  } catch (e: unknown) {
+    if (e && typeof e === "object" && "response" in e) {
+      serverError.value = "Invalid username or password"
+    }
   } finally {
     loading.value = false
   }
@@ -42,7 +45,7 @@ async function handleLogin() {
 
 <template>
   <div class="flex min-h-screen items-center justify-center bg-gray-50">
-    <div class="w-full max-w-sm rounded-lg border border-gray-200 bg-white p-8 shadow-sm">
+    <div class="mx-4 w-full max-w-sm rounded-lg border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
       <h1 class="mb-6 text-center text-2xl font-bold text-gray-900">Bit Market</h1>
 
       <div v-if="serverError" class="mb-4 rounded bg-red-50 px-4 py-2 text-sm text-red-700">

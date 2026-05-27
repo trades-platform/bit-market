@@ -1,4 +1,5 @@
 import axios from "axios"
+import router from "../router"
 
 const client = axios.create({
   baseURL: "/api/v1",
@@ -15,14 +16,18 @@ client.interceptors.request.use((config) => {
 
 client.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
     if (error.response?.status === 401) {
-      // lazy import to avoid circular dependency
-      import("../stores/auth").then(({ useAuthStore }) => {
-        const { logout } = useAuthStore()
-        logout()
-        window.location.href = "/login"
-      })
+      const requestUrl = error.config?.url ?? ""
+      if (requestUrl.includes("/auth/login")) {
+        return Promise.reject(error)
+      }
+
+      localStorage.removeItem("access_token")
+      localStorage.removeItem("refresh_token")
+      localStorage.removeItem("username")
+
+      router.push({ name: "login", query: { redirect: window.location.pathname } })
     }
     return Promise.reject(error)
   },

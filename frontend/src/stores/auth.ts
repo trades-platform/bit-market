@@ -10,6 +10,7 @@ export const useAuthStore = defineStore("auth", () => {
   const accessToken = ref<string | null>(localStorage.getItem(ACCESS_TOKEN_KEY))
   const refreshToken = ref<string | null>(localStorage.getItem(REFRESH_TOKEN_KEY))
   const username = ref<string | null>(localStorage.getItem(USERNAME_KEY))
+  const isAdmin = ref(true)
 
   const isAuthenticated = computed(() => !!accessToken.value)
 
@@ -27,10 +28,11 @@ export const useAuthStore = defineStore("auth", () => {
     accessToken.value = null
     refreshToken.value = null
     username.value = null
+    isAdmin.value = true
     localStorage.removeItem(ACCESS_TOKEN_KEY)
     localStorage.removeItem(REFRESH_TOKEN_KEY)
     localStorage.removeItem(USERNAME_KEY)
   }
 
-  return { accessToken, refreshToken, username, isAuthenticated, login, logout }
+  return { accessToken, refreshToken, username, isAdmin, isAuthenticated, login, logout }
 })
