@@ -1,10 +1,16 @@
 from fastapi import APIRouter
 
 from app.api.auth import router as auth_router
+from app.api.group import router as group_router
 from app.api.health import router as health_router
+from app.api.holding import router as holding_router
+from app.api.instrument import router as instrument_router
 from app.api.market import router as market_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
 api_router.include_router(market_router)
+api_router.include_router(instrument_router)
+api_router.include_router(group_router)
+api_router.include_router(holding_router)

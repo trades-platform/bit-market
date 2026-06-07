@@ -1,0 +1,118 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.instrument import InstrumentResponse
+from app.core.auth import get_current_user
+from app.core.database import get_db
+from app.crud import group as group_crud
+from app.crud.exceptions import ConflictError
+from app.models.user import User
+
+router = APIRouter(prefix="/groups", tags=["groups"])
+
+
+class GroupCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+
+
+class GroupResponse(BaseModel):
+    id: int
+    name: str
+
+    model_config = {"from_attributes": True}
+
+
+class GroupMemberAdd(BaseModel):
+    instrument_id: int
+
+
+async def _get_owned_group(db: AsyncSession, user: User, group_id: int):
+    group = await group_crud.get_group(db, user.id, group_id)
+    if group is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Group not found"
+        )
+    return group
+
+
+@router.post("", response_model=GroupResponse, status_code=status.HTTP_201_CREATED)
+async def create_group(
+    body: GroupCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    try:
+        return await group_crud.create_group(db, user.id, body.name)
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+
+@router.get("", response_model=list[GroupResponse])
+async def list_groups(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return await group_crud.list_groups(db, user.id)
+
+
+@router.delete("/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_group(
+    group_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    group = await _get_owned_group(db, user, group_id)
+    await group_crud.delete_group(db, group)
+
+
+@router.get("/{group_id}/instruments", response_model=list[InstrumentResponse])
+async def list_group_instruments(
+    group_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    group = await _get_owned_group(db, user, group_id)
+    return await group_crud.list_group_instruments(db, group)
+
+
+@router.post(
+    "/{group_id}/instruments",
+    response_model=InstrumentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_instrument_to_group(
+    group_id: int,
+    body: GroupMemberAdd,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    group = await _get_owned_group(db, user, group_id)
+    try:
+        instrument = await group_crud.add_instrument_to_group(
+            db, user.id, group, body.instrument_id
+        )
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    if instrument is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instrument not found"
+        )
+    return instrument
+
+
+@router.delete(
+    "/{group_id}/instruments/{instrument_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def remove_instrument_from_group(
+    group_id: int,
+    instrument_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    group = await _get_owned_group(db, user, group_id)
+    removed = await group_crud.remove_instrument_from_group(db, group, instrument_id)
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Instrument not in group"
+        )
