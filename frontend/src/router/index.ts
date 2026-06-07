@@ -48,8 +48,18 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: "/admin",
-    name: "admin",
     component: () => import("../views/AdminView.vue"),
+    children: [
+      {
+        path: "",
+        redirect: { name: "admin-etf" },
+      },
+      {
+        path: "etf",
+        name: "admin-etf",
+        component: () => import("../views/AdminEtfView.vue"),
+      },
+    ],
   },
   {
     path: "/:pathMatch(.*)*",

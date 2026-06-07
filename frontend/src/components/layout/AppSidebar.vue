@@ -75,6 +75,11 @@ function isParentActive(item: NavItem): boolean {
   return !!item.children?.some((child) => route.path === child.path)
 }
 
+function isItemActive(item: NavItem): boolean {
+  if (!item.path) return false
+  return route.path === item.path || route.path.startsWith(item.path + "/")
+}
+
 function isChildActive(child: NavItem): boolean {
   return route.path === child.path
 }
@@ -153,7 +158,7 @@ const iconMap: Record<string, string> = {
             @click="onNavigate"
             :class="[
               'flex items-center gap-3 px-4 py-2 text-sm no-underline transition-colors',
-              route.path === item.path
+              isItemActive(item)
                 ? 'bg-blue-50 text-blue-700 font-medium'
                 : 'text-gray-700 hover:bg-gray-50',
             ]"
