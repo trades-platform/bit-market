@@ -9,20 +9,11 @@ from typing import Any
 from core_data import Frequency
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.crud import group as group_crud
-from app.crud import instrument as instrument_crud
-from app.models.instrument import Instrument, InstrumentType
+from app.models.instrument import InstrumentType
+from app.services.instrument_scope import resolve_by_type, resolve_instruments
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
 from app.core.timing import log_timing
-
-# Instrument types eligible for screening (futures excluded).
-_SUPPORTED_TYPES = {
-    InstrumentType.ETF,
-    InstrumentType.CN_STOCK,
-    InstrumentType.HK_STOCK,
-    InstrumentType.US_STOCK,
-}
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
 
@@ -55,35 +46,6 @@ class ScreeningService:
         self._provider = provider or MarketDataProvider()
         self._registry = screener_registry
 
-    async def _resolve_instruments(
-        self, session: AsyncSession, user_id: int, group_ids: list[int]
-    ) -> list[Instrument]:
-        """Union of supported instruments across the user's selected groups.
-
-        De-duplicated by code; groups not owned by the user contribute nothing.
-        """
-        by_code: dict[str, Instrument] = {}
-        with log_timing("db.resolve_instruments", threshold_ms=50, groups=len(group_ids)) as span:
-            for group_id in group_ids:
-                group = await group_crud.get_group(session, user_id, group_id)
-                if group is None:
-                    continue
-                for inst in await group_crud.list_group_instruments(session, group):
-                    if inst.type not in _SUPPORTED_TYPES:
-                        continue
-                    by_code.setdefault(inst.code, inst)
-            span["resolved"] = len(by_code)
-        return list(by_code.values())
-
-    async def _resolve_by_type(
-        self, session: AsyncSession, user_id: int, inst_type: InstrumentType
-    ) -> list[Instrument]:
-        """All of the user's instruments of ``inst_type`` (grouped or not)."""
-        with log_timing("db.resolve_by_type", threshold_ms=50, type=inst_type.value) as span:
-            instruments = await instrument_crud.list_instruments(session, user_id, inst_type)
-            span["resolved"] = len(instruments)
-        return instruments
-
     async def run(
         self,
         session: AsyncSession,
@@ -108,9 +70,9 @@ class ScreeningService:
             # ``instrument_type`` screens every instrument of that type (including
             # ungrouped ones); otherwise screen the union of the given groups.
             if instrument_type is not None:
-                instruments = await self._resolve_by_type(session, user_id, instrument_type)
+                instruments = await resolve_by_type(session, user_id, instrument_type)
             else:
-                instruments = await self._resolve_instruments(session, user_id, group_ids)
+                instruments = await resolve_instruments(session, user_id, group_ids)
             name_by_code = {inst.code: inst.name for inst in instruments}
             codes = list(name_by_code)
 

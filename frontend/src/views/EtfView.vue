@@ -8,6 +8,7 @@ import {
   type ScreenerParamSpec,
   type FrequencyOption,
 } from "../api/screening"
+import { runAnalysis, type AnalysisResult } from "../api/analysis"
 
 // ETF-scoped screening: only ETF groups are offered, so every run filters ETFs.
 const groups = ref<Group[]>([])
@@ -35,6 +36,77 @@ const showDialog = ref(false)
 const loading = ref(false)
 const configError = ref("")
 const error = ref("")
+
+// Which result panel is shown: the screening table or the analysis quadrants.
+const view = ref<"screen" | "analyze">("screen")
+
+// Trend analysis (short/long quadrant scoring) over the current ETF scope.
+const analyzing = ref(false)
+const analysisError = ref("")
+const analysisRan = ref(false)
+const analysisRows = ref<AnalysisResult[]>([])
+const analysisSkipped = ref<string[]>([])
+
+// Fixed four-quadrant layout (group order matches the backend classifier).
+// short/long carry the 多 (bullish) / 空 (bearish) direction for coloring.
+const ANALYSIS_GROUPS = [
+  { group: 1, badge: "①", short: "多", long: "多", hint: "短期与长期趋势均向上" },
+  { group: 2, badge: "②", short: "多", long: "空", hint: "短期向上、长期向下" },
+  { group: 3, badge: "③", short: "空", long: "多", hint: "短期向下、长期向上" },
+  { group: 4, badge: "④", short: "空", long: "空", hint: "短期与长期趋势均向下" },
+]
+// Sort the analysis rows by 短期/长期 score; default keeps backend order.
+const analysisSortKey = ref<"short" | "long" | "">("")
+const analysisSortDir = ref<"desc" | "asc">("desc")
+
+function toggleAnalysisSort(key: "short" | "long") {
+  if (analysisSortKey.value === key) {
+    analysisSortDir.value = analysisSortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    analysisSortKey.value = key
+    analysisSortDir.value = "desc"
+  }
+}
+
+function sortAnalysisRows(rows: AnalysisResult[]): AnalysisResult[] {
+  const key = analysisSortKey.value
+  if (!key) return rows
+  const sign = analysisSortDir.value === "desc" ? 1 : -1
+  const field = key === "short" ? "short_score" : "long_score"
+  return [...rows].sort((a, b) => (b[field] - a[field]) * sign)
+}
+
+const analysisGroups = computed(() =>
+  ANALYSIS_GROUPS.map((g) => ({
+    ...g,
+    rows: sortAnalysisRows(analysisRows.value.filter((r) => r.group === g.group)),
+  })),
+)
+
+// Codes whose per-frequency indicator detail row is expanded.
+const expandedCodes = ref<Set<string>>(new Set())
+
+function toggleExpand(code: string) {
+  const next = new Set(expandedCodes.value)
+  if (next.has(code)) next.delete(code)
+  else next.add(code)
+  expandedCodes.value = next
+}
+
+function groupAllExpanded(rows: AnalysisResult[]): boolean {
+  return rows.length > 0 && rows.every((r) => expandedCodes.value.has(r.code))
+}
+
+// Expand every row in a group at once, or collapse them if all are open.
+function toggleGroupExpand(rows: AnalysisResult[]) {
+  const next = new Set(expandedCodes.value)
+  if (groupAllExpanded(rows)) {
+    for (const r of rows) next.delete(r.code)
+  } else {
+    for (const r of rows) next.add(r.code)
+  }
+  expandedCodes.value = next
+}
 
 // One result row per instrument, holding the score for each screened period.
 interface ScoreRow {
@@ -120,6 +192,7 @@ async function run() {
   if (!canRun.value) return
   loading.value = true
   error.value = ""
+  view.value = "screen"
   // Drop blank range bounds so an empty field means "no filter".
   const cleanedParams: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(paramValues.value)) {
@@ -176,6 +249,30 @@ async function run() {
   loading.value = false
 }
 
+async function analyze() {
+  if (!hasScope.value || analyzing.value) return
+  analyzing.value = true
+  analysisError.value = ""
+  view.value = "analyze"
+  analysisRan.value = true
+  expandedCodes.value = new Set()
+  // Start each run from the backend's default order.
+  analysisSortKey.value = ""
+  analysisSortDir.value = "desc"
+  try {
+    const res = await runAnalysis({ ...screenScope.value })
+    analysisRows.value = res.results
+    analysisSkipped.value = res.skipped
+  } catch (e: unknown) {
+    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    analysisError.value = detail || "分析失败"
+    analysisRows.value = []
+    analysisSkipped.value = []
+  } finally {
+    analyzing.value = false
+  }
+}
+
 function toggleFrequency(value: string) {
   const i = selectedFrequencies.value.indexOf(value)
   if (i === -1) selectedFrequencies.value.push(value)
@@ -191,37 +288,63 @@ function scoreColor(v: number): string {
   if (v < 0) return 'text-green-600'
   return 'text-gray-900'
 }
+
+// 多 (bullish) shows red, 空 (bearish) shows green — matches score coloring.
+function dirColor(d: string): string {
+  return d === "多" ? "text-red-600" : "text-green-600"
+}
 </script>
 
 <template>
   <div>
     <div class="flex items-center justify-between gap-3">
-      <button
-        type="button"
-        @click="openDialog"
-        class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700"
-      >
-        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M3 4h18M6 12h12M10 20h4" />
-        </svg>
-        筛选
-      </button>
-      <span v-if="hasRun" class="text-sm text-gray-500">
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          @click="openDialog"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700"
+        >
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 4h18M6 12h12M10 20h4" />
+          </svg>
+          筛选
+        </button>
+        <button
+          type="button"
+          :disabled="!hasScope || analyzing"
+          @click="analyze"
+          class="inline-flex items-center gap-1.5 rounded-md border border-blue-600 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:border-gray-300 disabled:text-gray-400"
+        >
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 7-8" />
+          </svg>
+          {{ analyzing ? "分析中..." : "分析" }}
+        </button>
+      </div>
+      <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
         · {{ columns.length }} 个周期
         <template v-if="loadingFreqs.length"> · 加载中…</template>
+      </span>
+      <span v-else-if="view === 'analyze' && analysisRan" class="text-sm text-gray-500">
+        分析 <strong class="text-gray-900">{{ analysisRows.length }}</strong> 只
+        <template v-if="analysisSkipped.length"> · {{ analysisSkipped.length }} 只数据不足</template>
+        <template v-if="analyzing"> · 分析中…</template>
       </span>
     </div>
 
     <p v-if="configError" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {{ configError }}
     </p>
-    <p v-else-if="error && hasRun" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+    <p v-else-if="view === 'screen' && error && hasRun" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {{ error }}
+    </p>
+    <p v-else-if="view === 'analyze' && analysisError" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+      {{ analysisError }}
     </p>
 
     <!-- Results table -->
-    <section class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+    <section v-if="view === 'screen'" class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
       <table v-if="hasRun" class="w-full min-w-[640px] text-left text-sm">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
@@ -266,6 +389,147 @@ function scoreColor(v: number): string {
       </table>
       <p v-else class="px-4 py-10 text-center text-sm text-gray-400">
         点击「筛选」选择指标与周期，运行后在此查看结果。
+      </p>
+    </section>
+
+    <!-- Analysis quadrants -->
+    <section v-else-if="view === 'analyze'" class="mt-4 space-y-4">
+      <template v-if="analysisRan && !analyzing">
+        <div
+          v-for="g in analysisGroups"
+          :key="g.group"
+          class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm"
+        >
+          <header class="flex items-center justify-between border-b border-gray-100 bg-gray-50 px-4 py-2.5">
+            <h3 class="flex items-center gap-1 text-lg font-bold">
+              <span class="mr-1 text-gray-400">{{ g.badge }}</span>
+              <span class="text-gray-500">短</span><span :class="dirColor(g.short)">{{ g.short }}</span>
+              <span class="ml-1 text-gray-500">长</span><span :class="dirColor(g.long)">{{ g.long }}</span>
+            </h3>
+            <div class="flex items-baseline gap-3">
+              <span class="text-xs text-gray-400">{{ g.hint }} · {{ g.rows.length }} 只</span>
+              <button
+                v-if="g.rows.length"
+                type="button"
+                @click="toggleGroupExpand(g.rows)"
+                class="text-xs font-medium text-blue-600 hover:text-blue-700"
+              >
+                {{ groupAllExpanded(g.rows) ? "全部收起" : "全部展开" }}
+              </button>
+            </div>
+          </header>
+          <table v-if="g.rows.length" class="w-full min-w-[480px] text-left text-sm">
+            <thead class="border-b border-gray-200 text-xs uppercase text-gray-500">
+              <tr>
+                <th class="px-4 py-2 font-medium">代码</th>
+                <th class="px-4 py-2 font-medium">名称</th>
+                <th class="px-4 py-2 font-medium">
+                  <button
+                    type="button"
+                    @click="toggleAnalysisSort('short')"
+                    class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+                  >
+                    短期
+                    <span v-if="analysisSortKey === 'short'" class="text-gray-400">
+                      {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
+                    </span>
+                  </button>
+                </th>
+                <th class="px-4 py-2 font-medium">
+                  <button
+                    type="button"
+                    @click="toggleAnalysisSort('long')"
+                    class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+                  >
+                    长期
+                    <span v-if="analysisSortKey === 'long'" class="text-gray-400">
+                      {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
+                    </span>
+                  </button>
+                </th>
+                <th class="px-4 py-2 font-medium text-right">详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="row in g.rows" :key="row.code">
+                <tr class="border-b border-gray-100 last:border-0">
+                  <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
+                  <td class="px-4 py-2 text-gray-700">{{ row.name }}</td>
+                  <td class="px-4 py-2 font-medium" :class="scoreColor(row.short_score)">
+                    {{ formatScore(row.short_score) }}
+                  </td>
+                  <td class="px-4 py-2 font-medium" :class="scoreColor(row.long_score)">
+                    {{ formatScore(row.long_score) }}
+                  </td>
+                  <td class="px-4 py-2 text-right">
+                    <button
+                      type="button"
+                      @click="toggleExpand(row.code)"
+                      class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-blue-600 hover:bg-blue-50"
+                    >
+                      {{ expandedCodes.has(row.code) ? "收起" : "展开" }}
+                      <svg
+                        class="h-3.5 w-3.5 transition-transform"
+                        :class="expandedCodes.has(row.code) ? 'rotate-180' : ''"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2"
+                      >
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+                      </svg>
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="expandedCodes.has(row.code)" class="border-b border-gray-100 bg-gray-50/60 last:border-0">
+                  <td colspan="5" class="px-4 py-3">
+                    <div class="overflow-x-auto">
+                      <table class="min-w-[360px] text-left text-xs">
+                        <thead class="text-gray-400">
+                          <tr>
+                            <th class="py-1 pr-6 font-medium">周期</th>
+                            <th class="py-1 pr-6 font-medium">MA20 角度</th>
+                            <th class="py-1 font-medium">MA60 角度</th>
+                          </tr>
+                        </thead>
+                        <tbody class="text-gray-700">
+                          <tr>
+                            <td class="py-1 pr-6">120分钟 (权重 0.3)</td>
+                            <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.intraday.ma20)">
+                              {{ formatScore(row.snapshot.intraday.ma20) }}°
+                            </td>
+                            <td class="py-1 font-medium" :class="scoreColor(row.snapshot.intraday.ma60)">
+                              {{ formatScore(row.snapshot.intraday.ma60) }}°
+                            </td>
+                          </tr>
+                          <tr>
+                            <td class="py-1 pr-6">日线 (权重 0.7)</td>
+                            <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.daily.ma20)">
+                              {{ formatScore(row.snapshot.daily.ma20) }}°
+                            </td>
+                            <td class="py-1 font-medium" :class="scoreColor(row.snapshot.daily.ma60)">
+                              {{ formatScore(row.snapshot.daily.ma60) }}°
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <p class="mt-2 text-xs text-gray-400">
+                      短期 = 0.3 × MA20(120分钟) + 0.7 × MA20(日线)；长期同理取 MA60。角度为 ATR 归一化的均线斜率（正为上行）。
+                    </p>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <p v-else class="px-4 py-4 text-center text-xs text-gray-300">暂无</p>
+        </div>
+        <p v-if="analysisSkipped.length" class="text-xs text-gray-400">
+          {{ analysisSkipped.length }} 只因历史数据不足未参与分析：{{ analysisSkipped.join("、") }}
+        </p>
+      </template>
+      <p v-else class="rounded-xl border border-gray-200 bg-white px-4 py-10 text-center text-sm text-gray-400 shadow-sm">
+        {{ analyzing ? "分析中…" : "点击「分析」按当前范围计算短期 / 长期趋势。" }}
       </p>
     </section>
 

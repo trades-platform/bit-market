@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.group import router as group_router
 from app.api.health import router as health_router
@@ -16,3 +17,4 @@ api_router.include_router(instrument_router)
 api_router.include_router(group_router)
 api_router.include_router(holding_router)
 api_router.include_router(screening_router)
+api_router.include_router(analysis_router)
