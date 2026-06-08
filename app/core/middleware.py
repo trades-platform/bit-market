@@ -2,8 +2,9 @@
 
 Resolves a ``request_id`` (reusing an inbound ``X-Request-ID`` header when
 present, otherwise generating one), binds it into ``structlog`` contextvars so
-every inner timing line carries it, and emits exactly one ``http.request``
-timing line per request at ``info``. The binding is always cleared afterwards so
+every inner timing line carries it, and emits one ``http.request`` timing line
+per request at ``info`` (unless the path is in the configured exclusion list,
+e.g. high-frequency health probes). The binding is always cleared afterwards so
 it never leaks into an unrelated request.
 """
 
@@ -11,9 +12,12 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Iterable
 
 import structlog
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.core.config import get_settings
 
 _REQUEST_ID_HEADER = b"x-request-id"
 #: Cap on a reused inbound id; it is an opaque correlation string only.
@@ -34,8 +38,11 @@ def _inbound_request_id(scope: Scope) -> str | None:
 class RequestTimingMiddleware:
     """Pure-ASGI middleware so it sees the final response status."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, exclude_paths: Iterable[str] | None = None) -> None:
         self._app = app
+        if exclude_paths is None:
+            exclude_paths = get_settings().timing_excluded_paths
+        self._exclude_paths = frozenset(exclude_paths)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -59,14 +66,15 @@ class RequestTimingMiddleware:
         try:
             await self._app(scope, receive, send_wrapper)
         finally:
-            duration_ms = round((time.perf_counter() - start) * 1000)
-            logger.info(
-                "timing",
-                op="http.request",
-                method=scope.get("method", ""),
-                path=scope.get("path", ""),
-                status=status_code,
-                duration_ms=duration_ms,
-                outcome="ok" if status_code < 500 else "error",
-            )
+            if scope.get("path", "") not in self._exclude_paths:
+                duration_ms = round((time.perf_counter() - start) * 1000)
+                logger.info(
+                    "timing",
+                    op="http.request",
+                    method=scope.get("method", ""),
+                    path=scope.get("path", ""),
+                    status=status_code,
+                    duration_ms=duration_ms,
+                    outcome="ok" if status_code < 500 else "error",
+                )
             structlog.contextvars.unbind_contextvars("request_id")

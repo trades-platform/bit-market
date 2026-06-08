@@ -70,15 +70,24 @@ def test_reuses_inbound_request_id():
 
 def test_emits_one_http_request_line():
     with structlog.testing.capture_logs() as cap:
-        client.get("/api/v1/health")
+        client.get("/openapi.json")
     http_lines = [e for e in cap if e.get("op") == "http.request"]
     assert len(http_lines) == 1
     e = http_lines[0]
     assert e["log_level"] == "info"
     assert e["method"] == "GET"
-    assert e["path"] == "/api/v1/health"
+    assert e["path"] == "/openapi.json"
     assert e["status"] == 200
     assert isinstance(e["duration_ms"], int)
+
+
+def test_excluded_path_skips_http_request_line():
+    # /api/v1/health is in the default exclusion list: no timing line, but the
+    # request id is still generated and echoed.
+    with structlog.testing.capture_logs() as cap:
+        resp = client.get("/api/v1/health")
+    assert resp.headers.get("x-request-id")
+    assert [e for e in cap if e.get("op") == "http.request"] == []
 
 
 def test_request_id_not_leaked_after_request():

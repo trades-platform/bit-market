@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     log_file_backup_count: int = 5
     # Third-party loggers forced to WARNING so debug runs stay readable.
     quiet_loggers: list[str] = ["aiosqlite", "httpx", "httpcore"]
+    # Request paths that skip the per-request http.request timing line (still
+    # get a request_id). Useful for high-frequency probes like health checks.
+    timing_excluded_paths: list[str] = ["/api/v1/health"]
     cors_origins: list[str] = ["*"]
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"
