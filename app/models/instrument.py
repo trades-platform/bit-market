@@ -9,7 +9,9 @@ from app.core.database import Base
 
 class InstrumentType(str, Enum):
     ETF = "etf"
-    STOCK = "stock"
+    CN_STOCK = "cn_stock"
+    HK_STOCK = "hk_stock"
+    US_STOCK = "us_stock"
     FUTURES = "futures"
 
 
@@ -38,12 +40,15 @@ class Instrument(Base):
 
 class Group(Base):
     __tablename__ = "groups"
-    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_groups_user_name"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "type", "name", name="uq_groups_user_type_name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
+    type: Mapped[InstrumentType] = mapped_column(String(16), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 

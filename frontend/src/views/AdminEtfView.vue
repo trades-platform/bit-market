@@ -91,7 +91,7 @@ async function loadAll() {
   loading.value = true
   error.value = ""
   try {
-    const [etfList, groupList] = await Promise.all([listInstruments("etf"), listGroups()])
+    const [etfList, groupList] = await Promise.all([listInstruments("etf"), listGroups("etf")])
     etfs.value = etfList
     groups.value = groupList
 
@@ -193,7 +193,7 @@ async function handleCreateGroup() {
   creatingGroup.value = true
   error.value = ""
   try {
-    await createGroup(name)
+    await createGroup(name, "etf")
     newGroupName.value = ""
     await loadAll()
   } catch (err) {

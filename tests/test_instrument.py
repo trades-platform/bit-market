@@ -85,7 +85,7 @@ def test_same_code_different_type_allowed():
     create_instrument(h, type="etf", code="600519", name="作为ETF")
     resp = client.post(
         "/api/v1/instruments",
-        json={"type": "stock", "code": "600519", "name": "贵州茅台"},
+        json={"type": "cn_stock", "code": "600519", "name": "贵州茅台"},
         headers=h,
     )
     assert resp.status_code == 201
@@ -104,9 +104,9 @@ def test_same_code_different_user_allowed():
 def test_list_filter_by_type():
     h = auth_headers()
     etf = create_instrument(h, type="etf", code="512760", name="半导体ETF")
-    stock = create_instrument(h, type="stock", code="002594", name="比亚迪")
+    stock = create_instrument(h, type="cn_stock", code="002594", name="比亚迪")
     etfs = client.get("/api/v1/instruments?type=etf", headers=h).json()
-    stocks = client.get("/api/v1/instruments?type=stock", headers=h).json()
+    stocks = client.get("/api/v1/instruments?type=cn_stock", headers=h).json()
     assert [e["id"] for e in etfs] == [etf["id"]]
     assert [s["id"] for s in stocks] == [stock["id"]]
 
@@ -129,7 +129,9 @@ def test_update_instrument():
 def test_delete_instrument_cascades_links_and_holding():
     h = auth_headers()
     inst = create_instrument(h)
-    group = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
+    group = client.post(
+        "/api/v1/groups", json={"name": "科技", "type": "etf"}, headers=h
+    ).json()
     client.post(
         f"/api/v1/groups/{group['id']}/instruments",
         json={"instrument_id": inst["id"]},
@@ -155,39 +157,99 @@ def test_cross_user_instrument_not_found():
     assert client.delete(f"/api/v1/instruments/{inst['id']}", headers=other).status_code == 404
 
 
-# --- Groups (mixed instrument types) -------------------------------------
+# --- Groups (type-scoped) ------------------------------------------------
+
+
+def create_group(headers, name="科技", type="etf") -> dict:
+    resp = client.post(
+        "/api/v1/groups", json={"name": name, "type": type}, headers=headers
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
 
 
 def test_create_group_and_duplicate_conflict():
     h = auth_headers()
-    assert client.post("/api/v1/groups", json={"name": "科技"}, headers=h).status_code == 201
-    assert client.post("/api/v1/groups", json={"name": "科技"}, headers=h).status_code == 409
+    assert (
+        client.post(
+            "/api/v1/groups", json={"name": "科技", "type": "etf"}, headers=h
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/groups", json={"name": "科技", "type": "etf"}, headers=h
+        ).status_code
+        == 409
+    )
 
 
-def test_group_holds_mixed_types_distinguishable():
+def test_same_group_name_different_type_allowed():
     h = auth_headers()
-    etf = create_instrument(h, type="etf", code="512760", name="半导体ETF")
-    stock = create_instrument(h, type="stock", code="300750", name="宁德时代")
-    fut = create_instrument(h, type="futures", code="IF2506", name="沪深300期货")
-    g = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
-    for inst in (etf, stock, fut):
-        resp = client.post(
-            f"/api/v1/groups/{g['id']}/instruments",
-            json={"instrument_id": inst["id"]},
-            headers=h,
-        )
-        assert resp.status_code == 201
+    assert (
+        client.post(
+            "/api/v1/groups", json={"name": "核心", "type": "etf"}, headers=h
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/groups", json={"name": "核心", "type": "us_stock"}, headers=h
+        ).status_code
+        == 201
+    )
+
+
+def test_create_group_invalid_type_rejected():
+    h = auth_headers()
+    resp = client.post(
+        "/api/v1/groups", json={"name": "退役类型", "type": "stock"}, headers=h
+    )
+    assert resp.status_code == 422
+
+
+def test_list_groups_filtered_by_type():
+    h = auth_headers()
+    etf_g = create_group(h, name="ETF组", type="etf")
+    us_g = create_group(h, name="美股组", type="us_stock")
+    etf_groups = client.get("/api/v1/groups?type=etf", headers=h).json()
+    us_groups = client.get("/api/v1/groups?type=us_stock", headers=h).json()
+    assert [g["id"] for g in etf_groups] == [etf_g["id"]]
+    assert [g["id"] for g in us_groups] == [us_g["id"]]
+
+
+def test_assign_type_matched_instrument():
+    h = auth_headers()
+    inst = create_instrument(h, type="etf", code="512760", name="半导体ETF")
+    g = create_group(h, type="etf")
+    resp = client.post(
+        f"/api/v1/groups/{g['id']}/instruments",
+        json={"instrument_id": inst["id"]},
+        headers=h,
+    )
+    assert resp.status_code == 201
     members = client.get(f"/api/v1/groups/{g['id']}/instruments", headers=h).json()
-    by_type = {m["type"] for m in members}
-    assert by_type == {"etf", "stock", "futures"}
-    assert len(members) == 3
+    assert [m["id"] for m in members] == [inst["id"]]
+
+
+def test_assign_type_mismatched_instrument_rejected():
+    h = auth_headers()
+    stock = create_instrument(h, type="cn_stock", code="300750", name="宁德时代")
+    g = create_group(h, type="etf")
+    resp = client.post(
+        f"/api/v1/groups/{g['id']}/instruments",
+        json={"instrument_id": stock["id"]},
+        headers=h,
+    )
+    assert resp.status_code == 422
+    assert client.get(f"/api/v1/groups/{g['id']}/instruments", headers=h).json() == []
 
 
 def test_instrument_in_multiple_groups():
     h = auth_headers()
     inst = create_instrument(h)
-    g1 = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
-    g2 = client.post("/api/v1/groups", json={"name": "持仓候选"}, headers=h).json()
+    g1 = create_group(h, name="科技", type="etf")
+    g2 = create_group(h, name="持仓候选", type="etf")
     for g in (g1, g2):
         resp = client.post(
             f"/api/v1/groups/{g['id']}/instruments",
@@ -200,7 +262,7 @@ def test_instrument_in_multiple_groups():
 def test_duplicate_membership_conflict():
     h = auth_headers()
     inst = create_instrument(h)
-    g = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
+    g = create_group(h)
     client.post(
         f"/api/v1/groups/{g['id']}/instruments",
         json={"instrument_id": inst["id"]},
@@ -217,7 +279,7 @@ def test_duplicate_membership_conflict():
 def test_remove_membership_keeps_instrument():
     h = auth_headers()
     inst = create_instrument(h)
-    g = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
+    g = create_group(h)
     client.post(
         f"/api/v1/groups/{g['id']}/instruments",
         json={"instrument_id": inst["id"]},
@@ -234,7 +296,7 @@ def test_remove_membership_keeps_instrument():
 def test_delete_group_keeps_instruments():
     h = auth_headers()
     inst = create_instrument(h)
-    g = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
+    g = create_group(h)
     client.post(
         f"/api/v1/groups/{g['id']}/instruments",
         json={"instrument_id": inst["id"]},
@@ -247,13 +309,13 @@ def test_delete_group_keeps_instruments():
 def test_group_cross_owner_not_found():
     h = auth_headers(USER)
     inst = create_instrument(h)
-    g = client.post("/api/v1/groups", json={"name": "科技"}, headers=h).json()
+    g = create_group(h)
     other = auth_headers(OTHER)
     assert (
         client.get(f"/api/v1/groups/{g['id']}/instruments", headers=other).status_code
         == 404
     )
-    og = client.post("/api/v1/groups", json={"name": "科技"}, headers=other).json()
+    og = create_group(other)
     resp = client.post(
         f"/api/v1/groups/{og['id']}/instruments",
         json={"instrument_id": inst["id"]},
@@ -277,11 +339,11 @@ def test_add_and_list_holding():
 def test_holding_supports_mixed_types():
     h = auth_headers()
     etf = create_instrument(h, type="etf", code="512760", name="半导体ETF")
-    stock = create_instrument(h, type="stock", code="300750", name="宁德时代")
+    stock = create_instrument(h, type="cn_stock", code="300750", name="宁德时代")
     for inst in (etf, stock):
         client.post("/api/v1/holdings", json={"instrument_id": inst["id"]}, headers=h)
     types = {m["type"] for m in client.get("/api/v1/holdings", headers=h).json()}
-    assert types == {"etf", "stock"}
+    assert types == {"etf", "cn_stock"}
 
 
 def test_duplicate_holding_conflict():

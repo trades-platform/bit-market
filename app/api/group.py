@@ -6,18 +6,21 @@ from app.api.instrument import InstrumentResponse
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.crud import group as group_crud
-from app.crud.exceptions import ConflictError
+from app.crud.exceptions import ConflictError, ValidationError
+from app.models.instrument import InstrumentType
 from app.models.user import User
 
 router = APIRouter(prefix="/groups", tags=["groups"])
 
 
 class GroupCreate(BaseModel):
+    type: InstrumentType
     name: str = Field(min_length=1, max_length=255)
 
 
 class GroupResponse(BaseModel):
     id: int
+    type: InstrumentType
     name: str
 
     model_config = {"from_attributes": True}
@@ -43,17 +46,18 @@ async def create_group(
     user: User = Depends(get_current_user),
 ):
     try:
-        return await group_crud.create_group(db, user.id, body.name)
+        return await group_crud.create_group(db, user.id, body.name, body.type)
     except ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
 @router.get("", response_model=list[GroupResponse])
 async def list_groups(
+    type: InstrumentType | None = None,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    return await group_crud.list_groups(db, user.id)
+    return await group_crud.list_groups(db, user.id, type)
 
 
 @router.delete("/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -91,6 +95,10 @@ async def add_instrument_to_group(
     try:
         instrument = await group_crud.add_instrument_to_group(
             db, user.id, group, body.instrument_id
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         )
     except ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))

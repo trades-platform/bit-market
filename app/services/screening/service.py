@@ -14,7 +14,12 @@ from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataPro
 from app.services.screening.registry import ScreenerRegistry, registry
 
 # Instrument types eligible for screening (futures excluded).
-_SUPPORTED_TYPES = {InstrumentType.ETF, InstrumentType.STOCK}
+_SUPPORTED_TYPES = {
+    InstrumentType.ETF,
+    InstrumentType.CN_STOCK,
+    InstrumentType.HK_STOCK,
+    InstrumentType.US_STOCK,
+}
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
 

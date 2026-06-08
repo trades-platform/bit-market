@@ -114,12 +114,19 @@ async def _seed():
         if user is None:
             user = await create_user(session, "screenuser", "screenpass123")
         etf = await instrument_crud.create_instrument(session, user.id, InstrumentType.ETF, "588000", "科创50")
-        stock = await instrument_crud.create_instrument(session, user.id, InstrumentType.STOCK, "600519", "茅台")
+        stock = await instrument_crud.create_instrument(session, user.id, InstrumentType.CN_STOCK, "600519", "茅台")
         fut = await instrument_crud.create_instrument(session, user.id, InstrumentType.FUTURES, "IF2406", "沪深300期货")
-        group = await group_crud.create_group(session, user.id, "screen-grp")
-        for inst in (etf, stock, fut):
-            await group_crud.add_instrument_to_group(session, user.id, group, inst.id)
-        yield {"user_id": user.id, "group_id": group.id}
+        # Groups are type-scoped: one group per instrument type.
+        etf_grp = await group_crud.create_group(session, user.id, "etf-grp", InstrumentType.ETF)
+        cn_grp = await group_crud.create_group(session, user.id, "cn-grp", InstrumentType.CN_STOCK)
+        fut_grp = await group_crud.create_group(session, user.id, "fut-grp", InstrumentType.FUTURES)
+        await group_crud.add_instrument_to_group(session, user.id, etf_grp, etf.id)
+        await group_crud.add_instrument_to_group(session, user.id, cn_grp, stock.id)
+        await group_crud.add_instrument_to_group(session, user.id, fut_grp, fut.id)
+        yield {
+            "user_id": user.id,
+            "group_ids": [etf_grp.id, cn_grp.id, fut_grp.id],
+        }
 
 
 async def test_service_ranks_and_filters(_seed):
@@ -138,7 +145,7 @@ async def test_service_ranks_and_filters(_seed):
         run = await service.run(
             session,
             _seed["user_id"],
-            [_seed["group_id"]],
+            _seed["group_ids"],
             "ma_cross",
             {"fast": 2, "slow": 3, "direction": "golden"},
         )
@@ -154,4 +161,4 @@ async def test_service_unknown_screener_raises(_seed):
     service = ScreeningService(provider=_FakeProvider({}))
     async with async_session() as session:
         with pytest.raises(KeyError):
-            await service.run(session, _seed["user_id"], [_seed["group_id"]], "nope", {})
+            await service.run(session, _seed["user_id"], _seed["group_ids"], "nope", {})

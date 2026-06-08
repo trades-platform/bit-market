@@ -50,7 +50,7 @@ async def seed():
             if user is None:
                 user = await create_user(session, username, password)
             etf = await instrument_crud.create_instrument(session, user.id, InstrumentType.ETF, "588000", "科创50")
-            grp = await group_crud.create_group(session, user.id, "g")
+            grp = await group_crud.create_group(session, user.id, "g", InstrumentType.ETF)
             await group_crud.add_instrument_to_group(session, user.id, grp, etf.id)
             ids[username] = {"user_id": user.id, "group_id": grp.id}
         yield ids

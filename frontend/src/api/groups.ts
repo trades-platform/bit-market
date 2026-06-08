@@ -1,18 +1,21 @@
 import client from "./client"
-import type { Instrument } from "./instruments"
+import type { Instrument, InstrumentType } from "./instruments"
 
 export interface Group {
   id: number
+  type: InstrumentType
   name: string
 }
 
-export async function listGroups(): Promise<Group[]> {
-  const { data } = await client.get<Group[]>("/groups")
+export async function listGroups(type?: InstrumentType): Promise<Group[]> {
+  const { data } = await client.get<Group[]>("/groups", {
+    params: type ? { type } : undefined,
+  })
   return data
 }
 
-export async function createGroup(name: string): Promise<Group> {
-  const { data } = await client.post<Group>("/groups", { name })
+export async function createGroup(name: string, type: InstrumentType): Promise<Group> {
+  const { data } = await client.post<Group>("/groups", { name, type })
   return data
 }
 

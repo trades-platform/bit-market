@@ -80,6 +80,18 @@ function snapshotText(snapshot: Record<string, unknown>): string {
     .join("  ")
 }
 
+const groupTypeLabels: Record<string, string> = {
+  etf: "ETF",
+  cn_stock: "A股",
+  hk_stock: "港股",
+  us_stock: "美股",
+  futures: "期货",
+}
+
+function groupTypeLabel(type: string): string {
+  return groupTypeLabels[type] ?? type
+}
+
 async function run() {
   if (!canRun.value) return
   loading.value = true
@@ -126,6 +138,11 @@ async function run() {
                 @change="toggleGroup(g.id)"
                 class="h-4 w-4 rounded border-gray-300 text-blue-600"
               />
+              <span
+                class="rounded bg-gray-100 px-1.5 py-0.5 text-xs font-medium text-gray-500"
+              >
+                {{ groupTypeLabel(g.type) }}
+              </span>
               <span class="text-gray-700">{{ g.name }}</span>
             </label>
           </div>
