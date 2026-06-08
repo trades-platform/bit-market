@@ -76,7 +76,7 @@ def test_run_screen_success(seed, fake_service):
     resp = client.post(
         "/api/v1/screening/run",
         json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "ma_cross",
-              "params": {"direction": "golden"}},
+              "params": {}},
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
@@ -112,7 +112,7 @@ def test_run_screen_foreign_group_ignored(seed, fake_service):
     resp = client.post(
         "/api/v1/screening/run",
         json={"group_ids": [seed[OTHER[0]]["group_id"]], "screener": "ma_cross",
-              "params": {"direction": "golden"}},
+              "params": {}},
         headers=auth_headers(USER),
     )
     assert resp.status_code == 200, resp.text

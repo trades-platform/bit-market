@@ -53,29 +53,39 @@ _RISING = list(range(1, 100))
 _FALLING = list(range(100, 1, -1))
 
 
-def test_ma_cross_golden_match():
+def test_ma_cross_lists_without_bounds():
     screener = MaCrossScreener()
-    params = MaCrossParams(direction="golden")
-    # A rising series keeps MA20 above MA60 (golden state).
-    hit = screener.evaluate(_df(_RISING), params)
+    # No range bounds -> every instrument is listed (no filtering).
+    hit = screener.evaluate(_df(_RISING), MaCrossParams())
     assert hit is not None
-    assert hit.score > 0
-    assert hit.snapshot["direction"] == "golden"
+    assert hit.score > 0  # rising series -> golden state, positive day count
+    assert hit.snapshot["state"] == "golden"
+    assert hit.snapshot["days"] == hit.score
+    assert "gap_pct" not in hit.snapshot
 
 
-def test_ma_cross_dead_match():
+def test_ma_cross_negative_days_for_falling():
     screener = MaCrossScreener()
-    params = MaCrossParams(direction="dead")
-    # A falling series keeps MA20 below MA60 (dead state).
-    hit = screener.evaluate(_df(_FALLING), params)
+    hit = screener.evaluate(_df(_FALLING), MaCrossParams())
     assert hit is not None
+    assert hit.score < 0  # falling series -> dead state, negative day count
+    assert hit.snapshot["state"] == "dead"
 
 
-def test_ma_cross_opposite_state_returns_none():
+def test_ma_cross_min_value_filters_out():
     screener = MaCrossScreener()
-    # A rising series is in a golden state, so screening the dead state misses.
-    params = MaCrossParams(direction="dead")
-    assert screener.evaluate(_df(_RISING), params) is None
+    # Falling series is in a dead state (negative days), so a non-negative lower
+    # bound excludes it.
+    params = MaCrossParams(min_value=0)
+    assert screener.evaluate(_df(_FALLING), params) is None
+    # ...but a rising series in a golden state (positive days) passes it.
+    assert screener.evaluate(_df(_RISING), params) is not None
+
+
+def test_ma_cross_max_value_filters_out():
+    screener = MaCrossScreener()
+    # Rising series has positive days, so a negative upper bound excludes it.
+    assert screener.evaluate(_df(_RISING), MaCrossParams(max_value=-1)) is None
 
 
 def test_ma_cross_insufficient_bars():
@@ -92,49 +102,53 @@ def test_price_ma_registered():
     assert registry.get("price_ma").name == "price_ma"
 
 
-def test_price_ma_counts_above_streak():
+def test_price_ma_lists_without_bounds():
     screener = PriceMaScreener()
-    params = PriceMaParams(direction="above", min_days=1)
-    # Rising series: the close stays above both MA20 and MA60.
-    hit = screener.evaluate(_df(_RISING), params)
+    # No range bounds -> listed. Rising series: close above the MA => +days.
+    hit = screener.evaluate(_df(_RISING), PriceMaParams())
     assert hit is not None
-    assert hit.snapshot["direction"] == "above"
-    assert hit.snapshot["close"] > hit.snapshot["ma20"]
-    assert hit.snapshot["close"] > hit.snapshot["ma60"]
-    # score is the streak length in bars.
+    assert hit.snapshot["period"] == 20
+    assert hit.snapshot["close"] > hit.snapshot["ma"]
     assert hit.score == hit.snapshot["days"]
-    assert hit.score >= 1
+    assert hit.score > 0
+    assert "direction" not in hit.snapshot
 
 
-def test_price_ma_below_match():
+def test_price_ma_period_selects_ma60():
     screener = PriceMaScreener()
-    params = PriceMaParams(direction="below", min_days=1)
-    # Falling series: the close stays below both MA20 and MA60.
-    hit = screener.evaluate(_df(_FALLING), params)
+    hit = screener.evaluate(_df(_RISING), PriceMaParams(period=60))
     assert hit is not None
-    assert hit.snapshot["close"] < hit.snapshot["ma20"]
-    assert hit.snapshot["close"] < hit.snapshot["ma60"]
-    assert hit.snapshot["days"] >= 1
+    assert hit.snapshot["period"] == 60
+    assert hit.snapshot["close"] > hit.snapshot["ma"]
+    assert hit.score > 0
 
 
-def test_price_ma_not_in_state_returns_none():
+def test_price_ma_negative_days_for_falling():
     screener = PriceMaScreener()
-    # Rising series keeps the close above the MAs, so screening "below" misses.
-    params = PriceMaParams(direction="below", min_days=1)
-    assert screener.evaluate(_df(_RISING), params) is None
+    hit = screener.evaluate(_df(_FALLING), PriceMaParams())
+    assert hit is not None
+    assert hit.snapshot["close"] < hit.snapshot["ma"]
+    assert hit.score < 0  # below the MA -> negative streak
 
 
-def test_price_ma_streak_below_min_days_returns_none():
+def test_price_ma_min_value_filters_out():
     screener = PriceMaScreener()
-    # Rising series has a short above-streak; requiring an impossibly long run
-    # (more bars than exist) cannot be satisfied.
-    params = PriceMaParams(direction="above", min_days=500)
-    assert screener.evaluate(_df(_RISING), params) is None
+    # Falling series has negative days, so a positive lower bound excludes it.
+    params = PriceMaParams(min_value=1)
+    assert screener.evaluate(_df(_FALLING), params) is None
+    # Rising series (positive days) passes the same bound.
+    assert screener.evaluate(_df(_RISING), params) is not None
+
+
+def test_price_ma_max_value_filters_out():
+    screener = PriceMaScreener()
+    # Rising series has positive days, so a negative upper bound excludes it.
+    assert screener.evaluate(_df(_RISING), PriceMaParams(max_value=-1)) is None
 
 
 def test_price_ma_insufficient_bars():
     screener = PriceMaScreener()
-    params = PriceMaParams()  # MA60 -> needs at least 62 bars
+    params = PriceMaParams()  # MA20 -> needs at least 22 bars
     assert screener.evaluate(_df([1, 2, 3]), params) is None
 
 
@@ -190,8 +204,8 @@ async def _seed():
 async def test_service_ranks_and_filters(_seed):
     from app.core.database import async_session
 
-    # 588000 -> rising series, golden state (MA20 above MA60, match);
-    # 600519 -> falling series, dead state (excluded); futures excluded too.
+    # 588000 -> rising series, positive MA gap (kept by min_value>=0);
+    # 600519 -> falling series, negative gap (excluded); futures excluded too.
     provider = _FakeProvider(
         {
             "588000": _df(_RISING),
@@ -205,11 +219,11 @@ async def test_service_ranks_and_filters(_seed):
             _seed["user_id"],
             _seed["group_ids"],
             "ma_cross",
-            {"direction": "golden"},
+            {"min_value": 0},
         )
     codes = [r.code for r in run.results]
-    assert "588000" in codes  # matched
-    assert "600519" not in codes  # dead state, not golden
+    assert "588000" in codes  # positive gap, kept
+    assert "600519" not in codes  # negative gap, filtered out
     assert "IF2406" not in codes  # futures filtered out before fetch
 
 

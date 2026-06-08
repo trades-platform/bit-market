@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -9,6 +10,7 @@ from core_data import Frequency
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud import group as group_crud
+from app.crud import instrument as instrument_crud
 from app.models.instrument import Instrument, InstrumentType
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
@@ -73,6 +75,15 @@ class ScreeningService:
             span["resolved"] = len(by_code)
         return list(by_code.values())
 
+    async def _resolve_by_type(
+        self, session: AsyncSession, user_id: int, inst_type: InstrumentType
+    ) -> list[Instrument]:
+        """All of the user's instruments of ``inst_type`` (grouped or not)."""
+        with log_timing("db.resolve_by_type", threshold_ms=50, type=inst_type.value) as span:
+            instruments = await instrument_crud.list_instruments(session, user_id, inst_type)
+            span["resolved"] = len(instruments)
+        return instruments
+
     async def run(
         self,
         session: AsyncSession,
@@ -81,6 +92,7 @@ class ScreeningService:
         screener_name: str,
         params: dict[str, Any] | None = None,
         frequency: str | None = None,
+        instrument_type: InstrumentType | None = None,
     ) -> ScreenRun:
         screener = self._registry.get(screener_name)  # raises KeyError if unknown
         parsed = screener.params_model(**(params or {}))
@@ -93,12 +105,21 @@ class ScreeningService:
             )
 
         with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
-            instruments = await self._resolve_instruments(session, user_id, group_ids)
+            # ``instrument_type`` screens every instrument of that type (including
+            # ungrouped ones); otherwise screen the union of the given groups.
+            if instrument_type is not None:
+                instruments = await self._resolve_by_type(session, user_id, instrument_type)
+            else:
+                instruments = await self._resolve_instruments(session, user_id, group_ids)
             name_by_code = {inst.code: inst.name for inst in instruments}
             codes = list(name_by_code)
 
             min_bars = screener.required_bars(parsed)
-            data, skipped = self._provider.fetch(codes, min_bars=min_bars, freq=freq)
+            # ``fetch`` is blocking (network IO); run it off the event loop so
+            # concurrent screen requests can overlap their data fetches.
+            data, skipped = await asyncio.to_thread(
+                self._provider.fetch, codes, min_bars=min_bars, freq=freq
+            )
 
             results: list[ScreenResult] = []
             evaluated = 0
@@ -164,11 +185,21 @@ def _describe_screener(screener: Any) -> dict[str, Any]:
             ]
         else:
             json_type = prop.get("type")
+            bounds = prop
+            # Optional fields (e.g. ``float | None``) are encoded as ``anyOf``
+            # with a null member; use the non-null member for type and bounds.
+            if json_type is None and "anyOf" in prop:
+                for member in prop["anyOf"]:
+                    member_type = member.get("type")
+                    if member_type and member_type != "null":
+                        json_type = member_type
+                        bounds = member
+                        break
             spec["type"] = {"integer": "int", "number": "float"}.get(json_type, "string")
-            if "minimum" in prop:
-                spec["min"] = prop["minimum"]
-            if "maximum" in prop:
-                spec["max"] = prop["maximum"]
+            if "minimum" in bounds:
+                spec["min"] = bounds["minimum"]
+            if "maximum" in bounds:
+                spec["max"] = bounds["maximum"]
         params.append(spec)
 
     return {

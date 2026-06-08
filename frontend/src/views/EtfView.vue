@@ -7,46 +7,84 @@ import {
   type ScreenerDescriptor,
   type ScreenerParamSpec,
   type FrequencyOption,
-  type ScreenRun,
 } from "../api/screening"
 
 // ETF-scoped screening: only ETF groups are offered, so every run filters ETFs.
 const groups = ref<Group[]>([])
-const selectedGroupIds = ref<number[]>([])
+// Group dropdown selection: "all" screens every ETF (incl. ungrouped),
+// otherwise a single group id.
+const groupSelection = ref<string>("all")
+// Backend scope for a run: all ETFs by type, or a single group's instruments.
+const screenScope = computed<{ group_ids: number[]; instrument_type?: string }>(() => {
+  if (groupSelection.value === "all") return { group_ids: [], instrument_type: "etf" }
+  const id = Number(groupSelection.value)
+  return { group_ids: Number.isNaN(id) ? [] : [id] }
+})
+const hasScope = computed(
+  () => screenScope.value.instrument_type !== undefined || screenScope.value.group_ids.length > 0,
+)
 
 const screeners = ref<ScreenerDescriptor[]>([])
 const frequencies = ref<FrequencyOption[]>([])
 const screenerName = ref("")
-const frequency = ref("1d")
+// Multiple K-line periods can be screened at once; each becomes a score column.
+const selectedFrequencies = ref<string[]>(["1d"])
 const paramValues = ref<Record<string, unknown>>({})
 
 const showDialog = ref(false)
 const loading = ref(false)
 const configError = ref("")
 const error = ref("")
-const result = ref<ScreenRun | null>(null)
+
+// One result row per instrument, holding the score for each screened period.
+interface ScoreRow {
+  code: string
+  name: string
+  scores: Record<string, number>
+}
+const columns = ref<FrequencyOption[]>([])
+const rows = ref<ScoreRow[]>([])
+const hasRun = ref(false)
+// Periods whose request is still in flight (drives per-column loading state).
+const loadingFreqs = ref<string[]>([])
+// Score column to sort by (frequency value) and direction; defaults to the
+// first selected period, descending.
+const sortFreq = ref<string>("")
+const sortDir = ref<"desc" | "asc">("desc")
+
+const sortedRows = computed<ScoreRow[]>(() => {
+  const key = sortFreq.value
+  if (!key) return rows.value
+  const sign = sortDir.value === "desc" ? 1 : -1
+  return [...rows.value].sort((a, b) => {
+    const av = a.scores[key]
+    const bv = b.scores[key]
+    // Rows without a score for this column sink to the bottom either way.
+    if (av === undefined) return bv === undefined ? 0 : 1
+    if (bv === undefined) return -1
+    return (bv - av) * sign
+  })
+})
+
+function toggleSort(freq: string) {
+  if (sortFreq.value === freq) {
+    sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    sortFreq.value = freq
+    sortDir.value = "desc"
+  }
+}
 
 const activeScreener = computed(() =>
   screeners.value.find((s) => s.name === screenerName.value),
 )
 const params = computed<ScreenerParamSpec[]>(() => activeScreener.value?.params ?? [])
 
-// Cross-field guard mirroring the backend ma_cross rule: fast < slow.
-const fastSlowInvalid = computed(() => {
-  const fast = paramValues.value.fast
-  const slow = paramValues.value.slow
-  return typeof fast === "number" && typeof slow === "number" && fast >= slow
-})
-
-const allSelected = computed(
-  () => groups.value.length > 0 && selectedGroupIds.value.length === groups.value.length,
-)
-
 const canRun = computed(
   () =>
-    selectedGroupIds.value.length > 0 &&
+    hasScope.value &&
+    selectedFrequencies.value.length > 0 &&
     !!screenerName.value &&
-    !fastSlowInvalid.value &&
     !loading.value,
 )
 
@@ -62,11 +100,8 @@ onMounted(async () => {
   try {
     const [groupList, catalog] = await Promise.all([listGroups("etf"), getScreeners()])
     groups.value = groupList
-    // Default to screening across every ETF group.
-    selectedGroupIds.value = groupList.map((g) => g.id)
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
-    if (catalog.frequencies.length) frequency.value = catalog.frequencies[0].value
     if (catalog.screeners.length) {
       screenerName.value = catalog.screeners[0].name
       resetParams(catalog.screeners[0])
@@ -75,22 +110,6 @@ onMounted(async () => {
     configError.value = "加载筛选配置失败"
   }
 })
-
-function toggleGroup(id: number) {
-  const idx = selectedGroupIds.value.indexOf(id)
-  if (idx === -1) selectedGroupIds.value.push(id)
-  else selectedGroupIds.value.splice(idx, 1)
-}
-
-function toggleAll() {
-  selectedGroupIds.value = allSelected.value ? [] : groups.value.map((g) => g.id)
-}
-
-function snapshotText(snapshot: Record<string, unknown>): string {
-  return Object.entries(snapshot)
-    .map(([k, v]) => `${k}=${v}`)
-    .join("  ")
-}
 
 function openDialog() {
   error.value = ""
@@ -101,21 +120,76 @@ async function run() {
   if (!canRun.value) return
   loading.value = true
   error.value = ""
-  try {
-    result.value = await runScreen({
-      group_ids: selectedGroupIds.value,
-      screener: screenerName.value,
-      frequency: frequency.value,
-      params: { ...paramValues.value },
-    })
-    showDialog.value = false
-  } catch (e: unknown) {
-    const detail =
-      (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || "筛选失败"
-  } finally {
-    loading.value = false
+  // Drop blank range bounds so an empty field means "no filter".
+  const cleanedParams: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(paramValues.value)) {
+    if (v === "" || v === null || v === undefined) continue
+    cleanedParams[k] = v
   }
+  // Preserve catalog order for the selected periods so columns are stable.
+  const cols = frequencies.value.filter((f) => selectedFrequencies.value.includes(f.value))
+  const primary = cols[0]?.value
+
+  // Lay out the table immediately and close the dialog so columns fill in
+  // progressively as each period's request returns.
+  const byCode = new Map<string, ScoreRow>()
+  rows.value = []
+  columns.value = cols
+  loadingFreqs.value = cols.map((c) => c.value)
+  hasRun.value = true
+  showDialog.value = false
+  // Default sort: first selected period, descending.
+  sortFreq.value = primary ?? ""
+  sortDir.value = "desc"
+
+  function mergeFrequency(freq: string, results: { code: string; name: string; score: number }[]) {
+    for (const r of results) {
+      let row = byCode.get(r.code)
+      if (!row) {
+        row = { code: r.code, name: r.name, scores: {} }
+        byCode.set(r.code, row)
+      }
+      row.scores[freq] = r.score
+    }
+    rows.value = [...byCode.values()]
+  }
+
+  await Promise.all(
+    cols.map((f) =>
+      runScreen({
+        ...screenScope.value,
+        screener: screenerName.value,
+        frequency: f.value,
+        params: cleanedParams,
+      })
+        .then((res) => mergeFrequency(f.value, res.results))
+        .catch((e: unknown) => {
+          const detail =
+            (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+          error.value = error.value || detail || "部分周期筛选失败"
+        })
+        .finally(() => {
+          loadingFreqs.value = loadingFreqs.value.filter((v) => v !== f.value)
+        }),
+    ),
+  )
+  loading.value = false
+}
+
+function toggleFrequency(value: string) {
+  const i = selectedFrequencies.value.indexOf(value)
+  if (i === -1) selectedFrequencies.value.push(value)
+  else selectedFrequencies.value.splice(i, 1)
+}
+
+function formatScore(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
+
+function scoreColor(v: number): string {
+  if (v > 0) return 'text-red-600'
+  if (v < 0) return 'text-green-600'
+  return 'text-gray-900'
 }
 </script>
 
@@ -132,40 +206,64 @@ async function run() {
         </svg>
         筛选
       </button>
-      <span v-if="result" class="text-sm text-gray-500">
-        命中 <strong class="text-gray-900">{{ result.results.length }}</strong>
-        · 已评估 {{ result.evaluated }}
-        <template v-if="result.skipped.length"> · 跳过 {{ result.skipped.length }}</template>
+      <span v-if="hasRun" class="text-sm text-gray-500">
+        命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
+        · {{ columns.length }} 个周期
+        <template v-if="loadingFreqs.length"> · 加载中…</template>
       </span>
     </div>
 
     <p v-if="configError" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {{ configError }}
     </p>
+    <p v-else-if="error && hasRun" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+      {{ error }}
+    </p>
 
     <!-- Results table -->
     <section class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-      <table v-if="result && result.results.length" class="w-full min-w-[640px] text-left text-sm">
+      <table v-if="hasRun" class="w-full min-w-[640px] text-left text-sm">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
             <th class="px-4 py-3 font-medium">代码</th>
             <th class="px-4 py-3 font-medium">名称</th>
-            <th class="px-4 py-3 font-medium">评分</th>
-            <th class="px-4 py-3 font-medium">指标</th>
+            <th v-for="c in columns" :key="c.value" class="px-4 py-3 font-medium">
+              <button
+                type="button"
+                @click="toggleSort(c.value)"
+                class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+              >
+                {{ c.label }}
+                <span v-if="sortFreq === c.value" class="text-gray-400">
+                  {{ sortDir === "desc" ? "\u2193" : "\u2191" }}
+                </span>
+                <span v-if="loadingFreqs.includes(c.value)" class="ml-1 text-gray-300">…</span>
+              </button>
+            </th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in result.results" :key="r.code" class="border-b border-gray-100">
-            <td class="px-4 py-2 font-mono text-gray-900">{{ r.code }}</td>
-            <td class="px-4 py-2 text-gray-700">{{ r.name }}</td>
-            <td class="px-4 py-2 text-gray-900">{{ r.score.toFixed(4) }}</td>
-            <td class="px-4 py-2 text-xs text-gray-500">{{ snapshotText(r.snapshot) }}</td>
+          <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
+            <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
+            <td class="px-4 py-2 text-gray-700">{{ row.name }}</td>
+            <td v-for="c in columns" :key="c.value" class="px-4 py-2 text-gray-900">
+              <span v-if="row.scores[c.value] !== undefined" :class="scoreColor(row.scores[c.value])" class="font-medium">
+                {{ formatScore(row.scores[c.value]) }}
+              </span>
+              <span v-else-if="loadingFreqs.includes(c.value)" class="text-gray-300">…</span>
+              <span v-else class="text-gray-300">—</span>
+            </td>
+          </tr>
+          <tr v-if="!rows.length">
+            <td
+              :colspan="columns.length + 2"
+              class="px-4 py-10 text-center text-sm text-gray-400"
+            >
+              {{ loadingFreqs.length ? "加载中…" : "没有命中的 ETF。" }}
+            </td>
           </tr>
         </tbody>
       </table>
-      <p v-else-if="result" class="px-4 py-10 text-center text-sm text-gray-400">
-        没有命中的 ETF。
-      </p>
       <p v-else class="px-4 py-10 text-center text-sm text-gray-400">
         点击「筛选」选择指标与周期，运行后在此查看结果。
       </p>
@@ -194,51 +292,36 @@ async function run() {
         <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
           <!-- ETF groups -->
           <div>
-            <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-gray-700">ETF 分组</h3>
-              <button
-                v-if="groups.length"
-                type="button"
-                class="text-xs font-medium text-blue-600 hover:text-blue-700"
-                @click="toggleAll"
-              >
-                {{ allSelected ? "全不选" : "全选" }}
-              </button>
-            </div>
+            <h3 class="text-sm font-semibold text-gray-700">ETF 分组</h3>
             <p v-if="groups.length === 0" class="mt-2 text-sm text-gray-400">
               暂无 ETF 分组，请先在 ETF 管理中创建分组并添加 ETF。
             </p>
-            <div class="mt-2 max-h-40 space-y-1 overflow-y-auto">
-              <label
-                v-for="g in groups"
-                :key="g.id"
-                class="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-gray-50"
-              >
-                <input
-                  type="checkbox"
-                  :checked="selectedGroupIds.includes(g.id)"
-                  @change="toggleGroup(g.id)"
-                  class="h-4 w-4 rounded border-gray-300 text-blue-600"
-                />
-                <span class="text-gray-700">{{ g.name }}</span>
-              </label>
-            </div>
+            <select
+              v-else
+              v-model="groupSelection"
+              class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+            >
+              <option value="all">全部分组</option>
+              <option v-for="g in groups" :key="g.id" :value="String(g.id)">
+                {{ g.name }}
+              </option>
+            </select>
           </div>
 
           <!-- Period -->
           <div>
-            <h3 class="text-sm font-semibold text-gray-700">K线周期</h3>
-            <div class="mt-2 inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5">
+            <h3 class="text-sm font-semibold text-gray-700">K线周期（可多选）</h3>
+            <div class="mt-2 flex flex-wrap gap-2">
               <button
                 v-for="f in frequencies"
                 :key="f.value"
                 type="button"
-                @click="frequency = f.value"
+                @click="toggleFrequency(f.value)"
                 :class="[
-                  'rounded-md px-4 py-1.5 text-sm font-medium transition',
-                  frequency === f.value
-                    ? 'bg-white text-blue-600 shadow-sm'
-                    : 'text-gray-500 hover:text-gray-700',
+                  'rounded-md border px-3 py-1.5 text-sm font-medium transition',
+                  selectedFrequencies.includes(f.value)
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-gray-300 bg-white text-gray-600 hover:bg-gray-50',
                 ]"
               >
                 {{ f.label }}
@@ -257,14 +340,13 @@ async function run() {
                 {{ s.label }} ({{ s.name }})
               </option>
             </select>
-            <p v-if="activeScreener?.description" class="mt-2 text-xs leading-relaxed text-gray-400">
-              {{ activeScreener.description }}
-            </p>
           </div>
 
           <!-- Dynamic parameters -->
           <div v-if="params.length" class="space-y-4 rounded-lg bg-gray-50 p-4">
-            <h4 class="text-xs font-semibold uppercase tracking-wide text-gray-400">参数</h4>
+            <h4 class="text-xs font-semibold uppercase tracking-wide text-gray-400">
+              数值区间（留空不筛选）
+            </h4>
             <div class="grid grid-cols-2 gap-3">
               <div
                 v-for="p in params"
@@ -300,21 +382,16 @@ async function run() {
                     v-else
                     v-model.number="paramValues[p.name]"
                     type="number"
+                    placeholder="不限"
                     :min="p.min ?? undefined"
                     :max="p.max ?? undefined"
                     :step="p.type === 'float' ? 'any' : 1"
                     class="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                   />
                 </label>
-                <p v-if="p.help" class="mt-1 text-xs text-gray-400">{{ p.help }}</p>
               </div>
             </div>
-            <p v-if="fastSlowInvalid" class="text-xs text-amber-600">
-              快线周期必须小于慢线周期。
-            </p>
           </div>
-
-          <p v-if="error" class="text-sm text-red-600">{{ error }}</p>
         </div>
 
         <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">

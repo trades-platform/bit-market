@@ -20,6 +20,8 @@ export interface ScreenRequest {
   screener: string
   frequency: string
   params: Record<string, unknown>
+  // When set, screen every instrument of this type (including ungrouped ones).
+  instrument_type?: string
 }
 
 export interface FrequencyOption {

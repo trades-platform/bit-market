@@ -1,12 +1,13 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.models.user import User
+from app.models.instrument import InstrumentType
 from app.services.screening import ScreeningService
 from app.services.screening.provider import SUPPORTED_FREQUENCIES
 
@@ -15,14 +16,33 @@ router = APIRouter(prefix="/screening", tags=["screening"])
 _service = ScreeningService()
 
 # Display labels for the supported K-line frequencies.
-_FREQUENCY_LABELS = {"1d": "日线", "1w": "周线", "1M": "月线"}
+_FREQUENCY_LABELS = {
+    "1m": "1分钟",
+    "5m": "5分钟",
+    "15m": "15分钟",
+    "30m": "30分钟",
+    "60m": "60分钟",
+    "2h": "120分钟",
+    "1d": "日线",
+    "1w": "周线",
+    "1M": "月线",
+}
 
 
 class ScreenRequest(BaseModel):
-    group_ids: list[int] = Field(min_length=1)
+    group_ids: list[int] = Field(default_factory=list)
     screener: str = Field(min_length=1)
     frequency: str = Field(default="1d")
     params: dict[str, Any] = Field(default_factory=dict)
+    # When set, screen every instrument of this type (including ungrouped ones)
+    # instead of resolving from ``group_ids``.
+    instrument_type: InstrumentType | None = None
+
+    @model_validator(mode="after")
+    def _require_scope(self) -> "ScreenRequest":
+        if self.instrument_type is None and not self.group_ids:
+            raise ValueError("Provide group_ids or instrument_type")
+        return self
 
 
 class ScreenResultResponse(BaseModel):
@@ -87,7 +107,13 @@ async def run_screen(
 ):
     try:
         run = await _service.run(
-            db, user.id, body.group_ids, body.screener, body.params, body.frequency
+            db,
+            user.id,
+            body.group_ids,
+            body.screener,
+            body.params,
+            body.frequency,
+            body.instrument_type,
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))

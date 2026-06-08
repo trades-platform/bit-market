@@ -21,14 +21,27 @@ from app.core.timing import log_timing
 # Calendar days spanned by a single bar of each supported frequency. Trading
 # days are sparser than calendar days (weekends/holidays), so these are kept
 # generous so clustered holidays (Spring Festival / National Day) still yield
-# enough bars to satisfy ``min_bars``.
+# enough bars to satisfy ``min_bars``. Intraday bars use a small per-bar span;
+# the ``_MIN_LOOKBACK_DAYS`` floor still guarantees a wide enough window.
 _CALENDAR_DAYS_PER_BAR: dict[str, float] = {
+    Frequency.MINUTE_1.value: 0.02,
+    Frequency.MINUTE_5.value: 0.05,
+    Frequency.MINUTE_15.value: 0.15,
+    Frequency.MINUTE_30.value: 0.3,
+    Frequency.MINUTE_60.value: 0.6,
+    Frequency.HOUR_2.value: 1.0,
     Frequency.DAILY.value: 2.0,
     Frequency.WEEKLY.value: 7.5,
     Frequency.MONTHLY.value: 31.0,
 }
 #: Frequencies the screening pipeline supports, in display order.
 SUPPORTED_FREQUENCIES: tuple[str, ...] = (
+    Frequency.MINUTE_1.value,
+    Frequency.MINUTE_5.value,
+    Frequency.MINUTE_15.value,
+    Frequency.MINUTE_30.value,
+    Frequency.MINUTE_60.value,
+    Frequency.HOUR_2.value,
     Frequency.DAILY.value,
     Frequency.WEEKLY.value,
     Frequency.MONTHLY.value,
