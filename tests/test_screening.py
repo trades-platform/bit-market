@@ -1,10 +1,10 @@
-import numpy as np
 import pandas as pd
 import pytest
 from sqlalchemy import delete
 
 from app.services.screening import MarketDataProvider, ScreeningService, registry
 from app.services.screening.screeners.ma_cross import MaCrossParams, MaCrossScreener
+from app.services.screening.screeners.price_ma import PriceMaParams, PriceMaScreener
 
 
 def _df(closes: list[float]) -> pd.DataFrame:
@@ -48,11 +48,16 @@ def test_registry_unknown_lists_available():
 
 # --- ma_cross screener (task 4.5) ----------------------------------------
 
+# ma_cross uses fixed MA20/MA60, so tests need ~62+ bars to warm up.
+_RISING = list(range(1, 100))
+_FALLING = list(range(100, 1, -1))
+
 
 def test_ma_cross_golden_match():
     screener = MaCrossScreener()
-    params = MaCrossParams(fast=2, slow=3, direction="golden")
-    hit = screener.evaluate(_df([10, 9, 8, 7, 12]), params)
+    params = MaCrossParams(direction="golden")
+    # A rising series keeps MA20 above MA60 (golden state).
+    hit = screener.evaluate(_df(_RISING), params)
     assert hit is not None
     assert hit.score > 0
     assert hit.snapshot["direction"] == "golden"
@@ -60,23 +65,76 @@ def test_ma_cross_golden_match():
 
 def test_ma_cross_dead_match():
     screener = MaCrossScreener()
-    params = MaCrossParams(fast=2, slow=3, direction="dead")
-    hit = screener.evaluate(_df([7, 8, 9, 10, 5]), params)
+    params = MaCrossParams(direction="dead")
+    # A falling series keeps MA20 below MA60 (dead state).
+    hit = screener.evaluate(_df(_FALLING), params)
     assert hit is not None
 
 
 def test_ma_cross_opposite_state_returns_none():
     screener = MaCrossScreener()
-    # A rising series is in a golden state (fast above slow), so screening for
-    # the dead state must not match.
-    params = MaCrossParams(fast=2, slow=3, direction="dead")
-    hit = screener.evaluate(_df([1, 2, 3, 4, 5]), params)
-    assert hit is None
+    # A rising series is in a golden state, so screening the dead state misses.
+    params = MaCrossParams(direction="dead")
+    assert screener.evaluate(_df(_RISING), params) is None
 
 
 def test_ma_cross_insufficient_bars():
     screener = MaCrossScreener()
-    params = MaCrossParams()  # slow=20 -> requires 22 bars
+    params = MaCrossParams()  # MA60 -> needs at least 62 bars
+    assert screener.evaluate(_df([1, 2, 3]), params) is None
+
+
+# --- price_ma screener ---------------------------------------------------
+
+
+def test_price_ma_registered():
+    assert "price_ma" in registry.list_names()
+    assert registry.get("price_ma").name == "price_ma"
+
+
+def test_price_ma_counts_above_streak():
+    screener = PriceMaScreener()
+    params = PriceMaParams(direction="above", min_days=1)
+    # Rising series: the close stays above both MA20 and MA60.
+    hit = screener.evaluate(_df(_RISING), params)
+    assert hit is not None
+    assert hit.snapshot["direction"] == "above"
+    assert hit.snapshot["close"] > hit.snapshot["ma20"]
+    assert hit.snapshot["close"] > hit.snapshot["ma60"]
+    # score is the streak length in bars.
+    assert hit.score == hit.snapshot["days"]
+    assert hit.score >= 1
+
+
+def test_price_ma_below_match():
+    screener = PriceMaScreener()
+    params = PriceMaParams(direction="below", min_days=1)
+    # Falling series: the close stays below both MA20 and MA60.
+    hit = screener.evaluate(_df(_FALLING), params)
+    assert hit is not None
+    assert hit.snapshot["close"] < hit.snapshot["ma20"]
+    assert hit.snapshot["close"] < hit.snapshot["ma60"]
+    assert hit.snapshot["days"] >= 1
+
+
+def test_price_ma_not_in_state_returns_none():
+    screener = PriceMaScreener()
+    # Rising series keeps the close above the MAs, so screening "below" misses.
+    params = PriceMaParams(direction="below", min_days=1)
+    assert screener.evaluate(_df(_RISING), params) is None
+
+
+def test_price_ma_streak_below_min_days_returns_none():
+    screener = PriceMaScreener()
+    # Rising series has a short above-streak; requiring an impossibly long run
+    # (more bars than exist) cannot be satisfied.
+    params = PriceMaParams(direction="above", min_days=500)
+    assert screener.evaluate(_df(_RISING), params) is None
+
+
+def test_price_ma_insufficient_bars():
+    screener = PriceMaScreener()
+    params = PriceMaParams()  # MA60 -> needs at least 62 bars
     assert screener.evaluate(_df([1, 2, 3]), params) is None
 
 
@@ -132,12 +190,12 @@ async def _seed():
 async def test_service_ranks_and_filters(_seed):
     from app.core.database import async_session
 
-    # 588000 -> golden state on the latest bar (fast above slow, match);
-    # 600519 -> dead state (fast below slow, excluded); futures excluded too.
+    # 588000 -> rising series, golden state (MA20 above MA60, match);
+    # 600519 -> falling series, dead state (excluded); futures excluded too.
     provider = _FakeProvider(
         {
-            "588000": _df([12] * 20 + [10, 9, 8, 7, 12]),
-            "600519": _df(list(np.arange(25, 0, -1, dtype=float))),
+            "588000": _df(_RISING),
+            "600519": _df(_FALLING),
         }
     )
     service = ScreeningService(provider=provider)
@@ -147,7 +205,7 @@ async def test_service_ranks_and_filters(_seed):
             _seed["user_id"],
             _seed["group_ids"],
             "ma_cross",
-            {"fast": 2, "slow": 3, "direction": "golden"},
+            {"direction": "golden"},
         )
     codes = [r.code for r in run.results]
     assert "588000" in codes  # matched

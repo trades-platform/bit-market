@@ -12,20 +12,21 @@ from __future__ import annotations
 from typing import ClassVar, Literal
 
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit
 
 _BUFFER_BARS = 2
+#: Fixed moving-average periods; not user-configurable.
+_FAST = 20
+_SLOW = 60
 
 
 class MaCrossParams(BaseModel):
     model_config = {"frozen": True}
 
-    fast: int = Field(default=5, ge=1, le=250)
-    slow: int = Field(default=20, ge=2, le=500)
     direction: Literal["golden", "dead"] = "golden"
 
 
@@ -33,37 +34,33 @@ class MaCrossScreener:
     name: ClassVar[str] = "ma_cross"
     label: ClassVar[str] = "均线多空状态"
     description: ClassVar[str] = (
-        "比较快、慢均线在最新K线上的多空关系，按两条均线的间距排序（间距越大越靠前）。"
+        "比较 MA20 与 MA60 在最新K线上的多空关系，按两条均线的间距排序（间距越大越靠前）。"
     )
     params_model: ClassVar[type[BaseModel]] = MaCrossParams
-    min_bars: ClassVar[int] = 22
+    min_bars: ClassVar[int] = _SLOW + _BUFFER_BARS
     param_ui: ClassVar[dict] = {
-        "fast": {"label": "快线周期", "help": "短周期均线，需小于慢线周期"},
-        "slow": {"label": "慢线周期", "help": "长周期均线"},
         "direction": {
             "label": "状态",
             "options": [
-                {"value": "golden", "label": "多头 (fast>slow)"},
-                {"value": "dead", "label": "空头 (fast<slow)"},
+                {"value": "golden", "label": "多头 (MA20>MA60)"},
+                {"value": "dead", "label": "空头 (MA20<MA60)"},
             ],
         },
     }
 
     def required_bars(self, params: MaCrossParams) -> int:
-        return params.slow + _BUFFER_BARS
+        return _SLOW + _BUFFER_BARS
 
     def evaluate(self, df: pd.DataFrame, params: MaCrossParams) -> ScreenHit | None:
-        if params.fast >= params.slow:
-            raise ValueError("'fast' period must be smaller than 'slow' period")
         if len(df) < self.required_bars(params):
             return None
 
         frame = df.copy()
         engine = get_engine()
-        engine.sma(frame, period=params.fast)
-        engine.sma(frame, period=params.slow)
-        fast_col = indicator_column("sma", period=params.fast)
-        slow_col = indicator_column("sma", period=params.slow)
+        engine.sma(frame, period=_FAST)
+        engine.sma(frame, period=_SLOW)
+        fast_col = indicator_column("sma", period=_FAST)
+        slow_col = indicator_column("sma", period=_SLOW)
 
         fast_now = frame[fast_col].iloc[-1]
         slow_now = frame[slow_col].iloc[-1]
