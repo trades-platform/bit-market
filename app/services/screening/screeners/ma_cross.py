@@ -14,11 +14,12 @@ from __future__ import annotations
 from typing import ClassVar
 
 import pandas as pd
+from core_data import Frequency
 from pydantic import BaseModel
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.registry import registry
-from app.services.screening.screener import ScreenHit
+from app.services.screening.screener import ScreenHit, bars_to_days
 
 _BUFFER_BARS = 2
 #: Fixed moving-average periods; not user-configurable.
@@ -52,7 +53,9 @@ class MaCrossScreener:
     def required_bars(self, params: MaCrossParams) -> int:
         return _SLOW + _BUFFER_BARS
 
-    def evaluate(self, df: pd.DataFrame, params: MaCrossParams) -> ScreenHit | None:
+    def evaluate(
+        self, df: pd.DataFrame, params: MaCrossParams, freq: str = Frequency.DAILY.value
+    ) -> ScreenHit | None:
         if len(df) < self.required_bars(params):
             return None
 
@@ -76,7 +79,8 @@ class MaCrossScreener:
                 break
             streak += 1
         # ``latest`` is exactly +1 (golden) or -1 (dead); sign the day count.
-        days = int(latest) * streak
+        # Intraday bars are scaled to fractional trading days.
+        days = int(latest) * bars_to_days(streak, freq)
 
         if params.min_value is not None and days < params.min_value:
             return None

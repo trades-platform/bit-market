@@ -94,6 +94,16 @@ def test_ma_cross_insufficient_bars():
     assert screener.evaluate(_df([1, 2, 3]), params) is None
 
 
+def test_ma_cross_minute_freq_scales_to_trading_days():
+    screener = MaCrossScreener()
+    daily = screener.evaluate(_df(_RISING), MaCrossParams())
+    minute = screener.evaluate(_df(_RISING), MaCrossParams(), "5m")
+    assert daily is not None and minute is not None
+    # 5-minute bars are 5/240 of a 240-minute session, rounded to 2 decimals.
+    assert minute.score == round(daily.score * 5 / 240, 2)
+    assert minute.score == minute.snapshot["days"]
+
+
 # --- price_ma screener ---------------------------------------------------
 
 
@@ -150,6 +160,16 @@ def test_price_ma_insufficient_bars():
     screener = PriceMaScreener()
     params = PriceMaParams()  # MA20 -> needs at least 22 bars
     assert screener.evaluate(_df([1, 2, 3]), params) is None
+
+
+def test_price_ma_minute_freq_scales_to_trading_days():
+    screener = PriceMaScreener()
+    daily = screener.evaluate(_df(_RISING), PriceMaParams())
+    minute = screener.evaluate(_df(_RISING), PriceMaParams(), "15m")
+    assert daily is not None and minute is not None
+    # 15-minute bars are 15/240 of a 240-minute session, rounded to 2 decimals.
+    assert minute.score == round(daily.score * 15 / 240, 2)
+    assert minute.score == minute.snapshot["days"]
 
 
 # --- Service end-to-end (task 5.4) ---------------------------------------

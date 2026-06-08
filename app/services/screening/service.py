@@ -129,7 +129,7 @@ class ScreeningService:
                         skipped.append(code)
                         continue
                     evaluated += 1
-                    hit = screener.evaluate(df, parsed)
+                    hit = screener.evaluate(df, parsed, freq)
                     if hit is None:
                         continue
                     results.append(

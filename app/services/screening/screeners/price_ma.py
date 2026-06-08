@@ -13,11 +13,12 @@ from __future__ import annotations
 from typing import ClassVar, Literal
 
 import pandas as pd
+from core_data import Frequency
 from pydantic import BaseModel
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.registry import registry
-from app.services.screening.screener import ScreenHit
+from app.services.screening.screener import ScreenHit, bars_to_days
 
 _BUFFER_BARS = 2
 #: Selectable moving-average periods.
@@ -60,7 +61,9 @@ class PriceMaScreener:
     def required_bars(self, params: PriceMaParams) -> int:
         return params.period + _BUFFER_BARS
 
-    def evaluate(self, df: pd.DataFrame, params: PriceMaParams) -> ScreenHit | None:
+    def evaluate(
+        self, df: pd.DataFrame, params: PriceMaParams, freq: str = Frequency.DAILY.value
+    ) -> ScreenHit | None:
         period = params.period
         if len(df) < period + _BUFFER_BARS:
             return None
@@ -92,7 +95,8 @@ class PriceMaScreener:
                     streak += 1
                 else:
                     break
-        days = sign * streak
+        # Intraday bars are scaled to fractional trading days.
+        days = sign * bars_to_days(streak, freq)
 
         if params.min_value is not None and days < params.min_value:
             return None
