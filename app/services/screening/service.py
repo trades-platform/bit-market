@@ -12,6 +12,7 @@ from app.crud import group as group_crud
 from app.models.instrument import Instrument, InstrumentType
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
+from app.core.timing import log_timing
 
 # Instrument types eligible for screening (futures excluded).
 _SUPPORTED_TYPES = {
@@ -60,14 +61,16 @@ class ScreeningService:
         De-duplicated by code; groups not owned by the user contribute nothing.
         """
         by_code: dict[str, Instrument] = {}
-        for group_id in group_ids:
-            group = await group_crud.get_group(session, user_id, group_id)
-            if group is None:
-                continue
-            for inst in await group_crud.list_group_instruments(session, group):
-                if inst.type not in _SUPPORTED_TYPES:
+        with log_timing("db.resolve_instruments", threshold_ms=50, groups=len(group_ids)) as span:
+            for group_id in group_ids:
+                group = await group_crud.get_group(session, user_id, group_id)
+                if group is None:
                     continue
-                by_code.setdefault(inst.code, inst)
+                for inst in await group_crud.list_group_instruments(session, group):
+                    if inst.type not in _SUPPORTED_TYPES:
+                        continue
+                    by_code.setdefault(inst.code, inst)
+            span["resolved"] = len(by_code)
         return list(by_code.values())
 
     async def run(
@@ -89,33 +92,38 @@ class ScreeningService:
                 f"Supported: {list(SUPPORTED_FREQUENCIES)}"
             )
 
-        instruments = await self._resolve_instruments(session, user_id, group_ids)
-        name_by_code = {inst.code: inst.name for inst in instruments}
-        codes = list(name_by_code)
+        with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
+            instruments = await self._resolve_instruments(session, user_id, group_ids)
+            name_by_code = {inst.code: inst.name for inst in instruments}
+            codes = list(name_by_code)
 
-        min_bars = screener.required_bars(parsed)
-        data, skipped = self._provider.fetch(codes, min_bars=min_bars, freq=freq)
+            min_bars = screener.required_bars(parsed)
+            data, skipped = self._provider.fetch(codes, min_bars=min_bars, freq=freq)
 
-        results: list[ScreenResult] = []
-        evaluated = 0
-        for code, df in data.items():
-            if len(df) < min_bars:
-                skipped.append(code)
-                continue
-            evaluated += 1
-            hit = screener.evaluate(df, parsed)
-            if hit is None:
-                continue
-            results.append(
-                ScreenResult(
-                    code=code,
-                    name=name_by_code.get(code, code),
-                    score=hit.score,
-                    snapshot=hit.snapshot,
-                )
-            )
+            results: list[ScreenResult] = []
+            evaluated = 0
+            with log_timing("screen.compute", threshold_ms=200) as span:
+                for code, df in data.items():
+                    if len(df) < min_bars:
+                        skipped.append(code)
+                        continue
+                    evaluated += 1
+                    hit = screener.evaluate(df, parsed)
+                    if hit is None:
+                        continue
+                    results.append(
+                        ScreenResult(
+                            code=code,
+                            name=name_by_code.get(code, code),
+                            score=hit.score,
+                            snapshot=hit.snapshot,
+                        )
+                    )
 
-        results.sort(key=lambda r: r.score, reverse=True)
+                results.sort(key=lambda r: r.score, reverse=True)
+                span["evaluated"] = evaluated
+                span["matched"] = len(results)
+
         return ScreenRun(
             screener=screener_name,
             frequency=freq,

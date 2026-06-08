@@ -16,6 +16,8 @@ import pandas as pd
 
 from core_data import Adjust, Frequency, batch_klines
 
+from app.core.timing import log_timing
+
 # Calendar days spanned by a single bar of each supported frequency. Trading
 # days are sparser than calendar days (weekends/holidays), so these are kept
 # generous so clustered holidays (Spring Festival / National Day) still yield
@@ -83,13 +85,14 @@ class MarketDataProvider:
         with warnings.catch_warnings():
             # core-data warns-and-skips failed codes; we surface them as skipped.
             warnings.simplefilter("ignore")
-            data = self._fetch(
-                list(codes),
-                freq=freq,
-                start=start,
-                adjust=self._adjust,
-                source=self._source,
-            )
+            with log_timing("core_data.fetch", threshold_ms=0, codes=len(codes), freq=freq):
+                data = self._fetch(
+                    list(codes),
+                    freq=freq,
+                    start=start,
+                    adjust=self._adjust,
+                    source=self._source,
+                )
 
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]

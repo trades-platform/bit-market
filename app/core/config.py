@@ -10,6 +10,12 @@ class Settings(BaseSettings):
     app_env: str = "development"
     debug: bool = True
     log_level: str = "INFO"
+    # File logging. Set log_file to "" to disable writing logs to a file.
+    log_file: str = "data/app.log"
+    log_file_max_bytes: int = 10_485_760  # 10 MiB per file before rotation
+    log_file_backup_count: int = 5
+    # Third-party loggers forced to WARNING so debug runs stay readable.
+    quiet_loggers: list[str] = ["aiosqlite", "httpx", "httpcore"]
     cors_origins: list[str] = ["*"]
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"

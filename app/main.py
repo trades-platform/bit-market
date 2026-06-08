@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import init_logging
+from app.core.middleware import RequestTimingMiddleware
 
 
 def configure_market_data(settings: Settings) -> None:
@@ -54,6 +55,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RequestTimingMiddleware)
 
     app.include_router(api_router, prefix=settings.api_prefix)
 
