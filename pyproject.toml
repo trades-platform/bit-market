@@ -14,10 +14,12 @@ dependencies = [
     "python-multipart>=0.0.29",
     "bcrypt>=5.0.0",
     "core-data",
+    "core-ti",
 ]
 
 [tool.uv.sources]
 core-data = { git = "https://github.com/trades-platform/core-data.git", branch = "main" }
+core-ti = { git = "https://github.com/trades-platform/core-ti.git", branch = "main" }
 
 [dependency-groups]
 dev = [

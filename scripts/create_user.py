@@ -3,7 +3,6 @@
 import asyncio
 import getpass
 
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import async_session
 from app.crud.user import create_user

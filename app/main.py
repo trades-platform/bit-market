@@ -6,14 +6,28 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.logging import init_logging
+
+
+def configure_market_data(settings: Settings) -> None:
+    """Inject the tickflow backend credentials into core-data, if configured."""
+    if not settings.tickflow_api_key:
+        return
+    from core_data import config as core_data_config
+
+    opts: dict[str, str] = {"api_key": settings.tickflow_api_key}
+    if settings.tickflow_base_url:
+        opts["base_url"] = settings.tickflow_base_url
+    core_data_config.set_backend_options("tickflow", opts)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     init_logging()
     import app.models  # noqa: F401
+
+    configure_market_data(get_settings())
 
     data_dir = Path("data")
     data_dir.mkdir(exist_ok=True)

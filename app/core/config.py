@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
+    # Market data (core-data tickflow backend)
+    tickflow_api_key: str = ""
+    tickflow_base_url: str = ""
 
     @property
     def is_production(self) -> bool:
