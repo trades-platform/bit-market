@@ -11,15 +11,27 @@ network failure; it returns a structured result so callers can surface a message
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
+
+if TYPE_CHECKING:
+    from app.crud.llm_provider import ResolvedProvider
+    from app.services.ai_insight.tools import ToolSpec
 
 OPENAI = "openai"
 ANTHROPIC = "anthropic"
 SUPPORTED_PROTOCOLS = (OPENAI, ANTHROPIC)
 
 _TIMEOUT = 15.0
+#: Timeout for a (non-streaming) tool-calling round.
+_CHAT_TIMEOUT = 60.0
+#: Timeout for the streaming final answer.
+_STREAM_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+#: Token ceiling for model replies in the agentic loop.
+_MAX_TOKENS = 2048
 
 
 @dataclass(frozen=True)
@@ -86,3 +98,277 @@ async def test_connection(
     if detail:
         message += f": {detail}"
     return ConnectivityResult(False, resp.status_code, message)
+
+
+# --- Agentic tool calling + streaming ------------------------------------
+
+
+class LlmError(Exception):
+    """Raised on an upstream provider/network error during chat or streaming."""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    """Outcome of one non-streaming model round: tool calls and/or text."""
+
+    text: str | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+
+def render_tools(protocol: str, specs: list["ToolSpec"]) -> list[dict]:
+    """Render the unified tool registry into a protocol's wire format."""
+    if protocol == ANTHROPIC:
+        return [
+            {"name": s.name, "description": s.description, "input_schema": s.parameters}
+            for s in specs
+        ]
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": s.name,
+                "description": s.description,
+                "parameters": s.parameters,
+            },
+        }
+        for s in specs
+    ]
+
+
+def _safe_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _to_openai_messages(turns: list[dict]) -> list[dict]:
+    msgs: list[dict] = []
+    for turn in turns:
+        role = turn["role"]
+        if role in ("system", "user", "assistant"):
+            msgs.append({"role": role, "content": turn["content"]})
+        elif role == "assistant_tool_calls":
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments),
+                            },
+                        }
+                        for tc in turn["tool_calls"]
+                    ],
+                }
+            )
+        elif role == "tool_results":
+            for res in turn["results"]:
+                msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": res["id"],
+                        "content": res["content"],
+                    }
+                )
+    return msgs
+
+
+def _to_anthropic(turns: list[dict]) -> tuple[str, list[dict]]:
+    system_parts: list[str] = []
+    msgs: list[dict] = []
+    for turn in turns:
+        role = turn["role"]
+        if role == "system":
+            system_parts.append(turn["content"])
+        elif role in ("user", "assistant"):
+            msgs.append({"role": role, "content": turn["content"]})
+        elif role == "assistant_tool_calls":
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }
+                        for tc in turn["tool_calls"]
+                    ],
+                }
+            )
+        elif role == "tool_results":
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": res["id"],
+                            "content": res["content"],
+                        }
+                        for res in turn["results"]
+                    ],
+                }
+            )
+    return "\n".join(system_parts), msgs
+
+
+def _chat_request(
+    provider: "ResolvedProvider",
+    turns: list[dict],
+    tools: list["ToolSpec"] | None,
+    *,
+    stream: bool,
+) -> tuple[str, dict[str, str], dict]:
+    root = provider.base_url.rstrip("/")
+    if provider.protocol == ANTHROPIC:
+        url = f"{root}/messages"
+        headers = {
+            "x-api-key": provider.api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        system, msgs = _to_anthropic(turns)
+        payload: dict[str, Any] = {
+            "model": provider.model,
+            "max_tokens": _MAX_TOKENS,
+            "temperature": provider.temperature,
+            "messages": msgs,
+        }
+        if system:
+            payload["system"] = system
+        if tools:
+            payload["tools"] = render_tools(ANTHROPIC, tools)
+        if stream:
+            payload["stream"] = True
+    else:
+        url = f"{root}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {provider.api_key}",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": provider.model,
+            "temperature": provider.temperature,
+            "max_tokens": _MAX_TOKENS,
+            "messages": _to_openai_messages(turns),
+        }
+        if tools:
+            payload["tools"] = render_tools(OPENAI, tools)
+            payload["tool_choice"] = "auto"
+        if stream:
+            payload["stream"] = True
+    return url, headers, payload
+
+
+def _parse_chat(protocol: str, data: dict) -> ChatResult:
+    if protocol == ANTHROPIC:
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for block in data.get("content") or []:
+            if block.get("type") == "text":
+                text_parts.append(block.get("text", ""))
+            elif block.get("type") == "tool_use":
+                tool_calls.append(
+                    ToolCall(
+                        id=block["id"],
+                        name=block["name"],
+                        arguments=block.get("input") or {},
+                    )
+                )
+        return ChatResult(text="".join(text_parts) or None, tool_calls=tool_calls)
+
+    message = (data.get("choices") or [{}])[0].get("message", {})
+    tool_calls = [
+        ToolCall(
+            id=tc.get("id", ""),
+            name=tc.get("function", {}).get("name", ""),
+            arguments=_safe_json(tc.get("function", {}).get("arguments")),
+        )
+        for tc in (message.get("tool_calls") or [])
+    ]
+    return ChatResult(text=message.get("content"), tool_calls=tool_calls)
+
+
+async def chat(
+    provider: "ResolvedProvider",
+    turns: list[dict],
+    tools: list["ToolSpec"] | None = None,
+) -> ChatResult:
+    """One non-streaming round: returns the model's tool calls and/or text."""
+    url, headers, payload = _chat_request(provider, turns, tools, stream=False)
+    try:
+        async with httpx.AsyncClient(timeout=_CHAT_TIMEOUT) as http:
+            resp = await http.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        raise LlmError(f"连接失败: {exc}") from exc
+    if not resp.is_success:
+        raise LlmError(_error_message(resp))
+    return _parse_chat(provider.protocol, resp.json())
+
+
+async def stream_chat(
+    provider: "ResolvedProvider", turns: list[dict]
+) -> AsyncIterator[str]:
+    """Stream the model's final answer as text deltas (no tools)."""
+    url, headers, payload = _chat_request(provider, turns, None, stream=True)
+    is_anthropic = provider.protocol == ANTHROPIC
+    try:
+        async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as http:
+            async with http.stream("POST", url, headers=headers, json=payload) as resp:
+                if not resp.is_success:
+                    body = await resp.aread()
+                    raise LlmError(f"HTTP {resp.status_code}: {body[:200].decode(errors='replace')}")
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    text = _stream_delta(is_anthropic, chunk)
+                    if text:
+                        yield text
+    except httpx.HTTPError as exc:
+        raise LlmError(f"连接中断: {exc}") from exc
+
+
+def _stream_delta(is_anthropic: bool, chunk: dict) -> str | None:
+    if is_anthropic:
+        if chunk.get("type") == "content_block_delta":
+            return (chunk.get("delta") or {}).get("text")
+        return None
+    delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+    return delta.get("content")
+
+
+def _error_message(resp: httpx.Response) -> str:
+    detail = ""
+    try:
+        body = resp.json()
+        detail = (body.get("error", {}) or {}).get("message") or body.get("message") or ""
+    except (ValueError, AttributeError):
+        detail = resp.text[:200]
+    message = f"HTTP {resp.status_code}"
+    if detail:
+        message += f": {detail}"
+    return message
