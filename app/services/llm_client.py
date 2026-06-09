@@ -16,10 +16,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
+import structlog
 
 if TYPE_CHECKING:
     from app.crud.llm_provider import ResolvedProvider
     from app.services.ai_insight.tools import ToolSpec
+
+logger = structlog.get_logger("llm")
 
 OPENAI = "openai"
 ANTHROPIC = "anthropic"
@@ -274,6 +277,8 @@ def _chat_request(
             payload["tool_choice"] = "auto"
         if stream:
             payload["stream"] = True
+            # Ask OpenAI-compatible providers to emit a final usage chunk.
+            payload["stream_options"] = {"include_usage": True}
     return url, headers, payload
 
 
@@ -320,7 +325,9 @@ async def chat(
         raise LlmError(f"连接失败: {exc}") from exc
     if not resp.is_success:
         raise LlmError(_error_message(resp))
-    return _parse_chat(provider.protocol, resp.json())
+    data = resp.json()
+    _log_usage(provider, "tool_round", data.get("usage"))
+    return _parse_chat(provider.protocol, data)
 
 
 async def stream_chat(
@@ -329,6 +336,7 @@ async def stream_chat(
     """Stream the model's final answer as text deltas (no tools)."""
     url, headers, payload = _chat_request(provider, turns, None, stream=True)
     is_anthropic = provider.protocol == ANTHROPIC
+    usage: dict[str, Any] = {}
     try:
         async with httpx.AsyncClient(timeout=_STREAM_TIMEOUT) as http:
             async with http.stream("POST", url, headers=headers, json=payload) as resp:
@@ -345,11 +353,14 @@ async def stream_chat(
                         chunk = json.loads(data)
                     except ValueError:
                         continue
+                    _accumulate_usage(is_anthropic, chunk, usage)
                     text = _stream_delta(is_anthropic, chunk)
                     if text:
                         yield text
     except httpx.HTTPError as exc:
         raise LlmError(f"连接中断: {exc}") from exc
+    finally:
+        _log_usage(provider, "answer", usage)
 
 
 def _stream_delta(is_anthropic: bool, chunk: dict) -> str | None:
@@ -359,6 +370,48 @@ def _stream_delta(is_anthropic: bool, chunk: dict) -> str | None:
         return None
     delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
     return delta.get("content")
+
+
+def _accumulate_usage(is_anthropic: bool, chunk: dict, usage: dict[str, Any]) -> None:
+    """Collect token usage from a streaming chunk into ``usage`` in place."""
+    if is_anthropic:
+        if chunk.get("type") == "message_start":
+            start = (chunk.get("message") or {}).get("usage")
+            if isinstance(start, dict):
+                usage.update(start)
+        elif chunk.get("type") == "message_delta":
+            delta = chunk.get("usage")
+            if isinstance(delta, dict):
+                usage.update(delta)
+    else:
+        # OpenAI-compatible: a trailing chunk carries the full usage object.
+        info = chunk.get("usage")
+        if isinstance(info, dict):
+            usage.update(info)
+
+
+def _log_usage(provider: "ResolvedProvider", phase: str, usage: dict | None) -> None:
+    """Log token usage for one provider call; never raises."""
+    if not usage:
+        return
+    prompt = usage.get("prompt_tokens")
+    if prompt is None:
+        prompt = usage.get("input_tokens")
+    completion = usage.get("completion_tokens")
+    if completion is None:
+        completion = usage.get("output_tokens")
+    total = usage.get("total_tokens")
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    logger.info(
+        "llm_usage",
+        provider=provider.name,
+        model=provider.model,
+        phase=phase,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+    )
 
 
 def _error_message(resp: httpx.Response) -> str:
