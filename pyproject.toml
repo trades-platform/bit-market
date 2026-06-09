@@ -13,6 +13,8 @@ dependencies = [
     "pyjwt>=2.13.0",
     "python-multipart>=0.0.29",
     "bcrypt>=5.0.0",
+    "cryptography>=44.0.0",
+    "httpx>=0.28.0",
     "core-data",
     "core-ti",
 ]

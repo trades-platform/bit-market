@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
+    # Symmetric secret used to encrypt provider API keys at rest.
+    encryption_key: str = "change-me-to-a-random-encryption-secret"
     # Market data (core-data tickflow backend)
     tickflow_api_key: str = ""
     tickflow_base_url: str = ""
@@ -38,6 +40,12 @@ class Settings(BaseSettings):
     def validate_jwt_secret(self) -> "Settings":
         if self.is_production and self.jwt_secret == "change-me-to-a-random-secret":
             raise ValueError("JWT_SECRET must be set in production")
+        return self
+
+    @model_validator(mode="after")
+    def validate_encryption_key(self) -> "Settings":
+        if self.is_production and self.encryption_key == "change-me-to-a-random-encryption-secret":
+            raise ValueError("ENCRYPTION_KEY must be set in production")
         return self
 
 

@@ -5,6 +5,7 @@ from app.models.instrument import (
     InstrumentGroupLink,
     InstrumentType,
 )
+from app.models.llm_provider import LlmProvider
 from app.models.user import User
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "Group",
     "InstrumentGroupLink",
     "Holding",
+    "LlmProvider",
 ]

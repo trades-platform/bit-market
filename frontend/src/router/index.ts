@@ -65,6 +65,11 @@ const routes: RouteRecordRaw[] = [
         component: () => import("../views/AdminInstrumentView.vue"),
       },
       {
+        path: "llm-providers",
+        name: "admin-llm-providers",
+        component: () => import("../views/AdminLlmProviderView.vue"),
+      },
+      {
         // Backward-compatible redirect from the former ETF-only admin route.
         path: "etf",
         redirect: { name: "admin-instruments" },

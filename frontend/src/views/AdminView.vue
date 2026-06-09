@@ -7,7 +7,10 @@ interface SubNavItem {
   to: string
 }
 
-const subNav: SubNavItem[] = [{ label: "标的管理", to: "/admin/instruments" }]
+const subNav: SubNavItem[] = [
+  { label: "标的管理", to: "/admin/instruments" },
+  { label: "AI 配置", to: "/admin/llm-providers" },
+]
 
 const route = useRoute()
 
