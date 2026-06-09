@@ -3,6 +3,7 @@ import pytest
 from sqlalchemy import delete
 
 from app.services.screening import MarketDataProvider, ScreeningService, registry
+from app.services.screening.screeners.ma_angle import MaAngleParams, MaAngleScreener
 from app.services.screening.screeners.ma_cross import MaCrossParams, MaCrossScreener
 from app.services.screening.screeners.price_ma import PriceMaParams, PriceMaScreener
 
@@ -170,6 +171,70 @@ def test_price_ma_minute_freq_scales_to_trading_days():
     # 15-minute bars are 15/240 of a 240-minute session, rounded to 2 decimals.
     assert minute.score == round(daily.score * 15 / 240, 2)
     assert minute.score == minute.snapshot["days"]
+
+
+# --- ma_angle screener ---------------------------------------------------
+
+
+def test_ma_angle_registered():
+    assert "ma_angle" in registry.list_names()
+    assert registry.get("ma_angle").name == "ma_angle"
+
+
+def test_ma_angle_positive_for_rising():
+    screener = MaAngleScreener()
+    # No range bounds -> listed. Rising series: MA slopes up => positive angle.
+    hit = screener.evaluate(_df(_RISING), MaAngleParams())
+    assert hit is not None
+    assert hit.snapshot["period"] == 20
+    assert hit.score > 0
+    assert hit.snapshot["angle"] == pytest.approx(hit.score, abs=1e-4)
+    assert "direction" not in hit.snapshot
+
+
+def test_ma_angle_period_selects_ma60():
+    screener = MaAngleScreener()
+    hit = screener.evaluate(_df(_RISING), MaAngleParams(period=60))
+    assert hit is not None
+    assert hit.snapshot["period"] == 60
+    assert hit.score > 0
+
+
+def test_ma_angle_negative_for_falling():
+    screener = MaAngleScreener()
+    hit = screener.evaluate(_df(_FALLING), MaAngleParams())
+    assert hit is not None
+    assert hit.score < 0  # MA slopes down -> negative angle
+
+
+def test_ma_angle_min_value_filters_out():
+    screener = MaAngleScreener()
+    # Falling series has a negative angle, so a non-negative lower bound excludes it.
+    assert screener.evaluate(_df(_FALLING), MaAngleParams(min_value=0)) is None
+    # Rising series (positive angle) passes the same bound.
+    assert screener.evaluate(_df(_RISING), MaAngleParams(min_value=0)) is not None
+
+
+def test_ma_angle_max_value_filters_out():
+    screener = MaAngleScreener()
+    # Rising series has a positive angle, so a negative upper bound excludes it.
+    assert screener.evaluate(_df(_RISING), MaAngleParams(max_value=-1)) is None
+
+
+def test_ma_angle_insufficient_bars():
+    screener = MaAngleScreener()
+    params = MaAngleParams()  # MA20 -> needs at least 22 bars
+    assert screener.evaluate(_df([1, 2, 3]), params) is None
+
+
+def test_ma_angle_in_descriptors():
+    by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
+    assert "ma_angle" in by_name
+    params = {p["name"]: p for p in by_name["ma_angle"]["params"]}
+    assert params["period"]["type"] == "enum"
+    assert {o["value"] for o in params["period"]["options"]} == {20, 60}
+    assert params["min_value"]["type"] == "float"
+    assert params["max_value"]["type"] == "float"
 
 
 # --- Service end-to-end (task 5.4) ---------------------------------------

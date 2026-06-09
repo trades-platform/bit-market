@@ -1,6 +1,7 @@
 """Built-in screeners. Importing this package registers them."""
 
+from app.services.screening.screeners import ma_angle as _ma_angle  # noqa: F401
 from app.services.screening.screeners import ma_cross as _ma_cross  # noqa: F401
 from app.services.screening.screeners import price_ma as _price_ma  # noqa: F401
 
-__all__ = ["_ma_cross", "_price_ma"]
+__all__ = ["_ma_angle", "_ma_cross", "_price_ma"]
