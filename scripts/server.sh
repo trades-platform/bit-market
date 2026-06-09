@@ -185,7 +185,7 @@ do_start_frontend() {
 
   echo "Starting frontend (Vite) on port $FRONTEND_PORT ..."
   pushd "$FRONTEND_DIR" >/dev/null
-  nohup "${FRUNNER[@]}" --port "$FRONTEND_PORT" --strictPort >>"$FRONTEND_LOG_FILE" 2>&1 &
+  nohup "${FRUNNER[@]}" --host "$HOST" --port "$FRONTEND_PORT" --strictPort >>"$FRONTEND_LOG_FILE" 2>&1 &
   pid=$!
   popd >/dev/null
   echo "$pid" >"$FRONTEND_PID_FILE"
