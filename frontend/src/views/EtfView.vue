@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onMounted, ref } from "vue"
 import { listGroups, type Group } from "../api/groups"
 import {
   getScreeners,
@@ -27,10 +27,62 @@ const hasScope = computed(
 
 const screeners = ref<ScreenerDescriptor[]>([])
 const frequencies = ref<FrequencyOption[]>([])
-const screenerName = ref("")
-// Multiple K-line periods can be screened at once; each becomes a score column.
-const selectedFrequencies = ref<string[]>(["1d"])
-const paramValues = ref<Record<string, unknown>>({})
+
+// Condition builder: each condition is one indicator with its own list of
+// periods, and every period carries its own range params. The screen result is
+// the intersection (AND) of every indicator × period condition.
+interface PeriodCond {
+  id: number
+  freq: string
+  params: Record<string, unknown>
+}
+interface Condition {
+  id: number
+  screener: string
+  periods: PeriodCond[]
+}
+const conditions = ref<Condition[]>([])
+let condUid = 0
+
+function screenerParams(name: string): ScreenerParamSpec[] {
+  return screeners.value.find((s) => s.name === name)?.params ?? []
+}
+function defaultParams(name: string): Record<string, unknown> {
+  const row: Record<string, unknown> = {}
+  for (const p of screenerParams(name)) row[p.name] = p.default
+  return row
+}
+function defaultFreq(): string {
+  const has = frequencies.value.some((f) => f.value === "1d")
+  return has ? "1d" : frequencies.value[0]?.value ?? "1d"
+}
+function makePeriod(screener: string): PeriodCond {
+  return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
+}
+function makeCondition(screener: string): Condition {
+  return { id: ++condUid, screener, periods: [makePeriod(screener)] }
+}
+function addCondition() {
+  const first = screeners.value[0]?.name
+  if (!first) return
+  conditions.value.push(makeCondition(first))
+}
+function removeCondition(id: number) {
+  if (conditions.value.length <= 1) return
+  conditions.value = conditions.value.filter((c) => c.id !== id)
+}
+function changeScreener(cond: Condition, name: string) {
+  cond.screener = name
+  // Param shape differs per indicator, so reseed each period's range.
+  for (const p of cond.periods) p.params = defaultParams(name)
+}
+function addPeriod(cond: Condition) {
+  cond.periods.push(makePeriod(cond.screener))
+}
+function removePeriod(cond: Condition, id: number) {
+  if (cond.periods.length <= 1) return
+  cond.periods = cond.periods.filter((p) => p.id !== id)
+}
 
 const showDialog = ref(false)
 const loading = ref(false)
@@ -108,24 +160,43 @@ function toggleGroupExpand(rows: AnalysisResult[]) {
   expandedCodes.value = next
 }
 
-// One result row per instrument, holding the score for each screened period.
+// One result row per instrument: scores keyed by each leaf column's key.
 interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
 }
-const columns = ref<FrequencyOption[]>([])
+// A leaf column is one indicator on one period; column groups bundle the leaves
+// of a single indicator so the table can render a two-row grouped header.
+interface LeafColumn {
+  key: string
+  screener: string
+  freq: string
+  label: string
+}
+interface ColumnGroup {
+  screener: string
+  label: string
+  leaves: LeafColumn[]
+}
+const columnGroups = ref<ColumnGroup[]>([])
+const leafColumns = computed<LeafColumn[]>(() =>
+  columnGroups.value.flatMap((g) => g.leaves),
+)
+// Keys that start a new indicator group, used to draw separating borders.
+const groupStartKeys = computed(
+  () => new Set(columnGroups.value.map((g) => g.leaves[0]?.key).filter(Boolean)),
+)
 const rows = ref<ScoreRow[]>([])
 const hasRun = ref(false)
-// Periods whose request is still in flight (drives per-column loading state).
-const loadingFreqs = ref<string[]>([])
-// Score column to sort by (frequency value) and direction; defaults to the
-// first selected period, descending.
-const sortFreq = ref<string>("")
+// Leaf-column keys whose request is still in flight (per-column loading state).
+const loadingKeys = ref<string[]>([])
+// Leaf column to sort by and direction; defaults to the first column, desc.
+const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
 
 const sortedRows = computed<ScoreRow[]>(() => {
-  const key = sortFreq.value
+  const key = sortKey.value
   if (!key) return rows.value
   const sign = sortDir.value === "desc" ? 1 : -1
   return [...rows.value].sort((a, b) => {
@@ -138,35 +209,32 @@ const sortedRows = computed<ScoreRow[]>(() => {
   })
 })
 
-function toggleSort(freq: string) {
-  if (sortFreq.value === freq) {
+function toggleSort(key: string) {
+  if (sortKey.value === key) {
     sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
   } else {
-    sortFreq.value = freq
+    sortKey.value = key
     sortDir.value = "desc"
   }
 }
 
-const activeScreener = computed(() =>
-  screeners.value.find((s) => s.name === screenerName.value),
-)
-const params = computed<ScreenerParamSpec[]>(() => activeScreener.value?.params ?? [])
-
 const canRun = computed(
   () =>
     hasScope.value &&
-    selectedFrequencies.value.length > 0 &&
-    !!screenerName.value &&
+    conditions.value.length > 0 &&
+    conditions.value.every((c) => c.periods.length > 0) &&
     !loading.value,
 )
 
-function resetParams(spec: ScreenerDescriptor | undefined) {
-  const next: Record<string, unknown> = {}
-  for (const p of spec?.params ?? []) next[p.name] = p.default
-  paramValues.value = next
+// Drop blank range bounds so an empty field means "no filter".
+function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === "" || v === null || v === undefined) continue
+    out[k] = v
+  }
+  return out
 }
-
-watch(screenerName, () => resetParams(activeScreener.value))
 
 onMounted(async () => {
   try {
@@ -175,8 +243,7 @@ onMounted(async () => {
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
     if (catalog.screeners.length) {
-      screenerName.value = catalog.screeners[0].name
-      resetParams(catalog.screeners[0])
+      conditions.value = [makeCondition(catalog.screeners[0].name)]
     }
   } catch {
     configError.value = "加载筛选配置失败"
@@ -193,56 +260,99 @@ async function run() {
   loading.value = true
   error.value = ""
   view.value = "screen"
-  // Drop blank range bounds so an empty field means "no filter".
-  const cleanedParams: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(paramValues.value)) {
-    if (v === "" || v === null || v === undefined) continue
-    cleanedParams[k] = v
-  }
-  // Preserve catalog order for the selected periods so columns are stable.
-  const cols = frequencies.value.filter((f) => selectedFrequencies.value.includes(f.value))
-  const primary = cols[0]?.value
 
-  // Lay out the table immediately and close the dialog so columns fill in
-  // progressively as each period's request returns.
-  const byCode = new Map<string, ScoreRow>()
+  // Flatten the condition builder into one leaf per indicator × period. Each
+  // leaf is a separate screen request; the visible rows are the intersection
+  // (AND) of codes that hit in every leaf.
+  interface Leaf {
+    key: string
+    screener: string
+    freq: string
+    label: string
+    params: Record<string, unknown>
+  }
+  const groupsLayout = conditions.value.map((c) => {
+    const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
+    const leaves: Leaf[] = c.periods.map((p) => ({
+      key: `${c.id}:${p.id}`,
+      screener: c.screener,
+      freq: p.freq,
+      label: frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq,
+      params: cleanParams(p.params),
+    }))
+    return { screener: c.screener, label, leaves }
+  })
+  const leaves = groupsLayout.flatMap((g) => g.leaves)
+
+  // Lay out the table immediately (display columns drop the params) and close
+  // the dialog so columns fill in progressively as each request returns.
+  columnGroups.value = groupsLayout.map((g) => ({
+    screener: g.screener,
+    label: g.label,
+    leaves: g.leaves.map((l) => ({
+      key: l.key,
+      screener: l.screener,
+      freq: l.freq,
+      label: l.label,
+    })),
+  }))
   rows.value = []
-  columns.value = cols
-  loadingFreqs.value = cols.map((c) => c.value)
+  loadingKeys.value = leaves.map((l) => l.key)
   hasRun.value = true
   showDialog.value = false
-  // Default sort: first selected period, descending.
-  sortFreq.value = primary ?? ""
+  sortKey.value = leaves[0]?.key ?? ""
   sortDir.value = "desc"
 
-  function mergeFrequency(freq: string, results: { code: string; name: string; score: number }[]) {
-    for (const r of results) {
-      let row = byCode.get(r.code)
-      if (!row) {
-        row = { code: r.code, name: r.name, scores: {} }
-        byCode.set(r.code, row)
-      }
-      row.scores[freq] = r.score
+  // Per-leaf hit maps (key -> code -> {name, score}); the visible rows are the
+  // intersection of codes that hit in EVERY completed leaf (AND filter).
+  const hits = new Map<string, Map<string, { name: string; score: number }>>()
+
+  function rebuild() {
+    const completed = leaves.filter((l) => hits.has(l.key))
+    if (!completed.length) {
+      rows.value = []
+      return
     }
-    rows.value = [...byCode.values()]
+    let codes: string[] | null = null
+    for (const l of completed) {
+      const m = hits.get(l.key)!
+      codes = codes === null ? [...m.keys()] : codes.filter((c) => m.has(c))
+    }
+    const out: ScoreRow[] = []
+    for (const code of codes ?? []) {
+      const scores: Record<string, number> = {}
+      let name = code
+      for (const l of completed) {
+        const hit = hits.get(l.key)!.get(code)!
+        scores[l.key] = hit.score
+        name = hit.name
+      }
+      out.push({ code, name, scores })
+    }
+    rows.value = out
   }
 
   await Promise.all(
-    cols.map((f) =>
+    leaves.map((l) =>
       runScreen({
         ...screenScope.value,
-        screener: screenerName.value,
-        frequency: f.value,
-        params: cleanedParams,
+        screener: l.screener,
+        frequency: l.freq,
+        params: l.params,
       })
-        .then((res) => mergeFrequency(f.value, res.results))
+        .then((res) => {
+          const m = new Map<string, { name: string; score: number }>()
+          for (const r of res.results) m.set(r.code, { name: r.name, score: r.score })
+          hits.set(l.key, m)
+          rebuild()
+        })
         .catch((e: unknown) => {
           const detail =
             (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-          error.value = error.value || detail || "部分周期筛选失败"
+          error.value = error.value || detail || "部分条件筛选失败"
         })
         .finally(() => {
-          loadingFreqs.value = loadingFreqs.value.filter((v) => v !== f.value)
+          loadingKeys.value = loadingKeys.value.filter((v) => v !== l.key)
         }),
     ),
   )
@@ -271,12 +381,6 @@ async function analyze() {
   } finally {
     analyzing.value = false
   }
-}
-
-function toggleFrequency(value: string) {
-  const i = selectedFrequencies.value.indexOf(value)
-  if (i === -1) selectedFrequencies.value.push(value)
-  else selectedFrequencies.value.splice(i, 1)
 }
 
 function formatScore(v: number): string {
@@ -323,8 +427,8 @@ function dirColor(d: string): string {
       </div>
       <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
-        · {{ columns.length }} 个周期
-        <template v-if="loadingFreqs.length"> · 加载中…</template>
+        · {{ columnGroups.length }} 指标 · {{ leafColumns.length }} 条件
+        <template v-if="loadingKeys.length"> · 加载中…</template>
       </span>
       <span v-else-if="view === 'analyze' && analysisRan" class="text-sm text-gray-500">
         分析 <strong class="text-gray-900">{{ analysisRows.length }}</strong> 只
@@ -348,41 +452,61 @@ function dirColor(d: string): string {
       <table v-if="hasRun" class="w-full min-w-[640px] text-left text-sm">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
-            <th class="px-4 py-3 font-medium">代码</th>
-            <th class="px-4 py-3 font-medium">名称</th>
-            <th v-for="c in columns" :key="c.value" class="px-4 py-3 font-medium">
-              <button
-                type="button"
-                @click="toggleSort(c.value)"
-                class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
-              >
-                {{ c.label }}
-                <span v-if="sortFreq === c.value" class="text-gray-400">
-                  {{ sortDir === "desc" ? "\u2193" : "\u2191" }}
-                </span>
-                <span v-if="loadingFreqs.includes(c.value)" class="ml-1 text-gray-300">…</span>
-              </button>
+            <th rowspan="2" class="px-4 py-3 align-bottom font-medium">代码</th>
+            <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
+            <th
+              v-for="g in columnGroups"
+              :key="g.screener"
+              :colspan="g.leaves.length"
+              class="border-l border-gray-200 px-4 py-2 text-center font-semibold normal-case text-gray-600"
+            >
+              {{ g.label }}
             </th>
+          </tr>
+          <tr>
+            <template v-for="l in leafColumns" :key="l.key">
+              <th
+                class="px-4 py-2 font-medium"
+                :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''"
+              >
+                <button
+                  type="button"
+                  @click="toggleSort(l.key)"
+                  class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+                >
+                  {{ l.label }}
+                  <span v-if="sortKey === l.key" class="text-gray-400">
+                    {{ sortDir === "desc" ? "\u2193" : "\u2191" }}
+                  </span>
+                  <span v-if="loadingKeys.includes(l.key)" class="ml-1 text-gray-300">…</span>
+                </button>
+              </th>
+            </template>
           </tr>
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
             <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
             <td class="px-4 py-2 text-gray-700">{{ row.name }}</td>
-            <td v-for="c in columns" :key="c.value" class="px-4 py-2 text-gray-900">
-              <span v-if="row.scores[c.value] !== undefined" :class="scoreColor(row.scores[c.value])" class="font-medium">
-                {{ formatScore(row.scores[c.value]) }}
+            <td
+              v-for="l in leafColumns"
+              :key="l.key"
+              class="px-4 py-2 text-gray-900"
+              :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''"
+            >
+              <span v-if="row.scores[l.key] !== undefined" :class="scoreColor(row.scores[l.key])" class="font-medium">
+                {{ formatScore(row.scores[l.key]) }}
               </span>
-              <span v-else-if="loadingFreqs.includes(c.value)" class="text-gray-300">…</span>
+              <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
               <span v-else class="text-gray-300">—</span>
             </td>
           </tr>
           <tr v-if="!rows.length">
             <td
-              :colspan="columns.length + 2"
+              :colspan="leafColumns.length + 2"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
-              {{ loadingFreqs.length ? "加载中…" : "没有命中的 ETF。" }}
+              {{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的 ETF。" }}
             </td>
           </tr>
         </tbody>
@@ -539,7 +663,7 @@ function dirColor(d: string): string {
       class="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center"
       @click.self="showDialog = false"
     >
-      <div class="w-full max-w-lg rounded-xl bg-white shadow-xl">
+      <div class="w-full max-w-lg rounded-xl bg-white shadow-xl sm:max-w-2xl lg:max-w-3xl">
         <header class="flex items-center justify-between border-b border-gray-100 px-5 py-3">
           <h2 class="text-base font-semibold text-gray-900">ETF 筛选</h2>
           <button
@@ -572,87 +696,115 @@ function dirColor(d: string): string {
             </select>
           </div>
 
-          <!-- Period -->
+          <!-- Conditions: each indicator picks its own periods & ranges (AND) -->
           <div>
-            <h3 class="text-sm font-semibold text-gray-700">K线周期（可多选）</h3>
-            <div class="mt-2 flex flex-wrap gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-gray-700">筛选条件（多指标取交集）</h3>
               <button
-                v-for="f in frequencies"
-                :key="f.value"
                 type="button"
-                @click="toggleFrequency(f.value)"
-                :class="[
-                  'rounded-md border px-3 py-1.5 text-sm font-medium transition',
-                  selectedFrequencies.includes(f.value)
-                    ? 'border-blue-600 bg-blue-600 text-white'
-                    : 'border-gray-300 bg-white text-gray-600 hover:bg-gray-50',
-                ]"
+                @click="addCondition"
+                class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
               >
-                {{ f.label }}
+                + 添加指标
               </button>
             </div>
-          </div>
+            <p class="mt-1 text-xs text-gray-400">
+              每个指标可单独选择周期与区间；ETF 需同时满足全部条件。
+            </p>
 
-          <!-- Indicator / strategy -->
-          <div>
-            <h3 class="text-sm font-semibold text-gray-700">指标</h3>
-            <select
-              v-model="screenerName"
-              class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-            >
-              <option v-for="s in screeners" :key="s.name" :value="s.name">
-                {{ s.label }} ({{ s.name }})
-              </option>
-            </select>
-          </div>
-
-          <!-- Dynamic parameters -->
-          <div v-if="params.length" class="space-y-4 rounded-lg bg-gray-50 p-4">
-            <h4 class="text-xs font-semibold uppercase tracking-wide text-gray-400">
-              数值区间（留空不筛选）
-            </h4>
-            <div class="grid grid-cols-2 gap-3">
+            <div class="mt-3 space-y-3">
               <div
-                v-for="p in params"
-                :key="p.name"
-                :class="p.type === 'enum' ? 'col-span-2' : 'col-span-1'"
+                v-for="(c, ci) in conditions"
+                :key="c.id"
+                class="rounded-lg border border-gray-200"
               >
-                <label class="block text-sm">
-                  <span class="text-gray-600">{{ p.label }}</span>
-
-                  <!-- Enum → segmented buttons -->
-                  <div
-                    v-if="p.type === 'enum'"
-                    class="mt-1 inline-flex w-full rounded-lg border border-gray-200 bg-white p-0.5"
+                <!-- Indicator picker + remove -->
+                <div class="flex items-center gap-2 border-b border-gray-100 bg-gray-50 px-3 py-2">
+                  <span class="text-xs font-semibold text-gray-400">指标 {{ ci + 1 }}</span>
+                  <select
+                    :value="c.screener"
+                    @change="changeScreener(c, ($event.target as HTMLSelectElement).value)"
+                    class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                   >
-                    <button
-                      v-for="opt in p.options || []"
-                      :key="String(opt.value)"
-                      type="button"
-                      @click="paramValues[p.name] = opt.value"
-                      :class="[
-                        'flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition',
-                        paramValues[p.name] === opt.value
-                          ? 'bg-blue-600 text-white shadow-sm'
-                          : 'text-gray-600 hover:bg-gray-50',
-                      ]"
+                    <option v-for="s in screeners" :key="s.name" :value="s.name">
+                      {{ s.label }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    @click="removeCondition(c.id)"
+                    :disabled="conditions.length === 1"
+                    class="rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                    title="删除指标"
+                  >
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
+                    </svg>
+                  </button>
+                </div>
+
+                <!-- Period rows, each with its own range -->
+                <div class="space-y-2 px-3 py-2.5">
+                  <div
+                    v-for="p in c.periods"
+                    :key="p.id"
+                    class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md bg-gray-50/70 px-2.5 py-2 sm:flex-nowrap"
+                  >
+                    <select
+                      v-model="p.freq"
+                      class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                     >
-                      {{ opt.label }}
+                      <option v-for="f in frequencies" :key="f.value" :value="f.value">
+                        {{ f.label }}
+                      </option>
+                    </select>
+
+                    <template v-for="param in screenerParams(c.screener)" :key="param.name">
+                      <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
+                        <span class="whitespace-nowrap">{{ param.label }}</span>
+                        <select
+                          v-if="param.type === 'enum'"
+                          v-model="p.params[param.name]"
+                          class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                        >
+                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">
+                            {{ opt.label }}
+                          </option>
+                        </select>
+                        <input
+                          v-else
+                          v-model.number="p.params[param.name]"
+                          type="number"
+                          placeholder="不限"
+                          :min="param.min ?? undefined"
+                          :max="param.max ?? undefined"
+                          :step="param.type === 'float' ? 'any' : 1"
+                          class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                        />
+                      </label>
+                    </template>
+
+                    <button
+                      type="button"
+                      @click="removePeriod(c, p.id)"
+                      :disabled="c.periods.length === 1"
+                      class="ml-auto rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      title="删除周期"
+                    >
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
+                      </svg>
                     </button>
                   </div>
 
-                  <!-- Numeric → number input -->
-                  <input
-                    v-else
-                    v-model.number="paramValues[p.name]"
-                    type="number"
-                    placeholder="不限"
-                    :min="p.min ?? undefined"
-                    :max="p.max ?? undefined"
-                    :step="p.type === 'float' ? 'any' : 1"
-                    class="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                  />
-                </label>
+                  <button
+                    type="button"
+                    @click="addPeriod(c)"
+                    class="text-xs font-medium text-blue-600 transition hover:text-blue-700"
+                  >
+                    + 添加周期
+                  </button>
+                </div>
               </div>
             </div>
           </div>
