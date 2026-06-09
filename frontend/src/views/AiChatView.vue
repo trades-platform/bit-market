@@ -288,4 +288,23 @@ const phaseLabels: Record<string, string> = {
   padding: 0;
   font-size: 0.85em;
 }
+.markdown-body :deep(table) {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.5em 0;
+  font-size: 0.85em;
+}
+.markdown-body :deep(th),
+.markdown-body :deep(td) {
+  border: 1px solid #e2e8f0;
+  padding: 0.35em 0.6em;
+  text-align: left;
+}
+.markdown-body :deep(th) {
+  background: #f8fafc;
+  font-weight: 600;
+}
+.markdown-body :deep(tbody tr:nth-child(even)) {
+  background: #fafafa;
+}
 </style>

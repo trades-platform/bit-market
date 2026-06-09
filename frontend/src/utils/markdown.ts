@@ -32,6 +32,15 @@ function renderInline(text: string): string {
   return out
 }
 
+const TABLE_DELIM = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/
+
+function splitCells(row: string): string[] {
+  let s = row.trim()
+  if (s.startsWith("|")) s = s.slice(1)
+  if (s.endsWith("|")) s = s.slice(0, -1)
+  return s.split("|").map((c) => c.trim())
+}
+
 export function renderMarkdown(source: string): string {
   const lines = source.replace(/\r\n/g, "\n").split("\n")
   const html: string[] = []
@@ -60,6 +69,45 @@ export function renderMarkdown(source: string): string {
       }
       i++ // skip closing fence
       html.push(`<pre><code>${escapeHtml(body.join("\n"))}</code></pre>`)
+      continue
+    }
+
+    // Table (GFM): a row containing pipes followed by a delimiter row.
+    if (line.includes("|") && i + 1 < lines.length && TABLE_DELIM.test(lines[i + 1])) {
+      closeList()
+      const header = splitCells(line)
+      const aligns = splitCells(lines[i + 1]).map((c) => {
+        const left = c.startsWith(":")
+        const right = c.endsWith(":")
+        if (left && right) return "center"
+        if (right) return "right"
+        if (left) return "left"
+        return ""
+      })
+      i += 2
+      const rows: string[][] = []
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+        rows.push(splitCells(lines[i]))
+        i++
+      }
+      const align = (idx: number) =>
+        aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ""
+      const head = header
+        .map((c, idx) => `<th${align(idx)}>${renderInline(c)}</th>`)
+        .join("")
+      const bodyRows = rows
+        .map(
+          (r) =>
+            "<tr>" +
+            header
+              .map((_c, idx) => `<td${align(idx)}>${renderInline(r[idx] ?? "")}</td>`)
+              .join("") +
+            "</tr>",
+        )
+        .join("")
+      html.push(
+        `<table><thead><tr>${head}</tr></thead><tbody>${bodyRows}</tbody></table>`,
+      )
       continue
     }
 
