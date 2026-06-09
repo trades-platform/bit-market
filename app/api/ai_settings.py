@@ -1,0 +1,53 @@
+"""Global AI analysis settings endpoints."""
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.auth import get_current_user
+from app.core.database import get_db
+from app.crud import ai_settings as settings_crud
+from app.models.user import User
+
+router = APIRouter(prefix="/ai-settings", tags=["ai-settings"])
+
+
+class AiSettingsResponse(BaseModel):
+    max_tool_rounds: int
+    tool_timeout_seconds: int
+    max_instruments: int
+    updated_at: datetime | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class AiSettingsUpdate(BaseModel):
+    max_tool_rounds: int | None = Field(default=None, ge=1, le=20)
+    tool_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
+    max_instruments: int | None = Field(default=None, ge=1, le=50)
+
+
+@router.get("", response_model=AiSettingsResponse)
+async def read_ai_settings(
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> AiSettingsResponse:
+    settings = await settings_crud.get_ai_settings(session)
+    return AiSettingsResponse.model_validate(settings)
+
+
+@router.put("", response_model=AiSettingsResponse)
+async def write_ai_settings(
+    payload: AiSettingsUpdate,
+    _: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> AiSettingsResponse:
+    settings = await settings_crud.update_ai_settings(
+        session,
+        max_tool_rounds=payload.max_tool_rounds,
+        tool_timeout_seconds=payload.tool_timeout_seconds,
+        max_instruments=payload.max_instruments,
+    )
+    return AiSettingsResponse.model_validate(settings)

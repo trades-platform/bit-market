@@ -15,7 +15,11 @@ import {
   testLlmProviderSaved,
   updateLlmProvider,
 } from "../api/llmProviders"
-
+import {
+  type AiSettings,
+  getAiSettings,
+  updateAiSettings,
+} from "../api/aiSettings"
 interface ProviderForm {
   name: string
   type: string
@@ -56,9 +60,11 @@ function emptyForm(): ProviderForm {
 const providers = ref<LlmProvider[]>([])
 const loading = ref(false)
 const error = ref("")
-
 const createForm = reactive<ProviderForm>(emptyForm())
 const creating = ref(false)
+
+// Active sub-tab within the AI config page.
+const activeTab = ref<"providers" | "settings">("providers")
 
 // id of the preset being edited, or null. api_key is left blank to keep existing.
 const editingId = ref<number | null>(null)
@@ -71,6 +77,17 @@ function describeError(err: unknown, fallback: string): string {
   if (err instanceof AxiosError) {
     const detail = err.response?.data?.detail
     if (typeof detail === "string") return detail
+    // FastAPI validation errors return `detail` as an array of error objects.
+    if (Array.isArray(detail) && detail.length > 0) {
+      const messages = detail
+        .map((item) => {
+          const loc = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : undefined
+          const msg = typeof item?.msg === "string" ? item.msg : ""
+          return loc ? `${loc}: ${msg}` : msg
+        })
+        .filter(Boolean)
+      if (messages.length > 0) return messages.join("；")
+    }
   }
   return fallback
 }
@@ -224,7 +241,55 @@ async function remove(provider: LlmProvider): Promise<void> {
   }
 }
 
-onMounted(load)
+// Global AI analysis settings (singleton).
+const settingsForm = reactive<AiSettings>({
+  max_tool_rounds: 6,
+  tool_timeout_seconds: 10,
+  max_instruments: 10,
+  updated_at: null,
+})
+const settingsLoading = ref(false)
+const settingsSaving = ref(false)
+const settingsError = ref("")
+const settingsSaved = ref(false)
+
+async function loadSettings(): Promise<void> {
+  settingsLoading.value = true
+  settingsError.value = ""
+  try {
+    Object.assign(settingsForm, await getAiSettings())
+  } catch (err) {
+    settingsError.value = describeError(err, "加载全局设置失败")
+  } finally {
+    settingsLoading.value = false
+  }
+}
+
+async function saveSettings(): Promise<void> {
+  settingsSaving.value = true
+  settingsError.value = ""
+  settingsSaved.value = false
+  try {
+    Object.assign(
+      settingsForm,
+      await updateAiSettings({
+        max_tool_rounds: settingsForm.max_tool_rounds,
+        tool_timeout_seconds: settingsForm.tool_timeout_seconds,
+        max_instruments: settingsForm.max_instruments,
+      }),
+    )
+    settingsSaved.value = true
+  } catch (err) {
+    settingsError.value = describeError(err, "保存全局设置失败")
+  } finally {
+    settingsSaving.value = false
+  }
+}
+
+onMounted(() => {
+  void load()
+  void loadSettings()
+})
 </script>
 
 <template>
@@ -232,20 +297,42 @@ onMounted(load)
     <datalist id="llm-type-presets">
       <option v-for="p in TYPE_PRESETS" :key="p.value" :value="p.value">{{ p.label }}</option>
     </datalist>
-    <header class="mb-4">
-      <h2 class="text-lg font-semibold text-gray-900">AI 模型配置</h2>
-      <p class="mt-1 text-sm text-gray-600">
-        管理用于标的分析的大模型预设。每条配置 = 连接 + 模型 + 行为。API Key 加密保存，不会回显明文。
-      </p>
-    </header>
 
-    <p v-if="error" class="mb-3 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
-    <p
-      v-if="!loading && !hasDefault && providers.length > 0"
-      class="mb-3 rounded bg-amber-50 px-3 py-2 text-sm text-amber-800"
-    >
-      当前没有启用的默认配置，未指定模型的分析请求将无法运行。
-    </p>
+    <div class="mb-4 flex gap-1 border-b border-gray-200">
+      <button
+        type="button"
+        class="-mb-px border-b-2 px-4 py-2 text-sm font-medium"
+        :class="
+          activeTab === 'providers'
+            ? 'border-blue-600 text-blue-700'
+            : 'border-transparent text-gray-500 hover:text-gray-700'
+        "
+        @click="activeTab = 'providers'"
+      >
+        AI 模型配置
+      </button>
+      <button
+        type="button"
+        class="-mb-px border-b-2 px-4 py-2 text-sm font-medium"
+        :class="
+          activeTab === 'settings'
+            ? 'border-blue-600 text-blue-700'
+            : 'border-transparent text-gray-500 hover:text-gray-700'
+        "
+        @click="activeTab = 'settings'"
+      >
+        全局 AI 设置
+      </button>
+    </div>
+
+    <div v-show="activeTab === 'providers'">
+      <p v-if="error" class="mb-3 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
+      <p
+        v-if="!loading && !hasDefault && providers.length > 0"
+        class="mb-3 rounded bg-amber-50 px-3 py-2 text-sm text-amber-800"
+      >
+        当前没有启用的默认配置，未指定模型的分析请求将无法运行。
+      </p>
 
     <!-- Create form -->
     <section class="mb-6 rounded-lg border border-gray-200 p-4">
@@ -498,6 +585,64 @@ onMounted(load)
           </template>
         </li>
       </ul>
+    </section>
+    </div>
+
+    <!-- Global AI analysis settings -->
+    <section v-show="activeTab === 'settings'" class="rounded-lg border border-gray-200 p-4">
+      <h3 class="mb-1 text-sm font-medium text-gray-900">全局 AI 设置</h3>
+      <p class="mb-3 text-sm text-gray-600">
+        控制智能分析的运行上限，作用于所有标的分析请求。
+      </p>
+      <p v-if="settingsError" class="mb-3 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
+        {{ settingsError }}
+      </p>
+      <p v-if="settingsLoading" class="text-sm text-gray-500">加载中…</p>
+      <form v-else class="grid grid-cols-1 gap-3 sm:grid-cols-3" @submit.prevent="saveSettings">
+        <label class="flex flex-col text-sm">
+          <span class="mb-1 text-gray-700">最大工具调用轮数</span>
+          <input
+            v-model.number="settingsForm.max_tool_rounds"
+            type="number"
+            min="1"
+            max="20"
+            class="rounded border border-gray-300 px-2 py-1"
+          />
+          <span class="mt-1 text-xs text-gray-400">1–20</span>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="mb-1 text-gray-700">单工具超时（秒）</span>
+          <input
+            v-model.number="settingsForm.tool_timeout_seconds"
+            type="number"
+            min="1"
+            max="120"
+            class="rounded border border-gray-300 px-2 py-1"
+          />
+          <span class="mt-1 text-xs text-gray-400">1–120</span>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="mb-1 text-gray-700">单次最大标的数</span>
+          <input
+            v-model.number="settingsForm.max_instruments"
+            type="number"
+            min="1"
+            max="50"
+            class="rounded border border-gray-300 px-2 py-1"
+          />
+          <span class="mt-1 text-xs text-gray-400">1–50</span>
+        </label>
+        <div class="flex items-center gap-3 sm:col-span-3">
+          <button
+            type="submit"
+            :disabled="settingsSaving"
+            class="rounded bg-blue-600 px-4 py-1.5 text-sm text-white disabled:opacity-50"
+          >
+            {{ settingsSaving ? "保存中…" : "保存设置" }}
+          </button>
+          <span v-if="settingsSaved" class="text-sm text-green-700">✓ 已保存</span>
+        </div>
+      </form>
     </section>
   </div>
 </template>

@@ -1,3 +1,4 @@
+from app.models.ai_settings import AiSettings
 from app.models.instrument import (
     Group,
     Holding,
@@ -16,4 +17,5 @@ __all__ = [
     "InstrumentGroupLink",
     "Holding",
     "LlmProvider",
+    "AiSettings",
 ]

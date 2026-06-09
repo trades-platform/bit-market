@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.ai_settings import router as ai_settings_router
 from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.group import router as group_router
@@ -20,3 +21,4 @@ api_router.include_router(holding_router)
 api_router.include_router(screening_router)
 api_router.include_router(analysis_router)
 api_router.include_router(llm_provider_router)
+api_router.include_router(ai_settings_router)
