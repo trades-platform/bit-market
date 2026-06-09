@@ -57,12 +57,17 @@ const routes: RouteRecordRaw[] = [
     children: [
       {
         path: "",
-        redirect: { name: "admin-etf" },
+        redirect: { name: "admin-instruments" },
       },
       {
+        path: "instruments",
+        name: "admin-instruments",
+        component: () => import("../views/AdminInstrumentView.vue"),
+      },
+      {
+        // Backward-compatible redirect from the former ETF-only admin route.
         path: "etf",
-        name: "admin-etf",
-        component: () => import("../views/AdminEtfView.vue"),
+        redirect: { name: "admin-instruments" },
       },
     ],
   },

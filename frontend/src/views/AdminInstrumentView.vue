@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue"
 import { AxiosError } from "axios"
 import {
   type Instrument,
+  type InstrumentType,
   createInstrument,
   deleteInstrument,
   listInstruments,
@@ -18,46 +19,109 @@ import {
   removeInstrumentFromGroup,
 } from "../api/groups"
 
-const etfs = ref<Instrument[]>([])
+type Market = "cn" | "hk" | "us"
+
+interface TypeConfig {
+  type: InstrumentType
+  label: string
+  market: Market
+}
+
+// Supported types for this admin page (futures intentionally excluded).
+const TYPE_CONFIG: TypeConfig[] = [
+  { type: "etf", label: "A股ETF", market: "cn" },
+  { type: "cn_stock", label: "A股", market: "cn" },
+  { type: "hk_stock", label: "港股", market: "hk" },
+  { type: "us_stock", label: "美股", market: "us" },
+]
+
+const typeByValue = new Map<InstrumentType, TypeConfig>(TYPE_CONFIG.map((c) => [c.type, c]))
+
+function labelOf(type: InstrumentType): string {
+  return typeByValue.get(type)?.label ?? type
+}
+
+function marketOf(type: InstrumentType): Market | undefined {
+  return typeByValue.get(type)?.market
+}
+
+// Soft, non-blocking validation. Returns a warning message or "" when the code
+// matches the market's expected format.
+function validateCode(market: Market | undefined, code: string): string {
+  const value = code.trim()
+  if (!value) return ""
+  switch (market) {
+    case "cn":
+      return /^\d{6}$/.test(value) ? "" : "A股代码通常为 6 位数字。"
+    case "hk":
+      return /^\d+$/.test(value) ? "" : "港股代码通常为数字。"
+    case "us":
+      return /^[A-Za-z.]+$/.test(value) ? "" : "美股代码通常为字母代号。"
+    default:
+      return ""
+  }
+}
+
+// 港股 codes are left-padded with zeros to 5 digits (e.g. 700 -> 00700).
+function normalizeCode(type: InstrumentType, code: string): string {
+  const value = code.trim()
+  if (type === "hk_stock" && /^\d+$/.test(value) && value.length < 5) {
+    return value.padStart(5, "0")
+  }
+  return value
+}
+
+const instruments = ref<Instrument[]>([])
 const groups = ref<Group[]>([])
 // instrument id -> set of group ids it belongs to
 const membership = ref<Map<number, Set<number>>>(new Map())
 const loading = ref(false)
 const error = ref("")
 
+const newType = ref<InstrumentType>(TYPE_CONFIG[0].type)
 const newCode = ref("")
 const newName = ref("")
 const creating = ref(false)
+
+const newCodeWarning = computed(() => validateCode(marketOf(newType.value), newCode.value))
 
 const editingId = ref<number | null>(null)
 const editName = ref("")
 const savingEdit = ref(false)
 
 const newGroupName = ref("")
+const newGroupType = ref<InstrumentType>(TYPE_CONFIG[0].type)
 const creatingGroup = ref(false)
 
 // List filters
 const searchQuery = ref("")
+const typeFilter = ref("all") // "all" | InstrumentType
 const groupFilter = ref("all") // "all" | "none" | String(groupId)
 
-const filteredEtfs = computed(() => {
+const filteredInstruments = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
+  const tf = typeFilter.value
   const gf = groupFilter.value
-  return etfs.value.filter((etf) => {
+  return instruments.value.filter((inst) => {
     const matchesText =
-      !q || etf.code.toLowerCase().includes(q) || etf.name.toLowerCase().includes(q)
+      !q || inst.code.toLowerCase().includes(q) || inst.name.toLowerCase().includes(q)
     if (!matchesText) return false
+    if (tf !== "all" && inst.type !== tf) return false
     if (gf === "all") return true
-    const ids = membership.value.get(etf.id)
+    const ids = membership.value.get(inst.id)
     if (gf === "none") return !ids || ids.size === 0
     return ids?.has(Number(gf)) ?? false
   })
 })
 
-const isFiltering = computed(() => searchQuery.value.trim() !== "" || groupFilter.value !== "all")
+const isFiltering = computed(
+  () =>
+    searchQuery.value.trim() !== "" || typeFilter.value !== "all" || groupFilter.value !== "all",
+)
 
 function clearFilters() {
   searchQuery.value = ""
+  typeFilter.value = "all"
   groupFilter.value = "all"
 }
 
@@ -82,17 +146,18 @@ function groupsOf(instrumentId: number): Group[] {
   return [...ids].map((id) => groupById.value.get(id)).filter((g): g is Group => !!g)
 }
 
-function availableGroupsFor(instrumentId: number): Group[] {
-  const ids = membership.value.get(instrumentId) ?? new Set<number>()
-  return groups.value.filter((g) => !ids.has(g.id))
+// Only groups of the instrument's own type may be assigned (groups are type-scoped).
+function availableGroupsFor(inst: Instrument): Group[] {
+  const ids = membership.value.get(inst.id) ?? new Set<number>()
+  return groups.value.filter((g) => g.type === inst.type && !ids.has(g.id))
 }
 
 async function loadAll() {
   loading.value = true
   error.value = ""
   try {
-    const [etfList, groupList] = await Promise.all([listInstruments("etf"), listGroups("etf")])
-    etfs.value = etfList
+    const [instList, groupList] = await Promise.all([listInstruments(), listGroups()])
+    instruments.value = instList
     groups.value = groupList
 
     const map = new Map<number, Set<number>>()
@@ -123,7 +188,7 @@ async function loadAll() {
 }
 
 async function handleCreate() {
-  const code = newCode.value.trim()
+  const code = normalizeCode(newType.value, newCode.value)
   const name = newName.value.trim()
   if (!code || !name) {
     error.value = "请填写代码和名称。"
@@ -132,20 +197,20 @@ async function handleCreate() {
   creating.value = true
   error.value = ""
   try {
-    await createInstrument({ type: "etf", code, name })
+    await createInstrument({ type: newType.value, code, name })
     newCode.value = ""
     newName.value = ""
     await loadAll()
   } catch (err) {
-    error.value = describeError(err, "创建 ETF 失败。")
+    error.value = describeError(err, "创建标的失败。")
   } finally {
     creating.value = false
   }
 }
 
-function startEdit(etf: Instrument) {
-  editingId.value = etf.id
-  editName.value = etf.name
+function startEdit(inst: Instrument) {
+  editingId.value = inst.id
+  editName.value = inst.name
   error.value = ""
 }
 
@@ -154,7 +219,7 @@ function cancelEdit() {
   editName.value = ""
 }
 
-async function saveEdit(etf: Instrument) {
+async function saveEdit(inst: Instrument) {
   const name = editName.value.trim()
   if (!name) {
     error.value = "名称不能为空。"
@@ -163,24 +228,24 @@ async function saveEdit(etf: Instrument) {
   savingEdit.value = true
   error.value = ""
   try {
-    await updateInstrument(etf.id, { name })
+    await updateInstrument(inst.id, { name })
     cancelEdit()
     await loadAll()
   } catch (err) {
-    error.value = describeError(err, "更新 ETF 失败。")
+    error.value = describeError(err, "更新标的失败。")
   } finally {
     savingEdit.value = false
   }
 }
 
-async function handleDelete(etf: Instrument) {
-  if (!window.confirm(`确定要删除 ETF “${etf.name}”（${etf.code}）吗？`)) return
+async function handleDelete(inst: Instrument) {
+  if (!window.confirm(`确定要删除${labelOf(inst.type)}“${inst.name}”（${inst.code}）吗？`)) return
   error.value = ""
   try {
-    await deleteInstrument(etf.id)
+    await deleteInstrument(inst.id)
     await loadAll()
   } catch (err) {
-    error.value = describeError(err, "删除 ETF 失败。")
+    error.value = describeError(err, "删除标的失败。")
   }
 }
 
@@ -193,7 +258,7 @@ async function handleCreateGroup() {
   creatingGroup.value = true
   error.value = ""
   try {
-    await createGroup(name, "etf")
+    await createGroup(name, newGroupType.value)
     newGroupName.value = ""
     await loadAll()
   } catch (err) {
@@ -204,7 +269,7 @@ async function handleCreateGroup() {
 }
 
 async function handleDeleteGroup(group: Group) {
-  if (!window.confirm(`确定要删除分组“${group.name}”吗？该分组下的 ETF 不会被删除。`)) return
+  if (!window.confirm(`确定要删除分组“${group.name}”吗？该分组下的标的不会被删除。`)) return
   error.value = ""
   try {
     await deleteGroup(group.id)
@@ -214,23 +279,23 @@ async function handleDeleteGroup(group: Group) {
   }
 }
 
-async function handleAssign(etf: Instrument, event: Event) {
+async function handleAssign(inst: Instrument, event: Event) {
   const select = event.target as HTMLSelectElement
   const groupId = Number(select.value)
   if (!groupId) return
   error.value = ""
   try {
-    await addInstrumentToGroup(groupId, etf.id)
+    await addInstrumentToGroup(groupId, inst.id)
     await loadAll()
   } catch (err) {
     error.value = describeError(err, "添加到分组失败。")
   }
 }
 
-async function handleUnassign(etf: Instrument, group: Group) {
+async function handleUnassign(inst: Instrument, group: Group) {
   error.value = ""
   try {
-    await removeInstrumentFromGroup(group.id, etf.id)
+    await removeInstrumentFromGroup(group.id, inst.id)
     await loadAll()
   } catch (err) {
     error.value = describeError(err, "移出分组失败。")
@@ -242,28 +307,41 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-6">
-    <!-- Top row: Add ETF + Group management -->
+    <!-- Top row: Add instrument + Group management -->
     <div class="grid gap-4 lg:grid-cols-2">
-      <!-- Add ETF card -->
+      <!-- Add instrument card -->
       <section class="rounded-lg border border-gray-200 bg-white p-4">
-        <h3 class="text-sm font-semibold text-gray-700">添加 ETF</h3>
-        <p class="mt-1 text-xs text-gray-500">录入你要跟踪的 ETF 代码与名称。</p>
+        <h3 class="text-sm font-semibold text-gray-700">添加标的</h3>
+        <p class="mt-1 text-xs text-gray-500">选择品种，录入你要跟踪的代码与名称。</p>
         <form class="mt-4 space-y-3" @submit.prevent="handleCreate">
-          <div class="grid gap-3 sm:grid-cols-2">
+          <div class="grid gap-3 sm:grid-cols-3">
             <div class="flex flex-col">
-              <label class="mb-1 text-xs font-medium text-gray-600" for="etf-code">代码</label>
+              <label class="mb-1 text-xs font-medium text-gray-600" for="inst-type">品种</label>
+              <select
+                id="inst-type"
+                v-model="newType"
+                class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+              >
+                <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
+                  {{ cfg.label }}
+                </option>
+              </select>
+            </div>
+            <div class="flex flex-col">
+              <label class="mb-1 text-xs font-medium text-gray-600" for="inst-code">代码</label>
               <input
-                id="etf-code"
+                id="inst-code"
                 v-model="newCode"
                 type="text"
                 placeholder="如 510300"
+                :aria-describedby="newCodeWarning ? 'inst-code-warning' : undefined"
                 class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div class="flex flex-col">
-              <label class="mb-1 text-xs font-medium text-gray-600" for="etf-name">名称</label>
+              <label class="mb-1 text-xs font-medium text-gray-600" for="inst-name">名称</label>
               <input
-                id="etf-name"
+                id="inst-name"
                 v-model="newName"
                 type="text"
                 placeholder="如 沪深300ETF"
@@ -271,12 +349,13 @@ onMounted(loadAll)
               />
             </div>
           </div>
+          <p v-if="newCodeWarning" id="inst-code-warning" class="text-xs text-amber-600">{{ newCodeWarning }}</p>
           <button
             type="submit"
             :disabled="creating"
             class="w-full rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50 sm:w-auto"
           >
-            {{ creating ? "添加中..." : "添加 ETF" }}
+            {{ creating ? "添加中..." : "添加标的" }}
           </button>
         </form>
       </section>
@@ -284,8 +363,16 @@ onMounted(loadAll)
       <!-- Group management card -->
       <section class="rounded-lg border border-gray-200 bg-white p-4">
         <h3 class="text-sm font-semibold text-gray-700">分组管理</h3>
-        <p class="mt-1 text-xs text-gray-500">把 ETF 归入不同分组，一个 ETF 可同时属于多个分组。</p>
+        <p class="mt-1 text-xs text-gray-500">分组按品种隔离，只能容纳同品种的标的。</p>
         <div class="mt-4 flex gap-2">
+          <select
+            v-model="newGroupType"
+            class="shrink-0 rounded-md border border-gray-300 px-2 py-2 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
+          >
+            <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
+              {{ cfg.label }}
+            </option>
+          </select>
           <input
             id="group-name"
             v-model="newGroupName"
@@ -310,6 +397,7 @@ onMounted(loadAll)
             :key="group.id"
             class="inline-flex items-center gap-1 rounded-full bg-gray-100 px-3 py-1 text-sm text-gray-700"
           >
+            <span class="text-xs text-gray-400">{{ labelOf(group.type) }}</span>
             {{ group.name }}
             <button
               type="button"
@@ -329,13 +417,13 @@ onMounted(loadAll)
       {{ error }}
     </p>
 
-    <!-- ETF list -->
+    <!-- Instrument list -->
     <section class="rounded-lg border border-gray-200 bg-white">
       <header class="flex items-center justify-between border-b border-gray-100 px-4 py-3">
         <h3 class="flex items-center gap-2 text-sm font-semibold text-gray-700">
-          ETF 列表
+          标的列表
           <span class="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-500">
-            {{ isFiltering ? `${filteredEtfs.length} / ${etfs.length}` : etfs.length }}
+            {{ isFiltering ? `${filteredInstruments.length} / ${instruments.length}` : instruments.length }}
           </span>
         </h3>
         <button
@@ -372,13 +460,22 @@ onMounted(loadAll)
           />
         </div>
         <select
+          v-model="typeFilter"
+          class="shrink-0 rounded-md border border-gray-300 px-2 py-1.5 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
+        >
+          <option value="all">全部品种</option>
+          <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
+            {{ cfg.label }}
+          </option>
+        </select>
+        <select
           v-model="groupFilter"
           class="shrink-0 rounded-md border border-gray-300 px-2 py-1.5 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
         >
           <option value="all">全部分组</option>
           <option value="none">未分组</option>
           <option v-for="group in groups" :key="group.id" :value="String(group.id)">
-            {{ group.name }}
+            {{ labelOf(group.type) }} · {{ group.name }}
           </option>
         </select>
         <button
@@ -392,9 +489,10 @@ onMounted(loadAll)
       </div>
 
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[640px] text-left text-sm">
+        <table class="w-full min-w-[720px] text-left text-sm">
           <thead class="bg-gray-50 text-xs uppercase text-gray-500">
             <tr>
+              <th class="px-4 py-3 font-medium">品种</th>
               <th class="px-4 py-3 font-medium">代码</th>
               <th class="px-4 py-3 font-medium">名称</th>
               <th class="px-4 py-3 font-medium">分组</th>
@@ -403,30 +501,35 @@ onMounted(loadAll)
           </thead>
           <tbody class="divide-y divide-gray-100">
             <tr v-if="loading">
-              <td colspan="4" class="px-4 py-10 text-center text-gray-400">加载中...</td>
+              <td colspan="5" class="px-4 py-10 text-center text-gray-400">加载中...</td>
             </tr>
-            <tr v-else-if="etfs.length === 0">
-              <td colspan="4" class="px-4 py-10 text-center text-gray-400">还没有 ETF，先在上方添加一个吧。</td>
+            <tr v-else-if="instruments.length === 0">
+              <td colspan="5" class="px-4 py-10 text-center text-gray-400">还没有标的，先在上方添加一个吧。</td>
             </tr>
-            <tr v-else-if="filteredEtfs.length === 0">
-              <td colspan="4" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的 ETF。</td>
+            <tr v-else-if="filteredInstruments.length === 0">
+              <td colspan="5" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的标的。</td>
             </tr>
-            <tr v-for="etf in filteredEtfs" v-else :key="etf.id" class="hover:bg-gray-50">
-              <td class="px-4 py-3 font-mono text-gray-700">{{ etf.code }}</td>
+            <tr v-for="inst in filteredInstruments" v-else :key="inst.id" class="hover:bg-gray-50">
+              <td class="px-4 py-3">
+                <span class="inline-flex rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600">
+                  {{ labelOf(inst.type) }}
+                </span>
+              </td>
+              <td class="px-4 py-3 font-mono text-gray-700">{{ inst.code }}</td>
               <td class="px-4 py-3 text-gray-900">
                 <input
-                  v-if="editingId === etf.id"
+                  v-if="editingId === inst.id"
                   v-model="editName"
                   type="text"
                   class="w-full rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none"
-                  @keyup.enter="saveEdit(etf)"
+                  @keyup.enter="saveEdit(inst)"
                 />
-                <span v-else>{{ etf.name }}</span>
+                <span v-else>{{ inst.name }}</span>
               </td>
               <td class="px-4 py-3">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span
-                    v-for="group in groupsOf(etf.id)"
+                    v-for="group in groupsOf(inst.id)"
                     :key="group.id"
                     class="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-xs text-blue-700"
                   >
@@ -435,31 +538,31 @@ onMounted(loadAll)
                       type="button"
                       class="text-blue-400 hover:text-red-600"
                       :title="`移出分组 ${group.name}`"
-                      @click="handleUnassign(etf, group)"
+                      @click="handleUnassign(inst, group)"
                     >
                       ×
                     </button>
                   </span>
                   <select
-                    v-if="availableGroupsFor(etf.id).length > 0"
-                    :key="'add-' + etf.id + '-' + groupsOf(etf.id).map((g) => g.id).join('-')"
+                    v-if="availableGroupsFor(inst).length > 0"
+                    :key="'add-' + inst.id + '-' + groupsOf(inst.id).map((g) => g.id).join('-')"
                     class="rounded-md border border-dashed border-gray-300 bg-white px-2 py-0.5 text-xs text-gray-500 focus:border-blue-500 focus:outline-none"
-                    @change="handleAssign(etf, $event)"
+                    @change="handleAssign(inst, $event)"
                   >
                     <option value="">+ 添加分组</option>
-                    <option v-for="group in availableGroupsFor(etf.id)" :key="group.id" :value="group.id">
+                    <option v-for="group in availableGroupsFor(inst)" :key="group.id" :value="group.id">
                       {{ group.name }}
                     </option>
                   </select>
-                  <span v-else-if="groupsOf(etf.id).length === 0" class="text-xs text-gray-300">—</span>
+                  <span v-else-if="groupsOf(inst.id).length === 0" class="text-xs text-gray-300">—</span>
                 </div>
               </td>
               <td class="px-4 py-3 text-right whitespace-nowrap">
-                <template v-if="editingId === etf.id">
+                <template v-if="editingId === inst.id">
                   <button
                     :disabled="savingEdit"
                     class="mr-2 text-sm font-medium text-blue-600 hover:text-blue-800 disabled:opacity-50"
-                    @click="saveEdit(etf)"
+                    @click="saveEdit(inst)"
                   >
                     保存
                   </button>
@@ -470,11 +573,11 @@ onMounted(loadAll)
                 <template v-else>
                   <button
                     class="mr-2 text-sm font-medium text-blue-600 hover:text-blue-800"
-                    @click="startEdit(etf)"
+                    @click="startEdit(inst)"
                   >
                     编辑
                   </button>
-                  <button class="text-sm font-medium text-red-600 hover:text-red-800" @click="handleDelete(etf)">
+                  <button class="text-sm font-medium text-red-600 hover:text-red-800" @click="handleDelete(inst)">
                     删除
                   </button>
                 </template>
