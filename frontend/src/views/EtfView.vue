@@ -638,9 +638,6 @@ function dirColor(d: string): string {
                         </tbody>
                       </table>
                     </div>
-                    <p class="mt-2 text-xs text-gray-400">
-                      短期 = 0.3 × MA20(120分钟) + 0.7 × MA20(日线)；长期同理取 MA60。角度为 ATR 归一化的均线斜率（正为上行）。
-                    </p>
                   </td>
                 </tr>
               </template>
