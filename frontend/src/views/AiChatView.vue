@@ -15,6 +15,7 @@ interface ChatTurn {
   steps: ToolStep[]
   phase: string
   failed: boolean
+  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null
 }
 
 const providers = ref<LlmProvider[]>([])
@@ -73,6 +74,8 @@ function handleEvent(turn: ChatTurn, event: AiEvent) {
       break
     case "done":
       turn.phase = ""
+      turn.usage =
+        (event.data.usage as ChatTurn["usage"]) ?? null
       break
   }
 }
@@ -83,13 +86,14 @@ async function send() {
   input.value = ""
   error.value = ""
 
-  turns.value.push({ role: "user", content: question, steps: [], phase: "", failed: false })
+  turns.value.push({ role: "user", content: question, steps: [], phase: "", failed: false, usage: null })
   const assistant: ChatTurn = {
     role: "assistant",
     content: "",
     steps: [],
     phase: "thinking",
     failed: false,
+    usage: null,
   }
   turns.value.push(assistant)
 
@@ -179,6 +183,13 @@ const phaseLabels: Record<string, string> = {
                 {{ phaseLabels[turn.phase] ?? "处理中…" }}
               </span>
               <span v-else-if="turn.failed" class="text-red-500">分析中断</span>
+            </div>
+            <div
+              v-if="turn.usage"
+              class="mt-0.5 text-right text-[11px] text-gray-400"
+              :title="`输入 ${turn.usage.prompt_tokens} · 输出 ${turn.usage.completion_tokens}`"
+            >
+              {{ turn.usage.total_tokens }} tokens
             </div>
           </div>
         </div>

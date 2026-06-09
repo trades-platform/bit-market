@@ -318,12 +318,17 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
     from types import SimpleNamespace
 
     call = ToolCall(id="t1", name="get_klines", arguments={"codes": ["510300"]})
-    responses = [ChatResult(tool_calls=[call]), ChatResult(text="done")]
+    responses = [
+        ChatResult(tool_calls=[call], usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+        ChatResult(text="done", usage={"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}),
+    ]
 
     async def fake_chat(provider, turns, tools=None):
         return responses.pop(0)
 
-    async def fake_stream(provider, turns):
+    async def fake_stream(provider, turns, usage_sink=None):
+        if usage_sink is not None:
+            usage_sink.update({"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18})
         for token in ("结", "论"):
             yield token
 
@@ -350,6 +355,11 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
     assert "tool_result" in names
     assert "token" in names
     assert names[-1] == "done"
+    assert events[-1]["data"]["usage"] == {
+        "prompt_tokens": 30,
+        "completion_tokens": 13,
+        "total_tokens": 43,
+    }
 
 
 # --- API ------------------------------------------------------------------

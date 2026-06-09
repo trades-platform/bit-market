@@ -12,7 +12,7 @@ network failure; it returns a structured result so callers can surface a message
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import httpx
@@ -123,6 +123,7 @@ class ChatResult:
 
     text: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: dict[str, int] | None = None
 
 
 def render_tools(protocol: str, specs: list["ToolSpec"]) -> list[dict]:
@@ -326,14 +327,21 @@ async def chat(
     if not resp.is_success:
         raise LlmError(_error_message(resp))
     data = resp.json()
-    _log_usage(provider, "tool_round", data.get("usage"))
-    return _parse_chat(provider.protocol, data)
+    usage = _log_usage(provider, "tool_round", data.get("usage"))
+    result = _parse_chat(provider.protocol, data)
+    return replace(result, usage=usage)
 
 
 async def stream_chat(
-    provider: "ResolvedProvider", turns: list[dict]
+    provider: "ResolvedProvider",
+    turns: list[dict],
+    usage_sink: dict[str, int] | None = None,
 ) -> AsyncIterator[str]:
-    """Stream the model's final answer as text deltas (no tools)."""
+    """Stream the model's final answer as text deltas (no tools).
+
+    When ``usage_sink`` is given, it is populated with the answer's normalized
+    token usage once the stream ends.
+    """
     url, headers, payload = _chat_request(provider, turns, None, stream=True)
     is_anthropic = provider.protocol == ANTHROPIC
     usage: dict[str, Any] = {}
@@ -360,7 +368,9 @@ async def stream_chat(
     except httpx.HTTPError as exc:
         raise LlmError(f"连接中断: {exc}") from exc
     finally:
-        _log_usage(provider, "answer", usage)
+        normalized = _log_usage(provider, "answer", usage)
+        if usage_sink is not None and normalized:
+            usage_sink.update(normalized)
 
 
 def _stream_delta(is_anthropic: bool, chunk: dict) -> str | None:
@@ -390,28 +400,40 @@ def _accumulate_usage(is_anthropic: bool, chunk: dict, usage: dict[str, Any]) ->
             usage.update(info)
 
 
-def _log_usage(provider: "ResolvedProvider", phase: str, usage: dict | None) -> None:
-    """Log token usage for one provider call; never raises."""
+def _log_usage(provider: "ResolvedProvider", phase: str, usage: dict | None) -> dict[str, int] | None:
+    """Normalize, log, and return token usage for one provider call; never raises."""
+    normalized = _normalize_usage(usage)
+    if normalized is None:
+        return None
+    logger.info(
+        "llm_usage",
+        provider=provider.name,
+        model=provider.model,
+        phase=phase,
+        prompt_tokens=normalized["prompt_tokens"],
+        completion_tokens=normalized["completion_tokens"],
+        total_tokens=normalized["total_tokens"],
+    )
+    return normalized
+
+
+def _normalize_usage(usage: dict | None) -> dict[str, int] | None:
+    """Map OpenAI/Anthropic usage shapes to prompt/completion/total ints."""
     if not usage:
-        return
+        return None
     prompt = usage.get("prompt_tokens")
     if prompt is None:
         prompt = usage.get("input_tokens")
     completion = usage.get("completion_tokens")
     if completion is None:
         completion = usage.get("output_tokens")
+    prompt = int(prompt or 0)
+    completion = int(completion or 0)
     total = usage.get("total_tokens")
-    if total is None and prompt is not None and completion is not None:
-        total = prompt + completion
-    logger.info(
-        "llm_usage",
-        provider=provider.name,
-        model=provider.model,
-        phase=phase,
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        total_tokens=total,
-    )
+    total = int(total) if total is not None else prompt + completion
+    if prompt == 0 and completion == 0 and total == 0:
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
 
 
 def _error_message(resp: httpx.Response) -> str:

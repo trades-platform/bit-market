@@ -88,6 +88,16 @@ async def run_agent(
     tools_used: list[str] = []
     rounds = 0
     ready_to_answer = False
+    usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    has_usage = False
+
+    def _add_usage(usage: dict[str, int] | None) -> None:
+        nonlocal has_usage
+        if not usage:
+            return
+        has_usage = True
+        for key in usage_total:
+            usage_total[key] += int(usage.get(key) or 0)
 
     while rounds < max_tool_rounds:
         rounds += 1
@@ -98,6 +108,7 @@ async def run_agent(
             yield {"event": "error", "data": {"message": str(exc)}}
             return
 
+        _add_usage(result.usage)
         if not result.tool_calls:
             ready_to_answer = True
             break
@@ -134,14 +145,20 @@ async def run_agent(
         )
 
     yield {"event": "status", "data": {"phase": "finalizing"}}
+    answer_usage: dict[str, int] = {}
     try:
-        async for token in llm_client.stream_chat(provider, turns):
+        async for token in llm_client.stream_chat(provider, turns, usage_sink=answer_usage):
             yield {"event": "token", "data": {"text": token}}
     except llm_client.LlmError as exc:
         yield {"event": "error", "data": {"message": str(exc)}}
         return
+    _add_usage(answer_usage)
 
     yield {
         "event": "done",
-        "data": {"rounds": rounds, "tools_used": tools_used},
+        "data": {
+            "rounds": rounds,
+            "tools_used": tools_used,
+            "usage": dict(usage_total) if has_usage else None,
+        },
     }
