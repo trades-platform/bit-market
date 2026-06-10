@@ -70,6 +70,11 @@ const routes: RouteRecordRaw[] = [
         component: () => import("../views/AdminLlmProviderView.vue"),
       },
       {
+        path: "scheduled-jobs",
+        name: "admin-scheduled-jobs",
+        component: () => import("../views/AdminScheduledJobView.vue"),
+      },
+      {
         // Backward-compatible redirect from the former ETF-only admin route.
         path: "etf",
         redirect: { name: "admin-instruments" },

@@ -1,0 +1,20 @@
+"""Built-in scheduler jobs. Importing this package registers them.
+
+Both the scheduler process and the web app call :func:`bootstrap_jobs` so the
+registry is populated regardless of which process is running (job functions
+register as a side effect of importing their modules).
+"""
+
+from app.services.scheduler.jobs import below_ma_streak as _below_ma_streak  # noqa: F401
+
+
+def bootstrap_jobs() -> None:
+    """Ensure built-in job functions are registered.
+
+    Registration happens as an import side effect of this package; this function
+    gives callers an explicit, intention-revealing entry point to trigger it.
+    """
+    return None
+
+
+__all__ = ["bootstrap_jobs"]

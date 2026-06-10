@@ -31,6 +31,16 @@ class Settings(BaseSettings):
     # Market data (core-data tickflow backend)
     tickflow_api_key: str = ""
     tickflow_base_url: str = ""
+    # SMTP for the scheduler's `email` notification channel. Leave smtp_host
+    # empty to disable email delivery (the channel then skips with a clear error).
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    smtp_from: str = ""
+    # Default recipients for alert emails when a job does not override them.
+    alert_email_to: list[str] = []
 
     @property
     def is_production(self) -> bool:

@@ -30,6 +30,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     configure_market_data(get_settings())
 
+    # Populate the scheduler job & channel registries so the admin API can
+    # validate job definitions and expose the available choices.
+    from app.services.scheduler.channels import bootstrap_channels
+    from app.services.scheduler.jobs import bootstrap_jobs
+
+    bootstrap_jobs()
+    bootstrap_channels()
+
     data_dir = Path("data")
     data_dir.mkdir(exist_ok=True)
 

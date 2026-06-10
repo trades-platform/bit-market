@@ -9,6 +9,7 @@ from app.api.holding import router as holding_router
 from app.api.instrument import router as instrument_router
 from app.api.llm_provider import router as llm_provider_router
 from app.api.market import router as market_router
+from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
 
 api_router = APIRouter()
@@ -22,3 +23,4 @@ api_router.include_router(screening_router)
 api_router.include_router(analysis_router)
 api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)
+api_router.include_router(scheduled_job_router)
