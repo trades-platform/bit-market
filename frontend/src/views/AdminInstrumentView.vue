@@ -27,12 +27,13 @@ interface TypeConfig {
   market: Market
 }
 
-// Supported types for this admin page (futures intentionally excluded).
+// Supported types for this admin page.
 const TYPE_CONFIG: TypeConfig[] = [
   { type: "etf", label: "A股ETF", market: "cn" },
   { type: "cn_stock", label: "A股", market: "cn" },
   { type: "hk_stock", label: "港股", market: "hk" },
   { type: "us_stock", label: "美股", market: "us" },
+  { type: "futures", label: "期货", market: "cn" },
 ]
 
 const typeByValue = new Map<InstrumentType, TypeConfig>(TYPE_CONFIG.map((c) => [c.type, c]))

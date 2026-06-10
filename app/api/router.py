@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.ai_settings import router as ai_settings_router
 from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
+from app.api.futures import router as futures_router
 from app.api.group import router as group_router
 from app.api.health import router as health_router
 from app.api.holding import router as holding_router
@@ -24,3 +25,4 @@ api_router.include_router(analysis_router)
 api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)
 api_router.include_router(scheduled_job_router)
+api_router.include_router(futures_router)

@@ -75,6 +75,11 @@ const routes: RouteRecordRaw[] = [
         component: () => import("../views/AdminScheduledJobView.vue"),
       },
       {
+        path: "futures-sync",
+        name: "admin-futures-sync",
+        component: () => import("../views/AdminFuturesSyncView.vue"),
+      },
+      {
         // Backward-compatible redirect from the former ETF-only admin route.
         path: "etf",
         redirect: { name: "admin-instruments" },
