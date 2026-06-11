@@ -33,8 +33,15 @@ class Base(DeclarativeBase):
 
 
 async def init_db() -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # In multi-worker setups several processes hit create_all concurrently.
+    # SQLAlchemy uses "CREATE TABLE IF NOT EXISTS" internally, but SQLite can
+    # still raise OperationalError when two workers race on DDL.  Retry once.
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
