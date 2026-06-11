@@ -5,7 +5,7 @@
 # Modes:
 #   --dev      (default) auto-reload backend + Vite frontend, dev env
 #   --release            no reload, APP_ENV=production, multiple workers,
-#                        backend only (frontend is built separately)
+#                        builds frontend and serves it via FastAPI static files
 #
 # Options:
 #   --host <ip>          backend bind address (default 0.0.0.0)
@@ -144,6 +144,17 @@ do_start() {
   mkdir -p "$RUN_DIR"
   resolve_runner
 
+  # In release mode, build the frontend so FastAPI can serve it statically.
+  if [[ "$MODE" == "release" ]]; then
+    resolve_build_runner
+    echo "Building frontend ..."
+    if ! "${BUILD_RUNNER[@]}"; then
+      echo "Error: frontend build failed." >&2
+      exit 1
+    fi
+    echo "Frontend built successfully."
+  fi
+
   local cmd=("${RUNNER[@]}" "$APP" --host "$HOST" --port "$PORT")
   if [[ "$MODE" == "dev" ]]; then
     export APP_ENV="development" DEBUG="true"
@@ -177,6 +188,18 @@ resolve_frontend_runner() {
     FRUNNER=(npx vite)
   else
     echo "Error: could not find vite (frontend/node_modules or npx)." >&2
+    exit 1
+  fi
+}
+
+# Resolve how to run the frontend build: prefer pnpm, then npm.
+resolve_build_runner() {
+  if command -v pnpm >/dev/null 2>&1; then
+    BUILD_RUNNER=(pnpm --dir "$FRONTEND_DIR" run build)
+  elif command -v npm >/dev/null 2>&1; then
+    BUILD_RUNNER=(npm --prefix "$FRONTEND_DIR" run build)
+  else
+    echo "Error: could not find pnpm or npm for frontend build." >&2
     exit 1
   fi
 }
@@ -239,7 +262,8 @@ do_status_frontend() {
 
 # --- Dispatch ------------------------------------------------------------
 
-# Frontend is a dev-only concern; release builds are served statically.
+# Frontend is a dev-only concern (Vite dev server); in release mode the
+# frontend is built and served statically by FastAPI.
 frontend_active() {
   [[ "$MODE" == "dev" && "$WITH_FRONTEND" == "1" ]]
 }

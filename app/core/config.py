@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"
     jwt_secret: str = "change-me-to-a-random-secret"
     jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 30
+    access_token_expire_minutes: int = 60 * 24 * 365
     refresh_token_expire_days: int = 7
     # Symmetric secret used to encrypt provider API keys at rest.
     encryption_key: str = "change-me-to-a-random-encryption-secret"
@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     smtp_from: str = ""
     # Default recipients for alert emails when a job does not override them.
     alert_email_to: list[str] = []
+    # Frontend static files directory.  Empty = auto-detect frontend/dist.
+    static_dir: str = ""
 
     @property
     def is_production(self) -> bool:

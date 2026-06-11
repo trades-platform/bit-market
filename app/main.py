@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
@@ -66,6 +67,13 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestTimingMiddleware)
 
     app.include_router(api_router, prefix=settings.api_prefix)
+
+    # Serve the built frontend as static files when dist/ exists.
+    # In dev mode the Vite dev server handles frontend requests instead.
+    _static = settings.static_dir
+    static_dir = Path(_static) if _static else Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    if static_dir.is_dir():
+        app.mount("/", StaticFiles(directory=static_dir, html=True), name="static-frontend")
 
     return app
 
