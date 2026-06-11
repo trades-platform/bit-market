@@ -1,10 +1,21 @@
 import logging
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import structlog
 
 from app.core.config import get_settings
+
+#: Log timestamps use Beijing time to match the scheduler's timezone, regardless
+#: of the host machine's local timezone.
+_LOG_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _add_local_timestamp(_logger: object, _name: str, event_dict: dict) -> dict:
+    event_dict["timestamp"] = datetime.now(_LOG_TZ).isoformat()
+    return event_dict
 
 
 def init_logging() -> None:
@@ -14,7 +25,7 @@ def init_logging() -> None:
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
-        structlog.processors.TimeStamper(fmt="iso"),
+        _add_local_timestamp,
     ]
 
     if settings.is_production:
