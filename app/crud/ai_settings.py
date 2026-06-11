@@ -15,6 +15,7 @@ SETTINGS_ID = 1
 DEFAULT_MAX_TOOL_ROUNDS = 6
 DEFAULT_TOOL_TIMEOUT_SECONDS = 10
 DEFAULT_MAX_INSTRUMENTS = 10
+DEFAULT_MAX_TOKENS = 2048
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class AiSettingsValues:
     max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
     tool_timeout_seconds: int = DEFAULT_TOOL_TIMEOUT_SECONDS
     max_instruments: int = DEFAULT_MAX_INSTRUMENTS
+    max_tokens: int = DEFAULT_MAX_TOKENS
 
 
 async def get_ai_settings(session: AsyncSession) -> AiSettings | AiSettingsValues:
@@ -43,6 +45,7 @@ async def update_ai_settings(
     max_tool_rounds: int | None = None,
     tool_timeout_seconds: int | None = None,
     max_instruments: int | None = None,
+    max_tokens: int | None = None,
 ) -> AiSettings:
     """Upsert the singleton settings row, applying any provided fields."""
     row = await session.get(AiSettings, SETTINGS_ID)
@@ -52,6 +55,7 @@ async def update_ai_settings(
             max_tool_rounds=DEFAULT_MAX_TOOL_ROUNDS,
             tool_timeout_seconds=DEFAULT_TOOL_TIMEOUT_SECONDS,
             max_instruments=DEFAULT_MAX_INSTRUMENTS,
+            max_tokens=DEFAULT_MAX_TOKENS,
         )
         session.add(row)
 
@@ -61,6 +65,8 @@ async def update_ai_settings(
         row.tool_timeout_seconds = tool_timeout_seconds
     if max_instruments is not None:
         row.max_instruments = max_instruments
+    if max_tokens is not None:
+        row.max_tokens = max_tokens
 
     await session.commit()
     await session.refresh(row)

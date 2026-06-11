@@ -246,6 +246,7 @@ const settingsForm = reactive<AiSettings>({
   max_tool_rounds: 6,
   tool_timeout_seconds: 10,
   max_instruments: 10,
+  max_tokens: 2048,
   updated_at: null,
 })
 const settingsLoading = ref(false)
@@ -276,6 +277,7 @@ async function saveSettings(): Promise<void> {
         max_tool_rounds: settingsForm.max_tool_rounds,
         tool_timeout_seconds: settingsForm.tool_timeout_seconds,
         max_instruments: settingsForm.max_instruments,
+        max_tokens: settingsForm.max_tokens,
       }),
     )
     settingsSaved.value = true
@@ -631,6 +633,17 @@ onMounted(() => {
             class="rounded border border-gray-300 px-2 py-1"
           />
           <span class="mt-1 text-xs text-gray-400">1–50</span>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="mb-1 text-gray-700">单次回复最大 token 数</span>
+          <input
+            v-model.number="settingsForm.max_tokens"
+            type="number"
+            min="256"
+            max="32768"
+            class="rounded border border-gray-300 px-2 py-1"
+          />
+          <span class="mt-1 text-xs text-gray-400">256–32768</span>
         </label>
         <div class="flex items-center gap-3 sm:col-span-3">
           <button

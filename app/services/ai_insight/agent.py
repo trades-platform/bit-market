@@ -86,6 +86,7 @@ async def run_agent(
     messages: list[dict],
     max_tool_rounds: int,
     tool_timeout: float,
+    max_tokens: int,
 ) -> AsyncIterator[dict]:
     """Drive the agentic loop, yielding structured events."""
     ctx = ToolContext(owned=owned, cache=cache)
@@ -110,7 +111,7 @@ async def run_agent(
         rounds += 1
         yield {"event": "status", "data": {"phase": "thinking", "round": rounds}}
         try:
-            result = await llm_client.chat(provider, turns, specs)
+            result = await llm_client.chat(provider, turns, specs, max_tokens=max_tokens)
         except llm_client.LlmError as exc:
             yield {"event": "error", "data": {"message": str(exc)}}
             return
@@ -154,7 +155,9 @@ async def run_agent(
     yield {"event": "status", "data": {"phase": "finalizing"}}
     answer_usage: dict[str, int] = {}
     try:
-        async for token in llm_client.stream_chat(provider, turns, usage_sink=answer_usage):
+        async for token in llm_client.stream_chat(
+            provider, turns, usage_sink=answer_usage, max_tokens=max_tokens
+        ):
             yield {"event": "token", "data": {"text": token}}
     except llm_client.LlmError as exc:
         yield {"event": "error", "data": {"message": str(exc)}}

@@ -323,10 +323,10 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
         ChatResult(text="done", usage={"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}),
     ]
 
-    async def fake_chat(provider, turns, tools=None):
+    async def fake_chat(provider, turns, tools=None, *, max_tokens=2048):
         return responses.pop(0)
 
-    async def fake_stream(provider, turns, usage_sink=None):
+    async def fake_stream(provider, turns, usage_sink=None, *, max_tokens=2048):
         if usage_sink is not None:
             usage_sink.update({"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18})
         for token in ("结", "论"):
@@ -348,6 +348,7 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
             messages=[{"role": "user", "content": "分析"}],
             max_tool_rounds=4,
             tool_timeout=5.0,
+            max_tokens=2048,
         )
     ]
     names = [e["event"] for e in events]

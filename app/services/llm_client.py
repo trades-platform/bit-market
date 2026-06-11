@@ -239,6 +239,7 @@ def _chat_request(
     tools: list["ToolSpec"] | None,
     *,
     stream: bool,
+    max_tokens: int = _MAX_TOKENS,
 ) -> tuple[str, dict[str, str], dict]:
     root = provider.base_url.rstrip("/")
     if provider.protocol == ANTHROPIC:
@@ -251,7 +252,7 @@ def _chat_request(
         system, msgs = _to_anthropic(turns)
         payload: dict[str, Any] = {
             "model": provider.model,
-            "max_tokens": _MAX_TOKENS,
+            "max_tokens": max_tokens,
             "temperature": provider.temperature,
             "messages": msgs,
         }
@@ -270,7 +271,7 @@ def _chat_request(
         payload = {
             "model": provider.model,
             "temperature": provider.temperature,
-            "max_tokens": _MAX_TOKENS,
+            "max_tokens": max_tokens,
             "messages": _to_openai_messages(turns),
         }
         if tools:
@@ -316,9 +317,13 @@ async def chat(
     provider: "ResolvedProvider",
     turns: list[dict],
     tools: list["ToolSpec"] | None = None,
+    *,
+    max_tokens: int = _MAX_TOKENS,
 ) -> ChatResult:
     """One non-streaming round: returns the model's tool calls and/or text."""
-    url, headers, payload = _chat_request(provider, turns, tools, stream=False)
+    url, headers, payload = _chat_request(
+        provider, turns, tools, stream=False, max_tokens=max_tokens
+    )
     try:
         async with httpx.AsyncClient(timeout=_CHAT_TIMEOUT) as http:
             resp = await http.post(url, headers=headers, json=payload)
@@ -336,13 +341,17 @@ async def stream_chat(
     provider: "ResolvedProvider",
     turns: list[dict],
     usage_sink: dict[str, int] | None = None,
+    *,
+    max_tokens: int = _MAX_TOKENS,
 ) -> AsyncIterator[str]:
     """Stream the model's final answer as text deltas (no tools).
 
     When ``usage_sink`` is given, it is populated with the answer's normalized
     token usage once the stream ends.
     """
-    url, headers, payload = _chat_request(provider, turns, None, stream=True)
+    url, headers, payload = _chat_request(
+        provider, turns, None, stream=True, max_tokens=max_tokens
+    )
     is_anthropic = provider.protocol == ANTHROPIC
     usage: dict[str, Any] = {}
     try:

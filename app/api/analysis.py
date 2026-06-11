@@ -136,6 +136,7 @@ async def ai_analysis(
             messages=messages,
             max_tool_rounds=settings.max_tool_rounds,
             tool_timeout=float(settings.tool_timeout_seconds),
+            max_tokens=settings.max_tokens,
         ):
             yield _sse(event)
 

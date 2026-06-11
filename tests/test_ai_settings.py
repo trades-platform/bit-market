@@ -47,6 +47,7 @@ async def test_get_returns_defaults_when_empty():
         assert settings.max_tool_rounds == crud.DEFAULT_MAX_TOOL_ROUNDS
         assert settings.tool_timeout_seconds == crud.DEFAULT_TOOL_TIMEOUT_SECONDS
         assert settings.max_instruments == crud.DEFAULT_MAX_INSTRUMENTS
+        assert settings.max_tokens == crud.DEFAULT_MAX_TOKENS
 
 
 async def test_update_creates_singleton():
@@ -84,19 +85,26 @@ def test_read_returns_effective_defaults():
     assert body["max_tool_rounds"] == crud.DEFAULT_MAX_TOOL_ROUNDS
     assert body["tool_timeout_seconds"] == crud.DEFAULT_TOOL_TIMEOUT_SECONDS
     assert body["max_instruments"] == crud.DEFAULT_MAX_INSTRUMENTS
+    assert body["max_tokens"] == crud.DEFAULT_MAX_TOKENS
 
 
 def test_update_within_bounds():
     resp = client.put(
         "/api/v1/ai-settings",
         headers=auth_headers(),
-        json={"max_tool_rounds": 12, "tool_timeout_seconds": 45, "max_instruments": 25},
+        json={
+            "max_tool_rounds": 12,
+            "tool_timeout_seconds": 45,
+            "max_instruments": 25,
+            "max_tokens": 4096,
+        },
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["max_tool_rounds"] == 12
     assert body["tool_timeout_seconds"] == 45
     assert body["max_instruments"] == 25
+    assert body["max_tokens"] == 4096
 
     # Persisted across reads.
     read = client.get("/api/v1/ai-settings", headers=auth_headers())
@@ -112,6 +120,8 @@ def test_update_within_bounds():
         {"tool_timeout_seconds": 121},
         {"max_instruments": 0},
         {"max_instruments": 51},
+        {"max_tokens": 255},
+        {"max_tokens": 32769},
     ],
 )
 def test_update_out_of_bounds_rejected(payload):
