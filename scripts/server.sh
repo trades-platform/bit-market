@@ -132,6 +132,15 @@ do_start() {
     return 0
   fi
 
+  # Kill any orphaned process holding the port (e.g. started outside this script).
+  local port_pid
+  port_pid="$(lsof -t -i :"$PORT" 2>/dev/null || true)"
+  if [[ -n "$port_pid" ]]; then
+    echo "Port $PORT is held by orphaned process (pid $port_pid), killing ..."
+    kill $port_pid 2>/dev/null || true
+    sleep 1
+  fi
+
   mkdir -p "$RUN_DIR"
   resolve_runner
 
