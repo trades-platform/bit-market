@@ -65,7 +65,7 @@ wheels = [
 [[package]]
 name = "baidu-finance"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/baidu-finance.git#1371e2316ecabe9a6db37484f6b2633a8a8fc69d" }
+source = { git = "ssh://git@github.com/trades-platform/baidu-finance.git#1371e2316ecabe9a6db37484f6b2633a8a8fc69d" }
 dependencies = [
     { name = "pandas" },
     { name = "requests" },
@@ -171,8 +171,8 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "apscheduler", specifier = ">=3.10,<4" },
     { name = "bcrypt", specifier = ">=5.0.0" },
-    { name = "core-data", git = "https://github.com/trades-platform/core-data.git?branch=main" },
-    { name = "core-ti", git = "https://github.com/trades-platform/core-ti.git?branch=main" },
+    { name = "core-data", git = "ssh://git@github.com/trades-platform/core-data.git?branch=main" },
+    { name = "core-ti", git = "ssh://git@github.com/trades-platform/core-ti.git?branch=main" },
     { name = "cryptography", specifier = ">=44.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.28.0" },
@@ -369,7 +369,7 @@ wheels = [
 [[package]]
 name = "core-data"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/core-data.git?branch=main#c583c75aa3f5bb600b442f7c6da67a25221ec910" }
+source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#ab81038110c52923dcc92c50f470c5cb68f68b6b" }
 dependencies = [
     { name = "baidu-finance" },
     { name = "diskcache-rs" },
@@ -384,7 +384,7 @@ dependencies = [
 [[package]]
 name = "core-ti"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/core-ti.git?branch=main#1d1fee3677b1a0c0efc9e2adb27c000b7c11fa85" }
+source = { git = "ssh://git@github.com/trades-platform/core-ti.git?branch=main#1d1fee3677b1a0c0efc9e2adb27c000b7c11fa85" }
 dependencies = [
     { name = "numpy" },
     { name = "pandas" },
@@ -671,7 +671,7 @@ wheels = [
 [[package]]
 name = "nanhua"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/nanhua.git#fe781b88ae51b3b1ecb654d688fd7c15c2868fbe" }
+source = { git = "ssh://git@github.com/trades-platform/nanhua.git#fe781b88ae51b3b1ecb654d688fd7c15c2868fbe" }
 dependencies = [
     { name = "pandas" },
     { name = "protobuf" },
@@ -1298,7 +1298,7 @@ wheels = [
 [[package]]
 name = "tdx"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/tdx.git#87a308a6433669ffd44ddf1841b6fb015f77e7a8" }
+source = { git = "ssh://git@github.com/trades-platform/tdx.git#87a308a6433669ffd44ddf1841b6fb015f77e7a8" }
 dependencies = [
     { name = "pandas" },
 ]
@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "tencent-finance"
 version = "0.1.0"
-source = { git = "https://github.com/trades-platform/tencent-finance.git#bc495446dc18ebee251c887a54fdf4b92e4f7fcd" }
+source = { git = "ssh://git@github.com/trades-platform/tencent-finance.git#bc495446dc18ebee251c887a54fdf4b92e4f7fcd" }
 dependencies = [
     { name = "httpx" },
     { name = "pandas" },

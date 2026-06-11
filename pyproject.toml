@@ -21,8 +21,8 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-core-data = { git = "https://github.com/trades-platform/core-data.git", branch = "main" }
-core-ti = { git = "https://github.com/trades-platform/core-ti.git", branch = "main" }
+core-data = { git = "ssh://git@github.com/trades-platform/core-data.git", branch = "main" }
+core-ti = { git = "ssh://git@github.com/trades-platform/core-ti.git", branch = "main" }
 
 [dependency-groups]
 dev = [
