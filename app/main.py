@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
@@ -71,9 +72,21 @@ def create_app() -> FastAPI:
     # Serve the built frontend as static files when dist/ exists.
     # In dev mode the Vite dev server handles frontend requests instead.
     _static = settings.static_dir
-    static_dir = Path(_static) if _static else Path(__file__).resolve().parent.parent / "frontend" / "dist"
-    if static_dir.is_dir():
-        app.mount("/", StaticFiles(directory=static_dir, html=True), name="static-frontend")
+    _static_dir = Path(_static) if _static else Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    if _static_dir.is_dir():
+        # Vite-bundled JS/CSS served directly via StaticFiles.
+        _assets_dir = _static_dir / "assets"
+        if _assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=_assets_dir), name="static-assets")
+
+        # SPA catch-all: serve the file if it exists, otherwise index.html.
+        # Registered after API routes so /api/v1/* still works.
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            file_path = _static_dir / full_path
+            if file_path.is_file():
+                return FileResponse(file_path)
+            return FileResponse(_static_dir / "index.html")
 
     return app
 
