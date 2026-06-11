@@ -24,6 +24,9 @@ dependencies = [
 core-data = { git = "ssh://git@github.com/trades-platform/core-data.git", branch = "main" }
 core-ti = { git = "ssh://git@github.com/trades-platform/core-ti.git", branch = "main" }
 
+[tool.uv]
+environments = ["sys_platform == 'linux'"]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
