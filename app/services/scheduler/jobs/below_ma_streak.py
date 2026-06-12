@@ -1,8 +1,10 @@
 """Built-in job: consecutive close-at/below-MA detector with a hit range.
 
 Demonstrates the job contract: self-validate params at runtime, read klines via
-the injected context, carry a consecutive-hit counter in ``state`` across runs,
-and emit a ``payload`` only while the streak falls within ``[lo, hi]``.
+the injected context, and emit a ``payload`` only while the streak falls within
+``[lo, hi]``. The streak is the number of most-recent consecutive bars whose
+close sits at/below the SMA, computed directly from the kline series on every
+run -- it does not depend on prior runs, so missed or extra runs cannot skew it.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ _MIN_BARS_PAD = 2
 )
 async def below_ma_streak(
     ctx: JobContext,
-    state: dict[str, Any] | None,
+    _state: dict[str, Any] | None,
     *,
     code: str | None = None,
     frequency: str,
@@ -44,23 +46,27 @@ async def below_ma_streak(
     if lo < 1 or hi < lo:
         raise ValueError("`hit_range` must satisfy 1 <= lo <= hi")
 
-    streak = int((state or {}).get("streak", 0))
-
     df = await ctx.kline.fetch(code, freq, bars=period + 60)
     if df is None or len(df) < period + _MIN_BARS_PAD:
-        # Insufficient data: preserve the counter, emit nothing.
-        return {"state": {"streak": streak}, "payload": None}
+        # Insufficient data: nothing to count, emit nothing.
+        return {"state": {"streak": 0}, "payload": None}
 
     frame = df.copy()
     engine = get_engine()
     engine.sma(frame, period=period)
-    ma_value = frame[indicator_column("sma", period=period)].iloc[-1]
-    if pd.isna(ma_value):
-        return {"state": {"streak": streak}, "payload": None}
+    ma_series = frame[indicator_column("sma", period=period)]
+    close_series = frame["close"]
 
-    close = float(frame["close"].iloc[-1])
-    ma = float(ma_value)
-    streak = streak + 1 if close <= ma else 0
+    # Count the most-recent consecutive bars whose close sits at/below the SMA,
+    # straight from the series. This is independent of how often the job runs:
+    # a missed or extra run cannot change the result.
+    streak = 0
+    for close_value, ma_value in zip(
+        reversed(close_series.tolist()), reversed(ma_series.tolist()), strict=False
+    ):
+        if pd.isna(ma_value) or float(close_value) > float(ma_value):
+            break
+        streak += 1
 
     payload: dict[str, Any] | None = None
     if lo <= streak <= hi:
@@ -69,7 +75,7 @@ async def below_ma_streak(
             "frequency": freq,
             "ma_period": period,
             "streak": streak,
-            "close": round(close, 4),
-            "ma": round(ma, 4),
+            "close": round(float(close_series.iloc[-1]), 4),
+            "ma": round(float(ma_series.iloc[-1]), 4),
         }
     return {"state": {"streak": streak}, "payload": payload}
