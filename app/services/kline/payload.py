@@ -51,9 +51,14 @@ def to_payload(
     if config.boll.enabled:
         indicator_styles["boll"] = IndicatorStyle(color=config.boll.color, width=config.boll.width)
 
+    # Intraday bars carry a time-of-day component; emit it so each bar has a
+    # unique, strictly-increasing timestamp. Daily+ bars stay date-only.
+    has_intraday = any(ts.hour or ts.minute or ts.second for ts in data.index)
+    date_fmt = "%Y-%m-%d %H:%M:%S" if has_intraday else "%Y-%m-%d"
+
     return ChartPayload(
         symbol=symbol,
-        dates=[ts.strftime("%Y-%m-%d") for ts in data.index],
+        dates=[ts.strftime(date_fmt) for ts in data.index],
         open=_floats(data["open"]),
         high=_floats(data["high"]),
         low=_floats(data["low"]),

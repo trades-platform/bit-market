@@ -39,27 +39,27 @@ async def get_quotes():
     return MOCK_QUOTES
 
 
-def _load_ohlc(symbol: str):
-    """Fetch real daily OHLCV data for a symbol via core-data."""
-    return fetch_kline(symbol, "1d", start="-1y")
+def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y"):
+    """Fetch real OHLCV data for a symbol via core-data."""
+    return fetch_kline(symbol, interval, start=start)
 
 
 @router.get("/kline/{symbol}", response_model=ChartPayload)
-async def get_kline(symbol: str) -> ChartPayload:
+async def get_kline(symbol: str, interval: str = "1d", start: str = "-1y") -> ChartPayload:
     """Engine-neutral K-line payload with default indicators (volume on)."""
-    return to_payload(symbol, _load_ohlc(symbol), IndicatorConfig())
+    return to_payload(symbol, _load_ohlc(symbol, interval, start), IndicatorConfig())
 
 
 @router.post("/kline/{symbol}/payload", response_model=ChartPayload)
-async def post_kline_payload(symbol: str, config: IndicatorConfig) -> ChartPayload:
+async def post_kline_payload(symbol: str, config: IndicatorConfig, interval: str = "1d", start: str = "-1y") -> ChartPayload:
     """K-line payload computed for a caller-supplied indicator configuration."""
-    return to_payload(symbol, _load_ohlc(symbol), config)
+    return to_payload(symbol, _load_ohlc(symbol, interval, start), config)
 
 
 @router.post("/kline/{symbol}/indicators")
-async def post_kline_indicators(symbol: str, config: IndicatorConfig) -> dict:
+async def post_kline_indicators(symbol: str, config: IndicatorConfig, interval: str = "1d", start: str = "-1y") -> dict:
     """Indicator series only (no OHLC) for fast parameter updates."""
-    payload = to_payload(symbol, _load_ohlc(symbol), config)
+    payload = to_payload(symbol, _load_ohlc(symbol, interval, start), config)
     return {
         "indicators": payload.indicators,
         "indicator_map": payload.indicator_map,

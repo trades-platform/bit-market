@@ -4,7 +4,12 @@ import type { ChartEngine, ChartPayload, ChartRenderer, VisibleRange } from "./t
 import { createEchartsRenderer } from "./renderers/echartsRenderer"
 import { createLightweightRenderer } from "./renderers/lightweightRenderer"
 
-const props = defineProps<{ payload: ChartPayload | null }>()
+const props = withDefaults(defineProps<{
+  payload: ChartPayload | null
+  height?: string
+}>(), {
+  height: "480px",
+})
 const engine = defineModel<ChartEngine>("engine", { default: "echarts" })
 const emit = defineEmits<{ visibleRangeChange: [range: VisibleRange] }>()
 
@@ -59,5 +64,5 @@ defineExpose({
 </script>
 
 <template>
-  <div ref="container" class="h-[480px] w-full"></div>
+  <div ref="container" class="w-full" :style="{ height: height }"></div>
 </template>

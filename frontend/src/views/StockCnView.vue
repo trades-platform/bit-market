@@ -8,6 +8,17 @@ import {
   type ScreenerParamSpec,
   type FrequencyOption,
 } from "../api/screening"
+import KlineModal from "../components/chart/KlineModal.vue"
+
+// Kline modal state
+const klineSymbol = ref("")
+const klineName = ref("")
+const showKlineModal = ref(false)
+function openKline(code: string, name: string) {
+  klineSymbol.value = code
+  klineName.value = name
+  showKlineModal.value = true
+}
 
 const groups = ref<Group[]>([])
 const groupSelection = ref<string>("all")
@@ -325,10 +336,14 @@ function scoreColor(v: number): string {
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
             <td class="px-2 py-2 font-mono text-gray-900 sm:px-4">
-              <span class="block text-xs leading-tight text-gray-400 sm:hidden">{{ row.name }}</span>
+              <span class="block text-xs leading-tight text-gray-400 sm:hidden">
+                <button type="button" class="text-blue-600 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+              </span>
               {{ row.code }}
             </td>
-            <td class="hidden px-4 py-2 text-gray-700 sm:table-cell">{{ row.name }}</td>
+            <td class="hidden px-4 py-2 sm:table-cell">
+              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+            </td>
             <template v-for="leaf in leafColumns" :key="leaf.key">
               <td class="px-2 py-2 text-center text-gray-900 sm:px-4 sm:text-left" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(row.scores[leaf.key])" class="font-medium">
@@ -520,4 +535,12 @@ function scoreColor(v: number): string {
       </div>
     </div>
   </div>
+
+  <!-- Kline Modal -->
+  <KlineModal
+    v-if="showKlineModal"
+    :symbol="klineSymbol"
+    :name="klineName"
+    @close="showKlineModal = false"
+  />
 </template>

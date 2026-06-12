@@ -9,6 +9,17 @@ import {
   type FrequencyOption,
 } from "../api/screening"
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
+import KlineModal from "../components/chart/KlineModal.vue"
+
+// Kline modal state
+const klineSymbol = ref("")
+const klineName = ref("")
+const showKlineModal = ref(false)
+function openKline(code: string, name: string) {
+  klineSymbol.value = code
+  klineName.value = name
+  showKlineModal.value = true
+}
 
 // ETF-scoped screening: only ETF groups are offered, so every run filters ETFs.
 const groups = ref<Group[]>([])
@@ -487,7 +498,9 @@ function dirColor(d: string): string {
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
             <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
-            <td class="px-4 py-2 text-gray-700">{{ row.name }}</td>
+            <td class="px-4 py-2">
+              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+            </td>
             <td
               v-for="l in leafColumns"
               :key="l.key"
@@ -578,7 +591,9 @@ function dirColor(d: string): string {
               <template v-for="row in g.rows" :key="row.code">
                 <tr class="border-b border-gray-100 last:border-0">
                   <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
-                  <td class="px-4 py-2 text-gray-700">{{ row.name }}</td>
+                  <td class="px-4 py-2">
+                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+                  </td>
                   <td class="px-4 py-2 font-medium" :class="scoreColor(row.short_score)">
                     {{ formatScore(row.short_score) }}
                   </td>
@@ -827,4 +842,12 @@ function dirColor(d: string): string {
       </div>
     </div>
   </div>
+
+  <!-- Kline Modal -->
+  <KlineModal
+    v-if="showKlineModal"
+    :symbol="klineSymbol"
+    :name="klineName"
+    @close="showKlineModal = false"
+  />
 </template>

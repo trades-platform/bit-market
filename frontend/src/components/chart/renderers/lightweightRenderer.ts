@@ -7,7 +7,6 @@ import {
   type Time,
 } from "lightweight-charts"
 import type { ChartPayload, ChartRenderer, VisibleRange } from "../types"
-import { toDateString } from "../types"
 
 const UP_COLOR = "#ef5350"
 const DOWN_COLOR = "#26a69a"
@@ -21,6 +20,29 @@ function timeToDateString(t: Time | null): string | null {
   const mm = String(month).padStart(2, "0")
   const dd = String(day).padStart(2, "0")
   return `${year}-${mm}-${dd}`
+}
+
+/** Parse a payload date string into a Lightweight Charts `Time`.
+ *  Date-only ("YYYY-MM-DD") stays a business-day string; intraday
+ *  ("YYYY-MM-DD HH:MM:SS") becomes a UTC unix timestamp so every bar has a
+ *  unique, strictly-increasing value and the axis shows the original clock. */
+function toTime(d: string): Time {
+  const [datePart, timePart] = d.split(/[ T]/)
+  if (!timePart) return datePart as Time
+  const [y, mo, da] = datePart.split("-").map(Number)
+  const [h, mi, s] = timePart.split(":").map(Number)
+  return (Date.UTC(y, mo - 1, da, h, mi, s || 0) / 1000) as Time
+}
+
+/** Human label for a `Time`: date for daily bars, date + HH:MM for intraday. */
+function formatTimeLabel(t: Time | null): string {
+  if (t == null) return ""
+  if (typeof t === "number") {
+    const d = new Date(t * 1000)
+    const p = (n: number) => String(n).padStart(2, "0")
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
+  }
+  return timeToDateString(t) ?? ""
 }
 
 export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
@@ -83,7 +105,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       tooltip.style.display = "none"
       return
     }
-    const dateStr = timeToDateString(param.time as Time) ?? ""
+    const dateStr = formatTimeLabel(param.time as Time)
     const chg = data.close - data.open
     const chgPct = data.open ? ((chg / data.open) * 100).toFixed(2) : "0.00"
     const color = chg >= 0 ? UP_COLOR : DOWN_COLOR
@@ -134,7 +156,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       chart.removeSeries(s)
     }
 
-    const times: Time[] = payload.dates.map((d) => toDateString(d) as Time)
+    // Intraday data carries a time-of-day; show it on the axis.
+    const isIntraday = payload.dates.some((d) => d.includes(" ") || d.includes("T"))
+    chart.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } })
+
+    const times: Time[] = payload.dates.map((d) => toTime(d))
 
     const candles = chart.addSeries(CandlestickSeries, {
       upColor: UP_COLOR,
@@ -281,24 +307,23 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     "position:absolute;top:0;left:6px;right:6px;height:100%;cursor:grab;pointer-events:auto;z-index:10;"
   overlay.appendChild(bodyHandle)
 
-  function xToTime(x: number): string | null {
-    const ts = chart.timeScale()
-    const time = ts.coordinateToTime(x)
-    return time != null ? timeToDateString(time as Time) : null
+  function xToIndex(x: number): number | null {
+    if (!lastPayload) return null
+    const li = chart.timeScale().coordinateToLogical(x)
+    if (li == null) return null
+    const idx = Math.round(li)
+    return idx >= 0 && idx < lastPayload.dates.length ? idx : null
   }
 
   function showRangeStats(): void {
     if (!lastPayload) { rangeTooltip.style.display = "none"; return }
     const left = parseFloat(overlay.style.left)
     const width = parseFloat(overlay.style.width)
-    const fromTime = xToTime(left)
-    const toTime = xToTime(left + width)
-    if (!fromTime || !toTime) { rangeTooltip.style.display = "none"; return }
-
-    const dates = lastPayload.dates.map((d) => toDateString(d))
-    const startIdx = dates.indexOf(fromTime)
-    const endIdx = dates.indexOf(toTime)
-    if (startIdx < 0 || endIdx < 0 || startIdx > endIdx) { rangeTooltip.style.display = "none"; return }
+    const startIdx = xToIndex(left)
+    const endIdx = xToIndex(left + width)
+    if (startIdx == null || endIdx == null || startIdx > endIdx) { rangeTooltip.style.display = "none"; return }
+    const fromTime = lastPayload.dates[startIdx]
+    const toTime = lastPayload.dates[endIdx]
 
     const closes = lastPayload.close.slice(startIdx, endIdx + 1)
     const highs = lastPayload.high.slice(startIdx, endIdx + 1)
@@ -335,11 +360,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   function emitRange(): void {
     const left = parseFloat(overlay.style.left)
     const width = parseFloat(overlay.style.width)
-    const fromTime = xToTime(left)
-    const toTime = xToTime(left + width)
-    if (fromTime && toTime && rangeCb) {
+    const startIdx = xToIndex(left)
+    const endIdx = xToIndex(left + width)
+    if (startIdx != null && endIdx != null && rangeCb && lastPayload) {
       brushActive = true
-      rangeCb({ from: fromTime, to: toTime })
+      rangeCb({ from: lastPayload.dates[startIdx], to: lastPayload.dates[endIdx] })
       showRangeStats()
     }
   }
@@ -360,7 +385,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   rightHandle.addEventListener("mousedown", onHandleDown("right"))
   bodyHandle.addEventListener("mousedown", onHandleDown("body"))
 
-  document.addEventListener("mousemove", (e: MouseEvent) => {
+  function onDocMouseMove(e: MouseEvent): void {
     if (!draggingEdge) return
     const dx = e.clientX - dragStartMouseX
     if (draggingEdge === "left") {
@@ -377,14 +402,17 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       const newLeft = Math.max(0, dragStartLeft + dx)
       overlay.style.left = `${newLeft}px`
     }
-  })
+  }
 
-  document.addEventListener("mouseup", () => {
+  function onDocMouseUp(): void {
     if (!draggingEdge) return
     if (draggingEdge === "body") bodyHandle.style.cursor = "grab"
     draggingEdge = null
     emitRange()
-  })
+  }
+
+  document.addEventListener("mousemove", onDocMouseMove)
+  document.addEventListener("mouseup", onDocMouseUp)
 
   // New selection — only show overlay after dragging > threshold
   const DRAG_THRESHOLD = 6
@@ -444,6 +472,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   }
 
   function dispose(): void {
+    document.removeEventListener("mousemove", onDocMouseMove)
+    document.removeEventListener("mouseup", onDocMouseUp)
     chart.remove()
   }
 

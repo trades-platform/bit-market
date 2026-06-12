@@ -16,18 +16,27 @@ export async function getKline(symbol: string): Promise<ChartPayload> {
 export async function getKlinePayload(
   symbol: string,
   config: IndicatorConfig,
+  interval = "1d",
+  start = "-1y",
 ): Promise<ChartPayload> {
-  const { data } = await client.post<ChartPayload>(`/market/kline/${symbol}/payload`, config)
+  const { data } = await client.post<ChartPayload>(
+    `/market/kline/${symbol}/payload`,
+    config,
+    { params: { interval, start } },
+  )
   return data
 }
 
 export async function getKlineIndicators(
   symbol: string,
   config: IndicatorConfig,
+  interval = "1d",
+  start = "-1y",
 ): Promise<IndicatorResponse> {
   const { data } = await client.post<IndicatorResponse>(
     `/market/kline/${symbol}/indicators`,
     config,
+    { params: { interval, start } },
   )
   return data
 }

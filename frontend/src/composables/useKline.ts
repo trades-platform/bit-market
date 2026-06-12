@@ -21,7 +21,7 @@ function debounce<A extends unknown[]>(fn: (...args: A) => void, delay: number) 
  * Orchestrates K-line data for a single symbol: full payload loading, debounced
  * indicator updates, and range analysis. Presentational components stay thin.
  */
-export function useKline(symbol: string) {
+export function useKline(symbol: string, interval = "1d", start = "-1y") {
   const config = reactive<IndicatorConfig>(defaultIndicatorConfig())
   const payload = ref<ChartPayload | null>(null)
   const loading = ref(false)
@@ -31,7 +31,7 @@ export function useKline(symbol: string) {
     loading.value = true
     error.value = null
     try {
-      payload.value = await getKlinePayload(symbol, config)
+      payload.value = await getKlinePayload(symbol, config, interval, start)
     } catch {
       error.value = "加载 K 线数据失败"
     } finally {
@@ -42,7 +42,7 @@ export function useKline(symbol: string) {
   const refreshIndicators = debounce(async () => {
     if (!payload.value) return
     try {
-      const res = await getKlineIndicators(symbol, config)
+      const res = await getKlineIndicators(symbol, config, interval, start)
       payload.value = {
         ...payload.value,
         indicators: res.indicators,
