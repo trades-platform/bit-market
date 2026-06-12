@@ -1,0 +1,128 @@
+import { defineStore } from "pinia"
+import { nextTick, reactive, ref, watch } from "vue"
+import {
+  defaultIndicatorConfig,
+  type ChartEngine,
+  type IndicatorConfig,
+} from "../components/chart/types"
+import { INTERVAL_VALUES } from "../components/chart/intervals"
+
+const STORAGE_KEY = "bit-market:chart-prefs"
+const SCHEMA_VERSION = 1
+const VALID_ENGINES: ChartEngine[] = ["echarts", "lightweight"]
+const DEFAULT_INTERVALS = ["1d"]
+const DEFAULT_ENGINE: ChartEngine = "lightweight"
+
+interface StoredPrefs {
+  version: number
+  intervals: string[]
+  config: IndicatorConfig
+  engine: ChartEngine
+}
+
+function readStorage(): unknown {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    // Storage unavailable or corrupt JSON - treat as no saved preferences.
+    return null
+  }
+}
+
+function writeStorage(data: StoredPrefs): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+  } catch {
+    // Storage unavailable (private mode / quota) - persistence is best-effort.
+  }
+}
+
+function removeStorage(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY)
+  } catch {
+    // Ignore - nothing to clear if storage is unavailable.
+  }
+}
+
+// Merge a stored indicator config over the current defaults so newly added
+// fields are always populated even when reading an older saved blob.
+function mergeConfig(stored: unknown): IndicatorConfig {
+  const base = defaultIndicatorConfig()
+  if (!stored || typeof stored !== "object") return base
+  const s = stored as Partial<IndicatorConfig>
+  const obj = (v: unknown): Record<string, unknown> =>
+    v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  return {
+    ma:
+      Array.isArray(s.ma) && s.ma.length
+        ? s.ma.map((m) => ({ ...base.ma[0], ...obj(m) }))
+        : base.ma,
+    boll: { ...base.boll, ...obj(s.boll) },
+    macd: { ...base.macd, ...obj(s.macd) },
+    volume: typeof s.volume === "boolean" ? s.volume : base.volume,
+  }
+}
+
+export const useChartPrefsStore = defineStore("chartPrefs", () => {
+  const intervals = ref<string[]>([...DEFAULT_INTERVALS])
+  const config = reactive<IndicatorConfig>(defaultIndicatorConfig())
+  const engine = ref<ChartEngine>(DEFAULT_ENGINE)
+
+  // Suppress the persist watchers for the duration of a reset so the cleared
+  // storage is not immediately rewritten by the value changes reset triggers.
+  let suppressPersist = false
+
+  function load(): void {
+    const parsed = readStorage()
+    if (!parsed || typeof parsed !== "object") return
+    const p = parsed as Partial<StoredPrefs>
+    // Discard incompatible saved state rather than risk feeding bad data in.
+    if (p.version !== SCHEMA_VERSION) return
+
+    const ivs = Array.isArray(p.intervals)
+      ? p.intervals.filter((v) => INTERVAL_VALUES.includes(v))
+      : []
+    intervals.value = ivs.length ? ivs : [...DEFAULT_INTERVALS]
+
+    Object.assign(config, mergeConfig(p.config))
+
+    engine.value =
+      typeof p.engine === "string" && VALID_ENGINES.includes(p.engine)
+        ? p.engine
+        : DEFAULT_ENGINE
+  }
+
+  function persist(): void {
+    if (suppressPersist) return
+    writeStorage({
+      version: SCHEMA_VERSION,
+      intervals: intervals.value,
+      config,
+      engine: engine.value,
+    })
+  }
+
+  function reset(): void {
+    suppressPersist = true
+    intervals.value = [...DEFAULT_INTERVALS]
+    Object.assign(config, defaultIndicatorConfig())
+    engine.value = DEFAULT_ENGINE
+    removeStorage()
+    // Re-enable persistence only after the change-driven watchers have flushed.
+    nextTick(() => {
+      suppressPersist = false
+    })
+  }
+
+  // Seed from storage before wiring up the persist watchers so the initial
+  // load does not trigger a redundant write-back.
+  load()
+
+  watch(intervals, persist, { deep: true })
+  watch(config, persist, { deep: true })
+  watch(engine, persist)
+
+  return { intervals, config, engine, reset }
+})

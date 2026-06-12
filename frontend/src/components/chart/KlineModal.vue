@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { reactive, ref, watch, nextTick, computed, onMounted, onBeforeUnmount } from "vue"
+import { ref, watch, nextTick, computed, onMounted, onBeforeUnmount } from "vue"
+import { storeToRefs } from "pinia"
 import KLineChart from "./KLineChart.vue"
 import IndicatorControls from "./IndicatorControls.vue"
 import { getKlinePayload } from "../../api/kline"
-import { defaultIndicatorConfig, type ChartPayload, type IndicatorConfig } from "./types"
-
+import { type ChartEngine, type ChartPayload } from "./types"
+import { ALL_INTERVALS, type IntervalDef } from "./intervals"
+import { useChartPrefsStore } from "../../stores/chartPrefs"
 const props = defineProps<{
   symbol: string
   name?: string
@@ -17,27 +19,18 @@ function onEsc(e: KeyboardEvent) {
 }
 onMounted(() => window.addEventListener("keydown", onEsc))
 onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
-interface IntervalDef {
-  label: string
-  value: string
-  start: string
-}
 
-const ALL_INTERVALS: IntervalDef[] = [
-  { label: "1分", value: "1m", start: "-5d" },
-  { label: "5分", value: "5m", start: "-1M" },
-  { label: "15分", value: "15m", start: "-2M" },
-  { label: "30分", value: "30m", start: "-3M" },
-  { label: "60分", value: "60m", start: "-6M" },
-  { label: "日K", value: "1d", start: "-1y" },
-  { label: "周K", value: "1w", start: "-3y" },
-  { label: "月K", value: "1M", start: "-10y" },
-]
-
-// Selected intervals (shown as separate charts)
-const selected = ref<string[]>(["1d"])
-const config = reactive<IndicatorConfig>(defaultIndicatorConfig())
+// Persisted view preferences (intervals, indicator config, render engine) are
+// the single source of truth. The store is seeded from localStorage on first
+// use, so binding to it both restores prior settings and writes changes back.
+const prefs = useChartPrefsStore()
+const { intervals: selected, config, engine } = storeToRefs(prefs)
 const showSettings = ref(false)
+
+const ENGINE_OPTIONS: { label: string; value: ChartEngine }[] = [
+  { label: "Lightweight", value: "lightweight" },
+  { label: "ECharts", value: "echarts" },
+]
 
 // Per-interval data
 const payloads = ref<Record<string, ChartPayload | null>>({})
@@ -63,7 +56,7 @@ async function loadInterval(iv: IntervalDef) {
   loadingKeys.value.push(iv.value)
   delete errors.value[iv.value]
   try {
-    payloads.value[iv.value] = await getKlinePayload(props.symbol, config, iv.value, iv.start)
+    payloads.value[iv.value] = await getKlinePayload(props.symbol, config.value, iv.value, iv.start)
   } catch {
     errors.value[iv.value] = "加载失败"
   } finally {
@@ -161,7 +154,7 @@ watch(() => props.symbol, () => {
             v-else
             :payload="payloads[iv.value] ?? null"
             :height="chartHeight"
-            engine="lightweight"
+            :engine="engine"
           />
         </div>
       </div>
@@ -176,7 +169,32 @@ watch(() => props.symbol, () => {
         <p class="text-sm font-semibold text-gray-700">指标设置</p>
         <button type="button" class="text-gray-400 hover:text-gray-600" @click="showSettings = false">✕</button>
       </div>
+
+      <!-- Render engine -->
+      <div class="mb-4">
+        <p class="mb-1.5 text-xs font-medium text-gray-500">渲染引擎</p>
+        <div class="flex gap-1">
+          <button
+            v-for="opt in ENGINE_OPTIONS"
+            :key="opt.value"
+            type="button"
+            class="flex-1 rounded px-2 py-1 text-xs font-medium transition"
+            :class="engine === opt.value
+              ? 'bg-blue-600 text-white'
+              : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            @click="engine = opt.value"
+          >{{ opt.label }}</button>
+        </div>
+      </div>
+
       <IndicatorControls :config="config" />
+
+      <!-- Reset preferences -->
+      <button
+        type="button"
+        class="mt-4 w-full rounded border border-gray-200 px-3 py-1.5 text-xs font-medium text-gray-600 hover:bg-gray-50"
+        @click="prefs.reset()"
+      >恢复默认设置</button>
     </div>
   </div>
 </template>
