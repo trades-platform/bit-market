@@ -1,0 +1,106 @@
+// Engine-neutral contracts shared by every chart renderer.
+// These mirror the backend `app/services/kline` Pydantic models so that a single
+// payload can drive either the ECharts or Lightweight Charts implementation.
+
+export type ChartEngine = "echarts" | "lightweight"
+
+export interface IndicatorStyle {
+  color: string
+  width: number
+}
+
+export interface ChartPayload {
+  symbol: string
+  dates: string[]
+  open: number[]
+  high: number[]
+  low: number[]
+  close: number[]
+  volume: number[]
+  /** Indicator column name -> series values (null where undefined). */
+  indicators: Record<string, (number | null)[]>
+  /** Logical indicator key (e.g. `ma_20`, `boll`, `macd`) -> backend column names. */
+  indicator_map: Record<string, string[]>
+  /** Visual styles per indicator key. */
+  indicator_styles: Record<string, IndicatorStyle>
+  /** Ordered sub-panel ids below the price panel (e.g. `volume`, `macd`). */
+  sub_panels: string[]
+}
+
+export interface MaConfig {
+  period: number
+  color?: string
+  width?: number
+  enabled?: boolean
+}
+
+export interface BollConfig {
+  enabled: boolean
+  period: number
+  std: number
+  color?: string
+  width?: number
+}
+
+export interface MacdConfig {
+  enabled: boolean
+  fast: number
+  slow: number
+  signal: number
+}
+
+export interface IndicatorConfig {
+  ma: MaConfig[]
+  boll: BollConfig
+  macd: MacdConfig
+  volume: boolean
+}
+
+export interface RangeStats {
+  start: string | null
+  end: string | null
+  count: number
+  change_percent: number
+  amplitude_percent: number
+  average_price: number
+  total_volume: number
+  high: number
+  low: number
+}
+
+/** Visible time window reported by a renderer, as `YYYY-MM-DD` date strings. */
+export interface VisibleRange {
+  from: string | null
+  to: string | null
+}
+
+/**
+ * The renderer contract. Each engine adapter implements this so `KLineChart.vue`
+ * can stay engine-agnostic and swap implementations at runtime.
+ */
+export interface ChartRenderer {
+  render(payload: ChartPayload): void
+  onVisibleRangeChange(cb: (range: VisibleRange) => void): void
+  highlightRange(from: string, to: string): void
+  resize(): void
+  dispose(): void
+}
+
+/** Normalise an ISO timestamp (or date) to a `YYYY-MM-DD` string. */
+export function toDateString(iso: string): string {
+  return iso.split("T")[0]
+}
+
+const DEFAULT_MA_COLORS = ["#FF1493", "#228B22", "#FFD700", "#00CED1"]
+
+export function defaultIndicatorConfig(): IndicatorConfig {
+  return {
+    ma: [
+      { period: 20, color: DEFAULT_MA_COLORS[0], width: 1, enabled: true },
+      { period: 60, color: DEFAULT_MA_COLORS[1], width: 1, enabled: true },
+    ],
+    boll: { enabled: false, period: 20, std: 2, color: "#FB8C00", width: 1 },
+    macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
+    volume: true,
+  }
+}

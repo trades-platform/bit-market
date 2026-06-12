@@ -15,14 +15,23 @@ from app.core.middleware import RequestTimingMiddleware
 
 def configure_market_data(settings: Settings) -> None:
     """Inject the tickflow backend credentials into core-data, if configured."""
+    from core_data import config as core_data_config
+
+    # Default routing: free backends as fallback for all CN markets.
+    default_chain = ["tencent", "baidu", "tdx"]
+    for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
+        core_data_config.set_route(domain, default_chain)
+
     if not settings.tickflow_api_key:
         return
-    from core_data import config as core_data_config
 
     opts: dict[str, str] = {"api_key": settings.tickflow_api_key}
     if settings.tickflow_base_url:
         opts["base_url"] = settings.tickflow_base_url
     core_data_config.set_backend_options("tickflow", opts)
+    # Prefer tickflow when available.
+    for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
+        core_data_config.set_route(domain, ["tickflow"] + default_chain)
 
 
 @asynccontextmanager

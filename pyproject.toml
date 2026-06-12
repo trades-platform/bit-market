@@ -16,6 +16,7 @@ dependencies = [
     "cryptography>=44.0.0",
     "httpx>=0.28.0",
     "apscheduler>=3.10,<4",
+    "mplfinance>=0.12.10b0",
     "core-data",
     "core-ti",
 ]

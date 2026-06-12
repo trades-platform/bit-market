@@ -32,6 +32,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import("../views/StockCnView.vue"),
   },
   {
+    path: "/kline",
+    name: "kline",
+    component: () => import("../views/KlineView.vue"),
+  },
+  {
     path: "/stock/hk",
     name: "stock-hk",
     component: () => import("../views/StockHkView.vue"),

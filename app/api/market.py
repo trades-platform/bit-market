@@ -1,4 +1,15 @@
 from fastapi import APIRouter
+from fastapi.responses import Response
+from pydantic import BaseModel
+
+from core_data import get_kline as fetch_kline
+
+from app.services.kline import (
+    ChartPayload,
+    IndicatorConfig,
+    render_image,
+    to_payload,
+)
 
 router = APIRouter(prefix="/market", tags=["market"])
 
@@ -26,3 +37,40 @@ async def get_indices():
 @router.get("/quotes")
 async def get_quotes():
     return MOCK_QUOTES
+
+
+def _load_ohlc(symbol: str):
+    """Fetch real daily OHLCV data for a symbol via core-data."""
+    return fetch_kline(symbol, "1d", start="-1y")
+
+
+@router.get("/kline/{symbol}", response_model=ChartPayload)
+async def get_kline(symbol: str) -> ChartPayload:
+    """Engine-neutral K-line payload with default indicators (volume on)."""
+    return to_payload(symbol, _load_ohlc(symbol), IndicatorConfig())
+
+
+@router.post("/kline/{symbol}/payload", response_model=ChartPayload)
+async def post_kline_payload(symbol: str, config: IndicatorConfig) -> ChartPayload:
+    """K-line payload computed for a caller-supplied indicator configuration."""
+    return to_payload(symbol, _load_ohlc(symbol), config)
+
+
+@router.post("/kline/{symbol}/indicators")
+async def post_kline_indicators(symbol: str, config: IndicatorConfig) -> dict:
+    """Indicator series only (no OHLC) for fast parameter updates."""
+    payload = to_payload(symbol, _load_ohlc(symbol), config)
+    return {
+        "indicators": payload.indicators,
+        "indicator_map": payload.indicator_map,
+        "indicator_styles": {k: v.model_dump() for k, v in payload.indicator_styles.items()},
+        "sub_panels": payload.sub_panels,
+    }
+
+
+@router.get("/kline/{symbol}/image")
+async def get_kline_image(symbol: str, volume: bool = True) -> Response:
+    """Static PNG of the candlestick chart."""
+    config = IndicatorConfig(volume=volume)
+    png = render_image(_load_ohlc(symbol), config, title=symbol)
+    return Response(content=png, media_type="image/png")

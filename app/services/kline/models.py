@@ -1,0 +1,88 @@
+"""Engine-neutral models for K-line charting.
+
+These models are the contract shared between the backend, both frontend
+renderers (ECharts, Lightweight Charts) and the static-image renderer. They are
+deliberately free of any single engine's data shape.
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class MaConfig(BaseModel):
+    """A single moving-average line."""
+
+    period: int = Field(default=20, ge=1, le=1000)
+    color: str = "#2962FF"
+    width: float = Field(default=1.0, gt=0, le=10)
+    enabled: bool = True
+
+
+class BollConfig(BaseModel):
+    """Bollinger Bands overlay."""
+
+    enabled: bool = False
+    period: int = Field(default=20, ge=2, le=1000)
+    std: float = Field(default=2.0, gt=0, le=10)
+    color: str = "#FF6D00"
+    width: float = Field(default=1.0, gt=0, le=10)
+
+
+class MacdConfig(BaseModel):
+    """MACD sub-panel."""
+
+    enabled: bool = False
+    fast: int = Field(default=12, ge=1, le=1000)
+    slow: int = Field(default=26, ge=1, le=1000)
+    signal: int = Field(default=9, ge=1, le=1000)
+
+
+class IndicatorConfig(BaseModel):
+    """Engine-neutral indicator configuration consumed by every renderer."""
+
+    ma: list[MaConfig] = Field(default_factory=list)
+    boll: BollConfig = Field(default_factory=BollConfig)
+    macd: MacdConfig = Field(default_factory=MacdConfig)
+    volume: bool = True
+
+
+class IndicatorStyle(BaseModel):
+    """Visual style for an indicator series."""
+
+    color: str = "#2962FF"
+    width: float = 1.0
+
+
+class ChartPayload(BaseModel):
+    """Engine-neutral OHLCV + indicator payload for a symbol."""
+
+    symbol: str
+    dates: list[str]
+    open: list[float]
+    high: list[float]
+    low: list[float]
+    close: list[float]
+    volume: list[float]
+    # Computed indicator series keyed by resolved column name (e.g. "sma_5").
+    indicators: dict[str, list[float | None]] = Field(default_factory=dict)
+    # Maps a config key (e.g. "ma_5", "boll", "macd") to its resolved series names.
+    indicator_map: dict[str, list[str]] = Field(default_factory=dict)
+    # Visual styles per indicator key (e.g. "ma_20" -> {color, width}).
+    indicator_styles: dict[str, IndicatorStyle] = Field(default_factory=dict)
+    # Active sub-panels below the price panel, in display order (e.g. ["volume", "macd"]).
+    sub_panels: list[str] = Field(default_factory=list)
+
+
+class RangeStats(BaseModel):
+    """Interval statistics for a selected time range."""
+
+    start: str | None = None
+    end: str | None = None
+    count: int = 0
+    change_percent: float = 0.0
+    amplitude_percent: float = 0.0
+    average_price: float = 0.0
+    total_volume: float = 0.0
+    high: float = 0.0
+    low: float = 0.0

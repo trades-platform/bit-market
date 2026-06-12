@@ -1,0 +1,451 @@
+import {
+  createChart,
+  CandlestickSeries,
+  HistogramSeries,
+  LineSeries,
+  type IChartApi,
+  type Time,
+} from "lightweight-charts"
+import type { ChartPayload, ChartRenderer, VisibleRange } from "../types"
+import { toDateString } from "../types"
+
+const UP_COLOR = "#ef5350"
+const DOWN_COLOR = "#26a69a"
+
+/** Convert a Lightweight Charts `Time` value to a `YYYY-MM-DD` string. */
+function timeToDateString(t: Time | null): string | null {
+  if (t == null) return null
+  if (typeof t === "string") return t
+  if (typeof t === "number") return new Date(t * 1000).toISOString().split("T")[0]
+  const { year, month, day } = t
+  const mm = String(month).padStart(2, "0")
+  const dd = String(day).padStart(2, "0")
+  return `${year}-${mm}-${dd}`
+}
+
+export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
+  const chart: IChartApi = createChart(el, {
+    width: el.clientWidth || 600,
+    height: el.clientHeight || 400,
+    layout: { attributionLogo: false },
+    rightPriceScale: { borderVisible: false },
+    timeScale: { borderVisible: false, timeVisible: false },
+    handleScroll: { mouseWheel: true, pressedMouseMove: false, horzTouchDrag: false, vertTouchDrag: false },
+    handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
+    grid: {
+      vertLines: { color: "#f0f0f0" },
+      horzLines: { color: "#f0f0f0" },
+    },
+  })
+
+  let rangeCb: ((range: VisibleRange) => void) | null = null
+  let brushActive = false
+  let candleSeries: ReturnType<typeof chart.addSeries> | null = null
+  let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
+  let lastPayload: ChartPayload | null = null
+
+  // Range stats tooltip (anchored near overlay)
+  const rangeTooltip = document.createElement("div")
+  rangeTooltip.style.cssText =
+    "position:absolute;z-index:22;pointer-events:none;" +
+    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.95);" +
+    "padding:6px 10px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.12);" +
+    "display:none;white-space:nowrap;border:1px solid #2962FF;"
+  el.appendChild(rangeTooltip)
+
+  function hideRangeStats(): void {
+    rangeTooltip.style.display = "none"
+  }
+
+  // Tooltip element
+  const tooltip = document.createElement("div")
+  tooltip.style.cssText =
+    "position:absolute;z-index:20;pointer-events:none;" +
+    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.95);" +
+    "padding:6px 10px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.12);" +
+    "display:none;white-space:nowrap;border:1px solid #e0e0e0;"
+  el.style.position = "relative"
+  el.appendChild(tooltip)
+
+  chart.subscribeCrosshairMove((param) => {
+    if (brushActive) {
+      tooltip.style.display = "none"
+      return
+    }
+    if (!param.time || !param.point || !candleSeries) {
+      tooltip.style.display = "none"
+      return
+    }
+    const data = param.seriesData.get(candleSeries) as
+      | { open: number; high: number; low: number; close: number }
+      | undefined
+    if (!data) {
+      tooltip.style.display = "none"
+      return
+    }
+    const dateStr = timeToDateString(param.time as Time) ?? ""
+    const chg = data.close - data.open
+    const chgPct = data.open ? ((chg / data.open) * 100).toFixed(2) : "0.00"
+    const color = chg >= 0 ? UP_COLOR : DOWN_COLOR
+    let maHtml = ""
+    for (const { label, color: maColor, series } of maSeriesMap) {
+      const maData = param.seriesData.get(series) as { value?: number } | undefined
+      if (maData?.value != null) {
+        maHtml += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${maColor};margin-right:4px;vertical-align:middle;"></span><span style="color:${maColor}">${label}</span> <b>${maData.value.toFixed(3)}</b></div>`
+      }
+    }
+    tooltip.innerHTML =
+      `<div style="margin-bottom:2px;color:#666;font-weight:500">${dateStr}</div>` +
+      `<div>开盘 <b>${data.open.toFixed(3)}</b></div>` +
+      `<div>最高 <b>${data.high.toFixed(3)}</b></div>` +
+      `<div>最低 <b>${data.low.toFixed(3)}</b></div>` +
+      `<div>收盘 <b style="color:${color}">${data.close.toFixed(3)}</b> <span style="color:${color}">${chg >= 0 ? "+" : ""}${chgPct}%</span></div>` +
+      maHtml
+    // Position near the crosshair point
+    const offsetX = 16
+    const offsetY = 16
+    let left = param.point.x + offsetX
+    let top = param.point.y + offsetY
+    // Prevent overflow on the right
+    const tooltipWidth = tooltip.offsetWidth || 150
+    if (left + tooltipWidth > el.clientWidth) {
+      left = param.point.x - tooltipWidth - offsetX
+    }
+    // Prevent overflow at the bottom
+    const tooltipHeight = tooltip.offsetHeight || 120
+    if (top + tooltipHeight > el.clientHeight) {
+      top = param.point.y - tooltipHeight - offsetY
+    }
+    tooltip.style.left = `${left}px`
+    tooltip.style.top = `${top}px`
+    tooltip.style.display = "block"
+  })
+
+  chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
+    if (!rangeCb || brushActive) return
+    // Only emit visible range changes when not doing brush selection
+  })
+
+  function render(payload: ChartPayload): void {
+    lastPayload = payload
+    // Lightweight Charts has no `clear all series` call, so rebuild the chart by
+    // removing every existing series before re-adding.
+    for (const s of chart.panes().flatMap((p) => p.getSeries())) {
+      chart.removeSeries(s)
+    }
+
+    const times: Time[] = payload.dates.map((d) => toDateString(d) as Time)
+
+    const candles = chart.addSeries(CandlestickSeries, {
+      upColor: UP_COLOR,
+      downColor: DOWN_COLOR,
+      borderUpColor: UP_COLOR,
+      borderDownColor: DOWN_COLOR,
+      wickUpColor: UP_COLOR,
+      wickDownColor: DOWN_COLOR,
+    })
+    candleSeries = candles
+    candles.setData(
+      payload.dates.map((_, i) => ({
+        time: times[i],
+        open: payload.open[i],
+        high: payload.high[i],
+        low: payload.low[i],
+        close: payload.close[i],
+      })),
+    )
+
+    const lineData = (col: string) =>
+      (payload.indicators[col] ?? []).map((v, i) =>
+        v == null ? { time: times[i] } : { time: times[i], value: v },
+      )
+
+    // Moving averages on the price pane.
+    maSeriesMap = []
+    for (const [key, cols] of Object.entries(payload.indicator_map)) {
+      if (!key.startsWith("ma_")) continue
+      const style = payload.indicator_styles?.[key]
+      const series = chart.addSeries(LineSeries, {
+        lineWidth: style?.width ?? 1,
+        color: style?.color,
+        priceLineVisible: false,
+      })
+      series.setData(lineData(cols[0]))
+      const period = key.replace("ma_", "")
+      maSeriesMap.push({ label: `MA${period}`, color: style?.color ?? "#999", series })
+    }
+
+    // Bollinger Bands on the price pane.
+    if (payload.indicator_map.boll) {
+      const bollStyle = payload.indicator_styles?.boll
+      for (const col of payload.indicator_map.boll) {
+        const series = chart.addSeries(LineSeries, {
+          lineWidth: bollStyle?.width ?? 1,
+          color: bollStyle?.color ?? "#FB8C00",
+          lineStyle: 2,
+          priceLineVisible: false,
+        })
+        series.setData(lineData(col))
+      }
+    }
+
+    // Sub-panels (each in its own pane below the price pane).
+    payload.sub_panels.forEach((panel, idx) => {
+      const paneIndex = idx + 1
+      if (panel === "volume") {
+        const vol = chart.addSeries(
+          HistogramSeries,
+          { priceFormat: { type: "volume" }, priceLineVisible: false },
+          paneIndex,
+        )
+        vol.setData(
+          payload.volume.map((v, i) => ({
+            time: times[i],
+            value: v,
+            color: payload.close[i] >= payload.open[i] ? UP_COLOR : DOWN_COLOR,
+          })),
+        )
+      } else if (panel === "macd" && payload.indicator_map.macd) {
+        const [line, signal, hist] = payload.indicator_map.macd
+        const macdFastColor = payload.indicator_styles?.ma_20?.color ?? "#FF1493"
+        const macdSlowColor = payload.indicator_styles?.ma_60?.color ?? "#228B22"
+        const histSeries = chart.addSeries(
+          HistogramSeries,
+          { priceLineVisible: false },
+          paneIndex,
+        )
+        histSeries.setData(
+          (payload.indicators[hist] ?? []).map((v, i) => ({
+            time: times[i],
+            value: v ?? 0,
+            color: (v ?? 0) >= 0 ? UP_COLOR : DOWN_COLOR,
+          })),
+        )
+        const lineSeries = chart.addSeries(
+          LineSeries,
+          { lineWidth: 1, color: macdFastColor, priceLineVisible: false },
+          paneIndex,
+        )
+        lineSeries.setData(lineData(line))
+        const signalSeries = chart.addSeries(
+          LineSeries,
+          { lineWidth: 1, color: macdSlowColor, priceLineVisible: false },
+          paneIndex,
+        )
+        signalSeries.setData(lineData(signal))
+      }
+    })
+
+    chart.timeScale().fitContent()
+
+    // Give the price pane more space, sub-panels (volume/macd) less
+    const panes = chart.panes()
+    if (panes.length > 1) {
+      panes[0].setStretchFactor(3)
+      for (let i = 1; i < panes.length; i++) {
+        panes[i].setStretchFactor(1)
+      }
+    }
+  }
+
+  function onVisibleRangeChange(cb: (range: VisibleRange) => void): void {
+    rangeCb = cb
+  }
+
+  // --- Range selection with draggable edges ---
+  let startX = 0
+  let draggingEdge: "left" | "right" | "body" | null = null
+  let dragStartMouseX = 0
+  let dragStartLeft = 0
+  let dragStartWidth = 0
+
+  const overlay = document.createElement("div")
+  overlay.style.cssText =
+    "position:absolute;top:0;height:100%;background:rgba(41,98,255,0.08);border-left:1px solid #2962FF;border-right:1px solid #2962FF;pointer-events:none;display:none;z-index:10;"
+  el.style.position = "relative"
+  el.appendChild(overlay)
+
+  // Left/right drag handles
+  const handleStyle =
+    "position:absolute;top:0;width:6px;height:100%;cursor:ew-resize;pointer-events:auto;z-index:11;"
+  const leftHandle = document.createElement("div")
+  leftHandle.style.cssText = handleStyle + "left:-3px;"
+  overlay.appendChild(leftHandle)
+  const rightHandle = document.createElement("div")
+  rightHandle.style.cssText = handleStyle + "right:-3px;"
+  overlay.appendChild(rightHandle)
+
+  // Body drag handle (move entire range)
+  const bodyHandle = document.createElement("div")
+  bodyHandle.style.cssText =
+    "position:absolute;top:0;left:6px;right:6px;height:100%;cursor:grab;pointer-events:auto;z-index:10;"
+  overlay.appendChild(bodyHandle)
+
+  function xToTime(x: number): string | null {
+    const ts = chart.timeScale()
+    const time = ts.coordinateToTime(x)
+    return time != null ? timeToDateString(time as Time) : null
+  }
+
+  function showRangeStats(): void {
+    if (!lastPayload) { rangeTooltip.style.display = "none"; return }
+    const left = parseFloat(overlay.style.left)
+    const width = parseFloat(overlay.style.width)
+    const fromTime = xToTime(left)
+    const toTime = xToTime(left + width)
+    if (!fromTime || !toTime) { rangeTooltip.style.display = "none"; return }
+
+    const dates = lastPayload.dates.map((d) => toDateString(d))
+    const startIdx = dates.indexOf(fromTime)
+    const endIdx = dates.indexOf(toTime)
+    if (startIdx < 0 || endIdx < 0 || startIdx > endIdx) { rangeTooltip.style.display = "none"; return }
+
+    const closes = lastPayload.close.slice(startIdx, endIdx + 1)
+    const highs = lastPayload.high.slice(startIdx, endIdx + 1)
+    const lows = lastPayload.low.slice(startIdx, endIdx + 1)
+    const firstClose = closes[0]
+    const lastClose = closes[closes.length - 1]
+    const high = Math.max(...highs)
+    const low = Math.min(...lows)
+    const chgPct = firstClose ? ((lastClose - firstClose) / firstClose) * 100 : 0
+    const ampPct = low ? ((high - low) / low) * 100 : 0
+    const avg = closes.reduce((a, b) => a + b, 0) / closes.length
+    const chgColor = chgPct >= 0 ? UP_COLOR : DOWN_COLOR
+
+    rangeTooltip.innerHTML =
+      `<div style="margin-bottom:2px;color:#2962FF;font-weight:500">${fromTime} ~ ${toTime}</div>` +
+      `<div>${closes.length} 天</div>` +
+      `<div>涨跌 <b style="color:${chgColor}">${chgPct >= 0 ? "+" : ""}${chgPct.toFixed(2)}%</b></div>` +
+      `<div>振幅 <b>${ampPct.toFixed(2)}%</b></div>` +
+      `<div>最高 <b>${high.toFixed(3)}</b></div>` +
+      `<div>最低 <b>${low.toFixed(3)}</b></div>` +
+      `<div>均价 <b>${avg.toFixed(3)}</b></div>`
+
+    // Position above the overlay center
+    const centerX = left + width / 2
+    const ttWidth = rangeTooltip.offsetWidth || 140
+    let ttLeft = centerX - ttWidth / 2
+    if (ttLeft < 0) ttLeft = 4
+    if (ttLeft + ttWidth > el.clientWidth) ttLeft = el.clientWidth - ttWidth - 4
+    rangeTooltip.style.left = `${ttLeft}px`
+    rangeTooltip.style.top = "8px"
+    rangeTooltip.style.display = "block"
+  }
+
+  function emitRange(): void {
+    const left = parseFloat(overlay.style.left)
+    const width = parseFloat(overlay.style.width)
+    const fromTime = xToTime(left)
+    const toTime = xToTime(left + width)
+    if (fromTime && toTime && rangeCb) {
+      brushActive = true
+      rangeCb({ from: fromTime, to: toTime })
+      showRangeStats()
+    }
+  }
+
+  // Edge / body drag
+  function onHandleDown(edge: "left" | "right" | "body") {
+    return (e: MouseEvent) => {
+      e.stopPropagation()
+      e.preventDefault()
+      draggingEdge = edge
+      dragStartMouseX = e.clientX
+      dragStartLeft = parseFloat(overlay.style.left)
+      dragStartWidth = parseFloat(overlay.style.width)
+      if (edge === "body") bodyHandle.style.cursor = "grabbing"
+    }
+  }
+  leftHandle.addEventListener("mousedown", onHandleDown("left"))
+  rightHandle.addEventListener("mousedown", onHandleDown("right"))
+  bodyHandle.addEventListener("mousedown", onHandleDown("body"))
+
+  document.addEventListener("mousemove", (e: MouseEvent) => {
+    if (!draggingEdge) return
+    const dx = e.clientX - dragStartMouseX
+    if (draggingEdge === "left") {
+      const newLeft = Math.max(0, dragStartLeft + dx)
+      const newWidth = dragStartWidth - (newLeft - dragStartLeft)
+      if (newWidth > 10) {
+        overlay.style.left = `${newLeft}px`
+        overlay.style.width = `${newWidth}px`
+      }
+    } else if (draggingEdge === "right") {
+      const newWidth = Math.max(10, dragStartWidth + dx)
+      overlay.style.width = `${newWidth}px`
+    } else if (draggingEdge === "body") {
+      const newLeft = Math.max(0, dragStartLeft + dx)
+      overlay.style.left = `${newLeft}px`
+    }
+  })
+
+  document.addEventListener("mouseup", () => {
+    if (!draggingEdge) return
+    if (draggingEdge === "body") bodyHandle.style.cursor = "grab"
+    draggingEdge = null
+    emitRange()
+  })
+
+  // New selection — only show overlay after dragging > threshold
+  const DRAG_THRESHOLD = 6
+  let pendingSelect = false // mousedown happened, waiting to see if it's a drag
+  let activeSelect = false  // drag exceeded threshold, actively drawing selection
+
+  function elX(e: MouseEvent): number {
+    return e.clientX - el.getBoundingClientRect().left
+  }
+
+  el.addEventListener("mousedown", (e: MouseEvent) => {
+    if (e.button !== 0 || draggingEdge) return
+    e.preventDefault()
+    pendingSelect = true
+    activeSelect = false
+    startX = elX(e)
+    brushActive = false
+  })
+
+  el.addEventListener("mousemove", (e: MouseEvent) => {
+    if (!pendingSelect) return
+    const currentX = elX(e)
+    const dist = Math.abs(currentX - startX)
+    if (!activeSelect) {
+      if (dist < DRAG_THRESHOLD) return
+      // Threshold exceeded — start showing overlay
+      activeSelect = true
+      overlay.style.display = "block"
+    }
+    const left = Math.min(startX, currentX)
+    const width = Math.abs(currentX - startX)
+    overlay.style.left = `${left}px`
+    overlay.style.width = `${width}px`
+  })
+
+  el.addEventListener("mouseup", () => {
+    if (!pendingSelect) return
+    pendingSelect = false
+    if (!activeSelect) {
+      // Click without meaningful drag: clear selection
+      overlay.style.display = "none"
+      brushActive = false
+      hideRangeStats()
+      if (rangeCb) rangeCb({ from: "", to: "" })
+      return
+    }
+    activeSelect = false
+    emitRange()
+  })
+
+  function highlightRange(from: string, to: string): void {
+    chart.timeScale().setVisibleRange({ from: from as Time, to: to as Time })
+  }
+
+  function resize(): void {
+    chart.resize(el.clientWidth || 600, el.clientHeight || 400)
+  }
+
+  function dispose(): void {
+    chart.remove()
+  }
+
+  return { render, onVisibleRangeChange, highlightRange, resize, dispose }
+}

@@ -1,0 +1,66 @@
+"""Build the engine-neutral :class:`ChartPayload` from a DataFrame."""
+
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+
+from app.services.kline.contract import validate_ohlcv
+from app.services.kline.indicators import compute_indicators
+from app.services.kline.models import ChartPayload, IndicatorConfig, IndicatorStyle
+
+
+def _floats(series: pd.Series) -> list[float]:
+    return [float(v) for v in series.to_numpy()]
+
+
+def _floats_nullable(series: pd.Series) -> list[float | None]:
+    out: list[float | None] = []
+    for v in series.to_numpy():
+        f = float(v)
+        out.append(None if math.isnan(f) else f)
+    return out
+
+
+def to_payload(
+    symbol: str, df: pd.DataFrame, config: IndicatorConfig | None = None
+) -> ChartPayload:
+    """Convert *df* into an engine-neutral chart payload for *symbol*.
+
+    The OHLCV arrays are emitted in neutral form (each as its own array); each
+    renderer reorders/reshapes them for its engine. Indicator series are keyed
+    by their resolved core-ti column name, with ``indicator_map`` linking config
+    keys to those names so the frontend never hardcodes them.
+    """
+    config = config or IndicatorConfig()
+    data = validate_ohlcv(df)
+    data, indicator_map, sub_panels = compute_indicators(data, config)
+
+    indicators: dict[str, list[float | None]] = {}
+    for names in indicator_map.values():
+        for name in names:
+            if name in data.columns:
+                indicators[name] = _floats_nullable(data[name])
+
+    # Build indicator styles from config so renderers know colors/widths.
+    indicator_styles: dict[str, IndicatorStyle] = {}
+    for ma in config.ma:
+        key = f"ma_{ma.period}"
+        indicator_styles[key] = IndicatorStyle(color=ma.color, width=ma.width)
+    if config.boll.enabled:
+        indicator_styles["boll"] = IndicatorStyle(color=config.boll.color, width=config.boll.width)
+
+    return ChartPayload(
+        symbol=symbol,
+        dates=[ts.strftime("%Y-%m-%d") for ts in data.index],
+        open=_floats(data["open"]),
+        high=_floats(data["high"]),
+        low=_floats(data["low"]),
+        close=_floats(data["close"]),
+        volume=_floats(data["volume"]),
+        indicators=indicators,
+        indicator_map=indicator_map,
+        indicator_styles=indicator_styles,
+        sub_panels=sub_panels,
+    )
