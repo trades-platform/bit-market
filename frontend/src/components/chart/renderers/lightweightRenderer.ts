@@ -4,6 +4,7 @@ import {
   HistogramSeries,
   LineSeries,
   type IChartApi,
+  type LineWidth,
   type Time,
 } from "lightweight-charts"
 import type { ChartPayload, ChartRenderer, VisibleRange } from "../types"
@@ -143,7 +144,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     tooltip.style.display = "block"
   })
 
-  chart.timeScale().subscribeVisibleTimeRangeChange((range) => {
+  chart.timeScale().subscribeVisibleTimeRangeChange(() => {
     if (!rangeCb || brushActive) return
     // Only emit visible range changes when not doing brush selection
   })
@@ -192,7 +193,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       if (!key.startsWith("ma_")) continue
       const style = payload.indicator_styles?.[key]
       const series = chart.addSeries(LineSeries, {
-        lineWidth: style?.width ?? 1,
+        lineWidth: (style?.width ?? 1) as LineWidth,
         color: style?.color,
         priceLineVisible: false,
       })
@@ -206,7 +207,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       const bollStyle = payload.indicator_styles?.boll
       for (const col of payload.indicator_map.boll) {
         const series = chart.addSeries(LineSeries, {
-          lineWidth: bollStyle?.width ?? 1,
+          lineWidth: (bollStyle?.width ?? 1) as LineWidth,
           color: bollStyle?.color ?? "#FB8C00",
           lineStyle: 2,
           priceLineVisible: false,

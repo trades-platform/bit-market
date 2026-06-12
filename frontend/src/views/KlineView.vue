@@ -18,13 +18,6 @@ const settingsRoot = ref<HTMLElement | null>(null)
 
 const rangeStats = ref<RangeStats | null>(null)
 
-function formatRangeDate(iso: string | null | undefined): string {
-  if (!iso) return ""
-  const [datePart, timePart] = iso.split("T")
-  if (!timePart || timePart.startsWith("00:00") || timePart.startsWith("16:00")) return datePart
-  return `${datePart} ${timePart.slice(0, 5)}`
-}
-
 function computeRangeStats(from: string, to: string): RangeStats | null {
   if (!payload.value) return null
   const dates = payload.value.dates.map(toDateString)
