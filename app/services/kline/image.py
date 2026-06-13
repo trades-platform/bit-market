@@ -76,13 +76,25 @@ def render_image(
             addplots.append(mpf.make_addplot(data[signal], panel=macd_panel, color="#FF6D00", width=1.0))
             addplots.append(mpf.make_addplot(data[hist], panel=macd_panel, type="bar", color="#9598A1"))
 
+    # Give the price panel the lion's share of the vertical space; sub-panels
+    # (volume / MACD) only need a sliver. Panels are stacked main → volume → macd.
+    panel_ratios = [6.0]
+    if config.volume:
+        panel_ratios.append(1.5)
+    if config.macd.enabled:
+        panel_ratios.append(1.8)
+
     kwargs: dict = {
         "type": "candle",
         "style": style or _CN_STYLE,
         "volume": config.volume,
         "figsize": (12, 8),
         "returnfig": True,
+        "tight_layout": True,
+        "scale_padding": {"left": 0.4, "right": 0.6, "top": 0.7, "bottom": 0.5},
     }
+    if len(panel_ratios) > 1:
+        kwargs["panel_ratios"] = tuple(panel_ratios)
     if addplots:
         kwargs["addplot"] = addplots
     if title:
@@ -90,6 +102,6 @@ def render_image(
 
     fig, _axes = mpf.plot(plot_df, **kwargs)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight", pad_inches=0.05)
     plt.close(fig)
     return buf.getvalue()
