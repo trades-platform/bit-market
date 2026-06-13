@@ -13,6 +13,7 @@ export const ALL_INTERVALS: IntervalDef[] = [
   { label: "15分", value: "15m", start: "-2M" },
   { label: "30分", value: "30m", start: "-3M" },
   { label: "60分", value: "60m", start: "-6M" },
+  { label: "120分", value: "2h", start: "-1y" },
   { label: "日K", value: "1d", start: "-1y" },
   { label: "周K", value: "1w", start: "-3y" },
   { label: "月K", value: "1M", start: "-10y" },
