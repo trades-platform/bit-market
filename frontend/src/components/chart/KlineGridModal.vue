@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue"
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from "vue"
 import { storeToRefs } from "pinia"
 import KlineImageCell from "./KlineImageCell.vue"
 import KlineModal from "./KlineModal.vue"
 import IndicatorControls from "./IndicatorControls.vue"
 import { ALL_INTERVALS } from "./intervals"
+import { klineImagesBatch, type BatchImageItem } from "../../api/kline"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 
 // A batch "image wall" of candlestick PNGs, one per screened instrument. Images
@@ -60,6 +61,89 @@ watch(
   { deep: true },
 )
 
+// --- Batch image loader -------------------------------------------------
+// Cells report when they scroll into view; we coalesce those codes into a few
+// chunked, concurrency-limited batch requests instead of one HTTP round-trip
+// per cell. Results (data URIs) are pushed back to cells via the maps below.
+const images = reactive<Record<string, string>>({})
+const failed = reactive<Record<string, boolean>>({})
+const requested = new Set<string>() // codes already queued/fetched (dedupe)
+const pending = new Set<string>() // codes waiting for the next flush
+const queue: string[][] = [] // chunks waiting for a free request slot
+let flushTimer: ReturnType<typeof setTimeout> | null = null
+let active = 0 // in-flight batch requests
+let gen = 0 // bumped on reset; stale responses are ignored
+const CHUNK = 6 // symbols per batch request (small = images stream in sooner)
+const MAX_CONCURRENT = 3 // simultaneous batch requests
+
+const marketByCode = computed(() => {
+  const m = new Map<string, string | undefined>()
+  for (const it of props.items) m.set(it.code, it.market)
+  return m
+})
+
+function onVisible(code: string) {
+  if (requested.has(code)) return
+  requested.add(code)
+  pending.add(code)
+  if (!flushTimer) flushTimer = setTimeout(flush, 60)
+}
+
+function flush() {
+  flushTimer = null
+  if (!pending.size) return
+  const codes = [...pending]
+  pending.clear()
+  for (let i = 0; i < codes.length; i += CHUNK) queue.push(codes.slice(i, i + CHUNK))
+  pump()
+}
+
+function pump() {
+  while (active < MAX_CONCURRENT && queue.length) {
+    const chunk = queue.shift()!
+    active++
+    runChunk(chunk).finally(() => {
+      active--
+      pump()
+    })
+  }
+}
+
+async function runChunk(codes: string[]) {
+  const myGen = gen
+  const batchItems: BatchImageItem[] = codes.map((c) => ({
+    code: c,
+    market: marketByCode.value.get(c),
+  }))
+  try {
+    const map = await klineImagesBatch(batchItems, config.value, interval.value, intervalStart.value)
+    if (myGen !== gen) return // a reset happened while in flight
+    for (const c of codes) {
+      if (map[c]) images[c] = map[c]
+      else failed[c] = true
+    }
+  } catch {
+    if (myGen !== gen) return
+    for (const c of codes) failed[c] = true
+  }
+}
+
+// On interval/indicator change, drop cached images and re-request whatever is
+// visible (cells re-emit `visible` because they watch `version` too).
+function resetLoader() {
+  gen++
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  queue.length = 0
+  pending.clear()
+  requested.clear()
+  for (const k of Object.keys(images)) delete images[k]
+  for (const k of Object.keys(failed)) delete failed[k]
+}
+watch(version, resetLoader)
+
 // Detail view: clicking a cell opens the existing interactive modal on top.
 const detail = ref<{ code: string; name: string; market?: string } | null>(null)
 
@@ -72,6 +156,7 @@ onMounted(() => window.addEventListener("keydown", onEsc))
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onEsc)
   if (configTimer) clearTimeout(configTimer)
+  if (flushTimer) clearTimeout(flushTimer)
 })
 </script>
 
@@ -147,11 +232,10 @@ onBeforeUnmount(() => {
           :key="it.code"
           :code="it.code"
           :name="it.name"
-          :market="it.market"
-          :config="config"
-          :interval="interval"
-          :start="intervalStart"
+          :src="images[it.code]"
+          :failed="!!failed[it.code]"
           :version="version"
+          @visible="onVisible"
           @open="detail = { code: it.code, name: it.name, market: it.market }"
         />
       </div>

@@ -13,7 +13,49 @@ from app.services.kline import (
     to_payload,
 )
 
+import asyncio
+import base64
+import os
+from concurrent.futures import ProcessPoolExecutor
+
 router = APIRouter(prefix="/market", tags=["market"])
+
+# Chart rendering goes through matplotlib's pyplot global state, which is both
+# CPU-bound and not thread-safe. We render in a process pool so each worker has
+# its own pyplot state (no shared global to corrupt) and rendering runs in true
+# parallel across cores instead of serialized behind the GIL.
+#
+# NOTE: every web worker (uvicorn/gunicorn --workers) gets its OWN pool, so the
+# total render-process count is web_workers * pool size. Size it via the
+# ``kline_render_workers`` setting when running many web workers.
+_render_pool: ProcessPoolExecutor | None = None
+
+
+def _get_render_pool() -> ProcessPoolExecutor:
+    global _render_pool
+    if _render_pool is None:
+        from app.core.config import get_settings
+
+        configured = get_settings().kline_render_workers
+        workers = configured if configured > 0 else min(4, (os.cpu_count() or 2))
+        _render_pool = ProcessPoolExecutor(max_workers=max(1, workers))
+    return _render_pool
+
+
+def shutdown_render_pool() -> None:
+    """Tear down the render pool (called from the app lifespan on shutdown)."""
+    global _render_pool
+    if _render_pool is not None:
+        _render_pool.shutdown(wait=False, cancel_futures=True)
+        _render_pool = None
+
+
+def _render_job(df, config: IndicatorConfig, title: str) -> bytes | None:
+    """Render a single chart inside a worker process; None on failure."""
+    try:
+        return render_image(df, config, title=title)
+    except Exception:
+        return None
 
 # Market domains core-data is configured to route (see ``configure_market_data``
 # in ``app.main``). A caller-supplied ``market`` must be one of these.
@@ -135,6 +177,63 @@ async def post_kline_image(
     """
     png = render_image(_load_ohlc(symbol, interval, start, market), config, title=symbol)
     return Response(content=png, media_type="image/png")
+
+
+class BatchImageSymbol(BaseModel):
+    code: str
+    market: str | None = None
+
+
+class BatchImageRequest(BaseModel):
+    symbols: list[BatchImageSymbol]
+    config: IndicatorConfig = IndicatorConfig()
+    interval: str = "1d"
+    start: str = "-1y"
+
+
+@router.post("/kline/images")
+async def post_kline_images(body: BatchImageRequest) -> dict:
+    """Render PNGs for many symbols in one request (batch image wall).
+
+    Both halves run in parallel: the slow per-symbol OHLC fetches are spread
+    across the thread pool, and the CPU-bound chart renders across a process
+    pool (matplotlib's pyplot is not thread-safe, so a separate process per
+    worker is what makes parallel rendering safe). Each symbol uses the same
+    routing as the single ``/image`` endpoint, so the wall stays pixel-identical
+    to the interactive chart. Per-symbol failures yield a null image rather than
+    failing the whole batch.
+    """
+    # Validate markets up front so a bad value is a clean 422 (not a null image).
+    for market in {s.market for s in body.symbols if s.market}:
+        if market not in _VALID_MARKETS:
+            raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
+
+    async def fetch_one(sym: BatchImageSymbol):
+        try:
+            df = await asyncio.to_thread(
+                _load_ohlc, sym.code, body.interval, body.start, sym.market
+            )
+            return sym.code, df
+        except Exception:
+            return sym.code, None
+
+    fetched = dict(await asyncio.gather(*(fetch_one(s) for s in body.symbols)))
+
+    loop = asyncio.get_running_loop()
+    pool = _get_render_pool()
+
+    async def render_one(sym: BatchImageSymbol) -> dict:
+        df = fetched.get(sym.code)
+        if df is None or getattr(df, "empty", True):
+            return {"code": sym.code, "image": None}
+        png = await loop.run_in_executor(pool, _render_job, df, body.config, sym.code)
+        return {
+            "code": sym.code,
+            "image": base64.b64encode(png).decode("ascii") if png else None,
+        }
+
+    images = await asyncio.gather(*(render_one(s) for s in body.symbols))
+    return {"images": list(images)}
 
 
 class RangeRequest(BaseModel):

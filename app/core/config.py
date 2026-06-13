@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     alert_email_to: list[str] = []
     # Frontend static files directory.  Empty = auto-detect frontend/dist.
     static_dir: str = ""
+    # Worker processes in EACH web process's K-line image render pool. Every web
+    # worker (uvicorn/gunicorn --workers) gets its own pool, so the total number
+    # of matplotlib render processes is web_workers * kline_render_workers. Keep
+    # this small when running many web workers. 0 = auto (min(4, cpu count)).
+    kline_render_workers: int = 0
 
     @property
     def is_production(self) -> bool:

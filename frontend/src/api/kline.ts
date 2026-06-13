@@ -87,3 +87,36 @@ export async function klineImageObjectUrl(
   )
   return URL.createObjectURL(data)
 }
+
+export interface BatchImageItem {
+  code: string
+  market?: string
+}
+
+interface BatchImageResponse {
+  images: { code: string; image: string | null }[]
+}
+
+/**
+ * Render PNGs for many symbols in one request. Returns a map of code -> data URI
+ * for symbols that produced an image (failures are omitted). Data URIs need no
+ * cleanup (unlike blob object URLs), so the grid can drop them freely.
+ */
+export async function klineImagesBatch(
+  items: BatchImageItem[],
+  config: IndicatorConfig,
+  interval = "1d",
+  start = "-1y",
+): Promise<Record<string, string>> {
+  const { data } = await client.post<BatchImageResponse>(`/market/kline/images`, {
+    symbols: items,
+    config,
+    interval,
+    start,
+  })
+  const out: Record<string, string> = {}
+  for (const it of data.images) {
+    if (it.image) out[it.code] = `data:image/png;base64,${it.image}`
+  }
+  return out
+}
