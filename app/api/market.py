@@ -1,6 +1,5 @@
 from fastapi import APIRouter
 from fastapi.responses import Response
-from pydantic import BaseModel
 
 from core_data import get_kline as fetch_kline
 
