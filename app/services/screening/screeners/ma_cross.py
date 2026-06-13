@@ -17,11 +17,10 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
-from app.services.indicators import get_engine, indicator_column
+from app.services.indicators import MIN_BARS, get_engine, indicator_column
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit, bars_to_days
 
-_BUFFER_BARS = 2
 #: Fixed moving-average periods; not user-configurable.
 _FAST = 20
 _SLOW = 60
@@ -44,14 +43,14 @@ class MaCrossScreener:
         "（金叉为正、死叉为负），按天数从大到小排序。可填写数值区间进行筛选，不填则列出全部。"
     )
     params_model: ClassVar[type[BaseModel]] = MaCrossParams
-    min_bars: ClassVar[int] = _SLOW + _BUFFER_BARS
+    min_bars: ClassVar[int] = MIN_BARS
     param_ui: ClassVar[dict] = {
         "min_value": {"label": "下限 (天)", "help": "金叉为正、死叉为负，留空不限制"},
         "max_value": {"label": "上限 (天)", "help": "金叉为正、死叉为负，留空不限制"},
     }
 
     def required_bars(self, params: MaCrossParams) -> int:
-        return _SLOW + _BUFFER_BARS
+        return MIN_BARS
 
     def evaluate(
         self, df: pd.DataFrame, params: MaCrossParams, freq: str = Frequency.DAILY.value

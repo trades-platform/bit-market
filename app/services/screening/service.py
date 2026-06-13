@@ -14,6 +14,7 @@ from app.services.instrument_scope import resolve_by_type, resolve_instruments
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
 from app.core.timing import log_timing
+from app.services.indicators import MIN_BARS
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
 
@@ -77,10 +78,14 @@ class ScreeningService:
             codes = list(name_by_code)
 
             min_bars = screener.required_bars(parsed)
+            # Screeners share one warm-up threshold (``MIN_BARS``); fetch at
+            # least that much history. ``max`` keeps room for any future screener
+            # that needs more. Codes with less history fail the skip check below.
+            fetch_bars = max(min_bars, MIN_BARS)
             # ``fetch`` is blocking (network IO); run it off the event loop so
             # concurrent screen requests can overlap their data fetches.
             data, skipped = await asyncio.to_thread(
-                self._provider.fetch, codes, min_bars=min_bars, freq=freq
+                self._provider.fetch, codes, min_bars=fetch_bars, freq=freq
             )
 
             results: list[ScreenResult] = []

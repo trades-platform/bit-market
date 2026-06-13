@@ -14,6 +14,13 @@ from typing import Any
 from core_ti import IndicatorEngine
 from core_ti.schema import resolve_output_names
 
+#: Minimum bars before any moving-average indicator (MA20/MA60 angle, cross,
+#: streak) is trustworthy. Used uniformly as the warm-up/skip threshold *and*
+#: the data-fetch floor across screening and analysis, so e.g. an MA60 angle or
+#: streak is never computed on a barely-warmed window. ~1 trading year of daily
+#: bars; tune here in one place.
+MIN_BARS = 250
+
 
 @lru_cache(maxsize=1)
 def get_engine() -> IndicatorEngine:

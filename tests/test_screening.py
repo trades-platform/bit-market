@@ -4,6 +4,10 @@ from sqlalchemy import delete
 
 from app.services.screening import MarketDataProvider, ScreeningService, registry
 from app.services.screening.screeners.ma_angle import MaAngleParams, MaAngleScreener
+from app.services.screening.screeners.ma_angle_streak import (
+    MaAngleStreakParams,
+    MaAngleStreakScreener,
+)
 from app.services.screening.screeners.ma_cross import MaCrossParams, MaCrossScreener
 from app.services.screening.screeners.price_ma import PriceMaParams, PriceMaScreener
 
@@ -49,9 +53,10 @@ def test_registry_unknown_lists_available():
 
 # --- ma_cross screener (task 4.5) ----------------------------------------
 
-# ma_cross uses fixed MA20/MA60, so tests need ~62+ bars to warm up.
-_RISING = list(range(1, 100))
-_FALLING = list(range(100, 1, -1))
+# Screeners now share one warm-up/skip threshold (indicators.MIN_BARS), so the
+# monotonic fixtures must be longer than it to produce a hit.
+_RISING = list(range(1, 330))
+_FALLING = list(range(330, 1, -1))
 
 
 def test_ma_cross_lists_without_bounds():
@@ -91,8 +96,41 @@ def test_ma_cross_max_value_filters_out():
 
 def test_ma_cross_insufficient_bars():
     screener = MaCrossScreener()
-    params = MaCrossParams()  # MA60 -> needs at least 62 bars
+    params = MaCrossParams()  # below the shared MIN_BARS warm-up threshold
     assert screener.evaluate(_df([1, 2, 3]), params) is None
+
+
+# --- MA angle streak screener --------------------------------------------
+
+
+def test_ma_angle_streak_lists_without_bounds():
+    screener = MaAngleStreakScreener()
+    hit = screener.evaluate(_df(_RISING), MaAngleStreakParams())
+    assert hit is not None
+    assert hit.score > 0  # rising series -> angle stays positive
+    assert hit.snapshot["direction"] == "up"
+    assert hit.snapshot["days"] == hit.score
+
+
+def test_ma_angle_streak_negative_days_for_falling():
+    screener = MaAngleStreakScreener()
+    hit = screener.evaluate(_df(_FALLING), MaAngleStreakParams())
+    assert hit is not None
+    assert hit.score < 0  # falling series -> angle stays negative
+    assert hit.snapshot["direction"] == "down"
+
+
+def test_ma_angle_streak_bounds_filter():
+    screener = MaAngleStreakScreener()
+    # Falling series has negative days, so a non-negative lower bound excludes it.
+    assert screener.evaluate(_df(_FALLING), MaAngleStreakParams(min_value=0)) is None
+    # Rising series has positive days, so a negative upper bound excludes it.
+    assert screener.evaluate(_df(_RISING), MaAngleStreakParams(max_value=-1)) is None
+
+
+def test_ma_angle_streak_insufficient_bars():
+    screener = MaAngleStreakScreener()
+    assert screener.evaluate(_df([1, 2, 3]), MaAngleStreakParams()) is None
 
 
 def test_ma_cross_minute_freq_scales_to_trading_days():
@@ -159,7 +197,7 @@ def test_price_ma_max_value_filters_out():
 
 def test_price_ma_insufficient_bars():
     screener = PriceMaScreener()
-    params = PriceMaParams()  # MA20 -> needs at least 22 bars
+    params = PriceMaParams()  # below the shared MIN_BARS warm-up threshold
     assert screener.evaluate(_df([1, 2, 3]), params) is None
 
 

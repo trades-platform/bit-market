@@ -60,7 +60,8 @@ class AnalysisService:
             codes = list(name_by_code)
 
             # Both frequencies are blocking network IO; fetch them concurrently
-            # off the event loop so requests can overlap.
+            # off the event loop so requests can overlap. ``MIN_BARS`` is also the
+            # warm-up/skip threshold applied per frequency inside ``ma_angles``.
             (intraday_data, _), (daily_data, _) = await asyncio.gather(
                 asyncio.to_thread(
                     self._provider.fetch, codes, min_bars=MIN_BARS, freq=_INTRADAY_FREQUENCY

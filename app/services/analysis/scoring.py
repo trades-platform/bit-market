@@ -14,14 +14,12 @@ from __future__ import annotations
 
 import pandas as pd
 
-from app.services.indicators import get_engine, indicator_column
+from app.services.indicators import MIN_BARS, get_engine, indicator_column
 
-#: Moving-average periods for the short- and long-horizon scores.
+#: Moving-average periods for the short- and long-horizon scores. ``MIN_BARS`` is
+#: re-exported from ``indicators`` as the shared warm-up/skip threshold.
 MA_SHORT = 20
 MA_LONG = 60
-_BUFFER_BARS = 2
-#: Bars required before both MA angles (incl. ATR/MA warm-up) are valid.
-MIN_BARS = MA_LONG + _BUFFER_BARS
 
 #: Fixed frequency blend weights.
 WEIGHT_INTRADAY = 0.3

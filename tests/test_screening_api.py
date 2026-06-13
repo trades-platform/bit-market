@@ -72,7 +72,7 @@ def fake_service(monkeypatch):
 
 
 def test_run_screen_success(seed, fake_service):
-    fake_service({"588000": _df(list(range(1, 90)))})
+    fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(
         "/api/v1/screening/run",
         json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "ma_cross",
@@ -108,7 +108,7 @@ def test_run_screen_unknown_screener(seed, fake_service):
 
 
 def test_run_screen_foreign_group_ignored(seed, fake_service):
-    fake_service({"588000": _df(list(range(1, 90)))})
+    fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(
         "/api/v1/screening/run",
         json={"group_ids": [seed[OTHER[0]]["group_id"]], "screener": "ma_cross",

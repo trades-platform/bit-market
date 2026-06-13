@@ -19,11 +19,10 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
-from app.services.indicators import get_engine, indicator_column
+from app.services.indicators import MIN_BARS, get_engine, indicator_column
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit
 
-_BUFFER_BARS = 2
 #: Selectable moving-average periods.
 _MA_SHORT = 20
 _MA_LONG = 60
@@ -48,7 +47,7 @@ class MaAngleScreener:
         "经 ATR 标准化），按角度从大到小排序。可填写数值区间进行筛选，不填则列出全部。"
     )
     params_model: ClassVar[type[BaseModel]] = MaAngleParams
-    min_bars: ClassVar[int] = _MA_LONG + _BUFFER_BARS
+    min_bars: ClassVar[int] = MIN_BARS
     param_ui: ClassVar[dict] = {
         "period": {
             "label": "均线",
@@ -62,13 +61,13 @@ class MaAngleScreener:
     }
 
     def required_bars(self, params: MaAngleParams) -> int:
-        return params.period + _BUFFER_BARS
+        return MIN_BARS
 
     def evaluate(
         self, df: pd.DataFrame, params: MaAngleParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:
         period = params.period
-        if len(df) < period + _BUFFER_BARS:
+        if len(df) < MIN_BARS:
             return None
 
         frame = df.copy()

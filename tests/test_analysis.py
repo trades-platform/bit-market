@@ -12,8 +12,8 @@ def _df(closes: list[float]) -> pd.DataFrame:
     return pd.DataFrame({"open": c, "high": c, "low": c, "close": c, "volume": 100.0}, index=idx)
 
 
-_RISING = list(range(1, 100))
-_FALLING = list(range(100, 1, -1))
+_RISING = list(range(1, 330))
+_FALLING = list(range(330, 1, -1))
 
 
 # --- Scoring helpers (task 4.1) ------------------------------------------
