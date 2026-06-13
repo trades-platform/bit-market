@@ -53,7 +53,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     layout: { attributionLogo: false },
     rightPriceScale: { borderVisible: false },
     timeScale: { borderVisible: false, timeVisible: false },
-    handleScroll: { mouseWheel: true, pressedMouseMove: false, horzTouchDrag: false, vertTouchDrag: false },
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: false },
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
     grid: {
       vertLines: { color: "#f0f0f0" },
@@ -424,8 +424,22 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     return e.clientX - el.getBoundingClientRect().left
   }
 
+  // Right button drives range selection. The browser context menu AND any
+  // right-button mouse-gesture (e.g. "go back") must be suppressed so the
+  // gesture only affects the chart. Cancel contextmenu, the non-primary
+  // auxclick, and the right mousedown/mouseup default actions.
+  function onContextMenu(e: MouseEvent): void {
+    e.preventDefault()
+  }
+  function onAuxClick(e: MouseEvent): void {
+    if (e.button === 2) e.preventDefault()
+  }
+  el.addEventListener("contextmenu", onContextMenu)
+  el.addEventListener("auxclick", onAuxClick)
+
   el.addEventListener("mousedown", (e: MouseEvent) => {
-    if (e.button !== 0 || draggingEdge) return
+    // Left button is reserved for panning; only the right button selects.
+    if (e.button !== 2 || draggingEdge) return
     e.preventDefault()
     pendingSelect = true
     activeSelect = false
@@ -449,7 +463,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     overlay.style.width = `${width}px`
   })
 
-  el.addEventListener("mouseup", () => {
+  el.addEventListener("mouseup", (e: MouseEvent) => {
+    // Cancel the right-button default action so a mouse-gesture engine cannot
+    // commit a "back" navigation; do NOT stopPropagation, the document-level
+    // mouseup must still run to reset any handle-drag state.
+    if (e.button === 2) e.preventDefault()
     if (!pendingSelect) return
     pendingSelect = false
     if (!activeSelect) {
@@ -475,6 +493,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   function dispose(): void {
     document.removeEventListener("mousemove", onDocMouseMove)
     document.removeEventListener("mouseup", onDocMouseUp)
+    el.removeEventListener("contextmenu", onContextMenu)
+    el.removeEventListener("auxclick", onAuxClick)
     chart.remove()
   }
 
