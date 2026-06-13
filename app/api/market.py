@@ -281,6 +281,76 @@ async def post_kline_images(body: BatchImageRequest) -> dict:
     return {"images": list(images)}
 
 
+class BatchPayloadEntry(BaseModel):
+    code: str
+    payload: ChartPayload | None
+
+
+class BatchPayloadResponse(BaseModel):
+    payloads: list[BatchPayloadEntry]
+
+
+@router.post("/kline/payloads", response_model=BatchPayloadResponse)
+async def post_kline_payloads(body: BatchImageRequest) -> BatchPayloadResponse:
+    """Engine-neutral chart payloads for many symbols in one request.
+
+    The client-rendered image wall fetches data here instead of server-rendered
+    PNGs: one batched ``batch_klines`` call per market group, then ``to_payload``
+    builds each symbol's OHLC + indicator series for lightweight-charts to draw
+    in the browser. Moving rendering to the client removes the server-side
+    matplotlib bottleneck entirely while keeping a single round-trip per chunk.
+    Routing matches the single ``/payload`` endpoint, so the wall stays visually
+    identical to the interactive chart. Per-symbol failures yield a null payload.
+    """
+    # Validate markets up front so a bad value is a clean 422 (not a null cell).
+    for market in {s.market for s in body.symbols if s.market}:
+        if market not in _VALID_MARKETS:
+            raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
+
+    # Group codes by market so each domain is fetched in a single batched call.
+    groups: dict[str | None, list[str]] = {}
+    for sym in body.symbols:
+        groups.setdefault(sym.market, []).append(sym.code)
+
+    def build_group(market: str | None, codes: list[str]) -> dict[str, ChartPayload]:
+        # Fetch + indicator computation are CPU/IO bound; run off the event loop.
+        try:
+            batch = _load_ohlc_batch(codes, body.interval, body.start, market)
+        except Exception:
+            logger.debug(
+                "market.kline.payloads.fetch_failed", market=market, codes=codes, exc_info=True
+            )
+            return {}
+        out: dict[str, ChartPayload] = {}
+        for code, df in batch.items():
+            if df is None or getattr(df, "empty", True):
+                continue
+            try:
+                out[code] = to_payload(code, df, body.config)
+            except Exception:
+                logger.debug("market.kline.payloads.build_failed", code=code, exc_info=True)
+                continue
+        return out
+
+    t0 = time.perf_counter()
+    built: dict[str, ChartPayload] = {}
+    for part in await asyncio.gather(
+        *(asyncio.to_thread(build_group, m, c) for m, c in groups.items())
+    ):
+        built.update(part)
+    build_ms = (time.perf_counter() - t0) * 1000
+
+    payloads = [BatchPayloadEntry(code=s.code, payload=built.get(s.code)) for s in body.symbols]
+    logger.info(
+        "market.kline.payloads",
+        symbols=len(body.symbols),
+        groups=len(groups),
+        built=sum(1 for p in payloads if p.payload is not None),
+        build_ms=round(build_ms),
+    )
+    return BatchPayloadResponse(payloads=payloads)
+
+
 class RangeRequest(BaseModel):
     """Inclusive datetime bounds for an interval-statistics query."""
 

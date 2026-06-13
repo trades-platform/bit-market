@@ -120,3 +120,32 @@ export async function klineImagesBatch(
   }
   return out
 }
+
+interface BatchPayloadResponse {
+  payloads: { code: string; payload: ChartPayload | null }[]
+}
+
+/**
+ * Fetch engine-neutral chart payloads for many symbols in one request, so the
+ * image wall can render each cell client-side with lightweight-charts instead of
+ * pulling server-rendered PNGs. One batched backend call per chunk; symbols that
+ * fail are omitted from the returned map.
+ */
+export async function klinePayloadsBatch(
+  items: BatchImageItem[],
+  config: IndicatorConfig,
+  interval = "1d",
+  start = "-1y",
+): Promise<Record<string, ChartPayload>> {
+  const { data } = await client.post<BatchPayloadResponse>(`/market/kline/payloads`, {
+    symbols: items,
+    config,
+    interval,
+    start,
+  })
+  const out: Record<string, ChartPayload> = {}
+  for (const it of data.payloads) {
+    if (it.payload) out[it.code] = it.payload
+  }
+  return out
+}

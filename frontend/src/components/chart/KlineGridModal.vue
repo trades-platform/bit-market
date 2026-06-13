@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from "vue"
 import { storeToRefs } from "pinia"
-import KlineImageCell from "./KlineImageCell.vue"
+import KlineChartCell from "./KlineChartCell.vue"
 import KlineModal from "./KlineModal.vue"
 import IndicatorControls from "./IndicatorControls.vue"
 import { ALL_INTERVALS } from "./intervals"
-import { klineImagesBatch, type BatchImageItem } from "../../api/kline"
+import { klinePayloadsBatch, type BatchImageItem } from "../../api/kline"
+import type { ChartPayload } from "./types"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 
-// A batch "image wall" of candlestick PNGs, one per screened instrument. Images
-// are cheap so dozens render smoothly; clicking a cell opens the full
-// interactive single-symbol modal. Indicator settings are the shared global
-// chartPrefs, so the wall and the interactive chart stay visually identical.
+// A batch "image wall" of candlestick charts, one per screened instrument. The
+// server returns lightweight chart payloads (OHLC + indicators) and each cell
+// renders locally with lightweight-charts, so the wall has no server-side
+// matplotlib cost; clicking a cell opens the full interactive single-symbol
+// modal. Indicator settings are the shared global chartPrefs, so the wall and
+// the interactive chart stay visually identical.
 const props = defineProps<{
   title: string
   items: { code: string; name: string; market?: string }[]
@@ -47,7 +50,7 @@ const gridColumns = computed(() =>
 
 // Cells reload when this token changes. Bump on interval switch immediately and
 // on indicator edits after a short debounce so dragging a value doesn't spam the
-// image endpoint.
+// payload endpoint.
 const version = ref(0)
 watch(interval, () => version.value++)
 
@@ -61,11 +64,11 @@ watch(
   { deep: true },
 )
 
-// --- Batch image loader -------------------------------------------------
+// --- Batch payload loader -----------------------------------------------
 // Cells report when they scroll into view; we coalesce those codes into a few
 // chunked, concurrency-limited batch requests instead of one HTTP round-trip
-// per cell. Results (data URIs) are pushed back to cells via the maps below.
-const images = reactive<Record<string, string>>({})
+// per cell. Results (chart payloads) are pushed back to cells via the maps below.
+const payloads = reactive<Record<string, ChartPayload>>({})
 const failed = reactive<Record<string, boolean>>({})
 const requested = new Set<string>() // codes already queued/fetched (dedupe)
 const pending = new Set<string>() // codes waiting for the next flush
@@ -73,7 +76,7 @@ const queue: string[][] = [] // chunks waiting for a free request slot
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let active = 0 // in-flight batch requests
 let gen = 0 // bumped on reset; stale responses are ignored
-const CHUNK = 6 // symbols per batch request (small = images stream in sooner)
+const CHUNK = 20 // symbols per batch request (client renders locally, so larger chunks cut round-trips)
 const MAX_CONCURRENT = 3 // simultaneous batch requests
 
 const marketByCode = computed(() => {
@@ -116,10 +119,10 @@ async function runChunk(codes: string[]) {
     market: marketByCode.value.get(c),
   }))
   try {
-    const map = await klineImagesBatch(batchItems, config.value, interval.value, intervalStart.value)
+    const map = await klinePayloadsBatch(batchItems, config.value, interval.value, intervalStart.value)
     if (myGen !== gen) return // a reset happened while in flight
     for (const c of codes) {
-      if (map[c]) images[c] = map[c]
+      if (map[c]) payloads[c] = map[c]
       else failed[c] = true
     }
   } catch {
@@ -128,7 +131,7 @@ async function runChunk(codes: string[]) {
   }
 }
 
-// On interval/indicator change, drop cached images and re-request whatever is
+// On interval/indicator change, drop cached payloads and re-request whatever is
 // visible (cells re-emit `visible` because they watch `version` too).
 function resetLoader() {
   gen++
@@ -139,7 +142,7 @@ function resetLoader() {
   queue.length = 0
   pending.clear()
   requested.clear()
-  for (const k of Object.keys(images)) delete images[k]
+  for (const k of Object.keys(payloads)) delete payloads[k]
   for (const k of Object.keys(failed)) delete failed[k]
 }
 watch(version, resetLoader)
@@ -227,12 +230,12 @@ onBeforeUnmount(() => {
         class="grid gap-4"
         :style="{ gridTemplateColumns: gridColumns }"
       >
-        <KlineImageCell
+        <KlineChartCell
           v-for="it in items"
           :key="it.code"
           :code="it.code"
           :name="it.name"
-          :src="images[it.code]"
+          :payload="payloads[it.code]"
           :failed="!!failed[it.code]"
           :version="version"
           @visible="onVisible"
