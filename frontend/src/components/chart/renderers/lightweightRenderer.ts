@@ -51,7 +51,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     width: el.clientWidth || 600,
     height: el.clientHeight || 400,
     layout: { attributionLogo: false },
-    rightPriceScale: { borderVisible: false },
+    leftPriceScale: { visible: true, borderVisible: false },
+    rightPriceScale: { visible: false },
     timeScale: { borderVisible: false, timeVisible: false },
     handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: false },
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
@@ -170,6 +171,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       borderDownColor: DOWN_COLOR,
       wickUpColor: UP_COLOR,
       wickDownColor: DOWN_COLOR,
+      priceScaleId: "left",
     })
     candleSeries = candles
     candles.setData(
@@ -196,6 +198,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         lineWidth: (style?.width ?? 1) as LineWidth,
         color: style?.color,
         priceLineVisible: false,
+        priceScaleId: "left",
       })
       series.setData(lineData(cols[0]))
       const period = key.replace("ma_", "")
@@ -211,6 +214,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
           color: bollStyle?.color ?? "#FB8C00",
           lineStyle: 2,
           priceLineVisible: false,
+          priceScaleId: "left",
         })
         series.setData(lineData(col))
       }
@@ -222,7 +226,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       if (panel === "volume") {
         const vol = chart.addSeries(
           HistogramSeries,
-          { priceFormat: { type: "volume" }, priceLineVisible: false },
+          { priceFormat: { type: "volume" }, priceLineVisible: false, priceScaleId: "left" },
           paneIndex,
         )
         vol.setData(
@@ -238,7 +242,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         const macdSlowColor = payload.indicator_styles?.ma_60?.color ?? "#228B22"
         const histSeries = chart.addSeries(
           HistogramSeries,
-          { priceLineVisible: false },
+          { priceLineVisible: false, priceScaleId: "left" },
           paneIndex,
         )
         histSeries.setData(
@@ -250,13 +254,13 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         )
         const lineSeries = chart.addSeries(
           LineSeries,
-          { lineWidth: 1, color: macdFastColor, priceLineVisible: false },
+          { lineWidth: 1, color: macdFastColor, priceLineVisible: false, priceScaleId: "left" },
           paneIndex,
         )
         lineSeries.setData(lineData(line))
         const signalSeries = chart.addSeries(
           LineSeries,
-          { lineWidth: 1, color: macdSlowColor, priceLineVisible: false },
+          { lineWidth: 1, color: macdSlowColor, priceLineVisible: false, priceScaleId: "left" },
           paneIndex,
         )
         signalSeries.setData(lineData(signal))
