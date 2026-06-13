@@ -119,6 +119,24 @@ async def get_kline_image(symbol: str, volume: bool = True, market: str | None =
     return Response(content=png, media_type="image/png")
 
 
+@router.post("/kline/{symbol}/image")
+async def post_kline_image(
+    symbol: str,
+    config: IndicatorConfig,
+    interval: str = "1d",
+    start: str = "-1y",
+    market: str | None = None,
+) -> Response:
+    """Static PNG rendered with a caller-supplied indicator configuration.
+
+    Mirrors the interactive ``/payload`` endpoint so a batch image wall can reuse
+    the same persisted indicator settings (MA/BOLL/MACD) and stay visually
+    consistent with the full interactive chart.
+    """
+    png = render_image(_load_ohlc(symbol, interval, start, market), config, title=symbol)
+    return Response(content=png, media_type="image/png")
+
+
 class RangeRequest(BaseModel):
     """Inclusive datetime bounds for an interval-statistics query."""
 

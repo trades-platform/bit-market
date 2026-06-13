@@ -11,6 +11,7 @@ import {
 } from "../api/screening"
 import { classifyFutures, classifyLabel, classifyColor, futuresMarket } from "../utils/futures"
 import KlineModal from "../components/chart/KlineModal.vue"
+import KlineGridModal from "../components/chart/KlineGridModal.vue"
 
 // --- Catalog list (existing) ---------------------------------------------
 const instruments = ref<Instrument[]>([])
@@ -39,6 +40,9 @@ function openKline(code: string, name: string) {
   klineMarket.value = futuresMarket(code)
   showKlineModal.value = true
 }
+
+// Batch image-wall modal over the current screening results.
+const showGridModal = ref(false)
 
 // --- Screening scope -----------------------------------------------------
 // Futures-scoped screening: only futures groups are offered.
@@ -377,6 +381,17 @@ function scoreColor(v: number): string {
         >
           {{ view === "catalog" ? "查看筛选结果" : "返回目录" }}
         </button>
+        <button
+          v-if="view === 'screen' && hasRun && rows.length"
+          type="button"
+          @click="showGridModal = true"
+          class="inline-flex items-center gap-1.5 rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
+        >
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z" />
+          </svg>
+          批量看图
+        </button>
       </div>
       <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
@@ -688,5 +703,13 @@ function scoreColor(v: number): string {
     :name="klineName"
     :market="klineMarket"
     @close="showKlineModal = false"
+  />
+
+  <!-- Batch image wall -->
+  <KlineGridModal
+    v-if="showGridModal"
+    title="期货筛选结果"
+    :items="sortedRows.map((r) => ({ code: r.code, name: r.name, market: futuresMarket(r.code) }))"
+    @close="showGridModal = false"
   />
 </template>

@@ -64,3 +64,26 @@ export function klineImageUrl(symbol: string, volume = true, market?: string): s
   if (market) q.set("market", market)
   return `/api/v1/market/kline/${symbol}/image?${q.toString()}`
 }
+
+/**
+ * Render the candlestick PNG for a caller-supplied indicator config and return
+ * a blob object URL. Goes through the axios client so the Bearer token is sent;
+ * callers must revoke the URL with URL.revokeObjectURL when done.
+ */
+export async function klineImageObjectUrl(
+  symbol: string,
+  config: IndicatorConfig,
+  interval = "1d",
+  start = "-1y",
+  market?: string,
+): Promise<string> {
+  const { data } = await client.post<Blob>(
+    `/market/kline/${symbol}/image`,
+    config,
+    {
+      params: { interval, start, ...(market ? { market } : {}) },
+      responseType: "blob",
+    },
+  )
+  return URL.createObjectURL(data)
+}

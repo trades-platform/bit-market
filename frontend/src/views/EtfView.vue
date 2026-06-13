@@ -10,6 +10,7 @@ import {
 } from "../api/screening"
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
+import KlineGridModal from "../components/chart/KlineGridModal.vue"
 
 // Kline modal state
 const klineSymbol = ref("")
@@ -20,6 +21,9 @@ function openKline(code: string, name: string) {
   klineName.value = name
   showKlineModal.value = true
 }
+
+// Batch image-wall modal over the current screening results.
+const showGridModal = ref(false)
 
 // ETF-scoped screening: only ETF groups are offered, so every run filters ETFs.
 const groups = ref<Group[]>([])
@@ -450,6 +454,17 @@ function dirColor(d: string): string {
           </svg>
           {{ analyzing ? "分析中..." : "分析" }}
         </button>
+        <button
+          v-if="view === 'screen' && hasRun && rows.length"
+          type="button"
+          @click="showGridModal = true"
+          class="inline-flex items-center gap-1.5 rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
+        >
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z" />
+          </svg>
+          批量看图
+        </button>
       </div>
       <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
@@ -860,5 +875,13 @@ function dirColor(d: string): string {
     :symbol="klineSymbol"
     :name="klineName"
     @close="showKlineModal = false"
+  />
+
+  <!-- Batch image wall -->
+  <KlineGridModal
+    v-if="showGridModal"
+    title="ETF 筛选结果"
+    :items="sortedRows.map((r) => ({ code: r.code, name: r.name }))"
+    @close="showGridModal = false"
   />
 </template>

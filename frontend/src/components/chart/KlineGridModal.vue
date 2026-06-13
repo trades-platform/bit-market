@@ -1,0 +1,181 @@
+<script setup lang="ts">
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue"
+import { storeToRefs } from "pinia"
+import KlineImageCell from "./KlineImageCell.vue"
+import KlineModal from "./KlineModal.vue"
+import IndicatorControls from "./IndicatorControls.vue"
+import { ALL_INTERVALS } from "./intervals"
+import { useChartPrefsStore } from "../../stores/chartPrefs"
+
+// A batch "image wall" of candlestick PNGs, one per screened instrument. Images
+// are cheap so dozens render smoothly; clicking a cell opens the full
+// interactive single-symbol modal. Indicator settings are the shared global
+// chartPrefs, so the wall and the interactive chart stay visually identical.
+const props = defineProps<{
+  title: string
+  items: { code: string; name: string; market?: string }[]
+}>()
+
+const emit = defineEmits<{ close: [] }>()
+
+const prefs = useChartPrefsStore()
+const { config } = storeToRefs(prefs)
+const showSettings = ref(false)
+
+// Interval and column count are persisted view preferences (chartPrefs), so the
+// wall reopens with the same layout the user last chose.
+const { gridInterval: interval, gridCols: cols } = storeToRefs(prefs)
+const intervalStart = computed(
+  () => ALL_INTERVALS.find((iv) => iv.value === interval.value)?.start ?? "-1y",
+)
+
+// Columns per row. 0 = auto-fill (responsive); a fixed number forces that many
+// columns so the user can trade off chart size vs how many fit on screen.
+const COL_OPTIONS = [
+  { label: "自动", value: 0 },
+  { label: "2", value: 2 },
+  { label: "3", value: 3 },
+  { label: "4", value: 4 },
+  { label: "6", value: 6 },
+]
+const gridColumns = computed(() =>
+  cols.value > 0
+    ? `repeat(${cols.value}, minmax(0, 1fr))`
+    : "repeat(auto-fill, minmax(280px, 1fr))",
+)
+
+// Cells reload when this token changes. Bump on interval switch immediately and
+// on indicator edits after a short debounce so dragging a value doesn't spam the
+// image endpoint.
+const version = ref(0)
+watch(interval, () => version.value++)
+
+let configTimer: ReturnType<typeof setTimeout> | null = null
+watch(
+  config,
+  () => {
+    if (configTimer) clearTimeout(configTimer)
+    configTimer = setTimeout(() => version.value++, 400)
+  },
+  { deep: true },
+)
+
+// Detail view: clicking a cell opens the existing interactive modal on top.
+const detail = ref<{ code: string; name: string; market?: string } | null>(null)
+
+function onEsc(e: KeyboardEvent) {
+  if (e.key !== "Escape") return
+  if (detail.value) detail.value = null
+  else emit("close")
+}
+onMounted(() => window.addEventListener("keydown", onEsc))
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onEsc)
+  if (configTimer) clearTimeout(configTimer)
+})
+</script>
+
+<template>
+  <div class="fixed inset-0 z-50 flex flex-col bg-white">
+    <!-- Header -->
+    <header class="relative z-30 flex items-center gap-4 border-b border-gray-200 px-5 py-3">
+      <h2 class="text-lg font-semibold text-gray-800">
+        {{ title }}
+        <span class="ml-2 text-sm font-normal text-gray-400">{{ items.length }} 只</span>
+      </h2>
+
+      <!-- Interval (single select) -->
+      <div class="flex flex-wrap gap-1">
+        <button
+          v-for="iv in ALL_INTERVALS"
+          :key="iv.value"
+          type="button"
+          class="rounded px-2.5 py-1 text-xs font-medium transition"
+          :class="interval === iv.value
+            ? 'bg-blue-600 text-white'
+            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+          @click="interval = iv.value"
+        >{{ iv.label }}</button>
+      </div>
+
+      <!-- Columns per row -->
+      <div class="flex items-center gap-1">
+        <span class="text-xs text-gray-400">列</span>
+        <button
+          v-for="opt in COL_OPTIONS"
+          :key="opt.value"
+          type="button"
+          class="rounded px-2 py-1 text-xs font-medium transition"
+          :class="cols === opt.value
+            ? 'bg-gray-700 text-white'
+            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+          @click="cols = opt.value"
+        >{{ opt.label }}</button>
+      </div>
+
+      <!-- Settings toggle -->
+      <button
+        type="button"
+        class="ml-auto flex h-8 w-8 items-center justify-center rounded border border-gray-200 text-gray-600 hover:bg-gray-50"
+        title="指标设置"
+        @click="showSettings = !showSettings"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+      </button>
+
+      <!-- Close -->
+      <button
+        type="button"
+        class="flex h-8 w-8 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+        @click="emit('close')"
+      >✕</button>
+    </header>
+
+    <!-- Body -->
+    <div class="min-h-0 flex-1 overflow-y-auto p-4">
+      <p v-if="!items.length" class="py-10 text-center text-sm text-gray-400">没有可显示的标的。</p>
+      <div
+        v-else
+        class="grid gap-4"
+        :style="{ gridTemplateColumns: gridColumns }"
+      >
+        <KlineImageCell
+          v-for="it in items"
+          :key="it.code"
+          :code="it.code"
+          :name="it.name"
+          :market="it.market"
+          :config="config"
+          :interval="interval"
+          :start="intervalStart"
+          :version="version"
+          @open="detail = { code: it.code, name: it.name, market: it.market }"
+        />
+      </div>
+    </div>
+
+    <!-- Settings panel (fixed right) -->
+    <div
+      v-if="showSettings"
+      class="fixed right-0 top-[57px] bottom-0 z-40 w-64 overflow-y-auto border-l border-gray-200 bg-white p-4 shadow-lg"
+    >
+      <div class="mb-3 flex items-center justify-between">
+        <p class="text-sm font-semibold text-gray-700">指标设置</p>
+        <button type="button" class="text-gray-400 hover:text-gray-600" @click="showSettings = false">✕</button>
+      </div>
+      <IndicatorControls :config="config" />
+    </div>
+
+    <!-- Detail: interactive single-symbol modal on top -->
+    <KlineModal
+      v-if="detail"
+      :symbol="detail.code"
+      :name="detail.name"
+      :market="detail.market"
+      @close="detail = null"
+    />
+  </div>
+</template>

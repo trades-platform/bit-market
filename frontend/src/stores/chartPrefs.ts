@@ -12,12 +12,18 @@ const SCHEMA_VERSION = 1
 const VALID_ENGINES: ChartEngine[] = ["echarts", "lightweight"]
 const DEFAULT_INTERVALS = ["1d"]
 const DEFAULT_ENGINE: ChartEngine = "lightweight"
+// Batch image-wall preferences. 0 columns = responsive auto-fill.
+const VALID_GRID_COLS = [0, 2, 3, 4, 6]
+const DEFAULT_GRID_COLS = 0
+const DEFAULT_GRID_INTERVAL = "1d"
 
 interface StoredPrefs {
   version: number
   intervals: string[]
   config: IndicatorConfig
   engine: ChartEngine
+  gridCols: number
+  gridInterval: string
 }
 
 function readStorage(): unknown {
@@ -69,6 +75,8 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
   const intervals = ref<string[]>([...DEFAULT_INTERVALS])
   const config = reactive<IndicatorConfig>(defaultIndicatorConfig())
   const engine = ref<ChartEngine>(DEFAULT_ENGINE)
+  const gridCols = ref<number>(DEFAULT_GRID_COLS)
+  const gridInterval = ref<string>(DEFAULT_GRID_INTERVAL)
 
   // Suppress the persist watchers for the duration of a reset so the cleared
   // storage is not immediately rewritten by the value changes reset triggers.
@@ -92,6 +100,16 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
       typeof p.engine === "string" && VALID_ENGINES.includes(p.engine)
         ? p.engine
         : DEFAULT_ENGINE
+
+    gridCols.value =
+      typeof p.gridCols === "number" && VALID_GRID_COLS.includes(p.gridCols)
+        ? p.gridCols
+        : DEFAULT_GRID_COLS
+
+    gridInterval.value =
+      typeof p.gridInterval === "string" && INTERVAL_VALUES.includes(p.gridInterval)
+        ? p.gridInterval
+        : DEFAULT_GRID_INTERVAL
   }
 
   function persist(): void {
@@ -101,6 +119,8 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
       intervals: intervals.value,
       config,
       engine: engine.value,
+      gridCols: gridCols.value,
+      gridInterval: gridInterval.value,
     })
   }
 
@@ -109,6 +129,8 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
     intervals.value = [...DEFAULT_INTERVALS]
     Object.assign(config, defaultIndicatorConfig())
     engine.value = DEFAULT_ENGINE
+    gridCols.value = DEFAULT_GRID_COLS
+    gridInterval.value = DEFAULT_GRID_INTERVAL
     removeStorage()
     // Re-enable persistence only after the change-driven watchers have flushed.
     nextTick(() => {
@@ -123,6 +145,8 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
   watch(intervals, persist, { deep: true })
   watch(config, persist, { deep: true })
   watch(engine, persist)
+  watch(gridCols, persist)
+  watch(gridInterval, persist)
 
-  return { intervals, config, engine, reset }
+  return { intervals, config, engine, gridCols, gridInterval, reset }
 })
