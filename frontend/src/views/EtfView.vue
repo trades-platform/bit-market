@@ -26,6 +26,9 @@ const groups = ref<Group[]>([])
 // Group dropdown selection: "all" screens every ETF (incl. ungrouped),
 // otherwise a single group id.
 const groupSelection = ref<string>("all")
+// A "持仓" (holdings) group, if present, is surfaced first in the dropdown.
+const holdingGroup = computed(() => groups.value.find((g) => g.name === "持仓"))
+const otherGroups = computed(() => groups.value.filter((g) => g.name !== "持仓"))
 // Backend scope for a run: all ETFs by type, or a single group's instruments.
 const screenScope = computed<{ group_ids: number[]; instrument_type?: string }>(() => {
   if (groupSelection.value === "all") return { group_ids: [], instrument_type: "etf" }
@@ -251,6 +254,8 @@ onMounted(async () => {
   try {
     const [groupList, catalog] = await Promise.all([listGroups("etf"), getScreeners()])
     groups.value = groupList
+    // Default the dropdown to the "持仓" group when it exists.
+    if (holdingGroup.value) groupSelection.value = String(holdingGroup.value.id)
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
     if (catalog.screeners.length) {
@@ -701,8 +706,11 @@ function dirColor(d: string): string {
               v-model="groupSelection"
               class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
             >
+              <option v-if="holdingGroup" :value="String(holdingGroup.id)">
+                {{ holdingGroup.name }}
+              </option>
               <option value="all">全部分组</option>
-              <option v-for="g in groups" :key="g.id" :value="String(g.id)">
+              <option v-for="g in otherGroups" :key="g.id" :value="String(g.id)">
                 {{ g.name }}
               </option>
             </select>
@@ -711,28 +719,21 @@ function dirColor(d: string): string {
           <!-- Conditions: each indicator picks its own periods & ranges (AND) -->
           <div>
             <div class="flex items-center justify-between gap-2">
-              <h3 class="text-sm font-semibold text-gray-700">筛选条件（多指标取交集）</h3>
+              <h3 class="text-sm font-semibold text-gray-700">筛选条件</h3>
               <button
                 type="button"
                 @click="addCondition"
                 class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
               >
-                + 添加指标
+                + 指标
               </button>
             </div>
-            <p class="mt-1 text-xs text-gray-400">
-              每个指标可单独选择周期与区间；ETF 需同时满足全部条件。
-            </p>
 
             <div class="mt-3 space-y-3">
-              <div
-                v-for="(c, ci) in conditions"
-                :key="c.id"
-                class="rounded-lg border border-gray-200"
-              >
+              <div v-for="(c, ci) in conditions" :key="c.id">
                 <!-- Indicator picker + remove -->
-                <div class="flex items-center gap-2 border-b border-gray-100 bg-gray-50 px-3 py-2">
-                  <span class="text-xs font-semibold text-gray-400">指标 {{ ci + 1 }}</span>
+                <div class="flex items-center gap-2 px-1 py-1.5">
+                  <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
                   <select
                     :value="c.screener"
                     @change="changeScreener(c, ($event.target as HTMLSelectElement).value)"
@@ -756,11 +757,11 @@ function dirColor(d: string): string {
                 </div>
 
                 <!-- Period rows, each with its own range -->
-                <div class="space-y-2 px-3 py-2.5">
+                <div class="space-y-1.5 pl-5">
                   <div
                     v-for="p in c.periods"
                     :key="p.id"
-                    class="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md bg-gray-50/70 px-2.5 py-2 sm:flex-nowrap"
+                    class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap"
                   >
                     <select
                       v-model="p.freq"
@@ -814,7 +815,7 @@ function dirColor(d: string): string {
                     @click="addPeriod(c)"
                     class="text-xs font-medium text-blue-600 transition hover:text-blue-700"
                   >
-                    + 添加周期
+                    + 周期
                   </button>
                 </div>
               </div>

@@ -22,6 +22,9 @@ function openKline(code: string, name: string) {
 
 const groups = ref<Group[]>([])
 const groupSelection = ref<string>("all")
+// A "持仓" (holdings) group, if present, is surfaced first in the dropdown.
+const holdingGroup = computed(() => groups.value.find((g) => g.name === "持仓"))
+const otherGroups = computed(() => groups.value.filter((g) => g.name !== "持仓"))
 const screenScope = computed<{ group_ids: number[]; instrument_type?: string }>(() => {
   if (groupSelection.value === "all") return { group_ids: [], instrument_type: "cn_stock" }
   const id = Number(groupSelection.value)
@@ -155,6 +158,8 @@ onMounted(async () => {
   try {
     const [groupList, catalog] = await Promise.all([listGroups("cn_stock"), getScreeners()])
     groups.value = groupList
+    // Default the dropdown to the "持仓" group when it exists.
+    if (holdingGroup.value) groupSelection.value = String(holdingGroup.value.id)
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
     if (catalog.screeners.length) {
@@ -401,8 +406,11 @@ function scoreColor(v: number): string {
               v-model="groupSelection"
               class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
             >
+              <option v-if="holdingGroup" :value="String(holdingGroup.id)">
+                {{ holdingGroup.name }}
+              </option>
               <option value="all">全部分组</option>
-              <option v-for="g in groups" :key="g.id" :value="String(g.id)">
+              <option v-for="g in otherGroups" :key="g.id" :value="String(g.id)">
                 {{ g.name }}
               </option>
             </select>
