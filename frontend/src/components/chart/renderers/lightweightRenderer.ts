@@ -437,7 +437,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   el.addEventListener("contextmenu", onContextMenu)
   el.addEventListener("auxclick", onAuxClick)
 
-  el.addEventListener("mousedown", (e: MouseEvent) => {
+  function onSelectMouseDown(e: MouseEvent): void {
     // Left button is reserved for panning; only the right button selects.
     if (e.button !== 2 || draggingEdge) return
     e.preventDefault()
@@ -445,9 +445,9 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     activeSelect = false
     startX = elX(e)
     brushActive = false
-  })
+  }
 
-  el.addEventListener("mousemove", (e: MouseEvent) => {
+  function onSelectMouseMove(e: MouseEvent): void {
     if (!pendingSelect) return
     const currentX = elX(e)
     const dist = Math.abs(currentX - startX)
@@ -461,9 +461,9 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     const width = Math.abs(currentX - startX)
     overlay.style.left = `${left}px`
     overlay.style.width = `${width}px`
-  })
+  }
 
-  el.addEventListener("mouseup", (e: MouseEvent) => {
+  function onSelectMouseUp(e: MouseEvent): void {
     // Cancel the right-button default action so a mouse-gesture engine cannot
     // commit a "back" navigation; do NOT stopPropagation, the document-level
     // mouseup must still run to reset any handle-drag state.
@@ -480,7 +480,40 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     }
     activeSelect = false
     emitRange()
-  })
+  }
+  el.addEventListener("mousedown", onSelectMouseDown)
+  el.addEventListener("mousemove", onSelectMouseMove)
+  el.addEventListener("mouseup", onSelectMouseUp)
+
+  // A plain left click on empty space clears an existing selection. Left-drag
+  // still pans the chart, so only a click that stays within the drag threshold
+  // (i.e. not a pan) clears. Handle/edge clicks set `draggingEdge` and stop
+  // propagation, so they never reach this listener and won't clear the band.
+  let leftDownX: number | null = null
+  let leftMoved = false
+  function onClearMouseDown(e: MouseEvent): void {
+    if (e.button !== 0 || draggingEdge) return
+    leftDownX = elX(e)
+    leftMoved = false
+  }
+  function onClearMouseMove(e: MouseEvent): void {
+    if (leftDownX == null) return
+    if (Math.abs(elX(e) - leftDownX) > DRAG_THRESHOLD) leftMoved = true
+  }
+  function onClearMouseUp(e: MouseEvent): void {
+    if (e.button !== 0) return
+    const wasClick = leftDownX != null && !leftMoved
+    leftDownX = null
+    leftMoved = false
+    if (!wasClick || draggingEdge || overlay.style.display === "none") return
+    overlay.style.display = "none"
+    brushActive = false
+    hideRangeStats()
+    if (rangeCb) rangeCb({ from: "", to: "" })
+  }
+  el.addEventListener("mousedown", onClearMouseDown)
+  el.addEventListener("mousemove", onClearMouseMove)
+  el.addEventListener("mouseup", onClearMouseUp)
 
   function highlightRange(from: string, to: string): void {
     chart.timeScale().setVisibleRange({ from: from as Time, to: to as Time })
@@ -495,6 +528,17 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     document.removeEventListener("mouseup", onDocMouseUp)
     el.removeEventListener("contextmenu", onContextMenu)
     el.removeEventListener("auxclick", onAuxClick)
+    el.removeEventListener("mousedown", onSelectMouseDown)
+    el.removeEventListener("mousemove", onSelectMouseMove)
+    el.removeEventListener("mouseup", onSelectMouseUp)
+    el.removeEventListener("mousedown", onClearMouseDown)
+    el.removeEventListener("mousemove", onClearMouseMove)
+    el.removeEventListener("mouseup", onClearMouseUp)
+    // Remove the DOM nodes this renderer appended to the shared container so a
+    // re-create (e.g. engine toggle) doesn't leave orphaned overlays/tooltips.
+    overlay.remove()
+    tooltip.remove()
+    rangeTooltip.remove()
     chart.remove()
   }
 
