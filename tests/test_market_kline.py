@@ -55,7 +55,7 @@ def test_kline_indicators_only():
     res = client.post(f"/api/v1/market/kline/{SYMBOL}/indicators", json=config)
     assert res.status_code == 200
     data = res.json()
-    assert set(data.keys()) == {"indicators", "indicator_map", "sub_panels"}
+    assert set(data.keys()) == {"indicators", "indicator_map", "indicator_styles", "sub_panels"}
     assert data["sub_panels"] == []
     assert "sma_10" in data["indicators"]
 

@@ -10,6 +10,8 @@ before any application module is imported.
 import os
 from pathlib import Path
 
+import pytest
+
 _TEST_DB_PATH = Path("data/test.db")
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_PATH.as_posix()}"
 
@@ -17,3 +19,19 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_PATH.as_posix()}"
 _TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 if _TEST_DB_PATH.exists():
     _TEST_DB_PATH.unlink()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _configure_market_data():
+    """Configure core-data domain routing for the test session.
+
+    The market/K-line endpoints call core-data's ``get_kline``, which needs a
+    backend route per domain. The app sets these up in its ``lifespan``, but the
+    tests use a bare ``TestClient(app)`` that never runs ``lifespan``, so the
+    routes must be configured here.
+    """
+    from app.core.config import get_settings
+    from app.main import configure_market_data
+
+    configure_market_data(get_settings())
+    yield
