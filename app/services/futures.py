@@ -16,6 +16,28 @@ logger = structlog.get_logger()
 # The three nanhua domains to sync.
 _DOMAINS = ["cn_future_main", "cn_future_index", "cn_future_continuous"]
 
+#: Futures category -> nanhua market domain.
+FUTURES_CATEGORY_DOMAINS: dict[str, str] = {
+    "index": "cn_future_index",  # 期货指数 (XX8888)
+    "continuous": "cn_future_continuous",  # 主力连续 (XX9999)
+    "main": "cn_future_main",  # 主力合约 (dated, e.g. au2608)
+}
+
+
+def classify_future_category(code: str) -> str:
+    """Classify a futures code into ``index`` / ``continuous`` / ``main`` by suffix."""
+    upper = code.upper()
+    if upper.endswith("8888"):
+        return "index"
+    if upper.endswith("9999"):
+        return "continuous"
+    return "main"
+
+
+def future_domain_for_code(code: str) -> str:
+    """Return the nanhua market domain for a futures code."""
+    return FUTURES_CATEGORY_DOMAINS[classify_future_category(code)]
+
 
 class SyncResult(BaseModel):
     added: int = 0

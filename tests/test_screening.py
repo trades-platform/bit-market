@@ -22,8 +22,9 @@ def _df(closes: list[float]) -> pd.DataFrame:
 
 
 def test_provider_reports_skipped_codes():
-    def fake_fetch(codes, *, freq, start, adjust, source):
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
         assert source == "tickflow" and freq == "1d" and adjust == "forward"
+        assert market is None  # equities carry no futures domain
         return {"588000": _df([1, 2, 3])}  # "510300" missing
 
     provider = MarketDataProvider(fetch=fake_fetch)
@@ -35,6 +36,30 @@ def test_provider_reports_skipped_codes():
 def test_provider_empty_codes():
     provider = MarketDataProvider(fetch=lambda *a, **k: {})
     assert provider.fetch([], min_bars=10) == ({}, [])
+
+
+def test_provider_splits_by_market_and_merges():
+    # A mixed futures + equity request is split into one batch per
+    # (market, source) group and merged back together.
+    calls: list[tuple[tuple[str, ...], str, str | None]] = []
+
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
+        calls.append((tuple(codes), source, market))
+        return {c: _df([1, 2, 3]) for c in codes}
+
+    provider = MarketDataProvider(fetch=fake_fetch)
+    data, skipped = provider.fetch(
+        ["588000", "AU8888"],
+        min_bars=2,
+        markets={"AU8888": "cn_future_index"},
+    )
+    assert set(data) == {"588000", "AU8888"}
+    assert skipped == []
+    by_source = {source: (codes, market) for codes, source, market in calls}
+    # Equities stay on the default backend with no market hint...
+    assert by_source["tickflow"] == (("588000",), None)
+    # ...futures are routed to nanhua with their domain.
+    assert by_source["nanhua"] == (("AU8888",), "cn_future_index")
 
 
 # --- Registry (task 3.3) -------------------------------------------------
@@ -283,7 +308,7 @@ class _FakeProvider:
         self._data = data
         self._skipped = skipped or []
 
-    def fetch(self, codes, min_bars=60, freq=None):
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
         data = {c: df for c, df in self._data.items() if c in codes}
         skipped = [c for c in codes if c not in data] + self._skipped
         return data, skipped

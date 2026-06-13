@@ -10,6 +10,7 @@ import { useChartPrefsStore } from "../../stores/chartPrefs"
 const props = defineProps<{
   symbol: string
   name?: string
+  market?: string
 }>()
 
 const emit = defineEmits<{ close: [] }>()
@@ -63,7 +64,7 @@ async function loadInterval(iv: IntervalDef) {
   loadingKeys.value.push(iv.value)
   delete errors.value[iv.value]
   try {
-    payloads.value[iv.value] = await getKlinePayload(props.symbol, config.value, iv.value, iv.start)
+    payloads.value[iv.value] = await getKlinePayload(props.symbol, config.value, iv.value, iv.start, props.market)
   } catch {
     errors.value[iv.value] = "加载失败"
   } finally {

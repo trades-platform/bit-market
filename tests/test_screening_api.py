@@ -23,7 +23,7 @@ class _FakeProvider:
     def __init__(self, data):
         self._data = data
 
-    def fetch(self, codes, min_bars=60, freq=None):
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
         data = {c: df for c, df in self._data.items() if c in codes}
         skipped = [c for c in codes if c not in data]
         return data, skipped

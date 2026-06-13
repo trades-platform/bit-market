@@ -22,6 +22,8 @@ export interface ScreenRequest {
   params: Record<string, unknown>
   // When set, screen every instrument of this type (including ungrouped ones).
   instrument_type?: string
+  // Narrows a futures screen to one category; ignored for non-futures scopes.
+  futures_category?: "index" | "continuous" | "main"
 }
 
 export interface FrequencyOption {

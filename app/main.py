@@ -22,6 +22,10 @@ def configure_market_data(settings: Settings) -> None:
     for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
         core_data_config.set_route(domain, default_chain)
 
+    # Futures domains are served only by the nanhua backend.
+    for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
+        core_data_config.set_route(domain, ["nanhua"])
+
     if not settings.tickflow_api_key:
         return
 

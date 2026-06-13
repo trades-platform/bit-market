@@ -10,6 +10,8 @@ from core_data import Frequency
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instrument import InstrumentType
+from app.crud.group import list_group_instruments, list_groups
+from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.instrument_scope import resolve_by_type, resolve_instruments
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
@@ -17,6 +19,8 @@ from app.core.timing import log_timing
 from app.services.indicators import MIN_BARS
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
+#: Conventional name of the per-user futures group whose members are excluded.
+_BLACKLIST_GROUP_NAME = "黑名单"
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class ScreeningService:
         params: dict[str, Any] | None = None,
         frequency: str | None = None,
         instrument_type: InstrumentType | None = None,
+        futures_category: str | None = None,
     ) -> ScreenRun:
         screener = self._registry.get(screener_name)  # raises KeyError if unknown
         parsed = screener.params_model(**(params or {}))
@@ -74,8 +79,29 @@ class ScreeningService:
                 instruments = await resolve_by_type(session, user_id, instrument_type)
             else:
                 instruments = await resolve_instruments(session, user_id, group_ids)
+
+            # Futures-only: narrow to the requested category (index/continuous/main)
+            # and drop blacklisted contracts. Non-futures instruments are untouched.
+            if futures_category is not None:
+                instruments = [
+                    inst
+                    for inst in instruments
+                    if inst.type != InstrumentType.FUTURES
+                    or classify_future_category(inst.code) == futures_category
+                ]
+            blacklist = await self._blacklisted_futures_codes(session, user_id)
+            if blacklist:
+                instruments = [inst for inst in instruments if inst.code not in blacklist]
+
             name_by_code = {inst.code: inst.name for inst in instruments}
             codes = list(name_by_code)
+            # Route each futures code to its nanhua market domain; equities/ETFs
+            # stay on the default backend.
+            markets = {
+                inst.code: future_domain_for_code(inst.code)
+                for inst in instruments
+                if inst.type == InstrumentType.FUTURES
+            }
 
             min_bars = screener.required_bars(parsed)
             # Screeners share one warm-up threshold (``MIN_BARS``); fetch at
@@ -85,7 +111,7 @@ class ScreeningService:
             # ``fetch`` is blocking (network IO); run it off the event loop so
             # concurrent screen requests can overlap their data fetches.
             data, skipped = await asyncio.to_thread(
-                self._provider.fetch, codes, min_bars=fetch_bars, freq=freq
+                self._provider.fetch, codes, min_bars=fetch_bars, freq=freq, markets=markets
             )
 
             results: list[ScreenResult] = []
@@ -119,6 +145,21 @@ class ScreeningService:
             skipped=skipped,
             evaluated=evaluated,
         )
+
+    async def _blacklisted_futures_codes(
+        self, session: AsyncSession, user_id: int
+    ) -> set[str]:
+        """Codes in the user's conventional ``黑名单`` futures group (futures-only).
+
+        Returns an empty set when no such group exists or it is empty, making
+        blacklist exclusion a no-op for users who never created one.
+        """
+        groups = await list_groups(session, user_id, InstrumentType.FUTURES)
+        group = next((g for g in groups if g.name == _BLACKLIST_GROUP_NAME), None)
+        if group is None:
+            return set()
+        members = await list_group_instruments(session, group)
+        return {inst.code for inst in members}
 
     def describe_screeners(self) -> list[dict[str, Any]]:
         """UI metadata for every registered screener (name, label, params)."""

@@ -1,16 +1,34 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from core_data import get_kline as fetch_kline
 
 from app.services.kline import (
     ChartPayload,
     IndicatorConfig,
+    RangeStats,
+    analyze_range,
     render_image,
     to_payload,
 )
 
 router = APIRouter(prefix="/market", tags=["market"])
+
+# Market domains core-data is configured to route (see ``configure_market_data``
+# in ``app.main``). A caller-supplied ``market`` must be one of these.
+_VALID_MARKETS = frozenset(
+    {
+        "cn_stock",
+        "cn_index",
+        "cn_fund",
+        "cn_etf",
+        "cn_future",
+        "cn_future_index",
+        "cn_future_continuous",
+        "cn_future_main",
+    }
+)
 
 MOCK_INDICES = [
     {"name": "上证综指", "value": 3356.72, "change": 12.35, "change_percent": 0.37},
@@ -38,27 +56,53 @@ async def get_quotes():
     return MOCK_QUOTES
 
 
-def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y"):
-    """Fetch real OHLCV data for a symbol via core-data."""
+def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None):
+    """Fetch real OHLCV data for a symbol via core-data.
+
+    When ``market`` is supplied by the caller (e.g. the futures view sends a
+    ``cn_future_*`` domain) it is validated against the known routing domains and
+    forwarded to core-data so the request hits the right backend; futures domains
+    additionally route through nanhua. Without a ``market`` the default core-data
+    routing is used.
+    """
+    if market:
+        if market not in _VALID_MARKETS:
+            raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
+        source = "nanhua" if market.startswith("cn_future") else None
+        return fetch_kline(symbol, interval, market=market, start=start, source=source)
     return fetch_kline(symbol, interval, start=start)
 
 
 @router.get("/kline/{symbol}", response_model=ChartPayload)
-async def get_kline(symbol: str, interval: str = "1d", start: str = "-1y") -> ChartPayload:
+async def get_kline(
+    symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None
+) -> ChartPayload:
     """Engine-neutral K-line payload with default indicators (volume on)."""
-    return to_payload(symbol, _load_ohlc(symbol, interval, start), IndicatorConfig())
+    return to_payload(symbol, _load_ohlc(symbol, interval, start, market), IndicatorConfig())
 
 
 @router.post("/kline/{symbol}/payload", response_model=ChartPayload)
-async def post_kline_payload(symbol: str, config: IndicatorConfig, interval: str = "1d", start: str = "-1y") -> ChartPayload:
+async def post_kline_payload(
+    symbol: str,
+    config: IndicatorConfig,
+    interval: str = "1d",
+    start: str = "-1y",
+    market: str | None = None,
+) -> ChartPayload:
     """K-line payload computed for a caller-supplied indicator configuration."""
-    return to_payload(symbol, _load_ohlc(symbol, interval, start), config)
+    return to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
 
 
 @router.post("/kline/{symbol}/indicators")
-async def post_kline_indicators(symbol: str, config: IndicatorConfig, interval: str = "1d", start: str = "-1y") -> dict:
+async def post_kline_indicators(
+    symbol: str,
+    config: IndicatorConfig,
+    interval: str = "1d",
+    start: str = "-1y",
+    market: str | None = None,
+) -> dict:
     """Indicator series only (no OHLC) for fast parameter updates."""
-    payload = to_payload(symbol, _load_ohlc(symbol, interval, start), config)
+    payload = to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
     return {
         "indicators": payload.indicators,
         "indicator_map": payload.indicator_map,
@@ -68,8 +112,23 @@ async def post_kline_indicators(symbol: str, config: IndicatorConfig, interval: 
 
 
 @router.get("/kline/{symbol}/image")
-async def get_kline_image(symbol: str, volume: bool = True) -> Response:
+async def get_kline_image(symbol: str, volume: bool = True, market: str | None = None) -> Response:
     """Static PNG of the candlestick chart."""
     config = IndicatorConfig(volume=volume)
-    png = render_image(_load_ohlc(symbol), config, title=symbol)
+    png = render_image(_load_ohlc(symbol, market=market), config, title=symbol)
     return Response(content=png, media_type="image/png")
+
+
+class RangeRequest(BaseModel):
+    """Inclusive datetime bounds for an interval-statistics query."""
+
+    start: str | None = None
+    end: str | None = None
+
+
+@router.post("/kline/{symbol}/analysis", response_model=RangeStats)
+async def post_kline_analysis(
+    symbol: str, body: RangeRequest, market: str | None = None
+) -> RangeStats:
+    """Interval statistics for the ``[start, end]`` slice of a symbol's series."""
+    return analyze_range(_load_ohlc(symbol, market=market), body.start, body.end)

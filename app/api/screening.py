@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
@@ -37,6 +37,8 @@ class ScreenRequest(BaseModel):
     # When set, screen every instrument of this type (including ungrouped ones)
     # instead of resolving from ``group_ids``.
     instrument_type: InstrumentType | None = None
+    # Narrows a futures screen to one category; ignored for non-futures scopes.
+    futures_category: Literal["index", "continuous", "main"] | None = None
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenRequest":
@@ -114,6 +116,7 @@ async def run_screen(
             body.params,
             body.frequency,
             body.instrument_type,
+            body.futures_category,
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))

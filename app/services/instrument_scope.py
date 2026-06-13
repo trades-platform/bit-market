@@ -21,12 +21,13 @@ from app.crud import group as group_crud
 from app.crud import instrument as instrument_crud
 from app.models.instrument import Instrument, InstrumentType
 
-#: Instrument types eligible for group-based resolution (futures excluded).
+#: Instrument types eligible for group-based resolution.
 SUPPORTED_TYPES = {
     InstrumentType.ETF,
     InstrumentType.CN_STOCK,
     InstrumentType.HK_STOCK,
     InstrumentType.US_STOCK,
+    InstrumentType.FUTURES,
 }
 
 

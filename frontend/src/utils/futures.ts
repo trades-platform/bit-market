@@ -7,6 +7,18 @@ export function classifyFutures(code: string): FuturesCategory {
   return "main"
 }
 
+/** Map a futures code to its nanhua market domain for K-line requests. */
+export function futuresMarket(code: string): string {
+  switch (classifyFutures(code)) {
+    case "index":
+      return "cn_future_index"
+    case "continuous":
+      return "cn_future_continuous"
+    default:
+      return "cn_future_main"
+  }
+}
+
 export function classifyLabel(code: string): string {
   switch (classifyFutures(code)) {
     case "index":

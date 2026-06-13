@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
@@ -47,18 +48,35 @@ SUPPORTED_FREQUENCIES: tuple[str, ...] = (
     Frequency.MONTHLY.value,
 )
 _MIN_LOOKBACK_DAYS = 30
+#: Backend serving futures (cn_future*) market domains.
+_FUTURES_SOURCE = "nanhua"
 
 
 class _BatchFetch(Protocol):
     def __call__(
-        self, codes: list[str], *, freq: str, start: datetime, adjust: str, source: str
+        self,
+        codes: list[str],
+        *,
+        freq: str,
+        start: datetime,
+        adjust: str,
+        source: str,
+        market: str | None = None,
     ) -> dict[str, pd.DataFrame]: ...
 
 
 def _default_batch_fetch(
-    codes: list[str], *, freq: str, start: datetime, adjust: str, source: str
+    codes: list[str],
+    *,
+    freq: str,
+    start: datetime,
+    adjust: str,
+    source: str,
+    market: str | None = None,
 ) -> dict[str, pd.DataFrame]:
-    return batch_klines(codes, freq=freq, start=start, adjust=adjust, source=source)
+    return batch_klines(
+        codes, freq=freq, start=start, adjust=adjust, source=source, market=market
+    )
 
 
 class MarketDataProvider:
@@ -81,31 +99,61 @@ class MarketDataProvider:
         days = max(_MIN_LOOKBACK_DAYS, math.ceil(min_bars * per_bar))
         return datetime.now() - timedelta(days=days)
 
+    def _source_for_market(self, market: str | None) -> str:
+        """Route futures (cn_future*) domains to nanhua; everything else default."""
+        if market and market.startswith("cn_future"):
+            return _FUTURES_SOURCE
+        return self._source
+
     def fetch(
-        self, codes: list[str], min_bars: int = 60, freq: str | None = None
+        self,
+        codes: list[str],
+        min_bars: int = 60,
+        freq: str | None = None,
+        *,
+        markets: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, pd.DataFrame], list[str]]:
         """Return ``(data, skipped)``.
 
         ``data`` maps code -> OHLCV DataFrame for codes that resolved with data;
         ``skipped`` lists codes that produced no data. ``freq`` overrides the
         instance default (e.g. ``"1w"`` for weekly bars).
+
+        ``markets`` optionally maps a code to its market domain (e.g.
+        ``"cn_future_index"``). Codes are grouped by ``(market, source)`` and one
+        batch is issued per group, so a mixed futures + equity request is split to
+        the right backend and merged. Codes absent from ``markets`` use the default
+        source with no market hint.
         """
         if not codes:
             return {}, []
 
         freq = freq or self._freq
         start = self._lookback_start(min_bars, freq)
+        markets = markets or {}
+
+        # Group codes by (market, source) so each backend gets one batch.
+        groups: dict[tuple[str | None, str], list[str]] = {}
+        for code in codes:
+            market = markets.get(code)
+            key = (market, self._source_for_market(market))
+            groups.setdefault(key, []).append(code)
+
+        data: dict[str, pd.DataFrame] = {}
         with warnings.catch_warnings():
             # core-data warns-and-skips failed codes; we surface them as skipped.
             warnings.simplefilter("ignore")
             with log_timing("core_data.fetch", threshold_ms=0, codes=len(codes), freq=freq):
-                data = self._fetch(
-                    list(codes),
-                    freq=freq,
-                    start=start,
-                    adjust=self._adjust,
-                    source=self._source,
-                )
+                for (market, source), group_codes in groups.items():
+                    part = self._fetch(
+                        list(group_codes),
+                        freq=freq,
+                        start=start,
+                        adjust=self._adjust,
+                        source=source,
+                        market=market,
+                    )
+                    data.update(part)
 
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]
