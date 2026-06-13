@@ -41,7 +41,14 @@ const selectedIntervals = computed(() =>
   ALL_INTERVALS.filter((iv) => selected.value.includes(iv.value))
 )
 
-const chartHeight = computed(() => "calc(100vh - 160px)")
+// The body is a 2-column grid: 1-2 intervals fit one row at full height; 3-4
+// span two rows, so halving the height keeps both rows in the viewport; 5+
+// add a third row that overflows into the scrollable body.
+const chartHeight = computed(() =>
+  selectedIntervals.value.length <= 2
+    ? "calc(100vh - 160px)"
+    : "calc((100vh - 180px) / 2)"
+)
 
 function toggleInterval(iv: IntervalDef) {
   const idx = selected.value.indexOf(iv.value)
