@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from core_data import batch_klines as fetch_klines_batch
 from core_data import get_kline as fetch_kline
 
 from app.services.kline import (
@@ -16,9 +17,14 @@ from app.services.kline import (
 import asyncio
 import base64
 import os
+import time
 from concurrent.futures import ProcessPoolExecutor
 
+import structlog
+
 router = APIRouter(prefix="/market", tags=["market"])
+
+logger = structlog.get_logger(__name__)
 
 # Chart rendering goes through matplotlib's pyplot global state, which is both
 # CPU-bound and not thread-safe. We render in a process pool so each worker has
@@ -115,6 +121,24 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
     return fetch_kline(symbol, interval, start=start)
 
 
+def _load_ohlc_batch(
+    codes: list[str], interval: str, start: str, market: str | None
+) -> dict:
+    """Fetch OHLCV for many codes that share one ``market`` in a single call.
+
+    Routes through core-data's ``batch_klines`` so backends with a native batch
+    API (e.g. tickflow) collapse the whole group into one round-trip instead of
+    one HTTP request per code; backends without one fall back to a concurrent
+    per-code fetch internally. Codes the backend can't return are simply absent
+    from the result dict (caller renders them as a null image). ``market`` is
+    assumed pre-validated by the caller.
+    """
+    if market:
+        source = "nanhua" if market.startswith("cn_future") else None
+        return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
+    return fetch_klines_batch(codes, interval, start=start)
+
+
 @router.get("/kline/{symbol}", response_model=ChartPayload)
 async def get_kline(
     symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None
@@ -195,29 +219,39 @@ class BatchImageRequest(BaseModel):
 async def post_kline_images(body: BatchImageRequest) -> dict:
     """Render PNGs for many symbols in one request (batch image wall).
 
-    Both halves run in parallel: the slow per-symbol OHLC fetches are spread
-    across the thread pool, and the CPU-bound chart renders across a process
-    pool (matplotlib's pyplot is not thread-safe, so a separate process per
-    worker is what makes parallel rendering safe). Each symbol uses the same
-    routing as the single ``/image`` endpoint, so the wall stays pixel-identical
-    to the interactive chart. Per-symbol failures yield a null image rather than
-    failing the whole batch.
+    Fetching is collapsed per ``market`` group via core-data's ``batch_klines``:
+    one backend round-trip per domain instead of one HTTP request per symbol
+    (backends with a native batch API, e.g. tickflow, fetch the whole group in a
+    single call). Each group's fetch runs concurrently in the thread pool, and as
+    soon as a code's data is available its CPU-bound chart render is dispatched to
+    the process pool (pyplot is not thread-safe, so a separate process per worker
+    is what makes parallel rendering safe). Routing matches the single ``/image``
+    endpoint, so the wall stays pixel-identical to the interactive chart.
+    Per-symbol failures yield a null image rather than failing the whole batch.
     """
     # Validate markets up front so a bad value is a clean 422 (not a null image).
     for market in {s.market for s in body.symbols if s.market}:
         if market not in _VALID_MARKETS:
             raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
 
-    async def fetch_one(sym: BatchImageSymbol):
-        try:
-            df = await asyncio.to_thread(
-                _load_ohlc, sym.code, body.interval, body.start, sym.market
-            )
-            return sym.code, df
-        except Exception:
-            return sym.code, None
+    # Group codes by market so each domain is fetched in a single batched call.
+    groups: dict[str | None, list[str]] = {}
+    for sym in body.symbols:
+        groups.setdefault(sym.market, []).append(sym.code)
 
-    fetched = dict(await asyncio.gather(*(fetch_one(s) for s in body.symbols)))
+    async def fetch_group(market: str | None, codes: list[str]) -> dict:
+        try:
+            return await asyncio.to_thread(
+                _load_ohlc_batch, codes, body.interval, body.start, market
+            )
+        except Exception:
+            return {}
+
+    t_fetch = time.perf_counter()
+    fetched: dict = {}
+    for part in await asyncio.gather(*(fetch_group(m, c) for m, c in groups.items())):
+        fetched.update(part)
+    fetch_ms = (time.perf_counter() - t_fetch) * 1000
 
     loop = asyncio.get_running_loop()
     pool = _get_render_pool()
@@ -232,7 +266,18 @@ async def post_kline_images(body: BatchImageRequest) -> dict:
             "image": base64.b64encode(png).decode("ascii") if png else None,
         }
 
+    t_render = time.perf_counter()
     images = await asyncio.gather(*(render_one(s) for s in body.symbols))
+    render_ms = (time.perf_counter() - t_render) * 1000
+
+    logger.info(
+        "market.kline.images",
+        symbols=len(body.symbols),
+        groups=len(groups),
+        rendered=sum(1 for i in images if i["image"]),
+        fetch_ms=round(fetch_ms),
+        render_ms=round(render_ms),
+    )
     return {"images": list(images)}
 
 
