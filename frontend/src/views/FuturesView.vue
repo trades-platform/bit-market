@@ -252,13 +252,23 @@ async function run() {
   }
   const groupsLayout = conditions.value.map((c) => {
     const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
-    const leaves: Leaf[] = c.periods.map((p) => ({
-      key: `${c.id}:${p.id}`,
-      screener: c.screener,
-      freq: p.freq,
-      label: frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq,
-      params: cleanParams(p.params),
-    }))
+    const leaves: Leaf[] = c.periods.map((p) => {
+      const freqLabel = frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
+      // Append enum param values to the leaf label so columns like "MA20 日线" / "MA60 日线" are distinguishable.
+      const enumParts = screenerParams(c.screener)
+        .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
+        .map((sp) => {
+          const opt = sp.options?.find((o) => o.value === p.params[sp.name])
+          return opt?.label ?? String(p.params[sp.name])
+        })
+      return {
+        key: `${c.id}:${p.id}`,
+        screener: c.screener,
+        freq: p.freq,
+        label: enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel,
+        params: cleanParams(p.params),
+      }
+    })
     return { screener: c.screener, label, leaves }
   })
   const leaves = groupsLayout.flatMap((g) => g.leaves)
