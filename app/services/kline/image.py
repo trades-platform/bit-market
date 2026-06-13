@@ -28,13 +28,25 @@ _OHLCV_RENAME = {
     "volume": "Volume",
 }
 
+# A股惯例：红涨绿跌。颜色与前端交互式图表 (lightweightRenderer) 保持一致。
+_UP_COLOR = "#ef5350"  # 涨
+_DOWN_COLOR = "#26a69a"  # 跌
+_CN_MARKET_COLORS = mpf.make_marketcolors(
+    up=_UP_COLOR,
+    down=_DOWN_COLOR,
+    edge={"up": _UP_COLOR, "down": _DOWN_COLOR},
+    wick={"up": _UP_COLOR, "down": _DOWN_COLOR},
+    volume={"up": _UP_COLOR, "down": _DOWN_COLOR},
+)
+_CN_STYLE = mpf.make_mpf_style(base_mpf_style="yahoo", marketcolors=_CN_MARKET_COLORS)
+
 
 def render_image(
     df,
     config: IndicatorConfig | None = None,
     *,
     title: str | None = None,
-    style: str = "yahoo",
+    style=None,
 ) -> bytes:
     """Render *df* as a candlestick PNG and return the image bytes."""
     config = config or IndicatorConfig()
@@ -66,7 +78,7 @@ def render_image(
 
     kwargs: dict = {
         "type": "candle",
-        "style": style,
+        "style": style or _CN_STYLE,
         "volume": config.volume,
         "figsize": (12, 8),
         "returnfig": True,
