@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
   type Instrument,
@@ -79,35 +79,51 @@ const membership = ref<Map<number, Set<number>>>(new Map())
 const loading = ref(false)
 const error = ref("")
 
-const newType = ref<InstrumentType>(TYPE_CONFIG[0].type)
+// The instrument type (品种) the page is focused on. The add form, group
+// management, and list are all scoped to this type.
+const activeType = ref<InstrumentType>(TYPE_CONFIG[0].type)
+
 const newCode = ref("")
 const newName = ref("")
 const creating = ref(false)
 
-const newCodeWarning = computed(() => validateCode(marketOf(newType.value), newCode.value))
+const newCodeWarning = computed(() => validateCode(marketOf(activeType.value), newCode.value))
 
 const editingId = ref<number | null>(null)
 const editName = ref("")
 const savingEdit = ref(false)
 
 const newGroupName = ref("")
-const newGroupType = ref<InstrumentType>(TYPE_CONFIG[0].type)
 const creatingGroup = ref(false)
 
-// List filters
+// List filters (品种 is handled by activeType, not a filter).
 const searchQuery = ref("")
-const typeFilter = ref("all") // "all" | InstrumentType
 const groupFilter = ref("all") // "all" | "none" | String(groupId)
+
+// Instrument count per type, for the type-selector badges.
+const typeCounts = computed(() => {
+  const counts = new Map<InstrumentType, number>()
+  for (const inst of instruments.value) {
+    counts.set(inst.type, (counts.get(inst.type) ?? 0) + 1)
+  }
+  return counts
+})
+
+// Groups belonging to the active type (groups are type-scoped).
+const activeGroups = computed(() => groups.value.filter((g) => g.type === activeType.value))
+
+// Instruments of the active type, before search/group filtering.
+const typeInstruments = computed(() =>
+  instruments.value.filter((inst) => inst.type === activeType.value),
+)
 
 const filteredInstruments = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  const tf = typeFilter.value
   const gf = groupFilter.value
-  return instruments.value.filter((inst) => {
+  return typeInstruments.value.filter((inst) => {
     const matchesText =
       !q || inst.code.toLowerCase().includes(q) || inst.name.toLowerCase().includes(q)
     if (!matchesText) return false
-    if (tf !== "all" && inst.type !== tf) return false
     if (gf === "all") return true
     const ids = membership.value.get(inst.id)
     if (gf === "none") return !ids || ids.size === 0
@@ -116,15 +132,20 @@ const filteredInstruments = computed(() => {
 })
 
 const isFiltering = computed(
-  () =>
-    searchQuery.value.trim() !== "" || typeFilter.value !== "all" || groupFilter.value !== "all",
+  () => searchQuery.value.trim() !== "" || groupFilter.value !== "all",
 )
 
 function clearFilters() {
   searchQuery.value = ""
-  typeFilter.value = "all"
   groupFilter.value = "all"
 }
+
+// Reset transient list state when the user switches the active type.
+watch(activeType, () => {
+  groupFilter.value = "all"
+  searchQuery.value = ""
+  cancelEdit()
+})
 
 function describeError(err: unknown, fallback: string): string {
   if (err instanceof AxiosError) {
@@ -189,7 +210,7 @@ async function loadAll() {
 }
 
 async function handleCreate() {
-  const code = normalizeCode(newType.value, newCode.value)
+  const code = normalizeCode(activeType.value, newCode.value)
   const name = newName.value.trim()
   if (!code || !name) {
     error.value = "请填写代码和名称。"
@@ -198,7 +219,7 @@ async function handleCreate() {
   creating.value = true
   error.value = ""
   try {
-    await createInstrument({ type: newType.value, code, name })
+    await createInstrument({ type: activeType.value, code, name })
     newCode.value = ""
     newName.value = ""
     await loadAll()
@@ -259,7 +280,7 @@ async function handleCreateGroup() {
   creatingGroup.value = true
   error.value = ""
   try {
-    await createGroup(name, newGroupType.value)
+    await createGroup(name, activeType.value)
     newGroupName.value = ""
     await loadAll()
   } catch (err) {
@@ -287,7 +308,13 @@ async function handleAssign(inst: Instrument, event: Event) {
   error.value = ""
   try {
     await addInstrumentToGroup(groupId, inst.id)
-    await loadAll()
+    // Update membership in place so the list, filters, and scroll position are
+    // preserved while tagging multiple instruments in a row.
+    const next = new Map(membership.value)
+    const ids = new Set(next.get(inst.id) ?? [])
+    ids.add(groupId)
+    next.set(inst.id, ids)
+    membership.value = next
   } catch (err) {
     error.value = describeError(err, "添加到分组失败。")
   }
@@ -297,7 +324,13 @@ async function handleUnassign(inst: Instrument, group: Group) {
   error.value = ""
   try {
     await removeInstrumentFromGroup(group.id, inst.id)
-    await loadAll()
+    // Remove the link in place rather than reloading the whole dataset.
+    const next = new Map(membership.value)
+    const ids = new Set(next.get(inst.id) ?? [])
+    ids.delete(group.id)
+    if (ids.size === 0) next.delete(inst.id)
+    else next.set(inst.id, ids)
+    membership.value = next
   } catch (err) {
     error.value = describeError(err, "移出分组失败。")
   }
@@ -308,26 +341,34 @@ onMounted(loadAll)
 
 <template>
   <div class="space-y-6">
-    <!-- Top row: Add instrument + Group management -->
+    <!-- Type (品种) selector -->
+    <nav class="flex flex-wrap gap-1.5 rounded-lg border border-gray-200 bg-white p-1.5">
+      <button
+        v-for="cfg in TYPE_CONFIG"
+        :key="cfg.type"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
+        :class="activeType === cfg.type ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-100'"
+        @click="activeType = cfg.type"
+      >
+        {{ cfg.label }}
+        <span
+          class="rounded-full px-1.5 text-xs font-medium"
+          :class="activeType === cfg.type ? 'bg-blue-500/60 text-white' : 'bg-gray-100 text-gray-500'"
+        >
+          {{ typeCounts.get(cfg.type) ?? 0 }}
+        </span>
+      </button>
+    </nav>
+
+    <!-- Top row: Add instrument + Group management (scoped to the active type) -->
     <div class="grid gap-4 lg:grid-cols-2">
       <!-- Add instrument card -->
       <section class="rounded-lg border border-gray-200 bg-white p-4">
-        <h3 class="text-sm font-semibold text-gray-700">添加标的</h3>
-        <p class="mt-1 text-xs text-gray-500">选择品种，录入你要跟踪的代码与名称。</p>
+        <h3 class="text-sm font-semibold text-gray-700">添加{{ labelOf(activeType) }}</h3>
+        <p class="mt-1 text-xs text-gray-500">录入你要跟踪的代码与名称。</p>
         <form class="mt-4 space-y-3" @submit.prevent="handleCreate">
-          <div class="grid gap-3 sm:grid-cols-3">
-            <div class="flex flex-col">
-              <label class="mb-1 text-xs font-medium text-gray-600" for="inst-type">品种</label>
-              <select
-                id="inst-type"
-                v-model="newType"
-                class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-              >
-                <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
-                  {{ cfg.label }}
-                </option>
-              </select>
-            </div>
+          <div class="grid gap-3 sm:grid-cols-2">
             <div class="flex flex-col">
               <label class="mb-1 text-xs font-medium text-gray-600" for="inst-code">代码</label>
               <input
@@ -363,17 +404,9 @@ onMounted(loadAll)
 
       <!-- Group management card -->
       <section class="rounded-lg border border-gray-200 bg-white p-4">
-        <h3 class="text-sm font-semibold text-gray-700">分组管理</h3>
+        <h3 class="text-sm font-semibold text-gray-700">{{ labelOf(activeType) }}分组</h3>
         <p class="mt-1 text-xs text-gray-500">分组按品种隔离，只能容纳同品种的标的。</p>
         <div class="mt-4 flex gap-2">
-          <select
-            v-model="newGroupType"
-            class="shrink-0 rounded-md border border-gray-300 px-2 py-2 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
-          >
-            <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
-              {{ cfg.label }}
-            </option>
-          </select>
           <input
             id="group-name"
             v-model="newGroupName"
@@ -392,13 +425,12 @@ onMounted(loadAll)
           </button>
         </div>
         <div class="mt-3 flex flex-wrap gap-2">
-          <span v-if="groups.length === 0" class="text-sm text-gray-400">还没有分组。</span>
+          <span v-if="activeGroups.length === 0" class="text-sm text-gray-400">还没有分组。</span>
           <span
-            v-for="group in groups"
+            v-for="group in activeGroups"
             :key="group.id"
             class="inline-flex items-center gap-1 rounded-full bg-gray-100 px-3 py-1 text-sm text-gray-700"
           >
-            <span class="text-xs text-gray-400">{{ labelOf(group.type) }}</span>
             {{ group.name }}
             <button
               type="button"
@@ -422,9 +454,9 @@ onMounted(loadAll)
     <section class="rounded-lg border border-gray-200 bg-white">
       <header class="flex items-center justify-between border-b border-gray-100 px-4 py-3">
         <h3 class="flex items-center gap-2 text-sm font-semibold text-gray-700">
-          标的列表
+          {{ labelOf(activeType) }}列表
           <span class="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-500">
-            {{ isFiltering ? `${filteredInstruments.length} / ${instruments.length}` : instruments.length }}
+            {{ isFiltering ? `${filteredInstruments.length} / ${typeInstruments.length}` : typeInstruments.length }}
           </span>
         </h3>
         <button
@@ -461,22 +493,13 @@ onMounted(loadAll)
           />
         </div>
         <select
-          v-model="typeFilter"
-          class="shrink-0 rounded-md border border-gray-300 px-2 py-1.5 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
-        >
-          <option value="all">全部品种</option>
-          <option v-for="cfg in TYPE_CONFIG" :key="cfg.type" :value="cfg.type">
-            {{ cfg.label }}
-          </option>
-        </select>
-        <select
           v-model="groupFilter"
           class="shrink-0 rounded-md border border-gray-300 px-2 py-1.5 text-sm text-gray-700 focus:border-blue-500 focus:outline-none"
         >
           <option value="all">全部分组</option>
           <option value="none">未分组</option>
-          <option v-for="group in groups" :key="group.id" :value="String(group.id)">
-            {{ labelOf(group.type) }} · {{ group.name }}
+          <option v-for="group in activeGroups" :key="group.id" :value="String(group.id)">
+            {{ group.name }}
           </option>
         </select>
         <button
@@ -504,8 +527,8 @@ onMounted(loadAll)
             <tr v-if="loading">
               <td colspan="5" class="px-4 py-10 text-center text-gray-400">加载中...</td>
             </tr>
-            <tr v-else-if="instruments.length === 0">
-              <td colspan="5" class="px-4 py-10 text-center text-gray-400">还没有标的，先在上方添加一个吧。</td>
+            <tr v-else-if="typeInstruments.length === 0">
+              <td colspan="5" class="px-4 py-10 text-center text-gray-400">还没有{{ labelOf(activeType) }}，先在上方添加一个吧。</td>
             </tr>
             <tr v-else-if="filteredInstruments.length === 0">
               <td colspan="5" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的标的。</td>
