@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import ai_settings as settings_crud
 from app.models.user import User
@@ -40,7 +40,11 @@ async def read_ai_settings(
     return AiSettingsResponse.model_validate(settings)
 
 
-@router.put("", response_model=AiSettingsResponse)
+@router.put(
+    "",
+    response_model=AiSettingsResponse,
+    dependencies=[Depends(require_write)],
+)
 async def write_ai_settings(
     payload: AiSettingsUpdate,
     _: User = Depends(get_current_user),

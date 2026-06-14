@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.instrument import InstrumentResponse
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import group as group_crud
 from app.crud.exceptions import ConflictError, ValidationError
@@ -39,7 +39,12 @@ async def _get_owned_group(db: AsyncSession, user: User, group_id: int):
     return group
 
 
-@router.post("", response_model=GroupResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=GroupResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
 async def create_group(
     body: GroupCreate,
     db: AsyncSession = Depends(get_db),
@@ -60,7 +65,11 @@ async def list_groups(
     return await group_crud.list_groups(db, user.id, type)
 
 
-@router.delete("/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{group_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
 async def delete_group(
     group_id: int,
     db: AsyncSession = Depends(get_db),
@@ -84,6 +93,7 @@ async def list_group_instruments(
     "/{group_id}/instruments",
     response_model=InstrumentResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
 )
 async def add_instrument_to_group(
     group_id: int,
@@ -110,7 +120,9 @@ async def add_instrument_to_group(
 
 
 @router.delete(
-    "/{group_id}/instruments/{instrument_id}", status_code=status.HTTP_204_NO_CONTENT
+    "/{group_id}/instruments/{instrument_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
 )
 async def remove_instrument_from_group(
     group_id: int,

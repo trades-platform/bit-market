@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import instrument as instrument_crud
 from app.crud.exceptions import ConflictError
@@ -31,7 +31,12 @@ class InstrumentResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-@router.post("", response_model=InstrumentResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=InstrumentResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
 async def create_instrument(
     body: InstrumentCreate,
     db: AsyncSession = Depends(get_db),
@@ -68,7 +73,11 @@ async def get_instrument(
     return instrument
 
 
-@router.put("/{instrument_id}", response_model=InstrumentResponse)
+@router.put(
+    "/{instrument_id}",
+    response_model=InstrumentResponse,
+    dependencies=[Depends(require_write)],
+)
 async def update_instrument(
     instrument_id: int,
     body: InstrumentUpdate,
@@ -83,7 +92,11 @@ async def update_instrument(
     return await instrument_crud.update_instrument(db, instrument, name=body.name)
 
 
-@router.delete("/{instrument_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{instrument_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
 async def delete_instrument(
     instrument_id: int,
     db: AsyncSession = Depends(get_db),

@@ -38,6 +38,19 @@ uv run ruff check .          # Lint
 - Swagger UI: `/docs`
 - ReDoc: `/redoc`
 
+## Authentication
+
+- Web sessions use JWT (login → access/refresh tokens), treated as full `write` scope.
+- Personal access tokens (PAT) are long-lived, individually revocable bearer
+  credentials for CLI clients. Format `bmpat_<random>`; presented as
+  `Authorization: Bearer bmpat_...`. Stored as a SHA-256 hash; default scope `read`.
+  A `read`-scoped token is rejected with `403` on state-changing endpoints.
+- Mint a token (printed once, never stored — use over TLS only):
+  ```bash
+  uv run python -m scripts.create_pat <username> --name laptop --scope read
+  ```
+  Optional `--scope write` and `--expires-days N` (default: never expires).
+
 ## Conventions
 
 - APIRouter per domain, aggregated in `app/api/router.py`, mounted under `/api/v1`

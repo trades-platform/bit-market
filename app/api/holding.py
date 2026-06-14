@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.instrument import InstrumentResponse
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import holding as holding_crud
 from app.crud.exceptions import ConflictError
@@ -24,7 +24,12 @@ async def list_holdings(
     return await holding_crud.list_holdings(db, user.id)
 
 
-@router.post("", response_model=InstrumentResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=InstrumentResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
 async def add_holding(
     body: HoldingAdd,
     db: AsyncSession = Depends(get_db),
@@ -41,7 +46,11 @@ async def add_holding(
     return instrument
 
 
-@router.delete("/{instrument_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{instrument_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
 async def remove_holding(
     instrument_id: int,
     db: AsyncSession = Depends(get_db),

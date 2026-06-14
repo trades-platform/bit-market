@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import scheduled_job as job_crud
 from app.crud.exceptions import ValidationError
@@ -111,7 +111,12 @@ async def list_jobs(
     return await job_crud.list_jobs(db)
 
 
-@router.post("", response_model=ScheduledJobResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=ScheduledJobResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
 async def create_job(
     body: ScheduledJobCreate,
     db: AsyncSession = Depends(get_db),
@@ -143,7 +148,11 @@ async def get_job(
     return await _get_or_404(db, job_id)
 
 
-@router.put("/{job_id}", response_model=ScheduledJobResponse)
+@router.put(
+    "/{job_id}",
+    response_model=ScheduledJobResponse,
+    dependencies=[Depends(require_write)],
+)
 async def update_job(
     job_id: int,
     body: ScheduledJobUpdate,
@@ -159,7 +168,11 @@ async def update_job(
         )
 
 
-@router.post("/{job_id}/enable", response_model=ScheduledJobResponse)
+@router.post(
+    "/{job_id}/enable",
+    response_model=ScheduledJobResponse,
+    dependencies=[Depends(require_write)],
+)
 async def enable_job(
     job_id: int,
     db: AsyncSession = Depends(get_db),
@@ -169,7 +182,11 @@ async def enable_job(
     return await job_crud.set_enabled(db, job, True)
 
 
-@router.post("/{job_id}/disable", response_model=ScheduledJobResponse)
+@router.post(
+    "/{job_id}/disable",
+    response_model=ScheduledJobResponse,
+    dependencies=[Depends(require_write)],
+)
 async def disable_job(
     job_id: int,
     db: AsyncSession = Depends(get_db),
@@ -190,7 +207,11 @@ async def list_job_runs(
     return await job_crud.list_runs(db, job_id, limit=limit)
 
 
-@router.delete("/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
 async def delete_job(
     job_id: int,
     db: AsyncSession = Depends(get_db),

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, require_write
 from app.core.crypto import decrypt
 from app.core.database import get_db
 from app.crud import llm_provider as provider_crud
@@ -77,7 +77,12 @@ class ConnectivityTestResponse(BaseModel):
     message: str
 
 
-@router.post("", response_model=LlmProviderResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=LlmProviderResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
 async def create_provider(
     body: LlmProviderCreate,
     db: AsyncSession = Depends(get_db),
@@ -97,7 +102,11 @@ async def list_providers(
     return await provider_crud.list_providers(db)
 
 
-@router.post("/test", response_model=ConnectivityTestResponse)
+@router.post(
+    "/test",
+    response_model=ConnectivityTestResponse,
+    dependencies=[Depends(require_write)],
+)
 async def test_provider_draft(
     body: ConnectivityTestRequest,
     user: User = Depends(get_current_user),
@@ -123,7 +132,11 @@ async def _get_or_404(db: AsyncSession, provider_id: int) -> LlmProvider:
     return provider
 
 
-@router.post("/{provider_id}/test", response_model=ConnectivityTestResponse)
+@router.post(
+    "/{provider_id}/test",
+    response_model=ConnectivityTestResponse,
+    dependencies=[Depends(require_write)],
+)
 async def test_provider_saved(
     provider_id: int,
     db: AsyncSession = Depends(get_db),
@@ -151,7 +164,11 @@ async def get_provider(
     return await _get_or_404(db, provider_id)
 
 
-@router.put("/{provider_id}", response_model=LlmProviderResponse)
+@router.put(
+    "/{provider_id}",
+    response_model=LlmProviderResponse,
+    dependencies=[Depends(require_write)],
+)
 async def update_provider(
     provider_id: int,
     body: LlmProviderUpdate,
@@ -167,7 +184,11 @@ async def update_provider(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
-@router.post("/{provider_id}/default", response_model=LlmProviderResponse)
+@router.post(
+    "/{provider_id}/default",
+    response_model=LlmProviderResponse,
+    dependencies=[Depends(require_write)],
+)
 async def set_default_provider(
     provider_id: int,
     db: AsyncSession = Depends(get_db),
@@ -182,7 +203,11 @@ async def set_default_provider(
         )
 
 
-@router.delete("/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{provider_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
 async def delete_provider(
     provider_id: int,
     db: AsyncSession = Depends(get_db),
