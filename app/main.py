@@ -61,10 +61,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
     yield
 
-    from app.api.market import shutdown_render_pool
-
-    shutdown_render_pool()
-
 
 def create_app() -> FastAPI:
     settings = get_settings()

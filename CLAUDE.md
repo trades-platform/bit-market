@@ -45,19 +45,3 @@ uv run ruff check .          # Lint
 - All routes use `async def`
 - Commit messages use `Signed-off-by:` trailer
 
-## Deployment
-
-The batch K-line image wall (`POST /api/v1/market/kline/images`) renders charts in
-a per-process `ProcessPoolExecutor` (matplotlib's pyplot is CPU-bound and not
-thread-safe). **Each web worker gets its own render pool**, so:
-
-```
-total render processes = web_workers × kline_render_workers
-```
-
-Tune `KLINE_RENDER_WORKERS` (env / `.env`) so this stays near the CPU core count:
-
-- `0` (default) = auto, `min(4, cpu_count)` per web worker — fine for a single web worker.
-- Running many web workers (e.g. `uvicorn ... --workers 4`): set `KLINE_RENDER_WORKERS=1`
-  to avoid `4×4 = 16` matplotlib processes. Web workers still parallelize across requests.
-
