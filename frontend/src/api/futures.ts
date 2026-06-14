@@ -4,6 +4,7 @@ export interface SyncResult {
   added: number
   kept: number
   removed: number
+  migrated: number
   total: number
 }
 

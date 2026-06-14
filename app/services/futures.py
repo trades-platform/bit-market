@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import structlog
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from app.models.instrument import Instrument, InstrumentType
+from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 
 logger = structlog.get_logger()
 
@@ -39,10 +41,27 @@ def future_domain_for_code(code: str) -> str:
     return FUTURES_CATEGORY_DOMAINS[classify_future_category(code)]
 
 
+_DATED_CONTRACT = re.compile(r"^([A-Za-z]+)\d+$")
+
+
+def _product_root(code: str) -> str:
+    """Product root of a dated futures code (the alphabetic product prefix).
+
+    ``au2608`` -> ``AU``. Used to match a rolled-over dated main contract to the
+    product's new dominant contract (e.g. ``au2610``) so group memberships can be
+    carried across the roll. Codes that are not ``<letters><digits>`` (so have no
+    well-defined product root) are returned uppercased and unchanged, ensuring a
+    root is never empty or digit-terminated.
+    """
+    match = _DATED_CONTRACT.match(code)
+    return (match.group(1) if match else code).upper()
+
+
 class SyncResult(BaseModel):
     added: int = 0
     kept: int = 0
     removed: int = 0
+    migrated: int = 0
     total: int = 0
 
 
@@ -70,6 +89,12 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
     - New codes are inserted.
     - Existing codes are kept (including group memberships).
     - Stale codes (in DB but not in nanhua) are deleted.
+
+    Main-contract rollover: a dated dominant contract (``cn_future_main``, e.g.
+    ``au2608``) drops out of nanhua's member list once the dominant contract rolls
+    to a new month (``au2610``). Rather than silently dropping the old contract's
+    group memberships, they are carried over to the product's new dominant
+    contract before the stale one is deleted.
     """
     backend = _get_nanhua_backend()
 
@@ -82,20 +107,25 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
         for _, row in members.iterrows():
             remote_codes[str(row["code"])] = str(row.get("name", row["code"]))
 
-    # 2. Load existing futures instruments for this user.
+    # 2. Load existing futures instruments for this user (eager-load group links
+    #    so rollover migration can read memberships without a lazy load).
     result = await session.execute(
-        select(Instrument).where(
+        select(Instrument)
+        .where(
             Instrument.user_id == user_id,
             Instrument.type == InstrumentType.FUTURES,
         )
+        .options(selectinload(Instrument.group_links))
     )
     existing = {inst.code: inst for inst in result.scalars().all()}
 
     # 3. Diff and apply.
-    added = kept = removed = 0
+    added = kept = removed = migrated = 0
     remote_set = set(remote_codes)
 
-    # Insert new.
+    # Insert new; track new instruments by code so memberships from a rolled-over
+    # main contract can be attached to a brand-new dominant contract.
+    new_instruments: dict[str, Instrument] = {}
     for code, name in remote_codes.items():
         if code not in existing:
             inst = Instrument(
@@ -105,16 +135,36 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
                 name=name,
             )
             session.add(inst)
+            new_instruments[code] = inst
             added += 1
 
-    # Delete stale.
+    # Current dominant dated main contract per product (e.g. AU -> au2610), used
+    # as the migration target when an old dated main rolls out.
+    remote_main_by_product: dict[str, str] = {
+        _product_root(code): code
+        for code in remote_codes
+        if classify_future_category(code) == "main"
+    }
+
+    # Delete stale; migrate group memberships for rolled-over main contracts.
     for code, inst in existing.items():
-        if code not in remote_set:
-            # cascade removes group_links automatically
-            await session.delete(inst)
-            removed += 1
-        else:
+        if code in remote_set:
             kept += 1
+            continue
+
+        if classify_future_category(code) == "main":
+            target_code = remote_main_by_product.get(_product_root(code))
+            target = (
+                existing.get(target_code) or new_instruments.get(target_code)
+                if target_code
+                else None
+            )
+            if target is not None and _migrate_group_links(inst, target):
+                migrated += 1
+
+        # cascade removes the old contract's group_links/holding automatically
+        await session.delete(inst)
+        removed += 1
 
     await session.commit()
 
@@ -125,6 +175,29 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
         added=added,
         kept=kept,
         removed=removed,
+        migrated=migrated,
         total=total,
     )
-    return SyncResult(added=added, kept=kept, removed=removed, total=total)
+    return SyncResult(
+        added=added, kept=kept, removed=removed, migrated=migrated, total=total
+    )
+
+
+def _migrate_group_links(source: Instrument, target: Instrument) -> bool:
+    """Carry ``source``'s group memberships over to ``target``.
+
+    Adds a link on ``target`` for every group ``source`` belongs to that
+    ``target`` is not already in (the stale ``source`` links are removed by the
+    cascade when it is deleted). Returns True if at least one membership moved.
+    Both instruments' ``group_links`` must be loaded by the caller.
+    """
+    target_group_ids = {link.group_id for link in target.group_links}
+    moved = False
+    for link in source.group_links:
+        if link.group_id in target_group_ids:
+            continue
+        target.group_links.append(InstrumentGroupLink(group_id=link.group_id))
+        target_group_ids.add(link.group_id)
+        moved = True
+    return moved
+

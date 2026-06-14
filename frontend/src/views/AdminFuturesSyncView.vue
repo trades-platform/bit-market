@@ -54,6 +54,7 @@ onMounted(load)
         新增 <strong class="text-gray-900">{{ lastResult.added }}</strong>
         · 保留 <strong class="text-gray-900">{{ lastResult.kept }}</strong>
         · 移除 <strong class="text-gray-900">{{ lastResult.removed }}</strong>
+        · 迁移分组 <strong class="text-gray-900">{{ lastResult.migrated }}</strong>
         · 共 <strong class="text-gray-900">{{ lastResult.total }}</strong> 只
       </span>
     </div>
