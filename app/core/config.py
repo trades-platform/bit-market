@@ -1,6 +1,29 @@
+import secrets
+import sys
 from functools import lru_cache
-from pydantic import model_validator
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Placeholder defaults for secrets that MUST be overridden in production.
+_DEFAULT_JWT_SECRET = "change-me-to-a-random-secret"
+_DEFAULT_ENCRYPTION_KEY = "change-me-to-a-random-encryption-secret"
+
+# Settings required (i.e. must differ from their placeholder default) when
+# APP_ENV=production. Each entry: (attribute, ENV_VAR, placeholder, description).
+_PRODUCTION_REQUIRED: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "jwt_secret",
+        "JWT_SECRET",
+        _DEFAULT_JWT_SECRET,
+        "Secret key used to sign JWT access/refresh tokens.",
+    ),
+    (
+        "encryption_key",
+        "ENCRYPTION_KEY",
+        _DEFAULT_ENCRYPTION_KEY,
+        "Symmetric secret used to encrypt stored provider API keys at rest.",
+    ),
+)
 
 
 class Settings(BaseSettings):
@@ -22,12 +45,12 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["*"]
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"
-    jwt_secret: str = "change-me-to-a-random-secret"
+    jwt_secret: str = _DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 365
     refresh_token_expire_days: int = 7
     # Symmetric secret used to encrypt provider API keys at rest.
-    encryption_key: str = "change-me-to-a-random-encryption-secret"
+    encryption_key: str = _DEFAULT_ENCRYPTION_KEY
     # Market data (core-data tickflow backend)
     tickflow_api_key: str = ""
     tickflow_base_url: str = ""
@@ -48,19 +71,61 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env == "production"
 
-    @model_validator(mode="after")
-    def validate_jwt_secret(self) -> "Settings":
-        if self.is_production and self.jwt_secret == "change-me-to-a-random-secret":
-            raise ValueError("JWT_SECRET must be set in production")
-        return self
+    def missing_production_config(self) -> list[tuple[str, str]]:
+        """Required production settings still left at their placeholder default.
 
-    @model_validator(mode="after")
-    def validate_encryption_key(self) -> "Settings":
-        if self.is_production and self.encryption_key == "change-me-to-a-random-encryption-secret":
-            raise ValueError("ENCRYPTION_KEY must be set in production")
-        return self
+        Returns a list of ``(ENV_VAR, description)`` pairs. Always empty unless
+        ``APP_ENV=production``.
+        """
+        if not self.is_production:
+            return []
+        return [
+            (env_var, description)
+            for attr, env_var, placeholder, description in _PRODUCTION_REQUIRED
+            if getattr(self, attr) == placeholder
+        ]
+
+
+def _print_config_help(missing: list[tuple[str, str]]) -> None:
+    """Print an actionable help message for missing production config to stderr."""
+    bar = "=" * 72
+    lines = [
+        "",
+        bar,
+        "Startup aborted: required production configuration is missing.",
+        "",
+        "APP_ENV=production, but these settings are still at their insecure",
+        "placeholder defaults and must be set:",
+        "",
+    ]
+    for env_var, description in missing:
+        lines.append(f"  - {env_var}: {description}")
+    lines += [
+        "",
+        "Use a SEPARATE, independent random value for each (do NOT reuse the same",
+        "value), via environment variables or the .env file, e.g.:",
+        "",
+    ]
+    for env_var, _ in missing:
+        example = secrets.token_urlsafe(48)
+        lines.append(f"    export {env_var}='{example}'")
+    lines += [
+        "",
+        "Generate a fresh strong random secret with:",
+        '    python -c "import secrets; print(secrets.token_urlsafe(48))"',
+        "",
+        "See .env.example for the full list of available settings.",
+        bar,
+        "",
+    ]
+    print("\n".join(lines), file=sys.stderr)
 
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    missing = settings.missing_production_config()
+    if missing:
+        _print_config_help(missing)
+        raise SystemExit(1)
+    return settings
