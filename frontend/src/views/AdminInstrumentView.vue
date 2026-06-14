@@ -18,6 +18,7 @@ import {
   listGroupInstruments,
   removeInstrumentFromGroup,
 } from "../api/groups"
+import { syncFutures, type SyncResult } from "../api/futures"
 
 type Market = "cn" | "hk" | "us"
 
@@ -95,6 +96,10 @@ const savingEdit = ref(false)
 
 const newGroupName = ref("")
 const creatingGroup = ref(false)
+
+// Futures-only: sync contracts from the nanhua backend.
+const syncing = ref(false)
+const syncResult = ref<SyncResult | null>(null)
 
 // List filters (品种 is handled by activeType, not a filter).
 const searchQuery = ref("")
@@ -336,6 +341,19 @@ async function handleUnassign(inst: Instrument, group: Group) {
   }
 }
 
+async function handleSyncFutures() {
+  syncing.value = true
+  error.value = ""
+  try {
+    syncResult.value = await syncFutures()
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "同步期货数据失败。")
+  } finally {
+    syncing.value = false
+  }
+}
+
 onMounted(loadAll)
 </script>
 
@@ -360,6 +378,37 @@ onMounted(loadAll)
         </span>
       </button>
     </nav>
+
+    <!-- Futures-only: sync contracts from the nanhua backend -->
+    <section
+      v-if="activeType === 'futures'"
+      class="rounded-lg border border-gray-200 bg-white p-4"
+    >
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          :disabled="syncing"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          @click="handleSyncFutures"
+        >
+          <svg v-if="syncing" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+          </svg>
+          {{ syncing ? "同步中..." : "同步期货数据" }}
+        </button>
+        <span v-if="syncResult" class="text-sm text-gray-500">
+          新增 <strong class="text-gray-900">{{ syncResult.added }}</strong>
+          · 保留 <strong class="text-gray-900">{{ syncResult.kept }}</strong>
+          · 移除 <strong class="text-gray-900">{{ syncResult.removed }}</strong>
+          · 迁移分组 <strong class="text-gray-900">{{ syncResult.migrated }}</strong>
+          · 共 <strong class="text-gray-900">{{ syncResult.total }}</strong> 只
+        </span>
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        从南华获取主力、指数、连续合约列表；主力换月时会自动把旧合约的分组迁移到新主力合约。
+      </p>
+    </section>
 
     <!-- Top row: Add instrument + Group management (scoped to the active type) -->
     <div class="grid gap-4 lg:grid-cols-2">

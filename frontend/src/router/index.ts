@@ -80,9 +80,9 @@ const routes: RouteRecordRaw[] = [
         component: () => import("../views/AdminScheduledJobView.vue"),
       },
       {
+        // Futures sync now lives under the 期货 sub-tab of 标的管理.
         path: "futures-sync",
-        name: "admin-futures-sync",
-        component: () => import("../views/AdminFuturesSyncView.vue"),
+        redirect: { name: "admin-instruments" },
       },
       {
         // Backward-compatible redirect from the former ETF-only admin route.

@@ -439,7 +439,7 @@ function scoreColor(v: number): string {
         加载中...
       </p>
       <p v-else class="px-4 py-10 text-center text-sm text-gray-400">
-        暂无期货数据，请前往 系统管理 → 期货同步 获取。
+        暂无期货数据，请前往 系统管理 → 标的管理 → 期货 获取。
       </p>
     </section>
 
