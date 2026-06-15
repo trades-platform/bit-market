@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 
 import structlog
 from pydantic import BaseModel
@@ -98,12 +99,28 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
     """
     backend = _get_nanhua_backend()
 
-    # 1. Fetch all member codes from nanhua (concurrent, non-blocking).
-    results = await asyncio.gather(*[_fetch_members(backend, d) for d in _DOMAINS])
+    # 1. Fetch all member codes from nanhua (concurrent, non-blocking). A domain
+    #    that fails to fetch returns None; treat that as "unknown", not "empty" --
+    #    proceeding with an incomplete remote set would make every existing
+    #    instrument look stale and delete it.
+    fetched = dict(
+        zip(
+            _DOMAINS,
+            await asyncio.gather(*[_fetch_members(backend, d) for d in _DOMAINS]),
+        )
+    )
+    failed = [d for d, members in fetched.items() if members is None]
+    if failed:
+        raise RuntimeError(
+            f"nanhua member fetch failed for {failed}; aborting futures sync "
+            "to avoid treating existing instruments as stale."
+        )
+
     remote_codes: dict[str, str] = {}  # code -> name
-    for members in results:
-        if members is None:
-            continue
+    remote_count_by_domain: dict[str, int] = {
+        d: len(members) for d, members in fetched.items()
+    }
+    for members in fetched.values():
         for _, row in members.iterrows():
             remote_codes[str(row["code"])] = str(row.get("name", row["code"]))
 
@@ -118,6 +135,22 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
         .options(selectinload(Instrument.group_links))
     )
     existing = {inst.code: inst for inst in result.scalars().all()}
+
+    # Refuse to delete when nanhua returned an empty member list for a category
+    # we already hold instruments in: an empty result there is almost always a
+    # backend outage masquerading as success, not a real delisting.
+    local_count_by_domain = Counter(future_domain_for_code(code) for code in existing)
+    empty_with_local = [
+        d
+        for d in _DOMAINS
+        if remote_count_by_domain[d] == 0 and local_count_by_domain.get(d, 0) > 0
+    ]
+    if empty_with_local:
+        raise RuntimeError(
+            f"nanhua returned no members for {empty_with_local} but local futures "
+            "instruments exist in those categories; aborting sync to avoid "
+            "deleting them."
+        )
 
     # 3. Diff and apply.
     added = kept = removed = migrated = 0

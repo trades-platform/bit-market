@@ -143,6 +143,28 @@ def _multi_rolled_backend() -> _FakeBackend:
     )
 
 
+class _RaisingBackend:
+    """Stand-in for a nanhua backend that can't be reached (every fetch raises)."""
+
+    def get_members(self, domain: str):
+        raise ConnectionError(f"nanhua unreachable ({domain})")
+
+
+def _raising_backend() -> _RaisingBackend:
+    return _RaisingBackend()
+
+
+def _empty_backend() -> _FakeBackend:
+    """nanhua reachable but returns no members for any domain."""
+    return _FakeBackend(
+        {
+            "cn_future_main": _members([]),
+            "cn_future_index": _members([]),
+            "cn_future_continuous": _members([]),
+        }
+    )
+
+
 async def test_main_rollover_migrates_group_to_new_contract(monkeypatch, user_id):
     from app.core.database import async_session
 
@@ -219,3 +241,46 @@ async def test_multi_product_rollover_migrates_all_groups(monkeypatch, user_id):
         # each new dominant inherited exactly its predecessor's group membership
         assert await _group_ids_for(session, "au2610") == {group_au}
         assert await _group_ids_for(session, "ag2610") == {group_ag}
+
+
+async def test_sync_aborts_when_fetch_fails_preserves_instruments(monkeypatch, user_id):
+    """A failed nanhua fetch must abort, not delete everything.
+
+    Regression for a production incident: all three domains failed to fetch,
+    leaving ``remote_codes`` empty, and the sync deleted every existing futures
+    instrument (``removed: 263``).
+    """
+    from app.core.database import async_session
+
+    group_id = await _seed_au2608_in_group(user_id)
+    monkeypatch.setattr(futures_svc, "_get_nanhua_backend", _raising_backend)
+
+    async with async_session() as session:
+        with pytest.raises(RuntimeError):
+            await futures_svc.sync_futures(session, user_id)
+
+    # Nothing was deleted.
+    async with async_session() as session:
+        codes = set((await session.execute(select(Instrument.code))).scalars().all())
+        assert "au2608" in codes
+        assert await _group_ids_for(session, "au2608") == {group_id}
+
+
+async def test_sync_aborts_when_remote_empty_with_local(monkeypatch, user_id):
+    """An empty remote universe must abort when local instruments exist.
+
+    Guards the silent variant of the outage: the backend is reachable and does
+    not raise, but returns empty member lists -- still must not delete.
+    """
+    from app.core.database import async_session
+
+    await _seed_au2608_in_group(user_id)
+    monkeypatch.setattr(futures_svc, "_get_nanhua_backend", _empty_backend)
+
+    async with async_session() as session:
+        with pytest.raises(RuntimeError):
+            await futures_svc.sync_futures(session, user_id)
+
+    async with async_session() as session:
+        codes = set((await session.execute(select(Instrument.code))).scalars().all())
+        assert "au2608" in codes
