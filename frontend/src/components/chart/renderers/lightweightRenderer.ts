@@ -51,7 +51,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   const chart: IChartApi = createChart(el, {
     width: el.clientWidth || 600,
     height: el.clientHeight || 400,
-    layout: { attributionLogo: false },
+    // Smaller axis font so the left price column (auto-sized to the widest
+    // label via measureText) takes less width, leaving more room for candles.
+    // This renderer has no legend, so the only side effect is slightly smaller
+    // time-axis labels too.
+    layout: { attributionLogo: false, fontSize: 10 },
     leftPriceScale: { visible: true, borderVisible: false },
     rightPriceScale: { visible: false },
     timeScale: { borderVisible: false, timeVisible: false },
