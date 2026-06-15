@@ -21,6 +21,14 @@ dependencies = [
     "core-ti",
 ]
 
+[project.optional-dependencies]
+# Portfolio TUI client (`python -m tui`). Install with `uv sync --extra tui`.
+# The TUI host also needs a local market-data backend (tickflow) for realtime
+# quotes; without one it falls back to the cloud `remote` backend.
+tui = [
+    "textual>=0.80",
+]
+
 [tool.uv.sources]
 core-data = { git = "ssh://git@github.com/trades-platform/core-data.git", branch = "main" }
 core-ti = { git = "ssh://git@github.com/trades-platform/core-ti.git", branch = "main" }

@@ -1,10 +1,13 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from core_data import batch_klines as fetch_klines_batch
 from core_data import get_kline as fetch_kline
+from core_data import get_quote as fetch_quote
 
+from app.core.auth import get_current_user
+from app.models.user import User
 from app.services.kline import (
     ChartPayload,
     IndicatorConfig,
@@ -15,8 +18,10 @@ from app.services.kline import (
 )
 
 import asyncio
+import math
 import time
 
+import pandas as pd
 import structlog
 
 router = APIRouter(prefix="/market", tags=["market"])
@@ -214,3 +219,95 @@ async def post_kline_analysis(
 ) -> RangeStats:
     """Interval statistics for the ``[start, end]`` slice of a symbol's series."""
     return analyze_range(_load_ohlc(symbol, market=market), body.start, body.end)
+
+
+class QuoteSnapshot(BaseModel):
+    symbol: str
+    name: str | None = None
+    price: float | None = None
+    change: float | None = None
+    change_pct: float | None = None
+    prev_close: float | None = None
+    timestamp: str | None = None
+
+
+class QuoteResponse(BaseModel):
+    # Keyed by the web code the client supplied; unresolvable symbols are absent.
+    quotes: dict[str, QuoteSnapshot]
+
+
+def _clean(value):
+    """Coerce a pandas/numpy scalar into a JSON-safe value (NaN -> None)."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, float) and math.isnan(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value
+
+
+def _series_to_snapshot(symbol: str, series) -> QuoteSnapshot:
+    def num(field):
+        raw = _clean(series.get(field))
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    name = _clean(series.get("name"))
+    ts = _clean(series.get("timestamp"))
+    return QuoteSnapshot(
+        symbol=symbol,
+        name=str(name) if name is not None else None,
+        price=num("price"),
+        change=num("change"),
+        change_pct=num("change_pct"),
+        prev_close=num("prev_close"),
+        timestamp=str(ts) if ts is not None else None,
+    )
+
+
+@router.get("/quote", response_model=QuoteResponse)
+async def get_quote_snapshot(
+    symbols: list[str] = Query(..., description="Web-coded symbols to snapshot"),
+    market: str | None = None,
+    _: User = Depends(get_current_user),
+) -> QuoteResponse:
+    """Current-price snapshot for one or more web-coded symbols.
+
+    Real codes are resolved internally and served via the core-data chain. This
+    is the remote fallback the portfolio TUI uses when no local backend can serve
+    a quote. Symbols that cannot be resolved or have no available backend are
+    omitted from the result rather than failing the whole request.
+    """
+    if market and market not in _VALID_MARKETS:
+        raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
+
+    def fetch_one(symbol: str) -> QuoteSnapshot | None:
+        try:
+            series = fetch_quote(symbol, market=market)
+        except Exception:
+            logger.debug("market.quote.fetch_failed", symbol=symbol, exc_info=True)
+            return None
+        snap = _series_to_snapshot(symbol, series)
+        # A row with no price is treated as unavailable.
+        if snap.price is None:
+            return None
+        return snap
+
+    results = await asyncio.gather(
+        *(asyncio.to_thread(fetch_one, s) for s in symbols)
+    )
+    quotes = {s: snap for s, snap in zip(symbols, results) if snap is not None}
+    logger.info("market.quote", requested=len(symbols), returned=len(quotes))
+    return QuoteResponse(quotes=quotes)
+
