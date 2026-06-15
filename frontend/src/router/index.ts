@@ -80,6 +80,11 @@ const routes: RouteRecordRaw[] = [
         component: () => import("../views/AdminScheduledJobView.vue"),
       },
       {
+        path: "tokens",
+        name: "admin-tokens",
+        component: () => import("../views/AdminTokenView.vue"),
+      },
+      {
         // Futures sync now lives under the 期货 sub-tab of 标的管理.
         path: "futures-sync",
         redirect: { name: "admin-instruments" },
