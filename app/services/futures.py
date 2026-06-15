@@ -133,6 +133,13 @@ async def sync_futures(session: AsyncSession, user_id: int) -> SyncResult:
                 type=InstrumentType.FUTURES,
                 code=code,
                 name=name,
+                # Pre-initialize the collection as loaded so rollover migration
+                # can read/append group_links without a lazy load. Pending new
+                # instruments aren't covered by the selectinload above; once an
+                # ``await session.delete(...)`` autoflushes them to persistent,
+                # touching the relationship would otherwise fire a forbidden
+                # sync lazy load under the async session (MissingGreenlet).
+                group_links=[],
             )
             session.add(inst)
             new_instruments[code] = inst

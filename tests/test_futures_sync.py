@@ -97,6 +97,52 @@ def _rolled_backend() -> _FakeBackend:
     )
 
 
+async def _seed_two_mains_in_groups(user_id: int) -> tuple[int, int]:
+    """Seed two dated main contracts, each in its own group (no index/continuous).
+
+    Returns ``(group_au_id, group_ag_id)``.
+    """
+    from app.core.database import async_session
+    from app.crud import group as group_crud
+    from app.crud import instrument as instrument_crud
+
+    async with async_session() as session:
+        au2608 = await instrument_crud.create_instrument(
+            session, user_id, InstrumentType.FUTURES, "au2608", "沪金2608"
+        )
+        ag2608 = await instrument_crud.create_instrument(
+            session, user_id, InstrumentType.FUTURES, "ag2608", "沪银2608"
+        )
+        group_au = await group_crud.create_group(
+            session, user_id, "策略A", InstrumentType.FUTURES
+        )
+        group_ag = await group_crud.create_group(
+            session, user_id, "策略B", InstrumentType.FUTURES
+        )
+        await group_crud.add_instrument_to_group(session, user_id, group_au, au2608.id)
+        await group_crud.add_instrument_to_group(session, user_id, group_ag, ag2608.id)
+        return group_au.id, group_ag.id
+
+
+def _multi_rolled_backend() -> _FakeBackend:
+    """nanhua state after BOTH au and ag dominant mains roll to new months.
+
+    au2608 -> au2610 and ag2608 -> ag2610 simultaneously (both new contracts).
+    Exercises the multi-product path where the first ``session.delete`` autoflush
+    promotes other pending new instruments to persistent before their
+    ``group_links`` is read.
+    """
+    return _FakeBackend(
+        {
+            "cn_future_main": _members(
+                [("au2610", "沪金2610"), ("ag2610", "沪银2610")]
+            ),
+            "cn_future_index": _members([]),
+            "cn_future_continuous": _members([]),
+        }
+    )
+
+
 async def test_main_rollover_migrates_group_to_new_contract(monkeypatch, user_id):
     from app.core.database import async_session
 
@@ -145,3 +191,31 @@ async def test_main_rollover_migrates_group_to_existing_contract(monkeypatch, us
 
     async with async_session() as session:
         assert await _group_ids_for(session, "au2610") == {group_id}
+
+
+async def test_multi_product_rollover_migrates_all_groups(monkeypatch, user_id):
+    """When several dated mains roll at once, every new dominant inherits its group.
+
+    Regression for a production ``MissingGreenlet`` crash: with more than one
+    stale main contract, the first ``await session.delete(...)`` autoflushes the
+    other pending new instruments to persistent, so reading their
+    ``group_links`` later fired a forbidden sync lazy load under the async
+    session.
+    """
+    from app.core.database import async_session
+
+    group_au, group_ag = await _seed_two_mains_in_groups(user_id)
+    monkeypatch.setattr(futures_svc, "_get_nanhua_backend", _multi_rolled_backend)
+
+    async with async_session() as session:
+        result = await futures_svc.sync_futures(session, user_id)
+
+    assert result.added == 2  # au2610, ag2610 inserted
+    assert result.removed == 2  # au2608, ag2608 deleted
+    assert result.kept == 0
+    assert result.migrated == 2
+
+    async with async_session() as session:
+        # each new dominant inherited exactly its predecessor's group membership
+        assert await _group_ids_for(session, "au2610") == {group_au}
+        assert await _group_ids_for(session, "ag2610") == {group_ag}
