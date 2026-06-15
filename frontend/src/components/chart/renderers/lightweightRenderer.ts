@@ -5,6 +5,7 @@ import {
   LineSeries,
   type IChartApi,
   type LineWidth,
+  type Logical,
   type Time,
 } from "lightweight-charts"
 import type { ChartPayload, ChartRenderer, VisibleRange } from "../types"
@@ -72,7 +73,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   const rangeTooltip = document.createElement("div")
   rangeTooltip.style.cssText =
     "position:absolute;z-index:22;pointer-events:none;" +
-    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.95);" +
+    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.7);" +
     "padding:6px 10px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.12);" +
     "display:none;white-space:nowrap;border:1px solid #2962FF;"
   el.appendChild(rangeTooltip)
@@ -85,7 +86,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   const tooltip = document.createElement("div")
   tooltip.style.cssText =
     "position:absolute;z-index:20;pointer-events:none;" +
-    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.95);" +
+    "font-size:12px;line-height:1.8;color:#333;background:rgba(255,255,255,0.7);" +
     "padding:6px 10px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.12);" +
     "display:none;white-space:nowrap;border:1px solid #e0e0e0;"
   el.style.position = "relative"
@@ -312,21 +313,61 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     "position:absolute;top:0;left:6px;right:6px;height:100%;cursor:grab;pointer-events:auto;z-index:10;"
   overlay.appendChild(bodyHandle)
 
-  function xToIndex(x: number): number | null {
-    if (!lastPayload) return null
-    const li = chart.timeScale().coordinateToLogical(x)
-    if (li == null) return null
-    const idx = Math.round(li)
-    return idx >= 0 && idx < lastPayload.dates.length ? idx : null
+  /** Map a container-relative pixel X to a fractional (data) bar index.
+   *  lightweight-charts' `coordinateToLogical` CEILs the float index internally,
+   *  which biases the result toward higher indices. That off-by-one lands the
+   *  selection window on the candles *next to* the visually selected ones —
+   *  enough to flip the rise/fall sign near swing points, and enough to push the
+   *  index past the last bar (so the tooltip never appears). We bypass it by
+   *  interpolating linearly between two integer logical anchors, giving the exact
+   *  float index; callers `Math.round` to snap to the nearest bar. */
+  function xToFloatIndex(x: number): number | null {
+    const ts = chart.timeScale()
+    const n = lastPayload?.dates.length ?? 0
+    if (n === 0) return null
+    const vr = ts.getVisibleLogicalRange()
+    if (!vr) return null
+    // coordinateToLogical / logicalToCoordinate operate in PANE-relative pixels
+    // (origin = right edge of the left price scale), but the overlay is laid out
+    // in canvas-relative pixels (origin = outer `el` left edge). Without this
+    // shift every computed index is offset right by priceScaleWidth/barSpacing,
+    // landing the analyzed window on the bars to the RIGHT of the visual
+    // selection — visibly correct box, wrong rise/fall number.
+    const paneX = x - chart.priceScale("left").width()
+    const i0 = Math.max(0, Math.min(n - 1, Math.floor(vr.from)))
+    const i1 = Math.max(0, Math.min(n - 1, Math.ceil(vr.to)))
+    const x0 = ts.logicalToCoordinate(i0 as Logical)
+    const x1 = i0 < i1 ? ts.logicalToCoordinate(i1 as Logical) : null
+    if (x0 == null || x1 == null || x1 === x0) return i0 // single visible bar
+    return i0 + ((paneX - x0) / (x1 - x0)) * (i1 - i0)
+  }
+
+  /** Resolve the current overlay box to a clamped [start, end] bar span.
+   *  A box that reaches into the price-scale gutter or the right whitespace is
+   *  clamped to the data edge instead of being dropped, so any selection that
+   *  visibly covers candles reports stats. Returns null only when the box sits
+   *  entirely outside the data. */
+  function currentSelectionIndices(): { start: number; end: number } | null {
+    if (!lastPayload || lastPayload.dates.length === 0) return null
+    const left = parseFloat(overlay.style.left)
+    const width = parseFloat(overlay.style.width)
+    if (!isFinite(left) || !isFinite(width) || width <= 0) return null
+    const fStart = xToFloatIndex(left)
+    const fEnd = xToFloatIndex(left + width)
+    if (fStart == null || fEnd == null) return null
+    let start = Math.round(fStart)
+    let end = Math.round(fEnd)
+    if (start > end) [start, end] = [end, start]
+    const last = lastPayload.dates.length - 1
+    if (end < 0 || start > last) return null // box entirely outside the data
+    return { start: Math.max(0, start), end: Math.min(last, end) }
   }
 
   function showRangeStats(): void {
-    if (!lastPayload) { rangeTooltip.style.display = "none"; return }
-    const left = parseFloat(overlay.style.left)
-    const width = parseFloat(overlay.style.width)
-    const startIdx = xToIndex(left)
-    const endIdx = xToIndex(left + width)
-    if (startIdx == null || endIdx == null || startIdx > endIdx) { rangeTooltip.style.display = "none"; return }
+    const sel = currentSelectionIndices()
+    if (!sel || !lastPayload) { rangeTooltip.style.display = "none"; return }
+    const startIdx = sel.start
+    const endIdx = sel.end
     const fromTime = lastPayload.dates[startIdx]
     const toTime = lastPayload.dates[endIdx]
 
@@ -342,36 +383,56 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     const avg = closes.reduce((a, b) => a + b, 0) / closes.length
     const chgColor = chgPct >= 0 ? UP_COLOR : DOWN_COLOR
 
+    // Compact the range: stack start/end on two lines and drop seconds so the
+    // full `from ~ to` timestamp pair doesn't make the tooltip span the chart.
+    // Keep the date+HH:MM prefix regardless of separator/millisecond variants.
+    const fmt = (s: string) =>
+      /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(s) ? s.slice(0, 16) : s
+
     rangeTooltip.innerHTML =
-      `<div style="margin-bottom:2px;color:#2962FF;font-weight:500">${fromTime} ~ ${toTime}</div>` +
-      `<div>${closes.length} 天</div>` +
+      `<div style="margin-bottom:2px;color:#2962FF;font-weight:500">起 ${fmt(fromTime)}</div>` +
+      `<div style="margin-bottom:2px;color:#2962FF;font-weight:500">止 ${fmt(toTime)}</div>` +
+      `<div>${closes.length} 根</div>` +
       `<div>涨跌 <b style="color:${chgColor}">${chgPct >= 0 ? "+" : ""}${chgPct.toFixed(2)}%</b></div>` +
       `<div>振幅 <b>${ampPct.toFixed(2)}%</b></div>` +
       `<div>最高 <b>${high.toFixed(3)}</b></div>` +
       `<div>最低 <b>${low.toFixed(3)}</b></div>` +
       `<div>均价 <b>${avg.toFixed(3)}</b></div>`
 
-    // Position above the overlay center
-    const centerX = left + width / 2
-    const ttWidth = rangeTooltip.offsetWidth || 140
-    let ttLeft = centerX - ttWidth / 2
-    if (ttLeft < 0) ttLeft = 4
-    if (ttLeft + ttWidth > el.clientWidth) ttLeft = el.clientWidth - ttWidth - 4
+    // The selection overlay spans the full chart height, so the only way to
+    // keep the tooltip from intersecting it is to sit beside its horizontal
+    // span. Prefer the right side (matches reading direction), fall back to
+    // the left, and only overlap when the selection covers (nearly) the whole
+    // width — in which case clamp to whichever side has more room.
+    const left = parseFloat(overlay.style.left)
+    const width = parseFloat(overlay.style.width)
+    const right = left + width
+    const gap = 8
+    const ttWidth = rangeTooltip.offsetWidth || 130
+    const ttHeight = rangeTooltip.offsetHeight || 210
+    let ttLeft: number
+    if (right + gap + ttWidth <= el.clientWidth) {
+      ttLeft = right + gap
+    } else if (left - gap - ttWidth >= 0) {
+      ttLeft = left - gap - ttWidth
+    } else if (el.clientWidth - right >= left) {
+      ttLeft = Math.min(el.clientWidth - ttWidth - 4, right + gap)
+    } else {
+      ttLeft = Math.max(4, left - gap - ttWidth)
+    }
+    let ttTop = (el.clientHeight - ttHeight) / 2
+    ttTop = Math.max(4, Math.min(ttTop, el.clientHeight - ttHeight - 4))
     rangeTooltip.style.left = `${ttLeft}px`
-    rangeTooltip.style.top = "8px"
+    rangeTooltip.style.top = `${ttTop}px`
     rangeTooltip.style.display = "block"
   }
 
   function emitRange(): void {
-    const left = parseFloat(overlay.style.left)
-    const width = parseFloat(overlay.style.width)
-    const startIdx = xToIndex(left)
-    const endIdx = xToIndex(left + width)
-    if (startIdx != null && endIdx != null && rangeCb && lastPayload) {
-      brushActive = true
-      rangeCb({ from: lastPayload.dates[startIdx], to: lastPayload.dates[endIdx] })
-      showRangeStats()
-    }
+    const sel = currentSelectionIndices()
+    if (!sel || !lastPayload || !rangeCb) { hideRangeStats(); return }
+    brushActive = true
+    rangeCb({ from: lastPayload.dates[sel.start], to: lastPayload.dates[sel.end] })
+    showRangeStats()
   }
 
   // Edge / body drag
@@ -407,6 +468,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       const newLeft = Math.max(0, dragStartLeft + dx)
       overlay.style.left = `${newLeft}px`
     }
+    showRangeStats() // live update while dragging an edge or the whole band
   }
 
   function onDocMouseUp(): void {
@@ -459,12 +521,14 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       if (dist < DRAG_THRESHOLD) return
       // Threshold exceeded — start showing overlay
       activeSelect = true
+      brushActive = true
       overlay.style.display = "block"
     }
     const left = Math.min(startX, currentX)
     const width = Math.abs(currentX - startX)
     overlay.style.left = `${left}px`
     overlay.style.width = `${width}px`
+    showRangeStats() // live update while drawing the selection
   }
 
   function onSelectMouseUp(e: MouseEvent): void {
