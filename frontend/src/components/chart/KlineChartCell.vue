@@ -252,11 +252,11 @@ watch(
     class="group flex flex-col overflow-hidden rounded-lg border border-gray-200 bg-white text-left transition hover:border-blue-400 hover:shadow"
     @click="emit('open')"
   >
-    <div class="flex items-baseline gap-2 border-b border-gray-100 px-3 py-1.5">
-      <span class="text-sm font-medium text-gray-800 group-hover:text-blue-600">{{ name }}</span>
-      <span class="font-mono text-xs text-gray-400">{{ code }}</span>
+    <div class="flex items-baseline gap-1.5 border-b border-gray-100 px-2 py-1 sm:px-3 sm:py-1.5">
+      <span class="min-w-0 truncate text-xs font-medium text-gray-800 group-hover:text-blue-600 sm:text-sm">{{ name }}</span>
+      <span class="font-mono text-[10px] text-gray-400 sm:text-xs">{{ code }}</span>
     </div>
-    <div class="relative aspect-[3/2] w-full bg-white">
+    <div class="relative aspect-[2/1] w-full bg-white sm:aspect-[3/2]">
       <!-- The chart is purely visual; clicks pass through to the cell button. -->
       <div ref="chartEl" class="absolute inset-0 h-full w-full" style="pointer-events: none" />
       <span

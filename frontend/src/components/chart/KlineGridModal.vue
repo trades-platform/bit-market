@@ -25,6 +25,11 @@ const emit = defineEmits<{ close: [] }>()
 const prefs = useChartPrefsStore()
 const { config } = storeToRefs(prefs)
 const showSettings = ref(false)
+// On narrow screens the interval / column / settings controls collapse into a
+// second toolbar row, toggled by a single "筛选" button, instead of forcing all
+// nine interval chips + column options onto one wrap-heavy row that eats half
+// the viewport.
+const toolbarOpen = ref(false)
 
 // Interval and column count are persisted view preferences (chartPrefs), so the
 // wall reopens with the same layout the user last chose.
@@ -42,10 +47,32 @@ const COL_OPTIONS = [
   { label: "4", value: 4 },
   { label: "6", value: 6 },
 ]
-const gridColumns = computed(() =>
-  cols.value > 0
-    ? `repeat(${cols.value}, minmax(0, 1fr))`
-    : "repeat(auto-fill, minmax(280px, 1fr))",
+// Auto-mode column count tracks the body width so a phone shows 2 compact
+// columns (one tall card per row wastes a wall of thumbnails), a tablet 3, a
+// desktop 4+. A fixed cols value overrides this. We read the container width
+// via a ResizeObserver instead of window width so it follows the actual chart
+// area (e.g. side-by-side tablet split views).
+const bodyWidth = ref(0)
+const gridBody = ref<HTMLElement | null>(null)
+let resizeObserver: ResizeObserver | null = null
+function autoColsFor(width: number): number {
+  if (width >= 1200) return 4
+  if (width >= 860) return 3
+  if (width >= 520) return 2
+  return 1 // phones: one wide, readable chart per row; the card is short so
+  // the wall stays dense without shrinking candles to noise.
+}
+const effectiveCols = computed(() =>
+  cols.value > 0 ? cols.value : autoColsFor(bodyWidth.value),
+)
+const gridColumns = computed(() => `repeat(${effectiveCols.value}, minmax(0, 1fr))`)
+
+// Short summaries for the collapsed mobile toolbar toggle button.
+const intervalLabel = computed(
+  () => ALL_INTERVALS.find((iv) => iv.value === interval.value)?.label ?? "周期",
+)
+const colsLabel = computed(() =>
+  cols.value > 0 ? `${cols.value}列` : "自动",
 )
 
 // Cells reload when this token changes. Bump on interval switch immediately and
@@ -155,79 +182,151 @@ function onEsc(e: KeyboardEvent) {
   if (detail.value) detail.value = null
   else emit("close")
 }
-onMounted(() => window.addEventListener("keydown", onEsc))
+onMounted(() => {
+  window.addEventListener("keydown", onEsc)
+  if (gridBody.value) {
+    bodyWidth.value = gridBody.value.clientWidth
+    resizeObserver = new ResizeObserver((entries) => {
+      for (const e of entries) bodyWidth.value = e.contentRect.width
+    })
+    resizeObserver.observe(gridBody.value)
+  }
+})
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onEsc)
   if (configTimer) clearTimeout(configTimer)
   if (flushTimer) clearTimeout(flushTimer)
+  resizeObserver?.disconnect()
 })
 </script>
 
 <template>
   <div class="fixed inset-0 z-50 flex flex-col bg-white">
-    <!-- Header -->
-    <header class="relative z-30 flex items-center gap-4 border-b border-gray-200 px-5 py-3">
-      <h2 class="text-lg font-semibold text-gray-800">
+    <!-- Header (title + actions; toolbar is a separate row below). -->
+    <header class="relative z-30 flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3">
+      <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">
         {{ title }}
-        <span class="ml-2 text-sm font-normal text-gray-400">{{ items.length }} 只</span>
+        <span class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ items.length }} 只</span>
       </h2>
 
-      <!-- Interval (single select) -->
-      <div class="flex flex-wrap gap-1">
+      <!-- Desktop controls live inline on the header row. -->
+      <div class="hidden flex-1 items-center gap-4 md:flex">
+        <div class="flex flex-wrap gap-1">
+          <button
+            v-for="iv in ALL_INTERVALS"
+            :key="iv.value"
+            type="button"
+            class="rounded px-2.5 py-1 text-xs font-medium transition"
+            :class="interval === iv.value
+              ? 'bg-blue-600 text-white'
+              : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            @click="interval = iv.value"
+          >{{ iv.label }}</button>
+        </div>
+
+        <div class="flex items-center gap-1">
+          <span class="text-xs text-gray-400">列</span>
+          <button
+            v-for="opt in COL_OPTIONS"
+            :key="opt.value"
+            type="button"
+            class="rounded px-2 py-1 text-xs font-medium transition"
+            :class="cols === opt.value
+              ? 'bg-gray-700 text-white'
+              : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            @click="cols = opt.value"
+          >{{ opt.label }}</button>
+        </div>
+      </div>
+
+      <div class="ml-auto flex items-center gap-1.5 md:gap-2">
+        <!-- Desktop settings toggle (mobile uses the bottom-sheet below). -->
+        <button
+          type="button"
+          class="hidden h-9 w-9 items-center justify-center rounded border border-gray-200 text-gray-600 hover:bg-gray-50 md:flex"
+          title="指标设置"
+          @click="showSettings = !showSettings"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+
+        <!-- Mobile toolbar toggle (interval + columns + settings). -->
+        <button
+          type="button"
+          class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm text-gray-600 hover:bg-gray-50 md:hidden"
+          :class="toolbarOpen ? 'bg-gray-100' : ''"
+          @click="toolbarOpen = !toolbarOpen"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+          <span>{{ intervalLabel }} · {{ colsLabel }}</span>
+        </button>
+
+        <!-- Close -->
+        <button
+          type="button"
+          class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+          @click="emit('close')"
+        >✕</button>
+      </div>
+    </header>
+
+    <!-- Mobile toolbar row: horizontally scrollable chips, no wrap. -->
+    <div
+      v-if="toolbarOpen"
+      class="z-20 flex items-center gap-2 overflow-x-auto border-b border-gray-200 bg-gray-50 px-3 py-2 md:hidden"
+      style="-webkit-overflow-scrolling: touch"
+    >
+      <div class="flex shrink-0 items-center gap-1">
         <button
           v-for="iv in ALL_INTERVALS"
           :key="iv.value"
           type="button"
-          class="rounded px-2.5 py-1 text-xs font-medium transition"
+          class="shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition"
           :class="interval === iv.value
             ? 'bg-blue-600 text-white'
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            : 'bg-white text-gray-600 ring-1 ring-gray-200'"
           @click="interval = iv.value"
         >{{ iv.label }}</button>
       </div>
-
-      <!-- Columns per row -->
-      <div class="flex items-center gap-1">
-        <span class="text-xs text-gray-400">列</span>
+      <span class="h-5 w-px shrink-0 bg-gray-300" />
+      <div class="flex shrink-0 items-center gap-1">
+        <span class="shrink-0 text-xs text-gray-400">列</span>
         <button
           v-for="opt in COL_OPTIONS"
           :key="opt.value"
           type="button"
-          class="rounded px-2 py-1 text-xs font-medium transition"
+          class="shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition"
           :class="cols === opt.value
             ? 'bg-gray-700 text-white'
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            : 'bg-white text-gray-600 ring-1 ring-gray-200'"
           @click="cols = opt.value"
         >{{ opt.label }}</button>
       </div>
-
-      <!-- Settings toggle -->
+      <span class="h-5 w-px shrink-0 bg-gray-300" />
       <button
         type="button"
-        class="ml-auto flex h-8 w-8 items-center justify-center rounded border border-gray-200 text-gray-600 hover:bg-gray-50"
-        title="指标设置"
-        @click="showSettings = !showSettings"
+        class="flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-gray-600 ring-1 ring-gray-200"
+        @click="showSettings = true; toolbarOpen = false"
       >
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-3.5 w-3.5">
           <circle cx="12" cy="12" r="3" />
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          <path d="M19.4 12.9a7.6 7.6 0 0 0 0-1.8l1.9-1.5-1.9-3.2-2.3.9a7.6 7.6 0 0 0-1.5-.9l-.4-2.4h-3.6l-.4 2.4a7.6 7.6 0 0 0-1.5.9l-2.3-.9-1.9 3.2 1.9 1.5a7.6 7.6 0 0 0 0 1.8l-1.9 1.5 1.9 3.2 2.3-.9a7.6 7.6 0 0 0 1.5.9l.4 2.4h3.6l.4-2.4a7.6 7.6 0 0 0 1.5-.9l2.3.9 1.9-3.2z" />
         </svg>
+        指标
       </button>
-
-      <!-- Close -->
-      <button
-        type="button"
-        class="flex h-8 w-8 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
-        @click="emit('close')"
-      >✕</button>
-    </header>
+    </div>
 
     <!-- Body -->
-    <div class="min-h-0 flex-1 overflow-y-auto p-4">
+    <div ref="gridBody" class="min-h-0 flex-1 overflow-y-auto p-3 md:p-4">
       <p v-if="!items.length" class="py-10 text-center text-sm text-gray-400">没有可显示的标的。</p>
       <div
         v-else
-        class="grid gap-4"
+        class="grid gap-3 md:gap-4"
         :style="{ gridTemplateColumns: gridColumns }"
       >
         <KlineChartCell
@@ -244,16 +343,24 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Settings panel (fixed right) -->
-    <div
-      v-if="showSettings"
-      class="fixed right-0 top-[57px] bottom-0 z-40 w-64 overflow-y-auto border-l border-gray-200 bg-white p-4 shadow-lg"
-    >
-      <div class="mb-3 flex items-center justify-between">
-        <p class="text-sm font-semibold text-gray-700">指标设置</p>
-        <button type="button" class="text-gray-400 hover:text-gray-600" @click="showSettings = false">✕</button>
+    <!-- Settings: right rail on desktop, bottom sheet on mobile. -->
+    <div v-if="showSettings" class="fixed inset-0 z-40 md:inset-auto">
+      <!-- Mobile backdrop closes the sheet on tap. -->
+      <div class="absolute inset-0 bg-black/30 md:hidden" @click="showSettings = false" />
+
+      <div
+        class="absolute bottom-0 left-0 right-0 max-h-[70vh] overflow-y-auto rounded-t-xl border-t border-gray-200 bg-white p-4 shadow-lg md:bottom-0 md:left-auto md:right-0 md:top-0 md:max-h-none md:w-72 md:rounded-none md:border-l md:border-t-0 md:shadow-xl"
+      >
+        <div class="mb-3 flex items-center justify-between">
+          <p class="text-sm font-semibold text-gray-700">指标设置</p>
+          <button
+            type="button"
+            class="flex h-8 w-8 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+            @click="showSettings = false"
+          >✕</button>
+        </div>
+        <IndicatorControls :config="config" />
       </div>
-      <IndicatorControls :config="config" />
     </div>
 
     <!-- Detail: interactive single-symbol modal on top -->
