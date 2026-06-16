@@ -9,6 +9,7 @@ import {
   type Time,
 } from "lightweight-charts"
 import type { ChartPayload, ChartRenderer, VisibleRange } from "../types"
+import { currentTier } from "../../../composables/useViewportTier"
 
 const UP_COLOR = "#ef5350"
 const DOWN_COLOR = "#26a69a"
@@ -48,15 +49,24 @@ function formatTimeLabel(t: Time | null): string {
 }
 
 export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
+  // Phone-tier viewports get a smaller axis font (C) and a hidden static price
+  // axis (D); recomputed if the viewport crosses the phone breakpoint while the
+  // chart is mounted.
+  let phone = currentTier() === "phone"
+  // Render-scoped price precision, derived from the whole series each render so
+  // the axis/badge width stays stable while panning (A).
+  let pricePrecision = 2
+
   const chart: IChartApi = createChart(el, {
     width: el.clientWidth || 600,
     height: el.clientHeight || 400,
     // Smaller axis font so the left price column (auto-sized to the widest
-    // label via measureText) takes less width, leaving more room for candles.
-    // This renderer has no legend, so the only side effect is slightly smaller
-    // time-axis labels too.
-    layout: { attributionLogo: false, fontSize: 10 },
-    leftPriceScale: { visible: true, borderVisible: false },
+    // label via measureText) takes less width, leaving more room for candles;
+    // one step smaller again on phones.
+    layout: { attributionLogo: false, fontSize: phone ? 9 : 10 },
+    // Phone: hide the static price axis to reclaim the whole gutter for candles.
+    // The candle last-price line plus a floating badge keep the level visible.
+    leftPriceScale: { visible: !phone, borderVisible: false },
     rightPriceScale: { visible: false },
     timeScale: { borderVisible: false, timeVisible: false },
     // Single-finger horizontal drag pans the time axis on touch devices; keep
@@ -74,6 +84,19 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   let candleSeries: ReturnType<typeof chart.addSeries> | null = null
   let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
   let lastPayload: ChartPayload | null = null
+
+  // (A) Price labels use the magnitude-aware precision computed per render.
+  function formatPrice(p: number): string {
+    return p.toFixed(pricePrecision)
+  }
+  // (B) Compact volume labels in Chinese magnitude units so a high-volume
+  // instrument does not widen the shared price-axis gutter.
+  function formatVolume(v: number): string {
+    const a = Math.abs(v)
+    if (a >= 1e8) return `${(v / 1e8).toFixed(1)}亿`
+    if (a >= 1e4) return `${(v / 1e4).toFixed(1)}万`
+    return `${Math.round(v)}`
+  }
 
   // Range stats tooltip (anchored near overlay)
   const rangeTooltip = document.createElement("div")
@@ -97,6 +120,35 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     "display:none;white-space:nowrap;border:1px solid #e0e0e0;"
   el.style.position = "relative"
   el.appendChild(tooltip)
+
+  // (D) Last-price badge: when the static axis is hidden on phones, this
+  // floating pill marks the latest close at its price level — the axis-off
+  // safety net so the current level is never lost.
+  const lastPriceBadge = document.createElement("div")
+  lastPriceBadge.style.cssText =
+    "position:absolute;z-index:21;pointer-events:none;right:4px;" +
+    "font-size:11px;font-weight:600;color:#fff;padding:1px 6px;border-radius:4px;" +
+    "display:none;white-space:nowrap;transform:translateY(-50%);"
+  el.appendChild(lastPriceBadge)
+
+  function updateLastPriceBadge(): void {
+    if (!phone || !candleSeries || !lastPayload || lastPayload.close.length === 0) {
+      lastPriceBadge.style.display = "none"
+      return
+    }
+    const closes = lastPayload.close
+    const last = closes[closes.length - 1]
+    const y = candleSeries.priceToCoordinate(last as number)
+    if (y == null) {
+      lastPriceBadge.style.display = "none"
+      return
+    }
+    const prev = closes.length > 1 ? closes[closes.length - 2] : last
+    lastPriceBadge.style.background = last >= prev ? UP_COLOR : DOWN_COLOR
+    lastPriceBadge.textContent = formatPrice(last as number)
+    lastPriceBadge.style.top = `${y}px`
+    lastPriceBadge.style.display = "block"
+  }
 
   chart.subscribeCrosshairMove((param) => {
     if (brushActive) {
@@ -153,12 +205,44 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   })
 
   chart.timeScale().subscribeVisibleTimeRangeChange(() => {
+    // Auto-scale shifts the last close's y as the visible range changes (e.g.
+    // while panning), so keep the axis-off badge anchored to it.
+    updateLastPriceBadge()
     if (!rangeCb || brushActive) return
     // Only emit visible range changes when not doing brush selection
   })
 
+  // (C/D) Re-apply phone-tier options if the viewport crosses the 640px phone
+  // breakpoint (e.g. rotating a phone into landscape) while the chart is mounted.
+  const phoneMql =
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(max-width: 639.98px)")
+      : null
+  function onPhoneChange(): void {
+    const next = currentTier() === "phone"
+    if (next === phone) return
+    phone = next
+    chart.applyOptions({
+      layout: { fontSize: phone ? 9 : 10 },
+      leftPriceScale: { visible: !phone },
+    })
+    if (lastPayload) render(lastPayload)
+    else updateLastPriceBadge()
+  }
+  phoneMql?.addEventListener("change", onPhoneChange)
+
   function render(payload: ChartPayload): void {
     lastPayload = payload
+    // (A) Magnitude-aware price precision from the WHOLE series, so the gutter
+    // width and the last-price badge precision stay stable while panning.
+    let maxPrice = 0
+    for (const h of payload.high) {
+      if (Number.isFinite(h)) {
+        const a = Math.abs(h)
+        if (a > maxPrice) maxPrice = a
+      }
+    }
+    pricePrecision = maxPrice >= 1000 ? 1 : maxPrice >= 100 ? 2 : 3
     // Lightweight Charts has no `clear all series` call, so rebuild the chart by
     // removing every existing series before re-adding.
     for (const s of chart.panes().flatMap((p) => p.getSeries())) {
@@ -179,6 +263,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       wickUpColor: UP_COLOR,
       wickDownColor: DOWN_COLOR,
       priceScaleId: "left",
+      // (A) Drives the price-axis tick labels with magnitude-aware precision.
+      priceFormat: { type: "custom", formatter: formatPrice, minMove: Math.pow(10, -pricePrecision) },
     })
     candleSeries = candles
     candles.setData(
@@ -233,7 +319,12 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       if (panel === "volume") {
         const vol = chart.addSeries(
           HistogramSeries,
-          { priceFormat: { type: "volume" }, priceLineVisible: false, priceScaleId: "left" },
+          {
+            // (B) Compact 万/亿 volume labels keep the shared gutter narrow.
+            priceFormat: { type: "custom", formatter: formatVolume, minMove: 1 },
+            priceLineVisible: false,
+            priceScaleId: "left",
+          },
           paneIndex,
         )
         vol.setData(
@@ -284,6 +375,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         panes[i].setStretchFactor(1)
       }
     }
+
+    updateLastPriceBadge()
   }
 
   function onVisibleRangeChange(cb: (range: VisibleRange) => void): void {
@@ -595,9 +688,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
 
   function resize(): void {
     chart.resize(el.clientWidth || 600, el.clientHeight || 400)
+    updateLastPriceBadge()
   }
 
   function dispose(): void {
+    phoneMql?.removeEventListener("change", onPhoneChange)
     document.removeEventListener("mousemove", onDocMouseMove)
     document.removeEventListener("mouseup", onDocMouseUp)
     el.removeEventListener("contextmenu", onContextMenu)
@@ -613,6 +708,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     overlay.remove()
     tooltip.remove()
     rangeTooltip.remove()
+    lastPriceBadge.remove()
     chart.remove()
   }
 

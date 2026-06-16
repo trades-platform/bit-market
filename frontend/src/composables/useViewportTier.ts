@@ -14,6 +14,8 @@ function currentTier(): ViewportTier {
   return "phone"
 }
 
+export { currentTier }
+
 /**
  * Reactive viewport tier (`phone` <640, `tablet` 640–1024, `desktop` ≥1024),
  * driven by `matchMedia` so it updates on resize/rotation. Listeners are
