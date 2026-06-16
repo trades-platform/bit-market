@@ -61,6 +61,7 @@ class ScreeningService:
         frequency: str | None = None,
         instrument_type: InstrumentType | None = None,
         futures_category: str | None = None,
+        codes: list[str] | None = None,
     ) -> ScreenRun:
         screener = self._registry.get(screener_name)  # raises KeyError if unknown
         parsed = screener.params_model(**(params or {}))
@@ -73,35 +74,44 @@ class ScreeningService:
             )
 
         with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
-            # ``instrument_type`` screens every instrument of that type (including
-            # ungrouped ones); otherwise screen the union of the given groups.
-            if instrument_type is not None:
-                instruments = await resolve_by_type(session, user_id, instrument_type)
+            # Scope resolution. ``codes`` is an ad-hoc code list (e.g. ETF
+            # constituents) that bypasses the DB entirely: no instrument rows,
+            # no futures category narrowing or blacklist. ``instrument_type``
+            # screens every instrument of that type (including ungrouped ones);
+            # otherwise the union of the given groups.
+            markets: dict[str, str] = {}
+            if codes:
+                name_by_code = {c: c for c in codes}
             else:
-                instruments = await resolve_instruments(session, user_id, group_ids)
+                if instrument_type is not None:
+                    instruments = await resolve_by_type(session, user_id, instrument_type)
+                else:
+                    instruments = await resolve_instruments(session, user_id, group_ids)
 
-            # Futures-only: narrow to the requested category (index/continuous/main)
-            # and drop blacklisted contracts. Non-futures instruments are untouched.
-            if futures_category is not None:
-                instruments = [
-                    inst
+                # Futures-only: narrow to the requested category
+                # (index/continuous/main) and drop blacklisted contracts.
+                # Non-futures instruments are untouched.
+                if futures_category is not None:
+                    instruments = [
+                        inst
+                        for inst in instruments
+                        if inst.type != InstrumentType.FUTURES
+                        or classify_future_category(inst.code) == futures_category
+                    ]
+                blacklist = await self._blacklisted_futures_codes(session, user_id)
+                if blacklist:
+                    instruments = [inst for inst in instruments if inst.code not in blacklist]
+
+                name_by_code = {inst.code: inst.name for inst in instruments}
+                # Route each futures code to its nanhua market domain;
+                # equities/ETFs stay on the default backend.
+                markets = {
+                    inst.code: future_domain_for_code(inst.code)
                     for inst in instruments
-                    if inst.type != InstrumentType.FUTURES
-                    or classify_future_category(inst.code) == futures_category
-                ]
-            blacklist = await self._blacklisted_futures_codes(session, user_id)
-            if blacklist:
-                instruments = [inst for inst in instruments if inst.code not in blacklist]
+                    if inst.type == InstrumentType.FUTURES
+                }
 
-            name_by_code = {inst.code: inst.name for inst in instruments}
-            codes = list(name_by_code)
-            # Route each futures code to its nanhua market domain; equities/ETFs
-            # stay on the default backend.
-            markets = {
-                inst.code: future_domain_for_code(inst.code)
-                for inst in instruments
-                if inst.type == InstrumentType.FUTURES
-            }
+            screen_codes = list(name_by_code)
 
             min_bars = screener.required_bars(parsed)
             # Screeners share one warm-up threshold (``MIN_BARS``); fetch at
@@ -111,7 +121,7 @@ class ScreeningService:
             # ``fetch`` is blocking (network IO); run it off the event loop so
             # concurrent screen requests can overlap their data fetches.
             data, skipped = await asyncio.to_thread(
-                self._provider.fetch, codes, min_bars=fetch_bars, freq=freq, markets=markets
+                self._provider.fetch, screen_codes, min_bars=fetch_bars, freq=freq, markets=markets
             )
 
             results: list[ScreenResult] = []

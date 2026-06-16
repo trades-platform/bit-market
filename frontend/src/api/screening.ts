@@ -24,6 +24,9 @@ export interface ScreenRequest {
   instrument_type?: string
   // Narrows a futures screen to one category; ignored for non-futures scopes.
   futures_category?: "index" | "continuous" | "main"
+  // Ad-hoc code list to screen directly (e.g. ETF constituents); bypasses
+  // group/type scope. Names default to the code; the caller enriches.
+  codes?: string[]
 }
 
 export interface FrequencyOption {

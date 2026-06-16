@@ -11,6 +11,7 @@ import {
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
+import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 
 // Kline modal state
@@ -21,6 +22,16 @@ function openKline(code: string, name: string) {
   klineSymbol.value = code
   klineName.value = name
   showKlineModal.value = true
+}
+
+// Constituent dialog (opened from the screening-results 代码 column).
+const showConstituents = ref(false)
+const constituentsSymbol = ref("")
+const constituentsName = ref("")
+function openConstituents(code: string, name: string) {
+  constituentsSymbol.value = code
+  constituentsName.value = name
+  showConstituents.value = true
 }
 
 // Batch image-wall modal over the current screening results.
@@ -533,7 +544,9 @@ function dirColor(d: string): string {
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
-            <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">{{ row.code }}</td>
+            <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">
+              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" title="查看成分股" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
+            </td>
             <td class="px-4 py-2">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
             </td>
@@ -889,5 +902,13 @@ function dirColor(d: string): string {
     title="ETF 筛选结果"
     :items="sortedRows.map((r) => ({ code: r.code, name: r.name }))"
     @close="showGridModal = false"
+  />
+
+  <!-- Constituent dialog (stackable; opened from the 代码 column) -->
+  <ConstituentDialog
+    v-if="showConstituents"
+    :code="constituentsSymbol"
+    :name="constituentsName"
+    @close="showConstituents = false"
   />
 </template>

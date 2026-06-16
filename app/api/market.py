@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from core_data import batch_klines as fetch_klines_batch
 from core_data import get_kline as fetch_kline
+from core_data import get_members as fetch_members
 from core_data import get_quote as fetch_quote
 
 from app.core.auth import get_current_user
@@ -236,6 +237,18 @@ class QuoteResponse(BaseModel):
     quotes: dict[str, QuoteSnapshot]
 
 
+class MemberItem(BaseModel):
+    code: str
+    name: str
+    weight: float | None = None
+
+
+class MembersResponse(BaseModel):
+    code: str
+    market: str
+    members: list[MemberItem]
+
+
 def _clean(value):
     """Coerce a pandas/numpy scalar into a JSON-safe value (NaN -> None)."""
     if value is None:
@@ -310,4 +323,40 @@ async def get_quote_snapshot(
     quotes = {s: snap for s, snap in zip(symbols, results) if snap is not None}
     logger.info("market.quote", requested=len(symbols), returned=len(quotes))
     return QuoteResponse(quotes=quotes)
+
+
+@router.get("/members/{code}", response_model=MembersResponse)
+async def get_etf_members(
+    code: str,
+    market: str = "cn_etf",
+    _: User = Depends(get_current_user),
+) -> MembersResponse:
+    """Disclosed heavy holdings (top constituents) for an ETF code via core-data.
+
+    Only ``market=cn_etf`` is supported this phase; the members call is forced
+    through the eastmoney backend (the default cn_etf route chain has no
+    members-capable backend). An unavailable/empty result returns an empty
+    member list rather than a 5xx, so one bad code never fails the request.
+    """
+    if market != "cn_etf":
+        raise HTTPException(status_code=422, detail="only market=cn_etf is supported")
+    try:
+        df = await asyncio.to_thread(
+            fetch_members, code, market=market, source="eastmoney"
+        )
+    except Exception:
+        logger.debug("market.members.fetch_failed", code=code, exc_info=True)
+        return MembersResponse(code=code, market=market, members=[])
+    members: list[MemberItem] = []
+    if df is not None and not getattr(df, "empty", True):
+        for _, row in df.iterrows():
+            weight = _clean(row.get("weight"))
+            members.append(
+                MemberItem(
+                    code=str(row.get("code", "")).strip(),
+                    name=str(row.get("name", "")).strip(),
+                    weight=float(weight) if weight is not None else None,
+                )
+            )
+    return MembersResponse(code=code, market=market, members=members)
 

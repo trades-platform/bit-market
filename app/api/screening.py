@@ -39,11 +39,14 @@ class ScreenRequest(BaseModel):
     instrument_type: InstrumentType | None = None
     # Narrows a futures screen to one category; ignored for non-futures scopes.
     futures_category: Literal["index", "continuous", "main"] | None = None
+    # Ad-hoc code list to screen directly (e.g. ETF constituents), bypassing
+    # group/type resolution. Names default to the code; the caller enriches.
+    codes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenRequest":
-        if self.instrument_type is None and not self.group_ids:
-            raise ValueError("Provide group_ids or instrument_type")
+        if self.instrument_type is None and not self.group_ids and not self.codes:
+            raise ValueError("Provide group_ids, instrument_type, or codes")
         return self
 
 
@@ -117,6 +120,7 @@ async def run_screen(
             body.frequency,
             body.instrument_type,
             body.futures_category,
+            codes=body.codes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
