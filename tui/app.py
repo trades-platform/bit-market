@@ -29,7 +29,6 @@ from app.services.screening.screener import bars_to_days
 from core_data import get_kline
 from tui.client import AuthError, BitMarketClient, CloudError
 from tui.config import TuiConfig, load_last_selection, save_last_selection
-from tui.market import DEFAULT_MA_PERIODS, compute_moving_averages
 from tui.models import Group
 from tui.realtime import RealtimeFeed
 from tui.selection import (
@@ -42,12 +41,12 @@ from tui.selection import (
 # Canonical command names offered by autocompletion (aliases still work).
 # (label, column key) pairs; keys are used by update_cell.
 _COLUMNS = (
-    ("代码", "code"),
-    ("名称", "name"),
-    ("现价", "price"),
-    ("涨跌幅%", "chg"),
-    ("MA5", "ma5"),
-    ("MA20", "ma20"),
+    ("Code", "code"),
+    ("Name", "name"),
+    ("Price", "price"),
+    ("Chg%", "chg"),
+    ("AvgPx", "vwap"),
+    ("Dev%", "dev"),
 )
 
 
@@ -150,6 +149,19 @@ def _fmt_int(value: Any) -> str:
 
 def _signed(value: float | None, digits: int = 3) -> str:
     return "-" if value is None else f"{value:+.{digits}f}"
+
+
+#: A-share/ETF board lot: ``volume`` is in lots (100 shares), ``amount`` in yuan.
+_LOT_SIZE = 100
+
+
+def _avg_price(amount: Any, volume: Any) -> float | None:
+    """Session VWAP (成交均价) = turnover / shares = amount / (volume * lot)."""
+    amt = _to_float(amount)
+    vol = _to_float(volume)
+    if amt is None or not vol:
+        return None
+    return amt / (vol * _LOT_SIZE)
 
 
 def _color(value: float | None) -> str:
@@ -505,6 +517,10 @@ class PortfolioApp(App):
         # latest raw quote (snapshot or realtime tick) per web code, consumed by
         # the per-row detail screen
         self._quote_raw: dict[str, dict[str, Any]] = {}
+        # latest numeric price / 成交均价 per web code, so the Dev% column can be
+        # recomputed whenever either side updates (they arrive on separate paths)
+        self._last_price: dict[str, float] = {}
+        self._last_vwap: dict[str, float] = {}
 
     def compose(self) -> ComposeResult:
         yield Horizontal(
@@ -612,6 +628,8 @@ class PortfolioApp(App):
 
         # Reset cached cell values for the new selection and (re)draw the table.
         self._cells = {}
+        self._last_price = {}
+        self._last_vwap = {}
         self._render_table()
 
         if not items:
@@ -623,7 +641,7 @@ class PortfolioApp(App):
         self._set_status(f"监控 {len(items)} 个标的")
         self._refresh_quotes()
         await self._resubscribe()
-        self._refresh_indicators()
+        self._refresh_vwap()
 
     async def _resolve_items(self, value: str) -> list[WatchItem]:
         from tui.selection import supported_items
@@ -664,20 +682,29 @@ class PortfolioApp(App):
             }
             self._update_row(table, code, snap.price, pct)
 
-    @work(exclusive=True, group="indicators")
-    async def _refresh_indicators(self) -> None:
-        """Compute MA5/MA20 locally for each item (local-first market data)."""
-        for it in list(self._items):
-            mas = await asyncio.to_thread(self._fetch_mas, it.code)
-            self._set_cell(it.code, "ma5", _fmt(mas.get("ma5")))
-            self._set_cell(it.code, "ma20", _fmt(mas.get("ma20")))
+    @work(exclusive=True, group="vwap")
+    async def _refresh_vwap(self) -> None:
+        """Seed each row's 成交均价 from the latest daily bar (local-first data).
 
-    def _fetch_mas(self, web_code: str) -> dict[str, float | None]:
+        This is the last completed session's average; live realtime ticks then
+        override it with the running intraday VWAP.
+        """
+        for it in list(self._items):
+            vwap = await asyncio.to_thread(self._fetch_vwap, it.code)
+            self._set_cell(it.code, "vwap", _fmt(vwap, 3))
+            if vwap is not None:
+                self._last_vwap[it.code] = vwap
+                self._update_deviation(it.code)
+
+    def _fetch_vwap(self, web_code: str) -> float | None:
         try:
-            df = get_kline(web_code, "1d", start="-1y")
+            df = get_kline(web_code, "1d", start="-5d")
         except Exception:
-            return {f"ma{p}": None for p in DEFAULT_MA_PERIODS}
-        return compute_moving_averages(df)
+            return None
+        if df is None or df.empty or "amount" not in df.columns:
+            return None
+        last = df.iloc[-1]
+        return _avg_price(last.get("amount"), last.get("volume"))
 
     async def _resubscribe(self) -> None:
         """Subscribe the realtime feed to the current real codes."""
@@ -723,6 +750,11 @@ class PortfolioApp(App):
                 price = q.get("price") or q.get("last")
             # Cache the raw tick so the detail screen can surface live fields.
             self._quote_raw[web] = q
+            # Running intraday VWAP (成交均价) from today's turnover/volume.
+            vwap = _avg_price(q.get("amount"), q.get("volume"))
+            if vwap is not None:
+                self._set_cell(web, "vwap", _fmt(vwap, 3))
+                self._last_vwap[web] = vwap
             # Always express change vs the previous close (previous trading day);
             # fall back to the provider's reported change_pct only if prev_close
             # is unavailable on this tick.
@@ -740,9 +772,20 @@ class PortfolioApp(App):
         p = _to_float(price)
         if p is not None:
             self._set_cell(web_code, "price", _fmt(p, 3))
+            self._last_price[web_code] = p
+            self._update_deviation(web_code)
         c = _to_float(change_pct)
         if c is not None:
             self._set_cell(web_code, "chg", _fmt(c))
+
+    def _update_deviation(self, web_code: str) -> None:
+        """Latest price's deviation from 成交均价 in percent."""
+        price = self._last_price.get(web_code)
+        vwap = self._last_vwap.get(web_code)
+        if price is None or not vwap:
+            return
+        dev = (price - vwap) / vwap * 100
+        self._set_cell(web_code, "dev", f"{dev:+.2f}")
 
     # -- table rendering & filtering ----------------------------------------
 
@@ -768,8 +811,8 @@ class PortfolioApp(App):
                 _clean_name(it.name),
                 cached.get("price", "-"),
                 cached.get("chg", "-"),
-                cached.get("ma5", "-"),
-                cached.get("ma20", "-"),
+                cached.get("vwap", "-"),
+                cached.get("dev", "-"),
                 key=it.code,
             )
 
