@@ -9,6 +9,7 @@ import {
   listInstruments,
   updateInstrument,
 } from "../api/instruments"
+import { fetchQuote } from "../api/quote"
 import {
   type Group,
   addInstrumentToGroup,
@@ -89,6 +90,84 @@ const newName = ref("")
 const creating = ref(false)
 
 const newCodeWarning = computed(() => validateCode(marketOf(activeType.value), newCode.value))
+
+// --- Name auto-fill (A 股 ETF / A 股) -------------------------------------
+// When the code reaches 6 digits we resolve its name via GET /market/quote and
+// fill it. We never overwrite a name the user typed themselves; but if the name
+// still matches a previous auto-fill and the code changed, we refresh it so a
+// corrected code gets the right name instead of a stale one.
+const CN_CODE_RE = /^\d{6}$/
+const nameCache = new Map<string, string>()
+let nameAbort: AbortController | null = null
+const nameResolving = ref(false)
+const nameNotFound = ref(false)
+// (code, name) of the last successful auto-fill, to tell an untouched auto-fill
+// (equal) apart from a user-edited name (different) when the code changes.
+const lastAutofill = ref<{ code: string; name: string } | null>(null)
+
+function quoteDomainOf(type: InstrumentType): string | null {
+  if (type === "etf") return "cn_etf"
+  if (type === "cn_stock") return "cn_stock"
+  return null
+}
+
+async function resolveName(code: string, domain: string) {
+  nameAbort?.abort()
+  const ac = new AbortController()
+  nameAbort = ac
+  nameResolving.value = true
+  nameNotFound.value = false
+  try {
+    const { quotes } = await fetchQuote([code], domain, ac.signal)
+    if (ac.signal.aborted) return
+    const name = quotes[code]?.name?.trim()
+    if (!name) {
+      nameNotFound.value = true
+      return
+    }
+    nameCache.set(`${domain}:${code}`, name)
+    // Re-check after the await: code/type/name may have changed in the meantime.
+    if (newCode.value.trim() !== code) return
+    if (quoteDomainOf(activeType.value) !== domain) return
+    if (newName.value.trim() !== "") return
+    newName.value = name
+    lastAutofill.value = { code, name }
+  } catch {
+    // An abort means a newer request superseded this one — leave UI state to it.
+    if (ac.signal.aborted) return
+    // Graceful: leave the field empty; the user can type the name manually.
+    nameNotFound.value = true
+  } finally {
+    // Only the active controller owns the resolving flag; a superseded call must
+    // not reset it (the newer request is still in flight).
+    if (nameAbort === ac) {
+      nameAbort = null
+      nameResolving.value = false
+    }
+  }
+}
+
+watch([newCode, activeType], () => {
+  const code = newCode.value.trim()
+  const domain = quoteDomainOf(activeType.value)
+  nameNotFound.value = false
+  if (!domain || !CN_CODE_RE.test(code)) {
+    nameResolving.value = false
+    return
+  }
+  // A name the user authored (and isn't our last auto-fill) is left untouched.
+  const current = newName.value.trim()
+  if (current !== "" && lastAutofill.value?.name !== current) return
+  const cached = nameCache.get(`${domain}:${code}`)
+  if (cached !== undefined) {
+    newName.value = cached
+    lastAutofill.value = { code, name: cached }
+    return
+  }
+  // Empty name, or an untouched auto-fill whose code changed → (re)resolve.
+  newName.value = ""
+  void resolveName(code, domain)
+})
 
 const editingId = ref<number | null>(null)
 const editName = ref("")
@@ -435,12 +514,13 @@ onMounted(loadAll)
                 id="inst-name"
                 v-model="newName"
                 type="text"
-                placeholder="如 沪深300ETF"
+                :placeholder="nameResolving ? '查询中…' : '如 沪深300ETF'"
                 class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
               />
             </div>
           </div>
           <p v-if="newCodeWarning" id="inst-code-warning" class="text-xs text-amber-600">{{ newCodeWarning }}</p>
+          <p v-if="nameNotFound" class="text-xs text-gray-400">未查到名称，请手动填写。</p>
           <button
             type="submit"
             :disabled="creating"
