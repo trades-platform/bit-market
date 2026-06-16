@@ -252,11 +252,14 @@ watch(
     class="group flex flex-col overflow-hidden rounded-lg border border-gray-200 bg-white text-left transition hover:border-blue-400 hover:shadow"
     @click="emit('open')"
   >
-    <div class="flex items-baseline gap-1.5 border-b border-gray-100 px-2 py-1 sm:px-3 sm:py-1.5">
+    <div class="flex items-baseline gap-1.5 border-b border-gray-100 px-2 py-0.5 sm:px-3 sm:py-1.5">
       <span class="min-w-0 truncate text-xs font-medium text-gray-800 group-hover:text-blue-600 sm:text-sm">{{ name }}</span>
       <span class="font-mono text-[10px] text-gray-400 sm:text-xs">{{ code }}</span>
     </div>
-    <div class="relative aspect-[2/1] w-full bg-white sm:aspect-[3/2]">
+    <!-- Phones keep one full-width column (best horizontal candle resolution)
+         but use a flatter card so ~2.5-3 charts fit per screen; candle clarity
+         depends on width, not height, so the shorter card costs nothing. -->
+    <div class="relative aspect-[5/2] w-full bg-white sm:aspect-[3/2]">
       <!-- The chart is purely visual; clicks pass through to the cell button. -->
       <div ref="chartEl" class="absolute inset-0 h-full w-full" style="pointer-events: none" />
       <span

@@ -326,7 +326,7 @@ onBeforeUnmount(() => {
       <p v-if="!items.length" class="py-10 text-center text-sm text-gray-400">没有可显示的标的。</p>
       <div
         v-else
-        class="grid gap-3 md:gap-4"
+        class="grid gap-2 md:gap-4"
         :style="{ gridTemplateColumns: gridColumns }"
       >
         <KlineChartCell
