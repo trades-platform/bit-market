@@ -59,7 +59,9 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     leftPriceScale: { visible: true, borderVisible: false },
     rightPriceScale: { visible: false },
     timeScale: { borderVisible: false, timeVisible: false },
-    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: false },
+    // Single-finger horizontal drag pans the time axis on touch devices; keep
+    // vertical touch drag off so page scrolling still works over the chart.
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
     grid: {
       vertLines: { color: "#f0f0f0" },

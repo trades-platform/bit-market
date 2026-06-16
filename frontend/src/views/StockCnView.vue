@@ -10,6 +10,7 @@ import {
 } from "../api/screening"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
+import { useResponsiveTable } from "../composables/useResponsiveTable"
 
 // Kline modal state
 const klineSymbol = ref("")
@@ -118,6 +119,11 @@ interface ColumnGroup {
 const columnGroups = ref<ColumnGroup[]>([])
 const leafColumns = computed<LeafColumn[]>(() =>
   columnGroups.value.flatMap((g) => g.leaves),
+)
+// Adaptive table layout: fill the screen when few columns, else pin the code
+// column and horizontally scroll the score grid (thresholds per viewport tier).
+const { tableClass, firstColHeadClass, firstColCellClass, cellPadClass } = useResponsiveTable(
+  computed(() => leafColumns.value.length),
 )
 const groupStartKeys = computed(
   () => new Set(columnGroups.value.map((g) => g.leaves[0]?.key).filter(Boolean)),
@@ -314,10 +320,10 @@ function scoreColor(v: number): string {
     </p>
 
     <section class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-      <table v-if="hasRun" class="w-full text-left text-sm sm:min-w-[640px]">
+      <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
-            <th class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" rowspan="2">
+            <th class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass" rowspan="2">
               <span class="hidden sm:inline">代码</span><span class="sm:hidden">代码/名称</span>
             </th>
             <th class="hidden px-4 py-3 font-medium sm:table-cell" rowspan="2">名称</th>
@@ -355,7 +361,7 @@ function scoreColor(v: number): string {
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
-            <td class="px-2 py-2 font-mono text-gray-900 sm:px-4">
+            <td class="px-2 py-2 font-mono text-gray-900 sm:px-4" :class="firstColCellClass">
               <span class="block text-xs leading-tight text-gray-400 sm:hidden">
                 <button type="button" class="text-blue-600 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
               </span>
