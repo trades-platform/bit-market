@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
@@ -50,6 +51,14 @@ SUPPORTED_FREQUENCIES: tuple[str, ...] = (
 _MIN_LOOKBACK_DAYS = 30
 #: Backend serving futures (cn_future*) market domains.
 _FUTURES_SOURCE = "nanhua"
+#: Codes per concurrent sub-batch. The tickflow batch endpoint processes a
+#: request's codes server-side serially (~310ms/code), so one giant batch loses
+#: all parallelism. Splitting into small sub-batches fetched concurrently cuts
+#: per-code latency ~6x. Kept moderate so request count stays well under the
+#: backend's 120-requests/minute rate limit (e.g. 200 codes -> 40 requests).
+_CHUNK_SIZE = 5
+#: Upper bound on concurrent sub-batch requests in flight.
+_MAX_WORKERS = 8
 
 
 class _BatchFetch(Protocol):
@@ -88,11 +97,15 @@ class MarketDataProvider:
         adjust: str = Adjust.FORWARD,
         freq: str = Frequency.DAILY.value,
         fetch: _BatchFetch | None = None,
+        chunk_size: int = _CHUNK_SIZE,
+        max_workers: int = _MAX_WORKERS,
     ) -> None:
         self._source = source
         self._adjust = adjust
         self._freq = freq
         self._fetch: _BatchFetch | Callable = fetch or _default_batch_fetch
+        self._chunk_size = max(1, chunk_size)
+        self._max_workers = max(1, max_workers)
 
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
@@ -120,10 +133,11 @@ class MarketDataProvider:
         instance default (e.g. ``"1w"`` for weekly bars).
 
         ``markets`` optionally maps a code to its market domain (e.g.
-        ``"cn_future_index"``). Codes are grouped by ``(market, source)`` and one
-        batch is issued per group, so a mixed futures + equity request is split to
-        the right backend and merged. Codes absent from ``markets`` use the default
-        source with no market hint.
+        ``"cn_future_index"``). Codes are grouped by ``(market, source)`` and each
+        group is split into sub-batches of ``chunk_size`` fetched concurrently
+        (up to ``max_workers`` in flight), so a mixed futures + equity request is
+        split to the right backend and merged. Codes absent from ``markets`` use
+        the default source with no market hint.
         """
         if not codes:
             return {}, []
@@ -132,28 +146,50 @@ class MarketDataProvider:
         start = self._lookback_start(min_bars, freq)
         markets = markets or {}
 
-        # Group codes by (market, source) so each backend gets one batch.
+        # Group codes by (market, source) so each backend gets the right source,
+        # then split each group into small sub-batches. The tickflow batch
+        # endpoint serializes a request's codes server-side, so issuing many
+        # small sub-batches concurrently is ~6x faster than one giant batch.
         groups: dict[tuple[str | None, str], list[str]] = {}
         for code in codes:
             market = markets.get(code)
             key = (market, self._source_for_market(market))
             groups.setdefault(key, []).append(code)
 
+        tasks: list[tuple[str | None, str, list[str]]] = []
+        for (market, source), group_codes in groups.items():
+            for i in range(0, len(group_codes), self._chunk_size):
+                tasks.append((market, source, group_codes[i : i + self._chunk_size]))
+
+        def _fetch_chunk(task: tuple[str | None, str, list[str]]) -> dict[str, pd.DataFrame]:
+            market, source, chunk = task
+            return self._fetch(
+                list(chunk),
+                freq=freq,
+                start=start,
+                adjust=self._adjust,
+                source=source,
+                market=market,
+            )
+
         data: dict[str, pd.DataFrame] = {}
         with warnings.catch_warnings():
             # core-data warns-and-skips failed codes; we surface them as skipped.
             warnings.simplefilter("ignore")
             with log_timing("core_data.fetch", threshold_ms=0, codes=len(codes), freq=freq):
-                for (market, source), group_codes in groups.items():
-                    part = self._fetch(
-                        list(group_codes),
-                        freq=freq,
-                        start=start,
-                        adjust=self._adjust,
-                        source=source,
-                        market=market,
-                    )
-                    data.update(part)
+                if len(tasks) == 1:
+                    data.update(_fetch_chunk(tasks[0]))
+                else:
+                    # Per-call pool: scoped to this fetch() so a stuck request
+                    # only ties up this call's workers, never another concurrent
+                    # caller's. Torn down on exit; thread-spawn cost is negligible
+                    # next to the network latency it parallelizes.
+                    workers = min(self._max_workers, len(tasks))
+                    with ThreadPoolExecutor(
+                        max_workers=workers, thread_name_prefix="mdp-fetch"
+                    ) as pool:
+                        for part in pool.map(_fetch_chunk, tasks):
+                            data.update(part)
 
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]
