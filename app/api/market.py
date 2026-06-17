@@ -304,23 +304,49 @@ async def get_quote_snapshot(
     """
     if market and market not in _VALID_MARKETS:
         raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
+    source = "nanhua" if market and market.startswith("cn_future") else None
 
-    def fetch_one(symbol: str) -> QuoteSnapshot | None:
-        try:
-            series = fetch_quote(symbol, market=market)
-        except Exception:
-            logger.debug("market.quote.fetch_failed", symbol=symbol, exc_info=True)
-            return None
-        snap = _series_to_snapshot(symbol, series)
-        # A row with no price is treated as unavailable.
-        if snap.price is None:
-            return None
-        return snap
+    quotes: dict[str, QuoteSnapshot] = {}
 
-    results = await asyncio.gather(
-        *(asyncio.to_thread(fetch_one, s) for s in symbols)
-    )
-    quotes = {s: snap for s, snap in zip(symbols, results) if snap is not None}
+    # Prefer core-data's batch path: newer versions route by domain and use
+    # backend batch capabilities when available.
+    try:
+        batch = await asyncio.to_thread(fetch_quote, symbols, market=market, source=source)
+    except Exception:
+        logger.debug("market.quote.batch_failed", symbols=symbols, exc_info=True)
+        batch = None
+
+    if isinstance(batch, pd.DataFrame) and not batch.empty:
+        for symbol in symbols:
+            if symbol not in batch.index:
+                continue
+            row = batch.loc[symbol]
+            # Defensive: duplicated index can return a DataFrame; keep first row.
+            if isinstance(row, pd.DataFrame):
+                if row.empty:
+                    continue
+                row = row.iloc[0]
+            snap = _series_to_snapshot(symbol, row)
+            if snap.price is not None:
+                quotes[symbol] = snap
+    else:
+        # Fallback for older/partial core-data behavior.
+        def fetch_one(symbol: str) -> QuoteSnapshot | None:
+            try:
+                series = fetch_quote(symbol, market=market, source=source)
+            except Exception:
+                logger.debug("market.quote.fetch_failed", symbol=symbol, exc_info=True)
+                return None
+            snap = _series_to_snapshot(symbol, series)
+            if snap.price is None:
+                return None
+            return snap
+
+        results = await asyncio.gather(
+            *(asyncio.to_thread(fetch_one, s) for s in symbols)
+        )
+        quotes = {s: snap for s, snap in zip(symbols, results) if snap is not None}
+
     logger.info("market.quote", requested=len(symbols), returned=len(quotes))
     return QuoteResponse(quotes=quotes)
 

@@ -17,16 +17,9 @@ dependencies = [
     "httpx>=0.28.0",
     "apscheduler>=3.10,<4",
     "mplfinance>=0.12.10b0",
+    "textual>=0.80",
     "core-data",
     "core-ti",
-]
-
-[project.optional-dependencies]
-# Portfolio TUI client (`python -m tui`). Install with `uv sync --extra tui`.
-# The TUI host also needs a local market-data backend (tickflow) for realtime
-# quotes; without one it falls back to the cloud `remote` backend.
-tui = [
-    "textual>=0.80",
 ]
 
 [tool.uv.sources]

@@ -19,10 +19,10 @@ subscription uses the resolved real code internally.
 
 ## Install
 
-The TUI ships as an optional extra of this repository:
+The TUI dependencies are part of the main project dependencies:
 
 ```bash
-uv sync --extra tui
+uv sync
 ```
 
 On the **TUI host you only need a local market-data backend (tickflow)** for
