@@ -18,8 +18,11 @@ def _add_local_timestamp(_logger: object, _name: str, event_dict: dict) -> dict:
     return event_dict
 
 
-def init_logging() -> None:
+def init_logging(log_file: str | None = None) -> None:
     settings = get_settings()
+    # Allow callers (e.g. the dedicated scheduler process) to override the
+    # destination file so separate processes don't share one log file.
+    file_target = settings.log_file if log_file is None else log_file
 
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
@@ -58,8 +61,8 @@ def init_logging() -> None:
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
 
-    if settings.log_file:
-        log_path = Path(settings.log_file)
+    if file_target:
+        log_path = Path(file_target)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         # Files always use the JSON renderer so they are machine-parseable,
         # independent of the console (dev colors / prod JSON).

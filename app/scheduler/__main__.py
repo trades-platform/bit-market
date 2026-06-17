@@ -40,10 +40,10 @@ KLINE_CACHE_TTL_SECONDS = LOOKAHEAD_SECONDS + 30
 
 
 async def _run() -> None:
-    init_logging()
+    settings = get_settings()
+    init_logging(log_file=settings.scheduler_log_file)
     import app.models  # noqa: F401 - register mappers / create tables
 
-    settings = get_settings()
     configure_market_data(settings)
     Path("data").mkdir(exist_ok=True)
     await init_db()

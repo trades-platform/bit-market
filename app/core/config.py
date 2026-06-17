@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     # File logging. Set log_file to "" to disable writing logs to a file.
     log_file: str = "data/app.log"
+    # The dedicated scheduler process logs to its own file so its writes don't
+    # contend with the web app over a single RotatingFileHandler (which is not
+    # multi-process safe). Set to "" to disable, or to log_file to share.
+    scheduler_log_file: str = "data/scheduler.log"
     log_file_max_bytes: int = 10_485_760  # 10 MiB per file before rotation
     log_file_backup_count: int = 5
     # Third-party loggers forced to WARNING so debug runs stay readable.
