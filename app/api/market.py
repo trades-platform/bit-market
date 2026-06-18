@@ -352,23 +352,37 @@ async def get_quote_snapshot(
 
 
 @router.get("/members/{code}", response_model=MembersResponse)
-async def get_etf_members(
+async def get_constituents(
     code: str,
     market: str = "cn_etf",
     _: User = Depends(get_current_user),
 ) -> MembersResponse:
-    """Disclosed heavy holdings (top constituents) for an ETF code via core-data.
+    """Top constituents for an ETF or A-share index via core-data.
 
-    Only ``market=cn_etf`` is supported this phase; the members call is forced
-    through the eastmoney backend (the default cn_etf route chain has no
-    members-capable backend). An unavailable/empty result returns an empty
+    The source backend is chosen per market:
+
+    * ``cn_etf``   -> eastmoney (disclosed heavy holdings, with weights).
+    * ``cn_index`` -> TDX first, eastmoney as fallback. TDX serves the indices
+      it recognises (SH/SZ boards) returning the top-50 constituents without
+      weights; an index TDX doesn't support (e.g. 北证50 / BJ) falls through
+      to eastmoney, which returns the full constituent set, typically with
+      weights (eastmoney's weight coverage varies by index).
+
+    TDX resolves a ``cn_index`` by name (e.g. ``科创50``) or code (e.g.
+    ``000688``) equivalently. An unavailable/empty result returns an empty
     member list rather than a 5xx, so one bad code never fails the request.
     """
-    if market != "cn_etf":
-        raise HTTPException(status_code=422, detail="only market=cn_etf is supported")
+    if market == "cn_etf":
+        source = "eastmoney"
+    elif market == "cn_index":
+        source = ["tdx", "eastmoney"]
+    else:
+        raise HTTPException(
+            status_code=422, detail="only market=cn_etf or cn_index is supported"
+        )
     try:
         df = await asyncio.to_thread(
-            fetch_members, code, market=market, source="eastmoney"
+            fetch_members, code, market=market, source=source
         )
     except Exception:
         logger.debug("market.members.fetch_failed", code=code, exc_info=True)
