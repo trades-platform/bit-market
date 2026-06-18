@@ -27,24 +27,18 @@ const routes: RouteRecordRaw[] = [
     component: () => import("../views/EtfView.vue"),
   },
   {
-    path: "/stock/cn",
-    name: "stock-cn",
-    component: () => import("../views/StockCnView.vue"),
+    path: "/stock",
+    name: "stock",
+    component: () => import("../views/StockView.vue"),
   },
+  // Backward-compatible redirects from the former per-market routes.
+  { path: "/stock/cn", redirect: { name: "stock" } },
+  { path: "/stock/hk", redirect: { name: "stock" } },
+  { path: "/stock/us", redirect: { name: "stock" } },
   {
     path: "/kline",
     name: "kline",
     component: () => import("../views/KlineView.vue"),
-  },
-  {
-    path: "/stock/hk",
-    name: "stock-hk",
-    component: () => import("../views/StockHkView.vue"),
-  },
-  {
-    path: "/stock/us",
-    name: "stock-us",
-    component: () => import("../views/StockUsView.vue"),
   },
   {
     path: "/futures",

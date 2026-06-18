@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onMounted, ref, watch } from "vue"
 import { listGroups, type Group } from "../api/groups"
 import {
   getScreeners,
@@ -11,6 +11,16 @@ import {
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
+
+// Market selector: A 股 / 港股 / 美股
+const MARKETS = [
+  { value: "cn_stock", label: "A 股" },
+  { value: "hk_stock", label: "港股" },
+  { value: "us_stock", label: "美股" },
+] as const
+type MarketType = (typeof MARKETS)[number]["value"]
+const market = ref<MarketType>("cn_stock")
+const marketLabel = computed(() => MARKETS.find((m) => m.value === market.value)!.label)
 
 // Kline modal state
 const klineSymbol = ref("")
@@ -31,7 +41,7 @@ const groupSelection = ref<string>("all")
 const holdingGroup = computed(() => groups.value.find((g) => g.name === "持仓"))
 const otherGroups = computed(() => groups.value.filter((g) => g.name !== "持仓"))
 const screenScope = computed<{ group_ids: number[]; instrument_type?: string }>(() => {
-  if (groupSelection.value === "all") return { group_ids: [], instrument_type: "cn_stock" }
+  if (groupSelection.value === "all") return { group_ids: [], instrument_type: market.value }
   const id = Number(groupSelection.value)
   return { group_ids: Number.isNaN(id) ? [] : [id] }
 })
@@ -164,12 +174,22 @@ const canRun = computed(
     !loading.value,
 )
 
+async function loadGroups() {
+  try {
+    const groupList = await listGroups(market.value)
+    groups.value = groupList
+    const holding = groupList.find((g) => g.name === "持仓")
+    groupSelection.value = holding ? String(holding.id) : "all"
+  } catch {
+    // Groups may not exist for this market yet — not fatal.
+    groups.value = []
+    groupSelection.value = "all"
+  }
+}
+
 onMounted(async () => {
   try {
-    const [groupList, catalog] = await Promise.all([listGroups("cn_stock"), getScreeners()])
-    groups.value = groupList
-    // Default the dropdown to the "持仓" group when it exists.
-    if (holdingGroup.value) groupSelection.value = String(holdingGroup.value.id)
+    const [, catalog] = await Promise.all([loadGroups(), getScreeners()])
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
     if (catalog.screeners.length) {
@@ -178,6 +198,15 @@ onMounted(async () => {
   } catch {
     configError.value = "加载筛选配置失败"
   }
+})
+
+// When the market changes, reload groups and reset results.
+watch(market, async () => {
+  rows.value = []
+  columnGroups.value = []
+  hasRun.value = false
+  error.value = ""
+  await loadGroups()
 })
 
 function openDialog() {
@@ -283,6 +312,12 @@ function scoreColor(v: number): string {
   <div>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
+        <select
+          v-model="market"
+          class="rounded-md border border-gray-300 px-2.5 py-1.5 text-sm font-medium text-gray-700 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+        >
+          <option v-for="m in MARKETS" :key="m.value" :value="m.value">{{ m.label }}</option>
+        </select>
         <button
           type="button"
           @click="openDialog"
@@ -403,7 +438,7 @@ function scoreColor(v: number): string {
     >
       <div class="w-full max-w-lg rounded-xl bg-white shadow-xl sm:max-w-2xl lg:max-w-3xl">
         <header class="flex items-center justify-between border-b border-gray-100 px-5 py-3">
-          <h2 class="text-base font-semibold text-gray-900">A 股筛选</h2>
+          <h2 class="text-base font-semibold text-gray-900">{{ marketLabel }}筛选</h2>
           <button
             type="button"
             class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
@@ -418,9 +453,9 @@ function scoreColor(v: number): string {
         <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
           <!-- A-stock groups -->
           <div>
-            <h3 class="text-sm font-semibold text-gray-700">A 股分组</h3>
+            <h3 class="text-sm font-semibold text-gray-700">{{ marketLabel }}分组</h3>
             <p v-if="groups.length === 0" class="mt-2 text-sm text-gray-400">
-              暂无 A 股分组，请先创建分组并添加标的。
+              暂无{{ marketLabel }}分组，请先创建分组并添加标的。
             </p>
             <select
               v-else
@@ -576,7 +611,7 @@ function scoreColor(v: number): string {
   <!-- Batch image wall -->
   <KlineGridModal
     v-if="showGridModal"
-    title="A 股筛选结果"
+    :title="`${marketLabel}筛选结果`"
     :items="sortedRows.map((r) => ({ code: r.code, name: r.name }))"
     @close="showGridModal = false"
   />
