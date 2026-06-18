@@ -1,6 +1,6 @@
 """Tests for the momentum screener (slope × R²)."""
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pandas as pd
@@ -12,7 +12,7 @@ from app.services.screening.screeners.momentum import (
     _slope_r2,
 )
 from app.services.screening.service import ScreenResult, ScreeningService
-from app.services.screening import MarketDataProvider, registry
+from app.services.screening import MarketDataProvider
 
 
 def _df(closes: list[float], n: int | None = None) -> pd.DataFrame:
@@ -233,7 +233,6 @@ class TestCrossSectionalZScore:
 
     def test_normalization_multiple_hits(self):
         """Z-score normalization should produce mean≈0, std≈1."""
-        from app.services.screening.service import ScreenResult as SR
 
         # Simulate what the service does
         scores = [10.0, 20.0, 30.0, 40.0, 50.0]
