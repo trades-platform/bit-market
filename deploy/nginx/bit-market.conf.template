@@ -1,0 +1,44 @@
+# bit-market nginx site. Rendered by scripts/deploy.sh (placeholders __X__ are
+# substituted at install time). nginx serves the built SPA directly and reverse
+# -proxies the API to the uvicorn backend bound on loopback.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __DOMAIN__;
+
+    # Built frontend (vite build output).
+    root __ROOT__/frontend/dist;
+    index index.html;
+
+    client_max_body_size 10m;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+    # API -> backend uvicorn (loopback only; never exposed directly).
+    location /api/ {
+        proxy_pass http://__API_HOST__:__API_PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+
+    # Vite emits content-hashed files under /assets — safe to cache forever.
+    location /assets/ {
+        try_files $uri =404;
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
+    # SPA fallback: unknown paths resolve to index.html so client routing works.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

@@ -1,0 +1,24 @@
+# bit-market FastAPI backend (uvicorn). Rendered by scripts/deploy.sh.
+# Secrets (JWT_SECRET, ENCRYPTION_KEY, TICKFLOW_API_KEY, ...) are read by the
+# app from __ROOT__/.env via pydantic-settings; APP_ENV is forced here so the
+# production-secret validation kicks in.
+[Unit]
+Description=bit-market API (uvicorn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__USER__
+WorkingDirectory=__ROOT__
+Environment=APP_ENV=production
+Environment=DEBUG=false
+ExecStart=__ROOT__/.venv/bin/uvicorn app.main:app --host __API_HOST__ --port __API_PORT__ --workers __WORKERS__
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

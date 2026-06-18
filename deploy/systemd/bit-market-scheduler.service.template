@@ -1,0 +1,23 @@
+# bit-market scheduler (dedicated single process). Rendered by scripts/deploy.sh.
+# Must run as a SINGLE instance so each job fires exactly once per trigger.
+# Logs to its own file (SCHEDULER_LOG_FILE, default data/scheduler.log).
+[Unit]
+Description=bit-market scheduler
+After=network-online.target bit-market-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__USER__
+WorkingDirectory=__ROOT__
+Environment=APP_ENV=production
+Environment=DEBUG=false
+ExecStart=__ROOT__/.venv/bin/python -m app.scheduler
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
