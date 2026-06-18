@@ -1,44 +1,51 @@
 <script setup lang="ts">
 import { ref, onMounted } from "vue"
-import { useAuthStore } from "../stores/auth"
-import { getHealth } from "../api/health"
-import { mockIndices, mockTopGainers, mockTopLosers } from "../mock/market"
+import { fetchQuote, type QuoteSnapshot } from "../api/quote"
+import { mockTopGainers, mockTopLosers } from "../mock/market"
 import IndexSummaryCard from "../components/dashboard/IndexSummaryCard.vue"
 import TopMoversList from "../components/dashboard/TopMoversList.vue"
 import WatchlistPlaceholder from "../components/dashboard/WatchlistPlaceholder.vue"
 
-const authStore = useAuthStore()
-const backendStatus = ref<"ok" | "error" | "checking">("checking")
+// Real A-share indices served by core-data via the ``cn_index`` domain. The
+// backend omits any code it can't resolve, so cards render "暂无数据" for those.
+const INDEX_CARDS = [
+  { code: "000001", label: "上证综指" },
+  { code: "399001", label: "深证成指" },
+  { code: "000300", label: "沪深300" },
+  { code: "399006", label: "创业板指" },
+  { code: "000688", label: "科创50" },
+] as const
+
+const quotes = ref<Record<string, QuoteSnapshot>>({})
+const indicesLoading = ref(true)
 
 onMounted(async () => {
   try {
-    const res = await getHealth()
-    backendStatus.value = res.status === "ok" ? "ok" : "error"
+    const res = await fetchQuote(
+      INDEX_CARDS.map((i) => i.code),
+      "cn_index",
+    )
+    quotes.value = res.quotes
   } catch {
-    backendStatus.value = "error"
+    // Leave quotes empty; each card renders its "暂无数据" fallback.
+  } finally {
+    indicesLoading.value = false
   }
 })
 </script>
 
 <template>
   <div class="space-y-6">
-    <div class="flex items-center justify-between">
-      <div>
-        <h1 class="text-2xl font-bold text-gray-900">Dashboard</h1>
-        <p class="mt-1 text-sm text-gray-500">欢迎回来，{{ authStore.username }}</p>
-      </div>
-      <span
-        v-if="backendStatus === 'error'"
-        class="rounded-full bg-red-50 px-3 py-1 text-xs font-medium text-red-600"
-      >
-        后端连接异常
-      </span>
-    </div>
-
     <section>
       <h2 class="mb-3 text-sm font-semibold text-gray-700">指数概览</h2>
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-        <IndexSummaryCard v-for="idx in mockIndices" :key="idx.name" :index="idx" />
+        <IndexSummaryCard
+          v-for="idx in INDEX_CARDS"
+          :key="idx.code"
+          :label="idx.label"
+          :snapshot="quotes[idx.code] ?? null"
+          :loading="indicesLoading"
+        />
       </div>
     </section>
 

@@ -1,10 +1,3 @@
-export interface MarketIndex {
-  name: string
-  value: number
-  change: number
-  changePercent: number
-}
-
 export interface StockQuote {
   symbol: string
   name: string
@@ -12,13 +5,6 @@ export interface StockQuote {
   change: number
   changePercent: number
 }
-
-export const mockIndices: readonly MarketIndex[] = Object.freeze([
-  { name: "上证综指", value: 3356.72, change: 12.35, changePercent: 0.37 },
-  { name: "恒生指数", value: 19845.33, change: -89.21, changePercent: -0.45 },
-  { name: "标普500", value: 5892.15, change: 24.67, changePercent: 0.42 },
-  { name: "沪深300", value: 3912.48, change: 8.76, changePercent: 0.22 },
-])
 
 export const mockTopGainers: readonly StockQuote[] = Object.freeze([
   { symbol: "600519", name: "贵州茅台", price: 1756.0, change: 56.0, changePercent: 3.3 },
