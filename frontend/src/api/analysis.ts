@@ -29,6 +29,8 @@ export interface AnalysisRequest {
   group_ids: number[]
   // When set, analyse every instrument of this type (including ungrouped ones).
   instrument_type?: string
+  // Narrows a futures analysis to one category; ignored for non-futures scopes.
+  futures_category?: "index" | "continuous" | "main"
 }
 
 // The trend analysis is delivered by the screening framework's `trend_quadrant`
