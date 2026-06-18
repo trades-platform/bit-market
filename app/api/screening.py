@@ -86,6 +86,9 @@ class ScreenerDescriptor(BaseModel):
     label: str
     description: str
     params: list[ScreenerParamSpec]
+    # Fixed frequencies a multi-frequency screener evaluates together; empty for
+    # ordinary single-frequency screeners (which honor the request frequency).
+    frequencies: list[str] = Field(default_factory=list)
 
 
 class ScreenerCatalog(BaseModel):

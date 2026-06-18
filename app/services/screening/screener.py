@@ -8,6 +8,7 @@ names.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
@@ -65,3 +66,39 @@ class Screener(Protocol):
     ) -> ScreenHit | None:
         """Evaluate ``df`` (latest bar) and return a hit or ``None``."""
         ...
+
+
+@runtime_checkable
+class MultiFrequencyScreener(Protocol):
+    """A screener that evaluates several frequencies of one instrument together.
+
+    Declaring a non-empty ``frequencies`` marks a screener as multi-frequency:
+    the screening service fetches every declared frequency (ignoring the request
+    frequency) and passes a ``{frequency: DataFrame}`` mapping to
+    :meth:`evaluate_multi` instead of calling :meth:`Screener.evaluate`.
+    """
+
+    name: ClassVar[str]
+    params_model: ClassVar[type[BaseModel]]
+    min_bars: ClassVar[int]
+    #: The frequencies this screener needs, fetched together for each instrument.
+    frequencies: ClassVar[tuple[str, ...]]
+
+    def required_bars(self, params: BaseModel) -> int:
+        """Minimum bars needed per frequency to evaluate ``params``."""
+        ...
+
+    def evaluate_multi(
+        self, frames: Mapping[str, pd.DataFrame], params: BaseModel
+    ) -> ScreenHit | None:
+        """Evaluate the per-frequency series mapping and return a hit or ``None``."""
+        ...
+
+
+#: Either flavor of screener stored in the registry.
+AnyScreener = Screener | MultiFrequencyScreener
+
+
+def is_multi_frequency(screener: object) -> bool:
+    """True when ``screener`` declares one or more frequencies to evaluate together."""
+    return bool(getattr(screener, "frequencies", ()))

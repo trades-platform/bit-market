@@ -63,6 +63,16 @@ function defaultFreq(): string {
     ? "1d"
     : (frequencies.value[0]?.value ?? "1d")
 }
+// A multi-frequency screener (e.g. 趋势象限) fetches its own fixed frequencies and
+// ignores the per-period freq, so the UI locks the selector for it.
+function isMultiFreq(name: string): boolean {
+  return (screeners.value.find((s) => s.name === name)?.frequencies.length ?? 0) > 0
+}
+function multiFreqLabel(name: string): string {
+  const d = screeners.value.find((s) => s.name === name)
+  if (!d?.frequencies.length) return ""
+  return d.frequencies.map((v) => frequencies.value.find((f) => f.value === v)?.label ?? v).join("+")
+}
 function makePeriod(screener: string): PeriodCond {
   return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
 }
@@ -180,7 +190,9 @@ async function run() {
   const groupsLayout = conditions.value.map((c) => {
     const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
     const leaves: Leaf[] = c.periods.map((p) => {
-      const freqLabel = frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
+      const freqLabel = isMultiFreq(c.screener)
+        ? multiFreqLabel(c.screener)
+        : (frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq)
       const enumParts = screenerParams(c.screener)
         .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
         .map((sp) => sp.options?.find((o) => o.value === p.params[sp.name])?.label ?? String(p.params[sp.name]))
@@ -428,9 +440,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
                 </div>
                 <div class="space-y-1.5 pl-5">
                   <div v-for="p in c.periods" :key="p.id" class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap">
-                    <select v-model="p.freq" class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none">
+                    <select v-if="!isMultiFreq(c.screener)" v-model="p.freq" class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none">
                       <option v-for="f in frequencies" :key="f.value" :value="f.value">{{ f.label }}</option>
                     </select>
+                    <span v-else class="shrink-0 rounded-md bg-gray-100 px-2 py-1 text-sm text-gray-500" title="该指标使用固定的多周期组合，无需选择周期">{{ multiFreqLabel(c.screener) }}</span>
                     <template v-for="param in screenerParams(c.screener)" :key="param.name">
                       <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
                         <span class="whitespace-nowrap">{{ param.label }}</span>

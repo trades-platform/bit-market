@@ -3,9 +3,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete
 
-import app.api.analysis as analysis_api
+import app.api.screening as screening_api
 from app.main import app
-from app.services.analysis import AnalysisService
+from app.services.screening import ScreeningService
 
 client = TestClient(app)
 
@@ -23,10 +23,12 @@ _RISING = list(range(1, 330))
 
 
 class _FakeProvider:
+    """Returns the same warmed-up data for every requested frequency."""
+
     def __init__(self, data):
         self._data = data
 
-    def fetch(self, codes, min_bars=60, freq=None):
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
         data = {c: df for c, df in self._data.items() if c in codes}
         skipped = [c for c in codes if c not in data]
         return data, skipped
@@ -69,60 +71,55 @@ def auth_headers(creds=USER) -> dict[str, str]:
 @pytest.fixture
 def fake_service(monkeypatch):
     def _install(data):
-        monkeypatch.setattr(analysis_api, "_service", AnalysisService(provider=_FakeProvider(data)))
+        monkeypatch.setattr(screening_api, "_service", ScreeningService(provider=_FakeProvider(data)))
 
     return _install
 
 
-def test_run_analysis_success(seed, fake_service):
+def test_run_trend_quadrant_success(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/analysis/run",
-        json={"group_ids": [seed[USER[0]]["group_id"]]},
+        "/api/v1/screening/run",
+        json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "trend_quadrant"},
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert [r["code"] for r in body["results"]] == ["588000"]
     row = body["results"][0]
-    assert row["group"] == 1  # rising -> both horizons up
-    assert row["short_score"] > 0 and row["long_score"] > 0
-    assert set(row["snapshot"]) == {"intraday", "daily"}
+    snap = row["snapshot"]
+    assert snap["quadrant"] == 1  # rising -> both horizons up
+    assert snap["short"] > 0 and snap["long"] > 0
+    assert row["score"] == snap["long"]
+    assert set(snap) >= {"short", "long", "quadrant", "intraday", "daily"}
     assert body["skipped"] == []
 
 
-def test_run_analysis_by_instrument_type(seed, fake_service):
+def test_run_trend_quadrant_by_instrument_type(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/analysis/run",
-        json={"instrument_type": "etf"},
+        "/api/v1/screening/run",
+        json={"instrument_type": "etf", "screener": "trend_quadrant"},
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
     assert [r["code"] for r in resp.json()["results"]] == ["588000"]
 
 
-def test_run_analysis_empty_scope(seed, fake_service):
-    fake_service({})
-    resp = client.post(
-        "/api/v1/analysis/run",
-        json={"group_ids": []},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 422
-
-
-def test_run_analysis_foreign_group_ignored(seed, fake_service):
+def test_run_trend_quadrant_foreign_group_ignored(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/analysis/run",
-        json={"group_ids": [seed[OTHER[0]]["group_id"]]},
+        "/api/v1/screening/run",
+        json={"group_ids": [seed[OTHER[0]]["group_id"]], "screener": "trend_quadrant"},
         headers=auth_headers(USER),
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["results"] == []
 
 
-def test_run_analysis_requires_auth():
-    resp = client.post("/api/v1/analysis/run", json={"group_ids": [1]})
+def test_run_trend_quadrant_requires_auth():
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={"group_ids": [1], "screener": "trend_quadrant"},
+    )
     assert resp.status_code == 401

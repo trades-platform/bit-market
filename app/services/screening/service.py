@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
+import pandas as pd
 from core_data import Frequency
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +16,11 @@ from app.services.futures import classify_future_category, future_domain_for_cod
 from app.services.instrument_scope import resolve_by_type, resolve_instruments
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
+from app.services.screening.screener import (
+    MultiFrequencyScreener,
+    Screener,
+    is_multi_frequency,
+)
 from app.core.timing import log_timing
 from app.services.indicators import MIN_BARS
 
@@ -66,8 +72,11 @@ class ScreeningService:
         screener = self._registry.get(screener_name)  # raises KeyError if unknown
         parsed = screener.params_model(**(params or {}))
 
+        multi_frequency = is_multi_frequency(screener)
+        # A multi-frequency screener declares its own frequencies and ignores the
+        # request ``frequency``; only single-frequency screeners validate it.
         freq = frequency or _DEFAULT_FREQUENCY
-        if freq not in SUPPORTED_FREQUENCIES:
+        if not multi_frequency and freq not in SUPPORTED_FREQUENCIES:
             raise ValueError(
                 f"Unsupported frequency '{freq}'. "
                 f"Supported: {list(SUPPORTED_FREQUENCIES)}"
@@ -118,39 +127,93 @@ class ScreeningService:
             # least that much history. ``max`` keeps room for any future screener
             # that needs more. Codes with less history fail the skip check below.
             fetch_bars = max(min_bars, MIN_BARS)
-            # ``fetch`` is blocking (network IO); run it off the event loop so
-            # concurrent screen requests can overlap their data fetches.
-            data, skipped = await asyncio.to_thread(
-                self._provider.fetch, screen_codes, min_bars=fetch_bars, freq=freq, markets=markets
-            )
 
             results: list[ScreenResult] = []
             evaluated = 0
-            with log_timing("screen.compute", threshold_ms=200) as span:
-                for code, df in data.items():
-                    if len(df) < min_bars:
-                        skipped.append(code)
-                        continue
-                    evaluated += 1
-                    hit = screener.evaluate(df, parsed, freq)
-                    if hit is None:
-                        continue
-                    results.append(
-                        ScreenResult(
-                            code=code,
-                            name=name_by_code.get(code, code),
-                            score=hit.score,
-                            snapshot=hit.snapshot,
+            if multi_frequency:
+                mf = cast(MultiFrequencyScreener, screener)
+                frequencies = mf.frequencies
+                run_frequency = "+".join(frequencies)
+                # Each declared frequency is an independent blocking fetch; run
+                # them concurrently off the event loop so they overlap.
+                fetched = await asyncio.gather(
+                    *[
+                        asyncio.to_thread(
+                            self._provider.fetch,
+                            screen_codes,
+                            min_bars=fetch_bars,
+                            freq=f,
+                            markets=markets,
                         )
-                    )
-
-                results.sort(key=lambda r: r.score, reverse=True)
-                span["evaluated"] = evaluated
-                span["matched"] = len(results)
+                        for f in frequencies
+                    ]
+                )
+                data_by_freq = {f: fetched[i][0] for i, f in enumerate(frequencies)}
+                skipped = sorted({code for _data, sk in fetched for code in sk})
+                with log_timing("screen.compute", threshold_ms=200) as span:
+                    for code in screen_codes:
+                        # Evaluable only if every declared frequency has a
+                        # sufficiently warmed-up series; otherwise skip.
+                        frames: dict[str, pd.DataFrame] = {}
+                        ok = True
+                        for f in frequencies:
+                            df = data_by_freq[f].get(code)
+                            if df is None or len(df) < min_bars:
+                                ok = False
+                                break
+                            frames[f] = df
+                        if not ok:
+                            if code not in skipped:
+                                skipped.append(code)
+                            continue
+                        evaluated += 1
+                        hit = mf.evaluate_multi(frames, parsed)
+                        if hit is None:
+                            continue
+                        results.append(
+                            ScreenResult(
+                                code=code,
+                                name=name_by_code.get(code, code),
+                                score=hit.score,
+                                snapshot=hit.snapshot,
+                            )
+                        )
+                    results.sort(key=lambda r: r.score, reverse=True)
+                    span["evaluated"] = evaluated
+                    span["matched"] = len(results)
+            else:
+                sf = cast(Screener, screener)
+                run_frequency = freq
+                # ``fetch`` is blocking (network IO); run it off the event loop so
+                # concurrent screen requests can overlap their data fetches.
+                data, skipped = await asyncio.to_thread(
+                    self._provider.fetch, screen_codes, min_bars=fetch_bars, freq=freq, markets=markets
+                )
+                with log_timing("screen.compute", threshold_ms=200) as span:
+                    for code, df in data.items():
+                        if len(df) < min_bars:
+                            skipped.append(code)
+                            continue
+                        evaluated += 1
+                        hit = sf.evaluate(df, parsed, freq)
+                        if hit is None:
+                            continue
+                        results.append(
+                            ScreenResult(
+                                code=code,
+                                name=name_by_code.get(code, code),
+                                score=hit.score,
+                                snapshot=hit.snapshot,
+                            )
+                        )
+                    results.sort(key=lambda r: r.score, reverse=True)
+                    skipped = sorted(set(skipped))
+                    span["evaluated"] = evaluated
+                    span["matched"] = len(results)
 
         return ScreenRun(
             screener=screener_name,
-            frequency=freq,
+            frequency=run_frequency,
             results=results,
             skipped=skipped,
             evaluated=evaluated,
@@ -225,4 +288,7 @@ def _describe_screener(screener: Any) -> dict[str, Any]:
         "label": getattr(screener, "label", screener.name),
         "description": getattr(screener, "description", ""),
         "params": params,
+        # Non-empty for multi-frequency screeners; the UI then locks the period
+        # frequency selector since the screener fetches these fixed frequencies.
+        "frequencies": list(getattr(screener, "frequencies", ())),
     }

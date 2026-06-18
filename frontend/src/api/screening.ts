@@ -55,6 +55,9 @@ export interface ScreenerDescriptor {
   label: string
   description: string
   params: ScreenerParamSpec[]
+  // Fixed frequencies a multi-frequency screener evaluates together; empty for
+  // single-frequency screeners. When non-empty the UI locks the period freq.
+  frequencies: string[]
 }
 
 export interface ScreenerCatalog {

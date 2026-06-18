@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from app.services.screening.screener import Screener
+from app.services.screening.screener import AnyScreener
 
 
 class ScreenerRegistry:
     """Registry of screeners keyed by name."""
 
     def __init__(self) -> None:
-        self._screeners: dict[str, Screener] = {}
+        self._screeners: dict[str, AnyScreener] = {}
 
-    def register(self, screener: Screener) -> Screener:
+    def register(self, screener: AnyScreener) -> AnyScreener:
         self._screeners[screener.name] = screener
         return screener
 
-    def get(self, name: str) -> Screener:
+    def get(self, name: str) -> AnyScreener:
         if name not in self._screeners:
             raise KeyError(
                 f"Screener '{name}' not found. Available: {self.list_names()}"

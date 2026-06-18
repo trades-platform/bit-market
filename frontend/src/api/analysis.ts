@@ -31,7 +31,44 @@ export interface AnalysisRequest {
   instrument_type?: string
 }
 
+// The trend analysis is delivered by the screening framework's `trend_quadrant`
+// screener. Its snapshot carries the two blended scores, the quadrant label, and
+// the per-frequency MA angles; map them back into the four-quadrant shape above.
+interface TrendQuadrantSnapshot {
+  short: number
+  long: number
+  quadrant: number
+  intraday: AnalysisFrequencyAngles
+  daily: AnalysisFrequencyAngles
+}
+
+interface ScreenResult {
+  code: string
+  name: string
+  score: number
+  snapshot: TrendQuadrantSnapshot
+}
+
+interface ScreenRun {
+  results: ScreenResult[]
+  skipped: string[]
+}
+
 export async function runAnalysis(req: AnalysisRequest): Promise<AnalysisRun> {
-  const { data } = await client.post<AnalysisRun>("/analysis/run", req)
-  return data
+  const { data } = await client.post<ScreenRun>("/screening/run", {
+    ...req,
+    screener: "trend_quadrant",
+    params: {},
+  })
+  return {
+    results: data.results.map((r) => ({
+      code: r.code,
+      name: r.name,
+      short_score: r.snapshot.short,
+      long_score: r.snapshot.long,
+      group: r.snapshot.quadrant,
+      snapshot: { intraday: r.snapshot.intraday, daily: r.snapshot.daily },
+    })),
+    skipped: data.skipped,
+  }
 }

@@ -382,3 +382,85 @@ async def test_service_unknown_screener_raises(_seed):
     async with async_session() as session:
         with pytest.raises(KeyError):
             await service.run(session, _seed["user_id"], _seed["group_ids"], "nope", {})
+
+
+# --- Multi-frequency screening (trend_quadrant) --------------------------
+
+
+class _MultiFreqProvider:
+    """Records each requested frequency and can withhold a code on some freqs."""
+
+    def __init__(self, data: dict[str, pd.DataFrame], missing_on: dict[str, set[str]] | None = None):
+        self._data = data
+        self._missing = missing_on or {}
+        self.freqs_requested: list[str | None] = []
+
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        self.freqs_requested.append(freq)
+        data = {}
+        skipped = []
+        for code in codes:
+            if code in self._data and freq not in self._missing.get(code, set()):
+                data[code] = self._data[code]
+            else:
+                skipped.append(code)
+        return data, skipped
+
+
+def test_trend_quadrant_in_descriptors():
+    by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
+    assert "trend_quadrant" in by_name
+    assert by_name["trend_quadrant"]["label"] == "趋势象限"
+    assert by_name["trend_quadrant"]["params"] == []  # no tunable parameters
+    # Multi-frequency screeners advertise their fixed frequencies so the UI can
+    # lock the period selector.
+    assert by_name["trend_quadrant"]["frequencies"] == ["2h", "1d"]
+    # Single-frequency screeners advertise no fixed frequencies.
+    assert by_name["ma_angle"]["frequencies"] == []
+
+
+async def test_service_multi_frequency_fetches_each_frequency(_seed):
+    from app.core.database import async_session
+
+    provider = _MultiFreqProvider({"588000": _df(_RISING)})
+    service = ScreeningService(provider=provider)
+    async with async_session() as session:
+        run = await service.run(
+            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
+        )
+    # Both declared frequencies are fetched (concurrently) for the same scope.
+    assert set(provider.freqs_requested) == {"2h", "1d"}
+    assert run.frequency == "2h+1d"
+    codes = [r.code for r in run.results]
+    assert "588000" in codes  # rising series -> evaluated
+    row = next(r for r in run.results if r.code == "588000")
+    assert row.snapshot["quadrant"] == 1
+    assert row.score == row.snapshot["long"]
+
+
+async def test_service_multi_frequency_skips_when_one_freq_missing(_seed):
+    from app.core.database import async_session
+
+    # Present on 1d but absent on 2h -> cannot pair both horizons -> skipped.
+    provider = _MultiFreqProvider({"588000": _df(_RISING)}, missing_on={"588000": {"2h"}})
+    service = ScreeningService(provider=provider)
+    async with async_session() as session:
+        run = await service.run(
+            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
+        )
+    assert "588000" not in [r.code for r in run.results]
+    assert "588000" in run.skipped
+
+
+async def test_service_single_frequency_reports_requested_freq(_seed):
+    from app.core.database import async_session
+
+    # Single-frequency screeners are unaffected and report their own frequency.
+    provider = _FakeProvider({"588000": _df(_RISING)})
+    service = ScreeningService(provider=provider)
+    async with async_session() as session:
+        run = await service.run(
+            session, _seed["user_id"], _seed["group_ids"], "ma_angle", {}, "1d"
+        )
+    assert run.frequency == "1d"
+    assert "588000" in [r.code for r in run.results]
