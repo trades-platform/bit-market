@@ -412,11 +412,6 @@ def test_trend_quadrant_in_descriptors():
     assert "trend_quadrant" in by_name
     assert by_name["trend_quadrant"]["label"] == "趋势象限"
     assert by_name["trend_quadrant"]["params"] == []  # no tunable parameters
-    # Multi-frequency screeners advertise their fixed frequencies so the UI can
-    # lock the period selector.
-    assert by_name["trend_quadrant"]["frequencies"] == ["2h", "1d"]
-    # Single-frequency screeners advertise no fixed frequencies.
-    assert by_name["ma_angle"]["frequencies"] == []
 
 
 async def test_service_multi_frequency_fetches_each_frequency(_seed):

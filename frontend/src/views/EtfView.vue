@@ -9,6 +9,7 @@ import {
   type FrequencyOption,
 } from "../api/screening"
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
+import { runScreen as runScreenApi, type ScreenResult as ScreenResultRaw } from "../api/screening"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
@@ -131,6 +132,10 @@ const error = ref("")
 
 // Which result panel is shown: the screening table or the analysis quadrants.
 const view = ref<"screen" | "analyze">("screen")
+// Within "analyze" mode, which analysis tab is active.
+const analysisTab = ref<"quadrant" | "momentum">("quadrant")
+// Analysis strategy picker dropdown visibility.
+const showAnalysisPicker = ref(false)
 
 // Trend analysis (short/long quadrant scoring) over the current ETF scope.
 const analyzing = ref(false)
@@ -139,6 +144,25 @@ const analysisRan = ref(false)
 const analysisRows = ref<AnalysisResult[]>([])
 const analysisSkipped = ref<string[]>([])
 
+// Momentum analysis: slope×R² multi-period ranking.
+interface MomentumRow {
+  code: string
+  name: string
+  score: number
+  tier: number
+  signal: string
+  raw_score: number
+  momentum_20d: number | null
+  momentum_40d: number | null
+  momentum_60d: number | null
+  momentum_126d: number | null
+  return_126d: number | null
+}
+const momentumRows = ref<MomentumRow[]>([])
+const momentumSkipped = ref<string[]>([])
+const momentumError = ref("")
+const momentumSortKey = ref<string>("score")
+const momentumSortDir = ref<"desc" | "asc">("desc")
 // Fixed four-quadrant layout (group order matches the backend classifier).
 // short/long carry the 多 (bullish) / 空 (bearish) direction for coloring.
 const ANALYSIS_GROUPS = [
@@ -159,6 +183,27 @@ function toggleAnalysisSort(key: "short" | "long") {
     analysisSortDir.value = "desc"
   }
 }
+
+function toggleMomentumSort(key: string) {
+  if (momentumSortKey.value === key) {
+    momentumSortDir.value = momentumSortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    momentumSortKey.value = key
+    momentumSortDir.value = "desc"
+  }
+}
+
+const sortedMomentumRows = computed(() => {
+  const key = momentumSortKey.value
+  const sign = momentumSortDir.value === "desc" ? 1 : -1
+  return [...momentumRows.value].sort((a, b) => {
+    const av = (a as Record<string, unknown>)[key]
+    const bv = (b as Record<string, unknown>)[key]
+    if (av == null) return bv == null ? 0 : 1
+    if (bv == null) return -1
+    return ((bv as number) - (av as number)) * sign
+  })
+})
 
 function sortAnalysisRows(rows: AnalysisResult[]): AnalysisResult[] {
   const key = analysisSortKey.value
@@ -420,26 +465,70 @@ async function run() {
 
 async function analyze() {
   if (!hasScope.value || analyzing.value) return
+  // Close the strategy picker.
+  showAnalysisPicker.value = false
   analyzing.value = true
-  analysisError.value = ""
   view.value = "analyze"
   analysisRan.value = true
   expandedCodes.value = new Set()
-  // Start each run from the backend's default order.
-  analysisSortKey.value = ""
-  analysisSortDir.value = "desc"
-  try {
-    const res = await runAnalysis({ ...screenScope.value })
-    analysisRows.value = res.results
-    analysisSkipped.value = res.skipped
-  } catch (e: unknown) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    analysisError.value = detail || "分析失败"
-    analysisRows.value = []
-    analysisSkipped.value = []
-  } finally {
-    analyzing.value = false
+
+  const scope = { ...screenScope.value }
+  const tab = analysisTab.value
+
+  if (tab === "quadrant") {
+    analysisError.value = ""
+    analysisSortKey.value = ""
+    analysisSortDir.value = "desc"
+    try {
+      const res = await runAnalysis(scope)
+      analysisRows.value = res.results
+      analysisSkipped.value = res.skipped
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      analysisError.value = detail || "趋势分析失败"
+      analysisRows.value = []
+      analysisSkipped.value = []
+    }
+  } else {
+    momentumError.value = ""
+    momentumSortKey.value = "score"
+    momentumSortDir.value = "desc"
+    try {
+      const res = await runScreenApi({
+        ...scope,
+        screener: "momentum",
+        frequency: "1d",
+        params: {},
+      })
+      momentumRows.value = res.results.map((r: ScreenResultRaw) => ({
+        code: r.code,
+        name: r.name,
+        score: r.score,
+        tier: (r.snapshot.tier as number) ?? 0,
+        signal: (r.snapshot.signal as string) ?? "weak",
+        raw_score: (r.snapshot.raw_score as number) ?? 0,
+        momentum_20d: (r.snapshot.momentum_20d as number | null) ?? null,
+        momentum_40d: (r.snapshot.momentum_40d as number | null) ?? null,
+        momentum_60d: (r.snapshot.momentum_60d as number | null) ?? null,
+        momentum_126d: (r.snapshot.momentum_126d as number | null) ?? null,
+        return_126d: (r.snapshot.return_126d as number | null) ?? null,
+      }))
+      momentumSkipped.value = res.skipped
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      momentumError.value = detail || "动量分析失败"
+      momentumRows.value = []
+      momentumSkipped.value = []
+    }
   }
+
+  analyzing.value = false
+}
+
+function pickAnalysis(tab: "quadrant" | "momentum") {
+  showAnalysisPicker.value = false
+  analysisTab.value = tab
+  analyze()
 }
 
 function formatScore(v: number): string {
@@ -455,6 +544,19 @@ function scoreColor(v: number): string {
 // 多 (bullish) shows red, 空 (bearish) shows green — matches score coloring.
 function dirColor(d: string): string {
   return d === "多" ? "text-red-600" : "text-green-600"
+}
+
+function tierColor(tier: number): string {
+  if (tier >= 8) return "text-red-600 font-bold"
+  if (tier >= 5) return "text-red-500"
+  if (tier >= 3) return "text-yellow-600"
+  if (tier >= 1) return "text-green-500"
+  return "text-green-600 font-bold"
+}
+
+function formatMomentum(v: number | null): string {
+  if (v == null) return "—"
+  return v.toFixed(1)
 }
 </script>
 
@@ -472,17 +574,56 @@ function dirColor(d: string): string {
           </svg>
           筛选
         </button>
-        <button
-          type="button"
-          :disabled="!hasScope || analyzing"
-          @click="analyze"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-blue-600 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:border-gray-300 disabled:text-gray-400"
-        >
-          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 7-8" />
-          </svg>
-          {{ analyzing ? "分析中..." : "分析" }}
-        </button>
+        <div class="relative">
+          <button
+            type="button"
+            :disabled="!hasScope || analyzing"
+            @click="showAnalysisPicker = !showAnalysisPicker"
+            class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-blue-600 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:border-gray-300 disabled:text-gray-400"
+          >
+            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 7-8" />
+            </svg>
+            {{ analyzing ? "分析中..." : "分析" }}
+            <svg class="h-3.5 w-3.5 transition-transform" :class="showAnalysisPicker ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+            </svg>
+          </button>
+          <!-- Strategy picker dropdown -->
+          <div
+            v-if="showAnalysisPicker"
+            class="absolute left-0 top-full z-20 mt-1 w-48 rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
+          >
+            <button
+              type="button"
+              @click="pickAnalysis('quadrant')"
+              class="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-gray-700 transition hover:bg-blue-50"
+            >
+              <svg class="h-4 w-4 shrink-0 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" />
+              </svg>
+              <div>
+                <div class="font-medium">趋势象限</div>
+                <div class="text-xs text-gray-400">短期/长期趋势四象限</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              @click="pickAnalysis('momentum')"
+              class="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-gray-700 transition hover:bg-blue-50"
+            >
+              <svg class="h-4 w-4 shrink-0 text-orange-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
+              </svg>
+              <div>
+                <div class="font-medium">动量排名</div>
+                <div class="text-xs text-gray-400">多周期动量强弱排序</div>
+              </div>
+            </button>
+          </div>
+          <!-- Click outside to close -->
+          <div v-if="showAnalysisPicker" class="fixed inset-0 z-10" @click="showAnalysisPicker = false" />
+        </div>
         <button
           v-if="view === 'screen' && hasRun && rows.length"
           type="button"
@@ -501,8 +642,14 @@ function dirColor(d: string): string {
         <template v-if="loadingKeys.length"> · 加载中…</template>
       </span>
       <span v-else-if="view === 'analyze' && analysisRan" class="text-sm text-gray-500">
-        分析 <strong class="text-gray-900">{{ analysisRows.length }}</strong> 只
-        <template v-if="analysisSkipped.length"> · {{ analysisSkipped.length }} 只数据不足</template>
+        <template v-if="analysisTab === 'quadrant'">
+          分析 <strong class="text-gray-900">{{ analysisRows.length }}</strong> 只
+          <template v-if="analysisSkipped.length"> · {{ analysisSkipped.length }} 只数据不足</template>
+        </template>
+        <template v-else>
+          分析 <strong class="text-gray-900">{{ momentumRows.length }}</strong> 只
+          <template v-if="momentumSkipped.length"> · {{ momentumSkipped.length }} 只数据不足</template>
+        </template>
         <template v-if="analyzing"> · 分析中…</template>
       </span>
     </div>
@@ -512,9 +659,6 @@ function dirColor(d: string): string {
     </p>
     <p v-else-if="view === 'screen' && error && hasRun" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {{ error }}
-    </p>
-    <p v-else-if="view === 'analyze' && analysisError" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
-      {{ analysisError }}
     </p>
 
     <!-- Results table -->
@@ -590,140 +734,269 @@ function dirColor(d: string): string {
       </p>
     </section>
 
-    <!-- Analysis quadrants -->
+    <!-- Analysis views (tabbed) -->
     <section v-else-if="view === 'analyze'" class="mt-4 space-y-4">
       <template v-if="analysisRan && !analyzing">
-        <div
-          v-for="g in analysisGroups"
-          :key="g.group"
-          class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm"
-        >
-          <header class="flex items-center justify-between border-b border-gray-100 bg-gray-50 px-4 py-2.5">
-            <h3 class="flex items-center gap-1 text-lg font-bold">
-              <span class="mr-1 text-gray-400">{{ g.badge }}</span>
-              <span class="text-gray-500">短</span><span :class="dirColor(g.short)">{{ g.short }}</span>
-              <span class="ml-1 text-gray-500">长</span><span :class="dirColor(g.long)">{{ g.long }}</span>
-            </h3>
-            <div class="flex items-baseline gap-3">
-              <span class="text-xs text-gray-400">{{ g.hint }} · {{ g.rows.length }} 只</span>
-              <button
-                v-if="g.rows.length"
-                type="button"
-                @click="toggleGroupExpand(g.rows)"
-                class="text-xs font-medium text-blue-600 hover:text-blue-700"
-              >
-                {{ groupAllExpanded(g.rows) ? "全部收起" : "全部展开" }}
-              </button>
-            </div>
-          </header>
-          <table v-if="g.rows.length" class="w-full min-w-[480px] text-left text-sm">
-            <thead class="border-b border-gray-200 text-xs uppercase text-gray-500">
-              <tr>
-                <th class="px-4 py-2 font-medium">代码</th>
-                <th class="px-4 py-2 font-medium">名称</th>
-                <th class="px-4 py-2 font-medium">
-                  <button
-                    type="button"
-                    @click="toggleAnalysisSort('short')"
-                    class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
-                  >
-                    短期
-                    <span v-if="analysisSortKey === 'short'" class="text-gray-400">
-                      {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
-                    </span>
-                  </button>
-                </th>
-                <th class="px-4 py-2 font-medium">
-                  <button
-                    type="button"
-                    @click="toggleAnalysisSort('long')"
-                    class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
-                  >
-                    长期
-                    <span v-if="analysisSortKey === 'long'" class="text-gray-400">
-                      {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
-                    </span>
-                  </button>
-                </th>
-                <th class="px-4 py-2 font-medium text-right">详情</th>
-              </tr>
-            </thead>
-            <tbody>
-              <template v-for="row in g.rows" :key="row.code">
-                <tr class="border-b border-gray-100 last:border-0">
-                  <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
+        <!-- Analysis sub-tabs -->
+        <div class="flex gap-1 border-b border-gray-200">
+          <button
+            type="button"
+            @click="analysisTab = 'quadrant'"
+            class="px-4 py-2 text-sm font-medium transition"
+            :class="analysisTab === 'quadrant' ? 'border-b-2 border-blue-600 text-blue-600' : 'text-gray-500 hover:text-gray-700'"
+          >
+            趋势象限
+          </button>
+          <button
+            type="button"
+            @click="analysisTab = 'momentum'"
+            class="px-4 py-2 text-sm font-medium transition"
+            :class="analysisTab === 'momentum' ? 'border-b-2 border-blue-600 text-blue-600' : 'text-gray-500 hover:text-gray-700'"
+          >
+            动量排名
+          </button>
+        </div>
+
+        <!-- Error messages -->
+        <p v-if="analysisTab === 'quadrant' && analysisError" class="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+          {{ analysisError }}
+        </p>
+        <p v-if="analysisTab === 'momentum' && momentumError" class="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
+          {{ momentumError }}
+        </p>
+
+        <!-- Quadrant tab (existing) -->
+        <template v-if="analysisTab === 'quadrant'">
+          <div
+            v-for="g in analysisGroups"
+            :key="g.group"
+            class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm"
+          >
+            <header class="flex items-center justify-between border-b border-gray-100 bg-gray-50 px-4 py-2.5">
+              <h3 class="flex items-center gap-1 text-lg font-bold">
+                <span class="mr-1 text-gray-400">{{ g.badge }}</span>
+                <span class="text-gray-500">短</span><span :class="dirColor(g.short)">{{ g.short }}</span>
+                <span class="ml-1 text-gray-500">长</span><span :class="dirColor(g.long)">{{ g.long }}</span>
+              </h3>
+              <div class="flex items-baseline gap-3">
+                <span class="text-xs text-gray-400">{{ g.hint }} · {{ g.rows.length }} 只</span>
+                <button
+                  v-if="g.rows.length"
+                  type="button"
+                  @click="toggleGroupExpand(g.rows)"
+                  class="text-xs font-medium text-blue-600 hover:text-blue-700"
+                >
+                  {{ groupAllExpanded(g.rows) ? "全部收起" : "全部展开" }}
+                </button>
+              </div>
+            </header>
+            <table v-if="g.rows.length" class="w-full min-w-[480px] text-left text-sm">
+              <thead class="border-b border-gray-200 text-xs uppercase text-gray-500">
+                <tr>
+                  <th class="px-4 py-2 font-medium">代码</th>
+                  <th class="px-4 py-2 font-medium">名称</th>
+                  <th class="px-4 py-2 font-medium">
+                    <button
+                      type="button"
+                      @click="toggleAnalysisSort('short')"
+                      class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+                    >
+                      短期
+                      <span v-if="analysisSortKey === 'short'" class="text-gray-400">
+                        {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
+                      </span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2 font-medium">
+                    <button
+                      type="button"
+                      @click="toggleAnalysisSort('long')"
+                      class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+                    >
+                      长期
+                      <span v-if="analysisSortKey === 'long'" class="text-gray-400">
+                        {{ analysisSortDir === "desc" ? "\u2193" : "\u2191" }}
+                      </span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2 font-medium text-right">详情</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="row in g.rows" :key="row.code">
+                  <tr class="border-b border-gray-100 last:border-0">
+                    <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
+                    <td class="px-4 py-2">
+                      <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+                    </td>
+                    <td class="px-4 py-2 font-medium" :class="scoreColor(row.short_score)">
+                      {{ formatScore(row.short_score) }}
+                    </td>
+                    <td class="px-4 py-2 font-medium" :class="scoreColor(row.long_score)">
+                      {{ formatScore(row.long_score) }}
+                    </td>
+                    <td class="px-4 py-2 text-right">
+                      <button
+                        type="button"
+                        @click="toggleExpand(row.code)"
+                        class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-blue-600 hover:bg-blue-50"
+                      >
+                        {{ expandedCodes.has(row.code) ? "收起" : "展开" }}
+                        <svg
+                          class="h-3.5 w-3.5 transition-transform"
+                          :class="expandedCodes.has(row.code) ? 'rotate-180' : ''"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        >
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+                        </svg>
+                      </button>
+                    </td>
+                  </tr>
+                  <tr v-if="expandedCodes.has(row.code)" class="border-b border-gray-100 bg-gray-50/60 last:border-0">
+                    <td colspan="5" class="px-4 py-3">
+                      <div class="overflow-x-auto">
+                        <table class="min-w-[360px] text-left text-xs">
+                          <thead class="text-gray-400">
+                            <tr>
+                              <th class="py-1 pr-6 font-medium">周期</th>
+                              <th class="py-1 pr-6 font-medium">MA20 角度</th>
+                              <th class="py-1 font-medium">MA60 角度</th>
+                            </tr>
+                          </thead>
+                          <tbody class="text-gray-700">
+                            <tr>
+                              <td class="py-1 pr-6">120分钟 (权重 0.3)</td>
+                              <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.intraday.ma20)">
+                                {{ formatScore(row.snapshot.intraday.ma20) }}°
+                              </td>
+                              <td class="py-1 font-medium" :class="scoreColor(row.snapshot.intraday.ma60)">
+                                {{ formatScore(row.snapshot.intraday.ma60) }}°
+                              </td>
+                            </tr>
+                            <tr>
+                              <td class="py-1 pr-6">日线 (权重 0.7)</td>
+                              <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.daily.ma20)">
+                                {{ formatScore(row.snapshot.daily.ma20) }}°
+                              </td>
+                              <td class="py-1 font-medium" :class="scoreColor(row.snapshot.daily.ma60)">
+                                {{ formatScore(row.snapshot.daily.ma60) }}°
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <p v-else class="px-4 py-4 text-center text-xs text-gray-300">暂无</p>
+          </div>
+          <p v-if="analysisSkipped.length" class="text-xs text-gray-400">
+            {{ analysisSkipped.length }} 只因历史数据不足未参与分析：{{ analysisSkipped.join("、") }}
+          </p>
+        </template>
+
+        <!-- Momentum tab (new) -->
+        <template v-if="analysisTab === 'momentum'">
+          <div class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+            <table v-if="momentumRows.length" class="w-full text-left text-sm">
+              <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+                <tr>
+                  <th class="px-4 py-2.5 font-medium">代码</th>
+                  <th class="px-4 py-2.5 font-medium">名称</th>
+                  <th class="px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('score')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      排名分
+                      <span v-if="momentumSortKey === 'score'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('tier')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      档位
+                      <span v-if="momentumSortKey === 'tier'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium text-center">信号</th>
+                  <th class="border-l border-gray-200 px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('momentum_20d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      20日
+                      <span v-if="momentumSortKey === 'momentum_20d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('momentum_40d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      40日
+                      <span v-if="momentumSortKey === 'momentum_40d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('momentum_60d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      60日
+                      <span v-if="momentumSortKey === 'momentum_60d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('momentum_126d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      126日
+                      <span v-if="momentumSortKey === 'momentum_126d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                  <th class="border-l border-gray-200 px-4 py-2.5 font-medium">
+                    <button type="button" @click="toggleMomentumSort('return_126d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                      半年涨幅
+                      <span v-if="momentumSortKey === 'return_126d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+                    </button>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in sortedMomentumRows" :key="row.code" class="border-b border-gray-100 last:border-0">
+                  <td class="px-4 py-2 font-mono text-gray-900">
+                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
+                  </td>
                   <td class="px-4 py-2">
                     <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
                   </td>
-                  <td class="px-4 py-2 font-medium" :class="scoreColor(row.short_score)">
-                    {{ formatScore(row.short_score) }}
+                  <td class="px-4 py-2 font-medium" :class="scoreColor(row.score)">
+                    {{ row.score.toFixed(2) }}
                   </td>
-                  <td class="px-4 py-2 font-medium" :class="scoreColor(row.long_score)">
-                    {{ formatScore(row.long_score) }}
+                  <td class="px-4 py-2" :class="tierColor(row.tier)">
+                    {{ row.tier }}
                   </td>
-                  <td class="px-4 py-2 text-right">
-                    <button
-                      type="button"
-                      @click="toggleExpand(row.code)"
-                      class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-blue-600 hover:bg-blue-50"
-                    >
-                      {{ expandedCodes.has(row.code) ? "收起" : "展开" }}
-                      <svg
-                        class="h-3.5 w-3.5 transition-transform"
-                        :class="expandedCodes.has(row.code) ? 'rotate-180' : ''"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        stroke-width="2"
-                      >
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
-                      </svg>
-                    </button>
+                  <td class="px-4 py-2 text-center">
+                    <span v-if="row.signal === 'strong'" class="inline-block rounded-full bg-red-50 px-2 py-0.5 text-xs font-medium text-red-600">强势</span>
+                    <span v-else-if="row.signal === 'bullish'" class="inline-block rounded-full bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-600">偏多</span>
+                    <span v-else-if="row.signal === 'bearish'" class="inline-block rounded-full bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-600">偏空</span>
+                    <span v-else class="inline-block rounded-full bg-green-50 px-2 py-0.5 text-xs font-medium text-green-600">弱势</span>
                   </td>
-                </tr>
-                <tr v-if="expandedCodes.has(row.code)" class="border-b border-gray-100 bg-gray-50/60 last:border-0">
-                  <td colspan="5" class="px-4 py-3">
-                    <div class="overflow-x-auto">
-                      <table class="min-w-[360px] text-left text-xs">
-                        <thead class="text-gray-400">
-                          <tr>
-                            <th class="py-1 pr-6 font-medium">周期</th>
-                            <th class="py-1 pr-6 font-medium">MA20 角度</th>
-                            <th class="py-1 font-medium">MA60 角度</th>
-                          </tr>
-                        </thead>
-                        <tbody class="text-gray-700">
-                          <tr>
-                            <td class="py-1 pr-6">120分钟 (权重 0.3)</td>
-                            <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.intraday.ma20)">
-                              {{ formatScore(row.snapshot.intraday.ma20) }}°
-                            </td>
-                            <td class="py-1 font-medium" :class="scoreColor(row.snapshot.intraday.ma60)">
-                              {{ formatScore(row.snapshot.intraday.ma60) }}°
-                            </td>
-                          </tr>
-                          <tr>
-                            <td class="py-1 pr-6">日线 (权重 0.7)</td>
-                            <td class="py-1 pr-6 font-medium" :class="scoreColor(row.snapshot.daily.ma20)">
-                              {{ formatScore(row.snapshot.daily.ma20) }}°
-                            </td>
-                            <td class="py-1 font-medium" :class="scoreColor(row.snapshot.daily.ma60)">
-                              {{ formatScore(row.snapshot.daily.ma60) }}°
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
+                  <td class="border-l border-gray-200 px-4 py-2 font-medium" :class="row.momentum_20d != null ? scoreColor(row.momentum_20d) : ''">
+                    {{ formatMomentum(row.momentum_20d) }}
+                  </td>
+                  <td class="px-4 py-2 font-medium" :class="row.momentum_40d != null ? scoreColor(row.momentum_40d) : ''">
+                    {{ formatMomentum(row.momentum_40d) }}
+                  </td>
+                  <td class="px-4 py-2 font-medium" :class="row.momentum_60d != null ? scoreColor(row.momentum_60d) : ''">
+                    {{ formatMomentum(row.momentum_60d) }}
+                  </td>
+                  <td class="px-4 py-2 font-medium" :class="row.momentum_126d != null ? scoreColor(row.momentum_126d) : ''">
+                    {{ formatMomentum(row.momentum_126d) }}
+                  </td>
+                  <td class="border-l border-gray-200 px-4 py-2 font-medium" :class="row.return_126d != null ? scoreColor(row.return_126d) : ''">
+                    {{ row.return_126d != null ? row.return_126d.toFixed(2) + "%" : "—" }}
                   </td>
                 </tr>
-              </template>
-            </tbody>
-          </table>
-          <p v-else class="px-4 py-4 text-center text-xs text-gray-300">暂无</p>
-        </div>
-        <p v-if="analysisSkipped.length" class="text-xs text-gray-400">
-          {{ analysisSkipped.length }} 只因历史数据不足未参与分析：{{ analysisSkipped.join("、") }}
-        </p>
+              </tbody>
+            </table>
+            <p v-else class="px-4 py-10 text-center text-sm text-gray-400">暂无动量数据</p>
+          </div>
+          <p v-if="momentumSkipped.length" class="text-xs text-gray-400">
+            {{ momentumSkipped.length }} 只因历史数据不足未参与分析：{{ momentumSkipped.join("、") }}
+          </p>
+        </template>
       </template>
       <p v-else class="rounded-xl border border-gray-200 bg-white px-4 py-10 text-center text-sm text-gray-400 shadow-sm">
         {{ analyzing ? "分析中…" : "点击「分析」按当前范围计算短期 / 长期趋势。" }}

@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pandas as pd
 from core_data import Frequency
+import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instrument import InstrumentType
@@ -80,6 +81,15 @@ class ScreeningService:
             raise ValueError(
                 f"Unsupported frequency '{freq}'. "
                 f"Supported: {list(SUPPORTED_FREQUENCIES)}"
+            )
+
+        # Screeners may restrict which frequencies they support (e.g. momentum
+        # only supports daily).
+        supported = getattr(screener, "supported_frequencies", None)
+        if supported and freq not in supported:
+            raise ValueError(
+                f"Screener '{screener_name}' only supports frequencies "
+                f"{supported}, got '{freq}'."
             )
 
         with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
@@ -210,6 +220,26 @@ class ScreeningService:
                     skipped = sorted(set(skipped))
                     span["evaluated"] = evaluated
                     span["matched"] = len(results)
+
+        # Cross-sectional z-score normalization for screeners that declare it.
+        if getattr(screener, "cross_sectional", False) and results:
+            scores = np.array([r.score for r in results], dtype=np.float64)
+            mean = scores.mean()
+            std = scores.std(ddof=0)
+            normalized: list[ScreenResult] = []
+            for r in results:
+                snap = dict(r.snapshot)
+                snap["raw_score"] = round(r.score, 4)
+                z = 0.0 if std == 0 else (r.score - mean) / std
+                normalized.append(
+                    ScreenResult(
+                        code=r.code,
+                        name=r.name,
+                        score=round(float(z), 4),
+                        snapshot=snap,
+                    )
+                )
+            results = sorted(normalized, key=lambda r: r.score, reverse=True)
 
         return ScreenRun(
             screener=screener_name,
