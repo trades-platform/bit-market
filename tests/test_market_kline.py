@@ -88,3 +88,77 @@ def test_kline_image_png():
     assert res.status_code == 200
     assert res.headers["content-type"] == "image/png"
     assert res.content[:4] == b"\x89PNG"
+
+
+def test_payload_drops_nan_ohlc_bars():
+    """Bars missing any OHLC value must be dropped so no JSON ``null`` candle
+    reaches the chart renderers (which otherwise hang the page). A bar with
+    valid OHLC but a missing volume is kept with volume coerced to 0."""
+    import numpy as np
+    import pandas as pd
+
+    from app.services.kline.payload import to_payload
+
+    idx = pd.date_range("2026-01-01", periods=5, freq="D")
+    df = pd.DataFrame(
+        {
+            "open": [10, np.nan, 12, 13, 14],
+            "high": [11, np.nan, 13, 14, 15],
+            "low": [9, np.nan, 11, 12, 13],
+            "close": [10.5, np.nan, 12.5, 13.5, np.nan],
+            "volume": [100, 50, np.nan, 120, 130],
+        },
+        index=idx,
+    )
+
+    payload = to_payload(SYMBOL, df)
+
+    # The two bars missing OHLC (index 1 and 4) are dropped.
+    assert payload.dates == ["2026-01-01", "2026-01-03", "2026-01-04"]
+    for series in (payload.open, payload.high, payload.low, payload.close, payload.volume):
+        assert len(series) == 3
+        assert all(v == v for v in series)  # no NaN survives
+    # The kept bar with a missing volume reports 0 rather than null.
+    assert payload.volume[1] == 0.0
+
+
+def test_payload_collapses_duplicate_timestamps():
+    """Upstream intraday futures feeds can emit a duplicate timestamp. The
+    renderers require strictly-increasing, unique times (a repeat makes
+    lightweight-charts' setData reject the series and freeze the page), so the
+    payload must collapse the duplicate and keep the last value."""
+    import pandas as pd
+
+    from app.services.kline.payload import to_payload
+
+    idx = pd.DatetimeIndex(
+        [
+            "2026-04-16 06:30:00",
+            "2026-04-16 07:00:00",
+            "2026-04-16 07:00:00",  # duplicate timestamp
+            "2026-04-16 07:30:00",
+        ]
+    )
+    df = pd.DataFrame(
+        {
+            "open": [10, 11, 99, 12],
+            "high": [11, 12, 99, 13],
+            "low": [9, 10, 99, 11],
+            "close": [10.5, 11.5, 88, 12.5],  # the kept (last) duplicate close
+            "volume": [100, 110, 120, 130],
+        },
+        index=idx,
+    )
+
+    payload = to_payload(SYMBOL, df)
+
+    # Four raw bars collapse to three with strictly-increasing, unique times.
+    assert payload.dates == [
+        "2026-04-16 06:30:00",
+        "2026-04-16 07:00:00",
+        "2026-04-16 07:30:00",
+    ]
+    assert len(set(payload.dates)) == len(payload.dates)
+    # keep="last": the second 07:00 bar (close 88) wins over the first (11.5).
+    assert payload.close[1] == 88.0
+

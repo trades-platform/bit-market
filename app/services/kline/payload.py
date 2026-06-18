@@ -35,6 +35,20 @@ def to_payload(
     """
     config = config or IndicatorConfig()
     data = validate_ohlcv(df)
+    # Upstream feeds (notably nanhua intraday futures) occasionally emit a bar
+    # with a duplicate timestamp. Both chart renderers require strictly
+    # increasing, unique times; a repeated time makes lightweight-charts'
+    # ``setData`` reject the series and hang the page. Collapse duplicates
+    # (keep the last) and keep the index ordered so every consumer sees a clean,
+    # strictly-increasing time axis.
+    data = data[~data.index.duplicated(keep="last")].sort_index()
+    # A bar with a missing OHLC value (common in futures: rolled/halted/gap
+    # sessions) is not a displayable candle. Left in place its NaN serializes to
+    # JSON ``null`` and feeds a null candle into the chart renderers, where the
+    # price-axis auto-scale degenerates and hangs the page. Drop such bars at the
+    # source so every consumer (both renderers + the static image) sees only
+    # plottable candles.
+    data = data.dropna(subset=["open", "high", "low", "close"])
     data, indicator_map, sub_panels = compute_indicators(data, config)
 
     indicators: dict[str, list[float | None]] = {}
@@ -63,7 +77,9 @@ def to_payload(
         high=_floats(data["high"]),
         low=_floats(data["low"]),
         close=_floats(data["close"]),
-        volume=_floats(data["volume"]),
+        # OHLC is NaN-free after the dropna above; volume may still be missing on
+        # an otherwise-valid bar, so coerce it to 0 rather than leak a JSON null.
+        volume=_floats(data["volume"].fillna(0.0)),
         indicators=indicators,
         indicator_map=indicator_map,
         indicator_styles=indicator_styles,
