@@ -303,7 +303,7 @@ wheels = [
 [[package]]
 name = "core-data"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#77fca323762e7bb95549c69a5ea083adf47f5517" }
+source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#f550e49022f3ad7ccf50e9e7c778ada69379a089" }
 dependencies = [
     { name = "baidu-finance", marker = "sys_platform == 'linux'" },
     { name = "diskcache-rs", marker = "sys_platform == 'linux'" },
@@ -1196,7 +1196,7 @@ wheels = [
 [[package]]
 name = "tdx"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/tdx.git#87a308a6433669ffd44ddf1841b6fb015f77e7a8" }
+source = { git = "ssh://git@github.com/trades-platform/tdx.git#2cf7c32153aa6b72cdb61ca43186a9cc4b40c5f5" }
 dependencies = [
     { name = "pandas", marker = "sys_platform == 'linux'" },
 ]
