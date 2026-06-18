@@ -58,6 +58,16 @@ class Settings(BaseSettings):
     # Market data (core-data tickflow backend)
     tickflow_api_key: str = ""
     tickflow_base_url: str = ""
+    # Persistent disk cache for backend K-line DataFrames (non-realtime paths:
+    # screening + batch payloads). Disable to fetch directly from the backend.
+    kline_cache_enabled: bool = True
+    # Storage backend for the cache. Only "sqlite" is implemented.
+    kline_cache_store: str = "sqlite"
+    # Dedicated SQLite database file for the cache (separate from the main DB).
+    kline_cache_db_path: str = "data/kline-cache.db"
+    # Time-to-live for a cached entry, in seconds (default ~7 days). An expired
+    # entry is treated as a miss and refetched/overwritten wholesale.
+    kline_cache_ttl_seconds: float = 7 * 24 * 60 * 60
     # SMTP for the scheduler's `email` notification channel. Leave smtp_host
     # empty to disable email delivery (the channel then skips with a clear error).
     smtp_host: str = ""

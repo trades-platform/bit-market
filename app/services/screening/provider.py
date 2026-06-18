@@ -19,6 +19,7 @@ import pandas as pd
 from core_data import Adjust, Frequency, batch_klines
 
 from app.core.timing import log_timing
+from app.services.kline.cache import CacheKey, KlineDiskCache
 
 # Calendar days spanned by a single bar of each supported frequency. Trading
 # days are sparser than calendar days (weekends/holidays), so these are kept
@@ -99,6 +100,7 @@ class MarketDataProvider:
         fetch: _BatchFetch | None = None,
         chunk_size: int = _CHUNK_SIZE,
         max_workers: int = _MAX_WORKERS,
+        cache: KlineDiskCache | None = None,
     ) -> None:
         self._source = source
         self._adjust = adjust
@@ -106,6 +108,7 @@ class MarketDataProvider:
         self._fetch: _BatchFetch | Callable = fetch or _default_batch_fetch
         self._chunk_size = max(1, chunk_size)
         self._max_workers = max(1, max_workers)
+        self._cache = cache
 
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
@@ -146,10 +149,67 @@ class MarketDataProvider:
         start = self._lookback_start(min_bars, freq)
         markets = markets or {}
 
-        # Group codes by (market, source) so each backend gets the right source,
-        # then split each group into small sub-batches. The tickflow batch
-        # endpoint serializes a request's codes server-side, so issuing many
-        # small sub-batches concurrently is ~6x faster than one giant batch.
+        if self._cache is None:
+            data = self._fetch_from_backend(codes, freq, start, markets)
+        else:
+            data = self._fetch_cached(codes, freq, start, markets)
+
+        data = {code: df for code, df in data.items() if df is not None and not df.empty}
+        skipped = [code for code in codes if code not in data]
+        return data, skipped
+
+    def _fetch_cached(
+        self,
+        codes: list[str],
+        freq: str,
+        start: datetime,
+        markets: Mapping[str, str],
+    ) -> dict[str, pd.DataFrame]:
+        """Serve fresh frames from the disk cache, fetching only the misses.
+
+        Builds a :class:`CacheKey` per code from its routed source/market plus the
+        requested frequency and the provider's adjust mode, then delegates miss
+        fetching back to :meth:`_fetch_from_backend` for just the uncached codes.
+        """
+        adjust = str(self._adjust)
+        keys: dict[str, CacheKey] = {
+            code: CacheKey(
+                source=self._source_for_market(markets.get(code)),
+                market=markets.get(code),
+                code=code,
+                freq=freq,
+                adjust=adjust,
+            )
+            for code in codes
+        }
+        code_by_key = {key: code for code, key in keys.items()}
+
+        def fetch_missing(missing: list[CacheKey]) -> dict[CacheKey, pd.DataFrame | None]:
+            miss_codes = [code_by_key[k] for k in missing]
+            miss_markets = {c: markets[c] for c in miss_codes if c in markets}
+            fetched = self._fetch_from_backend(miss_codes, freq, start, miss_markets)
+            return {keys[code]: df for code, df in fetched.items()}
+
+        cached = self._cache.get_many(list(keys.values()), fetch_missing)
+        return {code_by_key[key]: df for key, df in cached.items()}
+
+    def _fetch_from_backend(
+        self,
+        codes: list[str],
+        freq: str,
+        start: datetime,
+        markets: Mapping[str, str],
+    ) -> dict[str, pd.DataFrame]:
+        """Fetch *codes* straight from the backend(s), grouped + chunked.
+
+        Group codes by ``(market, source)`` so each backend gets the right source,
+        then split each group into small sub-batches. The tickflow batch endpoint
+        serializes a request's codes server-side, so issuing many small sub-batches
+        concurrently is ~6x faster than one giant batch.
+        """
+        if not codes:
+            return {}
+
         groups: dict[tuple[str | None, str], list[str]] = {}
         for code in codes:
             market = markets.get(code)
@@ -190,7 +250,4 @@ class MarketDataProvider:
                     ) as pool:
                         for part in pool.map(_fetch_chunk, tasks):
                             data.update(part)
-
-        data = {code: df for code, df in data.items() if df is not None and not df.empty}
-        skipped = [code for code in codes if code not in data]
-        return data, skipped
+        return data

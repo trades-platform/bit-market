@@ -15,6 +15,12 @@ import pytest
 _TEST_DB_PATH = Path("data/test.db")
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_PATH.as_posix()}"
 
+# Keep the K-line disk cache out of the test working tree: default-constructed
+# services (e.g. a bare ScreeningService) build the cache from settings, which
+# would otherwise create data/kline-cache.db. Tests that need the cache inject
+# their own instance against a tmp path.
+os.environ.setdefault("KLINE_CACHE_ENABLED", "false")
+
 # Start each test session from a clean database file.
 _TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 if _TEST_DB_PATH.exists():

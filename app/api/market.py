@@ -17,6 +17,7 @@ from app.services.kline import (
     render_image,
     to_payload,
 )
+from app.services.kline.cache import CacheKey, get_kline_cache
 
 import asyncio
 import math
@@ -77,6 +78,39 @@ def _load_ohlc_batch(
         source = "nanhua" if market.startswith("cn_future") else None
         return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
     return fetch_klines_batch(codes, interval, start=start)
+
+
+def _load_ohlc_batch_cached(
+    codes: list[str], interval: str, start: str, market: str | None
+) -> dict:
+    """Batch fetch via the K-line disk cache when enabled, else straight through.
+
+    Serves fresh frames from the cache and routes only the misses to
+    ``_load_ohlc_batch``. The cache key uses the request's interval (frequency)
+    and the routed source; ``start`` is intentionally not part of the key (the
+    cache does no window matching). The realtime single-chart path does not use
+    this helper.
+    """
+    cache = get_kline_cache()
+    if cache is None:
+        return _load_ohlc_batch(codes, interval, start, market)
+
+    source = "nanhua" if market and market.startswith("cn_future") else "default"
+    keys: dict[str, CacheKey] = {
+        code: CacheKey(
+            source=source, market=market, code=code, freq=interval, adjust="default"
+        )
+        for code in codes
+    }
+    code_by_key = {key: code for code, key in keys.items()}
+
+    def fetch_missing(missing: list[CacheKey]) -> dict[CacheKey, object]:
+        miss_codes = [code_by_key[k] for k in missing]
+        fetched = _load_ohlc_batch(miss_codes, interval, start, market)
+        return {keys[code]: df for code, df in fetched.items()}
+
+    cached = cache.get_many(list(keys.values()), fetch_missing)
+    return {code_by_key[key]: df for key, df in cached.items()}
 
 
 @router.get("/kline/{symbol}", response_model=ChartPayload)
@@ -171,7 +205,7 @@ async def post_kline_payloads(body: BatchImageRequest) -> BatchPayloadResponse:
     def build_group(market: str | None, codes: list[str]) -> dict[str, ChartPayload]:
         # Fetch + indicator computation are CPU/IO bound; run off the event loop.
         try:
-            batch = _load_ohlc_batch(codes, body.interval, body.start, market)
+            batch = _load_ohlc_batch_cached(codes, body.interval, body.start, market)
         except Exception:
             logger.debug(
                 "market.kline.payloads.fetch_failed", market=market, codes=codes, exc_info=True

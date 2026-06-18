@@ -15,6 +15,7 @@ from app.models.instrument import InstrumentType
 from app.crud.group import list_group_instruments, list_groups
 from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.instrument_scope import resolve_by_type, resolve_instruments
+from app.services.kline.cache import get_kline_cache
 from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataProvider
 from app.services.screening.registry import ScreenerRegistry, registry
 from app.services.screening.screener import (
@@ -55,7 +56,7 @@ class ScreeningService:
         provider: MarketDataProvider | None = None,
         screener_registry: ScreenerRegistry = registry,
     ) -> None:
-        self._provider = provider or MarketDataProvider()
+        self._provider = provider or MarketDataProvider(cache=get_kline_cache())
         self._registry = screener_registry
 
     async def run(
