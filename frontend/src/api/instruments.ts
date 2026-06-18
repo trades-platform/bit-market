@@ -39,3 +39,64 @@ export async function updateInstrument(id: number, payload: InstrumentUpdate): P
 export async function deleteInstrument(id: number): Promise<void> {
   await client.delete(`/instruments/${id}`)
 }
+
+// One-click import of an A-share index's constituents as cn_stock instruments.
+export interface ImportableIndex {
+  code: string
+  name: string
+}
+
+export interface ImportedGroupInfo {
+  id: number
+  type: InstrumentType
+  name: string
+}
+
+export interface ImportIndexResponse {
+  group: ImportedGroupInfo | null
+  created: number
+  skipped: number
+  total: number
+}
+
+export async function listImportableIndices(): Promise<ImportableIndex[]> {
+  const { data } = await client.get<ImportableIndex[]>(
+    "/instruments/import-index/options",
+  )
+  return data
+}
+
+export async function importIndexConstituents(
+  index: string,
+  opts?: { market?: string; groupName?: string },
+): Promise<ImportIndexResponse> {
+  const { data } = await client.post<ImportIndexResponse>(
+    "/instruments/import-index",
+    {
+      index,
+      market: opts?.market ?? "cn_index",
+      group_name: opts?.groupName,
+    },
+  )
+  return data
+}
+
+export interface DeleteIndexResponse {
+  group: ImportedGroupInfo | null
+  deleted: number
+  kept: number
+  total: number
+}
+
+// Tear down an index's tracking: deletes its group and exclusive instruments;
+// members shared with other groups are preserved.
+export async function deleteIndexConstituents(
+  index: string,
+  opts?: { groupName?: string },
+): Promise<DeleteIndexResponse> {
+  const { data } = await client.delete<DeleteIndexResponse>(
+    "/instruments/import-index",
+    { params: { index, group_name: opts?.groupName } },
+  )
+  return data
+}

@@ -2,10 +2,16 @@
 import { computed, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
+  type DeleteIndexResponse,
+  type ImportableIndex,
+  type ImportIndexResponse,
   type Instrument,
   type InstrumentType,
   createInstrument,
+  deleteIndexConstituents,
   deleteInstrument,
+  importIndexConstituents,
+  listImportableIndices,
   listInstruments,
   updateInstrument,
 } from "../api/instruments"
@@ -433,7 +439,67 @@ async function handleSyncFutures() {
   }
 }
 
-onMounted(loadAll)
+// cn_stock-only: one-click import of an index's constituents (e.g. 科创50),
+// auto-creating a same-named group. Mirrors the futures-sync panel.
+const importableIndices = ref<ImportableIndex[]>([])
+const selectedImportIndex = ref("")
+const importing = ref(false)
+const importResult = ref<ImportIndexResponse | null>(null)
+const deleting = ref(false)
+const deleteResult = ref<DeleteIndexResponse | null>(null)
+
+async function loadImportableIndices() {
+  try {
+    importableIndices.value = await listImportableIndices()
+    if (!selectedImportIndex.value && importableIndices.value.length) {
+      selectedImportIndex.value = importableIndices.value[0].code
+    }
+  } catch {
+    // Non-critical: an empty dropdown just disables the import button.
+  }
+}
+
+async function handleImportIndex() {
+  if (!selectedImportIndex.value || importing.value) return
+  importing.value = true
+  error.value = ""
+  try {
+    importResult.value = await importIndexConstituents(selectedImportIndex.value)
+    deleteResult.value = null
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "导入成分股失败。")
+  } finally {
+    importing.value = false
+  }
+}
+
+async function handleDeleteIndex() {
+  const index = selectedImportIndex.value
+  if (!index || deleting.value) return
+  if (
+    !window.confirm(
+      `确定撤掉“${index}”吗？将删除该指数分组，以及只属于该分组的成分股（与其它分组共享的会保留）。`,
+    )
+  )
+    return
+  deleting.value = true
+  error.value = ""
+  try {
+    deleteResult.value = await deleteIndexConstituents(index)
+    importResult.value = null
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "删除成分股失败。")
+  } finally {
+    deleting.value = false
+  }
+}
+
+onMounted(() => {
+  loadAll()
+  loadImportableIndices()
+})
 </script>
 
 <template>
@@ -486,6 +552,61 @@ onMounted(loadAll)
       </div>
       <p class="mt-2 text-xs text-gray-500">
         从南华获取主力、指数、连续合约列表；主力换月时会自动把旧合约的分组迁移到新主力合约。
+      </p>
+    </section>
+
+    <!-- cn_stock-only: one-click import of an index's constituents -->
+    <section
+      v-if="activeType === 'cn_stock'"
+      class="rounded-lg border border-gray-200 bg-white p-4"
+    >
+      <div class="flex flex-wrap items-center gap-3">
+        <select
+          v-model="selectedImportIndex"
+          :disabled="importing || importableIndices.length === 0"
+          class="rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-sm text-gray-900 disabled:bg-gray-100"
+        >
+          <option v-for="idx in importableIndices" :key="idx.code" :value="idx.code">
+            {{ idx.name }}
+          </option>
+        </select>
+        <button
+          type="button"
+          :disabled="importing || !selectedImportIndex"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          @click="handleImportIndex"
+        >
+          <svg v-if="importing" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+          </svg>
+          {{ importing ? "导入中..." : "导入指数成分股" }}
+        </button>
+        <span v-if="importResult" class="text-sm text-gray-500">
+          新增 <strong class="text-gray-900">{{ importResult.created }}</strong>
+          · 已存在 <strong class="text-gray-900">{{ importResult.skipped }}</strong>
+          · 共 <strong class="text-gray-900">{{ importResult.total }}</strong> 只<template
+            v-if="importResult.group"
+          >
+            （分组：{{ importResult.group.name }}）</template
+          >
+        </span>
+        <button
+          type="button"
+          :disabled="deleting || !selectedImportIndex"
+          class="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-400 disabled:hover:bg-white"
+          @click="handleDeleteIndex"
+        >
+          {{ deleting ? "删除中..." : "删除该指数成分股" }}
+        </button>
+        <span v-if="deleteResult" class="text-sm text-gray-500">
+          删除 <strong class="text-gray-900">{{ deleteResult.deleted }}</strong>
+          · 保留 <strong class="text-gray-900">{{ deleteResult.kept }}</strong>（共享）
+          · 共 <strong class="text-gray-900">{{ deleteResult.total }}</strong> 只
+        </span>
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        选择指数一键导入其全部成分股为 A 股标的，并以指数名自动创建/复用同名分组；重复导入只会补齐缺失项。
       </p>
     </section>
 

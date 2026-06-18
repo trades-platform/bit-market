@@ -63,3 +63,24 @@ async def delete_instrument(session: AsyncSession, instrument: Instrument) -> No
     # ORM cascade removes group links and any holding referencing this instrument.
     await session.delete(instrument)
     await session.commit()
+
+
+async def get_instruments_by_codes(
+    session: AsyncSession,
+    user_id: int,
+    type: InstrumentType,
+    codes: list[str],
+) -> dict[str, Instrument]:
+    """Return ``{code: instrument}`` for the user's typed instruments matching
+    ``codes`` in a single query. Codes with no matching instrument are absent.
+    """
+    if not codes:
+        return {}
+    result = await session.execute(
+        select(Instrument).where(
+            Instrument.user_id == user_id,
+            Instrument.type == type,
+            Instrument.code.in_(codes),
+        )
+    )
+    return {inst.code: inst for inst in result.scalars().all()}

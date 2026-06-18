@@ -1,4 +1,5 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud.exceptions import ConflictError, ValidationError
@@ -98,3 +99,79 @@ async def remove_instrument_from_group(
     await session.delete(link)
     await session.commit()
     return True
+
+
+async def get_or_create_group(
+    session: AsyncSession, user_id: int, type: InstrumentType, name: str
+) -> tuple[Group, bool]:
+    """Return ``(group, created)`` for the user's typed group named ``name``.
+
+    Idempotent: returns the existing group if present, else creates one. Does
+    NOT commit — the caller owns the surrounding transaction so a bulk import
+    stays atomic. The insert runs in a savepoint so a concurrent create of the
+    same group raises ``IntegrityError`` (caught → refetch) rather than aborting
+    the whole transaction; ``uq_groups_user_type_name`` is the backstop.
+    """
+    group = await get_group_by_name(session, user_id, type, name)
+    if group is not None:
+        return group, False
+    group = Group(user_id=user_id, type=type, name=name)
+    try:
+        async with session.begin_nested():
+            session.add(group)
+    except IntegrityError:
+        # Lost the race against a concurrent create; the row now exists.
+        return await get_group_by_name(session, user_id, type, name), False
+    return group, True
+
+
+async def get_group_by_name(
+    session: AsyncSession, user_id: int, type: InstrumentType, name: str
+) -> Group | None:
+    """Return the user's typed group named ``name``, or None."""
+    result = await session.execute(
+        select(Group).where(
+            Group.user_id == user_id, Group.type == type, Group.name == name
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def linked_instrument_ids(
+    session: AsyncSession, group: Group, instrument_ids: list[int]
+) -> set[int]:
+    """Return the subset of ``instrument_ids`` already linked to ``group``."""
+    if not instrument_ids:
+        return set()
+    result = await session.execute(
+        select(InstrumentGroupLink.instrument_id).where(
+            InstrumentGroupLink.group_id == group.id,
+            InstrumentGroupLink.instrument_id.in_(instrument_ids),
+        )
+    )
+    return set(result.scalars().all())
+
+
+async def exclusive_members(session: AsyncSession, group: Group) -> list[Instrument]:
+    """Members of ``group`` that belong to no other group — safe to delete.
+
+    An instrument is exclusive when its only membership link is to this group
+    (total link count across all groups == 1). Shared members (also in other
+    groups) are excluded so deleting this index preserves them elsewhere.
+    """
+    total_links = (
+        select(
+            InstrumentGroupLink.instrument_id.label("iid"),
+            func.count(InstrumentGroupLink.id).label("n"),
+        )
+        .group_by(InstrumentGroupLink.instrument_id)
+        .subquery()
+    )
+    stmt = (
+        select(Instrument)
+        .join(InstrumentGroupLink, InstrumentGroupLink.instrument_id == Instrument.id)
+        .join(total_links, total_links.c.iid == Instrument.id)
+        .where(InstrumentGroupLink.group_id == group.id, total_links.c.n == 1)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
