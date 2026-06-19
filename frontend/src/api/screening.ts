@@ -27,6 +27,9 @@ export interface ScreenRequest {
   // Ad-hoc code list to screen directly (e.g. ETF constituents); bypasses
   // group/type scope. Names default to the code; the caller enriches.
   codes?: string[]
+  // Routing domain for ``codes`` — the A-share 板块 domains (cn_industry …
+  // cn_sw_l3), so board names (e.g. 半导体) resolve via tdx instead of skipped.
+  market?: string
 }
 
 export interface FrequencyOption {

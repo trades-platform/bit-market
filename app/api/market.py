@@ -10,6 +10,7 @@ from core_data import get_quote as fetch_quote
 
 from app.core.auth import get_current_user
 from app.core.config import get_settings
+from app.core.markets import SECTOR_DOMAINS as _SECTOR_DOMAINS
 from app.core.timing import log_timing
 from app.models.user import User
 from app.services.kline import (
@@ -65,20 +66,10 @@ _VALID_MARKETS = frozenset(
     }
 )
 
-# A-share 板块 (sector) domains served only by TDX. These are not part of the
-# default routing chain, so callers must pin ``source="tdx"``. Used by the
-# ``/market/members`` endpoint to list boards (when ``code == domain``) and to
-# drill into a board's 成分股 (when ``code`` is a board name like ``半导体``).
-_SECTOR_DOMAINS = frozenset(
-    {
-        "cn_industry",
-        "cn_concept",
-        "cn_strategy",
-        "cn_sw_l1",
-        "cn_sw_l2",
-        "cn_sw_l3",
-    }
-)
+# A-share 板块 (sector) domains served only by TDX, centralised in
+# :mod:`app.core.markets` so the screening pipeline shares the same set.
+# (Imported near the top to satisfy import ordering; aliased to preserve the
+# existing ``_SECTOR_DOMAINS`` references below.)
 
 def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None):
     """Fetch real OHLCV data for a symbol via core-data.
