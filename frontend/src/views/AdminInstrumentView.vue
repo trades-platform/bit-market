@@ -26,6 +26,9 @@ import {
   removeInstrumentFromGroup,
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
+import KlineModal from "../components/chart/KlineModal.vue"
+import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
+import { futuresMarket } from "../utils/futures"
 
 type Market = "cn" | "hk" | "us"
 
@@ -93,6 +96,8 @@ const activeType = ref<InstrumentType>(TYPE_CONFIG[0].type)
 
 const newCode = ref("")
 const newName = ref("")
+// Optional existing group to assign the new instrument to on creation ("" = none).
+const newGroupId = ref("")
 const creating = ref(false)
 
 const newCodeWarning = computed(() => validateCode(marketOf(activeType.value), newCode.value))
@@ -175,9 +180,40 @@ watch([newCode, activeType], () => {
   void resolveName(code, domain)
 })
 
+// Groups are type-scoped, so a pending selection becomes invalid when the active
+// type changes; clear it so we never assign to a group of the wrong type.
+watch(activeType, () => {
+  newGroupId.value = ""
+})
+
 const editingId = ref<number | null>(null)
 const editName = ref("")
 const savingEdit = ref(false)
+
+// K-line modal state. Futures route through their nanhua domain; every other
+// type relies on core-data's default routing (no explicit market), matching the
+// ETF/股票 views.
+const klineSymbol = ref("")
+const klineName = ref("")
+const klineMarket = ref("")
+const showKlineModal = ref(false)
+
+function openKline(inst: Instrument) {
+  klineSymbol.value = inst.code
+  klineName.value = inst.name
+  klineMarket.value = inst.type === "futures" ? futuresMarket(inst.code) : ""
+  showKlineModal.value = true
+}
+
+// ETF constituents (成分股) dialog, opened from the 代码 column for ETFs.
+const showConstituents = ref(false)
+const constituentsSymbol = ref("")
+const constituentsName = ref("")
+function openConstituents(inst: Instrument) {
+  constituentsSymbol.value = inst.code
+  constituentsName.value = inst.name
+  showConstituents.value = true
+}
 
 const newGroupName = ref("")
 const creatingGroup = ref(false)
@@ -309,9 +345,20 @@ async function handleCreate() {
   creating.value = true
   error.value = ""
   try {
-    await createInstrument({ type: activeType.value, code, name })
+    const created = await createInstrument({ type: activeType.value, code, name })
+    const groupId = Number(newGroupId.value)
     newCode.value = ""
     newName.value = ""
+    newGroupId.value = ""
+    // The instrument already exists; surface a group-assignment failure without
+    // discarding the successful create, and always refresh the list afterwards.
+    if (groupId) {
+      try {
+        await addInstrumentToGroup(groupId, created.id)
+      } catch (err) {
+        error.value = describeError(err, "标的已创建，但加入分组失败。")
+      }
+    }
     await loadAll()
   } catch (err) {
     error.value = describeError(err, "创建标的失败。")
@@ -617,7 +664,10 @@ onMounted(() => {
         <h3 class="text-sm font-semibold text-gray-700">添加{{ labelOf(activeType) }}</h3>
         <p class="mt-1 text-xs text-gray-500">录入你要跟踪的代码与名称。</p>
         <form class="mt-4 space-y-3" @submit.prevent="handleCreate">
-          <div class="grid gap-3 sm:grid-cols-2">
+          <div
+            class="grid gap-3"
+            :class="activeGroups.length > 0 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'"
+          >
             <div class="flex flex-col">
               <label class="mb-1 text-xs font-medium text-gray-600" for="inst-code">代码</label>
               <input
@@ -638,6 +688,19 @@ onMounted(() => {
                 :placeholder="nameResolving ? '查询中…' : '如 沪深300ETF'"
                 class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
               />
+            </div>
+            <div v-if="activeGroups.length > 0" class="flex flex-col">
+              <label class="mb-1 text-xs font-medium text-gray-600" for="inst-group">分组（可选）</label>
+              <select
+                id="inst-group"
+                v-model="newGroupId"
+                class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">不加入分组</option>
+                <option v-for="group in activeGroups" :key="group.id" :value="String(group.id)">
+                  {{ group.name }}
+                </option>
+              </select>
             </div>
           </div>
           <p v-if="newCodeWarning" id="inst-code-warning" class="text-xs text-amber-600">{{ newCodeWarning }}</p>
@@ -789,7 +852,18 @@ onMounted(() => {
                   {{ labelOf(inst.type) }}
                 </span>
               </td>
-              <td class="px-4 py-3 font-mono text-gray-700">{{ inst.code }}</td>
+              <td class="px-4 py-3 font-mono text-gray-700">
+                <button
+                  v-if="inst.type === 'etf'"
+                  type="button"
+                  class="font-mono text-blue-600 hover:text-blue-800 hover:underline"
+                  :title="`查看 ${inst.name} 成分股`"
+                  @click="openConstituents(inst)"
+                >
+                  {{ inst.code }}
+                </button>
+                <span v-else>{{ inst.code }}</span>
+              </td>
               <td class="px-4 py-3 text-gray-900">
                 <input
                   v-if="editingId === inst.id"
@@ -798,7 +872,15 @@ onMounted(() => {
                   class="w-full rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none"
                   @keyup.enter="saveEdit(inst)"
                 />
-                <span v-else>{{ inst.name }}</span>
+                <button
+                  v-else
+                  type="button"
+                  class="text-left text-blue-600 hover:text-blue-800 hover:underline"
+                  :title="`查看 ${inst.name} K 线`"
+                  @click="openKline(inst)"
+                >
+                  {{ inst.name }}
+                </button>
               </td>
               <td class="px-4 py-3">
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -861,5 +943,20 @@ onMounted(() => {
         </table>
       </div>
     </section>
+
+    <KlineModal
+      v-if="showKlineModal"
+      :symbol="klineSymbol"
+      :name="klineName"
+      :market="klineMarket"
+      @close="showKlineModal = false"
+    />
+
+    <ConstituentDialog
+      v-if="showConstituents"
+      :code="constituentsSymbol"
+      :name="constituentsName"
+      @close="showConstituents = false"
+    />
   </div>
 </template>
