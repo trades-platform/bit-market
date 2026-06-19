@@ -9,6 +9,7 @@ from core_data import get_members as fetch_members
 from core_data import get_quote as fetch_quote
 
 from app.core.auth import get_current_user
+from app.core.timing import log_timing
 from app.models.user import User
 from app.services.kline import (
     ChartPayload,
@@ -142,6 +143,39 @@ def _load_ohlc_batch_cached(
     return {code_by_key[key]: df for key, df in cached.items()}
 
 
+def _load_and_build(
+    symbol: str,
+    interval: str,
+    start: str,
+    market: str | None,
+    config: IndicatorConfig,
+) -> ChartPayload:
+    """Fetch OHLCV then build the chart payload, timing each phase separately.
+
+    Emits one ``op="market.kline.payload"`` timing line carrying ``fetch_ms``
+    (upstream core-data fetch) and ``build_ms`` (indicator computation +
+    serialisation) so deployed logs reveal where a slow single-chart request
+    spends its time. Logged at ``info`` unconditionally (``threshold_ms=0``)
+    while diagnosing; raise the threshold once the split is understood.
+    """
+    with log_timing(
+        "market.kline.payload",
+        threshold_ms=0,
+        symbol=symbol,
+        interval=interval,
+        market=market,
+    ) as span:
+        t = time.perf_counter()
+        df = _load_ohlc(symbol, interval, start, market)
+        span["fetch_ms"] = round((time.perf_counter() - t) * 1000)
+        span["bars"] = int(len(df)) if df is not None else 0
+
+        t = time.perf_counter()
+        payload = to_payload(symbol, df, config)
+        span["build_ms"] = round((time.perf_counter() - t) * 1000)
+    return payload
+
+
 @router.get("/kline/{symbol}", response_model=ChartPayload)
 def get_kline(
     symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None
@@ -153,7 +187,7 @@ def get_kline(
     event loop for the whole fetch + indicator computation, serialising the
     chart page's concurrent multi-interval fan-out.
     """
-    return to_payload(symbol, _load_ohlc(symbol, interval, start, market), IndicatorConfig())
+    return _load_and_build(symbol, interval, start, market, IndicatorConfig())
 
 
 @router.post("/kline/{symbol}/payload", response_model=ChartPayload)
@@ -170,7 +204,7 @@ def post_kline_payload(
     and CPU/IO-bound, so it must run in the threadpool to avoid blocking the
     event loop while the chart page fetches several intervals in parallel.
     """
-    return to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
+    return _load_and_build(symbol, interval, start, market, config)
 
 
 @router.post("/kline/{symbol}/indicators")
@@ -186,7 +220,7 @@ def post_kline_indicators(
     ``def`` (not ``async``) so the synchronous indicator computation runs in
     the threadpool rather than blocking the event loop.
     """
-    payload = to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
+    payload = _load_and_build(symbol, interval, start, market, config)
     return {
         "indicators": payload.indicators,
         "indicator_map": payload.indicator_map,
