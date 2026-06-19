@@ -143,34 +143,49 @@ def _load_ohlc_batch_cached(
 
 
 @router.get("/kline/{symbol}", response_model=ChartPayload)
-async def get_kline(
+def get_kline(
     symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None
 ) -> ChartPayload:
-    """Engine-neutral K-line payload with default indicators (volume on)."""
+    """Engine-neutral K-line payload with default indicators (volume on).
+
+    Declared ``def`` (not ``async``) so Starlette runs this synchronous,
+    CPU/IO-bound work in the threadpool; an ``async def`` here would block the
+    event loop for the whole fetch + indicator computation, serialising the
+    chart page's concurrent multi-interval fan-out.
+    """
     return to_payload(symbol, _load_ohlc(symbol, interval, start, market), IndicatorConfig())
 
 
 @router.post("/kline/{symbol}/payload", response_model=ChartPayload)
-async def post_kline_payload(
+def post_kline_payload(
     symbol: str,
     config: IndicatorConfig,
     interval: str = "1d",
     start: str = "-1y",
     market: str | None = None,
 ) -> ChartPayload:
-    """K-line payload computed for a caller-supplied indicator configuration."""
+    """K-line payload computed for a caller-supplied indicator configuration.
+
+    ``def`` (not ``async``): the fetch + indicator computation is synchronous
+    and CPU/IO-bound, so it must run in the threadpool to avoid blocking the
+    event loop while the chart page fetches several intervals in parallel.
+    """
     return to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
 
 
 @router.post("/kline/{symbol}/indicators")
-async def post_kline_indicators(
+def post_kline_indicators(
     symbol: str,
     config: IndicatorConfig,
     interval: str = "1d",
     start: str = "-1y",
     market: str | None = None,
 ) -> dict:
-    """Indicator series only (no OHLC) for fast parameter updates."""
+    """Indicator series only (no OHLC) for fast parameter updates.
+
+    ``def`` (not ``async``) so the synchronous indicator computation runs in
+    the threadpool rather than blocking the event loop.
+    """
     payload = to_payload(symbol, _load_ohlc(symbol, interval, start, market), config)
     return {
         "indicators": payload.indicators,
@@ -181,8 +196,12 @@ async def post_kline_indicators(
 
 
 @router.get("/kline/{symbol}/image")
-async def get_kline_image(symbol: str, volume: bool = True, market: str | None = None) -> Response:
-    """Static PNG of the candlestick chart."""
+def get_kline_image(symbol: str, volume: bool = True, market: str | None = None) -> Response:
+    """Static PNG of the candlestick chart.
+
+    ``def`` (not ``async``): matplotlib rendering is blocking CPU work and runs
+    in the threadpool.
+    """
     config = IndicatorConfig(volume=volume)
     png = render_image(_load_ohlc(symbol, market=market), config, title=symbol)
     return Response(content=png, media_type="image/png")
@@ -278,10 +297,14 @@ class RangeRequest(BaseModel):
 
 
 @router.post("/kline/{symbol}/analysis", response_model=RangeStats)
-async def post_kline_analysis(
+def post_kline_analysis(
     symbol: str, body: RangeRequest, market: str | None = None
 ) -> RangeStats:
-    """Interval statistics for the ``[start, end]`` slice of a symbol's series."""
+    """Interval statistics for the ``[start, end]`` slice of a symbol's series.
+
+    ``def`` (not ``async``) so the synchronous fetch + analysis runs in the
+    threadpool instead of blocking the event loop.
+    """
     return analyze_range(_load_ohlc(symbol, market=market), body.start, body.end)
 
 
