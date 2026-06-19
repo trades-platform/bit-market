@@ -116,7 +116,12 @@ def _load_ohlc_batch(
     assumed pre-validated by the caller.
     """
     if market:
-        source = "nanhua" if market.startswith("cn_future") else None
+        if market.startswith("cn_future"):
+            source = "nanhua"
+        elif market in _SECTOR_DOMAINS:
+            source = "tdx"
+        else:
+            source = None
         return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
     return fetch_klines_batch(codes, interval, start=start)
 
@@ -136,7 +141,12 @@ def _load_ohlc_batch_cached(
     if cache is None:
         return _load_ohlc_batch(codes, interval, start, market)
 
-    source = "nanhua" if market and market.startswith("cn_future") else "default"
+    if market and market.startswith("cn_future"):
+        source = "nanhua"
+    elif market in _SECTOR_DOMAINS:
+        source = "tdx"
+    else:
+        source = "default"
     # Match the screening provider's adjust label so both paths share entries.
     # core-data already fetches forward-adjusted bars by default, so this only
     # corrects the cache key (no change to the fetched data).
@@ -291,7 +301,7 @@ async def post_kline_payloads(body: BatchImageRequest) -> BatchPayloadResponse:
     """
     # Validate markets up front so a bad value is a clean 422 (not a null cell).
     for market in {s.market for s in body.symbols if s.market}:
-        if market not in _VALID_MARKETS:
+        if market not in _VALID_MARKETS and market not in _SECTOR_DOMAINS:
             raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
 
     # Group codes by market so each domain is fetched in a single batched call.
