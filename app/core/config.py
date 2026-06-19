@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     # timeout. A small cap serialises the fan-out into a few waves so each fetch
     # gets enough bandwidth to finish. ``0``/``1`` both mean "one at a time".
     nanhua_max_concurrent_fetches: int = 2
+    # Max concurrent TDX (板块 / sector-board) batch K-line fetches per worker
+    # process. The chart wall pumps up to ~3 parallel batch requests, each
+    # fanning out ~5 TDX workers against a small connection pool (default 3);
+    # without a cap the slow paginated intraday fetches saturate the pool and
+    # time out, leaving some periods' cells empty (same shape as the nanhua
+    # saturation above). ``0``/``1`` both mean "one at a time".
+    tdx_max_concurrent_fetches: int = 2
     # Persistent disk cache for backend K-line DataFrames (non-realtime paths:
     # screening + batch payloads). Disable to fetch directly from the backend.
     kline_cache_enabled: bool = True

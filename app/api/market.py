@@ -49,6 +49,20 @@ def _nanhua_fetch_gate() -> threading.Semaphore:
     limit = max(1, get_settings().nanhua_max_concurrent_fetches)
     return threading.Semaphore(limit)
 
+
+@lru_cache(maxsize=1)
+def _tdx_fetch_gate() -> threading.Semaphore:
+    """Per-process cap on concurrent TDX (板块) batch fetches.
+
+    The chart wall pumps up to ~3 parallel batch requests; each fans out ~5 TDX
+    workers (``core_data``'s tdx ``batch_klines``) against a small connection
+    pool (default 3). Without a cap the slow paginated intraday board fetches
+    saturate the pool and time out, leaving some periods' cells empty — the same
+    shape as the nanhua WebSocket saturation. Same threadpool/gate rationale.
+    """
+    limit = max(1, get_settings().tdx_max_concurrent_fetches)
+    return threading.Semaphore(limit)
+
 # Market domains core-data is configured to route (see ``configure_market_data``
 # in ``app.main``). A caller-supplied ``market`` must be one of these.
 _VALID_MARKETS = frozenset(
@@ -122,6 +136,11 @@ def _load_ohlc_batch(
             source = "tdx"
         else:
             source = None
+        # Gate TDX (板块) batch fetches so the chart wall's concurrent fan-out
+        # doesn't saturate the small TDX connection pool (see _tdx_fetch_gate).
+        if source == "tdx":
+            with _tdx_fetch_gate():
+                return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
         return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
     return fetch_klines_batch(codes, interval, start=start)
 
