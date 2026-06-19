@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.core.markets import SECTOR_DOMAINS
 from app.models.user import User
 from app.models.instrument import InstrumentType
 from app.services.screening import ScreeningService
@@ -40,14 +41,23 @@ class ScreenRequest(BaseModel):
     instrument_type: InstrumentType | None = None
     # Narrows a futures screen to one category; ignored for non-futures scopes.
     futures_category: Literal["index", "continuous", "main"] | None = None
-    # Ad-hoc code list to screen directly (e.g. ETF constituents), bypassing
-    # group/type resolution. Names default to the code; the caller enriches.
+    # Ad-hoc code list to screen directly (e.g. ETF constituents, sector boards),
+    # bypassing group/type resolution. Names default to the code; the caller enriches.
     codes: list[str] = Field(default_factory=list)
+    # Routing domain for ``codes`` — currently the A-share 板块 domains, which
+    # are TDX-only and not in the default routing chain. Lets a board name (e.g.
+    # 半导体) or numeric board code (881319) resolve instead of being skipped.
+    market: str | None = None
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenRequest":
         if self.instrument_type is None and not self.group_ids and not self.codes:
             raise ValueError("Provide group_ids, instrument_type, or codes")
+        if self.market is not None and self.market not in SECTOR_DOMAINS:
+            raise ValueError(
+                f"unsupported market '{self.market}'; expected one of "
+                f"{sorted(SECTOR_DOMAINS)}"
+            )
         return self
 
 
@@ -166,6 +176,7 @@ async def run_screen(
             body.instrument_type,
             body.futures_category,
             codes=body.codes,
+            market=body.market,
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))

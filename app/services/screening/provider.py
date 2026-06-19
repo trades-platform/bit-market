@@ -18,6 +18,7 @@ import pandas as pd
 
 from core_data import Adjust, Frequency, batch_klines
 
+from app.core.markets import SECTOR_DOMAINS
 from app.core.timing import log_timing
 from app.services.kline.cache import CacheKey, KlineDiskCache
 
@@ -52,6 +53,8 @@ SUPPORTED_FREQUENCIES: tuple[str, ...] = (
 _MIN_LOOKBACK_DAYS = 30
 #: Backend serving futures (cn_future*) market domains.
 _FUTURES_SOURCE = "nanhua"
+#: Backend serving A-share 板块 (sector) domains (cn_industry … cn_sw_l3).
+_SECTOR_SOURCE = "tdx"
 #: Codes per concurrent sub-batch. The tickflow batch endpoint processes a
 #: request's codes server-side serially (~310ms/code), so one giant batch loses
 #: all parallelism. Splitting into small sub-batches fetched concurrently cuts
@@ -116,9 +119,17 @@ class MarketDataProvider:
         return datetime.now() - timedelta(days=days)
 
     def _source_for_market(self, market: str | None) -> str:
-        """Route futures (cn_future*) domains to nanhua; everything else default."""
+        """Route futures and 板块 domains to their backends; everything else default.
+
+        * ``cn_future*`` -> nanhua (futures).
+        * A-share 板块 domains (``cn_industry`` … ``cn_sw_l3``) -> tdx; these are
+          not in the default routing chain, so without this the provider would
+          skip board names/codes.
+        """
         if market and market.startswith("cn_future"):
             return _FUTURES_SOURCE
+        if market in SECTOR_DOMAINS:
+            return _SECTOR_SOURCE
         return self._source
 
     def fetch(

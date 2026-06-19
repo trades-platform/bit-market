@@ -31,6 +31,12 @@ export interface AnalysisRequest {
   instrument_type?: string
   // Narrows a futures analysis to one category; ignored for non-futures scopes.
   futures_category?: "index" | "continuous" | "main"
+  // Ad-hoc code list to analyse directly (e.g. sector boards), bypassing
+  // group/type resolution. Names default to the code; the caller enriches.
+  codes?: string[]
+  // Routing domain for ``codes`` — the A-share 板块 domains, so board names
+  // (e.g. 半导体) resolve via tdx instead of being skipped.
+  market?: string
 }
 
 // The trend analysis is delivered by the screening framework's `trend_quadrant`

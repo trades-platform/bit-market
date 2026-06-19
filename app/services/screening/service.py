@@ -226,6 +226,7 @@ class ScreeningService:
         instrument_type: InstrumentType | None = None,
         futures_category: str | None = None,
         codes: list[str] | None = None,
+        market: str | None = None,
     ) -> ScreenRun:
         screener = self._registry.get(screener_name)  # raises KeyError if unknown
         parsed = screener.params_model(**(params or {}))
@@ -244,7 +245,7 @@ class ScreeningService:
 
         with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
             name_by_code, markets, screen_codes = await self._resolve_scope(
-                session, user_id, group_ids, instrument_type, futures_category, codes
+                session, user_id, group_ids, instrument_type, futures_category, codes, market
             )
 
             min_bars = screener.required_bars(parsed)
@@ -501,6 +502,7 @@ class ScreeningService:
         instrument_type: InstrumentType | None,
         futures_category: str | None,
         codes: list[str] | None,
+        market: str | None = None,
     ) -> tuple[dict[str, str], dict[str, str], list[str]]:
         """Resolve the screen scope to ``(name_by_code, markets, screen_codes)``.
 
@@ -512,6 +514,12 @@ class ScreeningService:
         markets: dict[str, str] = {}
         if codes:
             name_by_code = {c: c for c in codes}
+            # Route every ad-hoc code through the caller-supplied domain
+            # (e.g. cn_industry for sector boards) so board names/codes hit
+            # the right backend instead of the default chain (which skips
+            # them). ``market`` is validated upstream against the sector set.
+            if market:
+                markets = {c: market for c in codes}
             return name_by_code, markets, list(name_by_code)
 
         if instrument_type is not None:

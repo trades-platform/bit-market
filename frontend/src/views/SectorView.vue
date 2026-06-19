@@ -1,20 +1,28 @@
 <script setup lang="ts">
 // 板块 (sector) view.
 //
-// Lists A-share 板块 by category (行业 / 概念 / 申万…) and drills into a board's
-// 成分股. Data comes entirely through ``core_data.get_members`` — surfaced as
-// ``GET /market/members/{code}`` (see ``api/members.ts``) — the same path the
-// index/ETF constituent dialog uses:
-//   * board list   -> getMembers(category, category)   (code == domain)
-//   * constituents -> getMembers(boardName, category)  (board name resolves
-//                                                       inside TDX's cache)
-// The main page mirrors the 股票 page layout: a category selector + a single
-// board table. Clicking a board opens a full-screen 成分股 overlay (matching the
-// ETF constituent dialog); from there the board's own K-line (addressed by name,
-// routed to tdx via the sector domain) and each constituent's K-line are reachable.
+// Lists A-share 板块 by category and adds 筛选 (screening) + 分析 (trend quadrant
+// / momentum) over the boards themselves — "which sectors are strongest?".
+// Data flows through core_data via two endpoints:
+//   * board list / 成分股 -> GET /market/members/{code}  (getMembers)
+//   * 筛选 / 分析          -> POST /screening/run         (runScreen / runAnalysis)
+// Boards are addressed by NAME and routed to tdx via market=<sector domain>; the
+// screening provider resolves the name → numeric board code internally.
+// 筛选 mirrors StockView's condition builder; 分析 mirrors FuturesView's
+// quadrant + momentum tabs. Board / constituent K-lines open in KlineModal.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { getMembers, type MemberItem } from "../api/members"
+import {
+  getScreeners,
+  runScreen,
+  type ScreenerDescriptor,
+  type ScreenerParamSpec,
+  type FrequencyOption,
+  type ScreenResult,
+} from "../api/screening"
+import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
+import { useResponsiveTable } from "../composables/useResponsiveTable"
 
 // Category options mirror TDX's board types (core_data ``_BOARD_TYPE_MAP``).
 const CATEGORIES = [
@@ -31,7 +39,7 @@ const categoryLabel = computed(
   () => CATEGORIES.find((c) => c.value === category.value)!.label,
 )
 
-// Board list for the active category (main page).
+// --- Board list (main page) ---
 const boards = ref<MemberItem[]>([])
 const loadingBoards = ref(false)
 const boardsError = ref("")
@@ -41,30 +49,15 @@ const filteredBoards = computed(() => {
   if (!q) return boards.value
   return boards.value.filter((b) => b.name.includes(q) || b.code.includes(q))
 })
+// Board codes are the board NAMES (getMembers returns code=name); used as the
+// screening/analysis scope.
+const boardCodes = computed(() => boards.value.map((b) => b.name))
 
-// Drill-down overlay: the selected board's 成分股.
-const selectedBoard = ref<string | null>(null)
-const members = ref<MemberItem[]>([])
-const loadingMembers = ref(false)
-const membersError = ref("")
+// Page mode: plain board list, 筛选 results, or 分析 results.
+type View = "list" | "screen" | "analyze"
+const view = ref<View>("list")
 
-// Constituent-stock chart.
-const kline = ref<{ code: string; name: string } | null>(null)
-function openKline(code: string, name: string) {
-  kline.value = { code, name }
-}
-
-// The board's own K-line. Boards are addressed by name and routed to tdx via
-// market=<sector domain> (the resolver only maps a board name correctly when
-// ``market`` is the sector domain). See app/api/market.py ``_load_ohlc``.
-const boardKline = ref<string | null>(null)
-function openBoardKline(name: string) {
-  boardKline.value = name
-}
-
-// Monotonic request ids guard against stale responses when the category or
-// board changes mid-fetch (each category's first load is ~1.5s; a fast switch
-// could otherwise let an older response overwrite the current view).
+// Monotonic request ids guard against stale responses on category switch.
 let boardReqId = 0
 let membersReqId = 0
 
@@ -76,9 +69,10 @@ async function loadBoards(cat: Category) {
   selectedBoard.value = null
   members.value = []
   filter.value = ""
+  view.value = "list"
   try {
     const res = await getMembers(cat, cat)
-    if (reqId !== boardReqId) return // a newer request superseded this one
+    if (reqId !== boardReqId) return
     boards.value = res.members
   } catch {
     if (reqId !== boardReqId) return
@@ -86,6 +80,361 @@ async function loadBoards(cat: Category) {
   } finally {
     if (reqId === boardReqId) loadingBoards.value = false
   }
+}
+
+// --- Screener catalog ---
+const screeners = ref<ScreenerDescriptor[]>([])
+const frequencies = ref<FrequencyOption[]>([])
+
+function screenerParams(name: string): ScreenerParamSpec[] {
+  return screeners.value.find((s) => s.name === name)?.params ?? []
+}
+function defaultParams(name: string): Record<string, unknown> {
+  const row: Record<string, unknown> = {}
+  for (const p of screenerParams(name)) row[p.name] = p.default
+  return row
+}
+function defaultFreq(): string {
+  return frequencies.value.some((f) => f.value === "1d")
+    ? "1d"
+    : (frequencies.value[0]?.value ?? "1d")
+}
+
+// --- 筛选 condition builder (mirrors StockView) ---
+interface PeriodCond {
+  id: number
+  freq: string
+  params: Record<string, unknown>
+}
+interface Condition {
+  id: number
+  screener: string
+  periods: PeriodCond[]
+}
+const conditions = ref<Condition[]>([])
+const showFilter = ref(false)
+let condUid = 0
+
+function makePeriod(screener: string): PeriodCond {
+  return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
+}
+function makeCondition(screener: string): Condition {
+  return { id: ++condUid, screener, periods: [makePeriod(screener)] }
+}
+function addCondition() {
+  const first = screeners.value[0]?.name
+  if (!first) return
+  conditions.value.push(makeCondition(first))
+}
+function removeCondition(id: number) {
+  if (conditions.value.length <= 1) return
+  conditions.value = conditions.value.filter((c) => c.id !== id)
+}
+function changeScreener(cond: Condition, name: string) {
+  cond.screener = name
+  for (const p of cond.periods) p.params = defaultParams(name)
+}
+function addPeriod(cond: Condition) {
+  cond.periods.push(makePeriod(cond.screener))
+}
+function removePeriod(cond: Condition, id: number) {
+  if (cond.periods.length <= 1) return
+  cond.periods = cond.periods.filter((p) => p.id !== id)
+}
+
+// --- 筛选 results (score matrix) ---
+interface ScoreRow {
+  code: string
+  name: string
+  scores: Record<string, number>
+}
+interface LeafColumn {
+  key: string
+  screener: string
+  freq: string
+  label: string
+}
+interface ColumnGroup {
+  screener: string
+  label: string
+  leaves: LeafColumn[]
+}
+const columnGroups = ref<ColumnGroup[]>([])
+const leafColumns = computed<LeafColumn[]>(() =>
+  columnGroups.value.flatMap((g) => g.leaves),
+)
+const { tableClass, firstColHeadClass, firstColCellClass, cellPadClass } = useResponsiveTable(
+  computed(() => leafColumns.value.length),
+)
+const groupStartKeys = computed(
+  () => new Set(columnGroups.value.map((g) => g.leaves[0]?.key).filter(Boolean)),
+)
+const rows = ref<ScoreRow[]>([])
+const screenError = ref("")
+const screening = ref(false)
+const sortKey = ref<string>("")
+const sortDir = ref<"desc" | "asc">("desc")
+
+const sortedRows = computed<ScoreRow[]>(() => {
+  const key = sortKey.value
+  if (!key) return rows.value
+  const sign = sortDir.value === "desc" ? 1 : -1
+  return [...rows.value].sort((a, b) => {
+    const av = a.scores[key]
+    const bv = b.scores[key]
+    if (av === undefined) return bv === undefined ? 0 : 1
+    if (bv === undefined) return -1
+    return (bv - av) * sign
+  })
+})
+function toggleSort(key: string) {
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    sortKey.value = key
+    sortDir.value = "desc"
+  }
+}
+function formatScore(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
+function scoreColor(v: number): string {
+  if (v > 0) return "text-red-600"
+  if (v < 0) return "text-green-600"
+  return "text-gray-900"
+}
+
+let screenReqId = 0
+async function runFilter() {
+  if (!conditions.value.length || conditions.value.some((c) => !c.periods.length)) return
+  const reqId = ++screenReqId
+  showFilter.value = false
+  view.value = "screen"
+  screening.value = true
+  screenError.value = ""
+  rows.value = []
+  columnGroups.value = []
+  sortKey.value = ""
+  sortDir.value = "desc"
+
+  const codes = boardCodes.value
+  if (!codes.length) {
+    screenError.value = "当前板块分类无成分"
+    screening.value = false
+    return
+  }
+
+  // Build column layout from conditions.
+  const allLeaves: LeafColumn[] = []
+  for (const cond of conditions.value) {
+    const grp: ColumnGroup = {
+      screener: cond.screener,
+      label: screeners.value.find((s) => s.name === cond.screener)?.label ?? cond.screener,
+      leaves: [],
+    }
+    for (const p of cond.periods) {
+      const key = `${cond.screener}:${p.id}`
+      const freqLabel = frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
+      const enumParts = screenerParams(cond.screener)
+        .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
+        .map((sp) => sp.options?.find((o) => o.value === p.params[sp.name])?.label ?? String(p.params[sp.name]))
+      grp.leaves.push({
+        key,
+        screener: cond.screener,
+        freq: p.freq,
+        label: enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel,
+      })
+      allLeaves.push(grp.leaves[grp.leaves.length - 1])
+    }
+    columnGroups.value.push(grp)
+  }
+
+  const byCode = new Map<string, ScoreRow>()
+  function merge(leaf: LeafColumn, results: ScreenResult[]) {
+    for (const r of results) {
+      let row = byCode.get(r.code)
+      if (!row) {
+        row = { code: r.code, name: r.name, scores: {} }
+        byCode.set(r.code, row)
+      }
+      row.scores[leaf.key] = r.score
+    }
+    if (reqId === screenReqId) rows.value = [...byCode.values()]
+  }
+
+  await Promise.all(
+    conditions.value.flatMap((cond) =>
+      cond.periods.map((p) => {
+        const leaf = allLeaves.find((l) => l.key === `${cond.screener}:${p.id}`)
+        if (!leaf) return Promise.resolve()
+        const cleanedParams: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(p.params)) {
+          if (v === "" || v === null || v === undefined) continue
+          cleanedParams[k] = v
+        }
+        return runScreen({
+          group_ids: [],
+          codes,
+          market: category.value,
+          screener: cond.screener,
+          frequency: p.freq,
+          params: cleanedParams,
+        })
+          .then((res) => reqId === screenReqId && merge(leaf, res.results))
+          .catch((e: unknown) => {
+            if (reqId !== screenReqId) return
+            const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+            screenError.value = screenError.value || detail || "部分筛选失败"
+          })
+      }),
+    ),
+  )
+  if (reqId === screenReqId) screening.value = false
+}
+
+// --- 分析 (trend quadrant + momentum), mirrors FuturesView ---
+const analysisTab = ref<"quadrant" | "momentum">("quadrant")
+const analyzing = ref(false)
+const analysisError = ref("")
+const analysisRows = ref<AnalysisResult[]>([])
+const analysisSkipped = ref<string[]>([])
+const ANALYSIS_GROUPS = [
+  { group: 1, badge: "①", short: "多", long: "多", hint: "短期与长期趋势均向上" },
+  { group: 2, badge: "②", short: "多", long: "空", hint: "短期向上、长期向下" },
+  { group: 3, badge: "③", short: "空", long: "多", hint: "短期向下、长期向上" },
+  { group: 4, badge: "④", short: "空", long: "空", hint: "短期与长期趋势均向下" },
+]
+const analysisGroups = computed(() =>
+  ANALYSIS_GROUPS.map((g) => ({
+    ...g,
+    rows: analysisRows.value.filter((r) => r.group === g.group),
+  })),
+)
+
+interface MomentumRow {
+  code: string
+  name: string
+  score: number
+  tier: number
+  signal: string
+  momentum_20d: number | null
+  momentum_40d: number | null
+  momentum_60d: number | null
+  momentum_126d: number | null
+}
+const momentumRows = ref<MomentumRow[]>([])
+const momentumSkipped = ref<string[]>([])
+const momentumError = ref("")
+const momentumSortKey = ref<string>("score")
+const momentumSortDir = ref<"desc" | "asc">("desc")
+
+function toggleMomentumSort(key: string) {
+  if (momentumSortKey.value === key) {
+    momentumSortDir.value = momentumSortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    momentumSortKey.value = key
+    momentumSortDir.value = "desc"
+  }
+}
+const sortedMomentumRows = computed(() => {
+  const key = momentumSortKey.value
+  const sign = momentumSortDir.value === "desc" ? 1 : -1
+  return [...momentumRows.value].sort((a, b) => {
+    const av = (a as Record<string, unknown>)[key]
+    const bv = (b as Record<string, unknown>)[key]
+    if (av == null) return bv == null ? 0 : 1
+    if (bv == null) return -1
+    return ((bv as number) - (av as number)) * sign
+  })
+})
+function dirColor(d: string): string {
+  return d === "多" ? "text-red-600" : "text-green-600"
+}
+
+let analysisReqId = 0
+async function analyze(tab: "quadrant" | "momentum") {
+  const reqId = ++analysisReqId
+  analysisTab.value = tab
+  view.value = "analyze"
+  analyzing.value = true
+  const codes = boardCodes.value
+  if (!codes.length) {
+    analysisError.value = "当前板块分类无成分"
+    analyzing.value = false
+    return
+  }
+  const scope = { group_ids: [] as number[], codes, market: category.value }
+
+  if (tab === "quadrant") {
+    analysisError.value = ""
+    try {
+      const res = await runAnalysis(scope)
+      if (reqId !== analysisReqId) return
+      analysisRows.value = res.results
+      analysisSkipped.value = res.skipped
+    } catch (e: unknown) {
+      if (reqId !== analysisReqId) return
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      analysisError.value = detail || "趋势分析失败"
+      analysisRows.value = []
+      analysisSkipped.value = []
+    }
+  } else {
+    momentumError.value = ""
+    momentumSortKey.value = "score"
+    momentumSortDir.value = "desc"
+    try {
+      const res = await runScreen({ ...scope, screener: "momentum", frequency: "1d", params: {} })
+      if (reqId !== analysisReqId) return
+      momentumRows.value = res.results.map((r) => ({
+        code: r.code,
+        name: r.name,
+        score: r.score,
+        tier: (r.snapshot.tier as number) ?? 0,
+        signal: (r.snapshot.signal as string) ?? "weak",
+        momentum_20d: (r.snapshot.momentum_20d as number | null) ?? null,
+        momentum_40d: (r.snapshot.momentum_40d as number | null) ?? null,
+        momentum_60d: (r.snapshot.momentum_60d as number | null) ?? null,
+        momentum_126d: (r.snapshot.momentum_126d as number | null) ?? null,
+      }))
+      momentumSkipped.value = res.skipped
+    } catch (e: unknown) {
+      if (reqId !== analysisReqId) return
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      momentumError.value = detail || "动量分析失败"
+      momentumRows.value = []
+      momentumSkipped.value = []
+    }
+  }
+  if (reqId === analysisReqId) analyzing.value = false
+}
+
+function clearResults() {
+  view.value = "list"
+  rows.value = []
+  columnGroups.value = []
+  analysisRows.value = []
+  momentumRows.value = []
+  screenError.value = ""
+  analysisError.value = ""
+  momentumError.value = ""
+}
+
+const canFilter = computed(() => !!boardCodes.value.length)
+
+// --- 成分股 overlay (existing drill-down) ---
+const selectedBoard = ref<string | null>(null)
+const members = ref<MemberItem[]>([])
+const loadingMembers = ref(false)
+const membersError = ref("")
+
+const kline = ref<{ code: string; name: string } | null>(null)
+function openKline(code: string, name: string) {
+  kline.value = { code, name }
+}
+const boardKline = ref<string | null>(null)
+function openBoardKline(name: string) {
+  boardKline.value = name
 }
 
 async function openBoard(name: string) {
@@ -105,21 +454,31 @@ async function openBoard(name: string) {
     if (reqId === membersReqId) loadingMembers.value = false
   }
 }
-
 function closeBoard() {
   selectedBoard.value = null
   members.value = []
 }
 
-// ESC closes the overlay (unless a child chart is open — it handles its own ESC).
 function onEsc(e: KeyboardEvent) {
   if (e.key !== "Escape") return
   if (kline.value || boardKline.value) return
+  if (showFilter.value) {
+    showFilter.value = false
+    return
+  }
   if (selectedBoard.value) closeBoard()
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener("keydown", onEsc)
+  try {
+    const catalog = await getScreeners()
+    screeners.value = catalog.screeners
+    frequencies.value = catalog.frequencies
+    if (catalog.screeners.length) conditions.value = [makeCondition(catalog.screeners[0].name)]
+  } catch {
+    // 筛选/分析 will be unavailable; board list still loads.
+  }
   loadBoards(category.value)
 })
 onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
@@ -128,25 +487,40 @@ watch(category, (cat) => loadBoards(cat))
 
 <template>
   <div>
-    <!-- Toolbar: category selector + name filter (mirrors the 股票 page) -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-2">
-        <select
-          v-model="category"
-          class="rounded-md border border-gray-300 px-2.5 py-1.5 text-sm font-medium text-gray-700 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-        >
-          <option v-for="cat in CATEGORIES" :key="cat.value" :value="cat.value">
-            {{ cat.label }}
-          </option>
-        </select>
-        <input
-          v-model="filter"
-          type="search"
-          placeholder="筛选板块…"
-          class="w-40 rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-        />
-      </div>
-      <span v-if="boards.length" class="text-sm text-gray-500">
+    <!-- Toolbar: [行业▾][筛选][分析][筛选板块…] -->
+    <div class="flex flex-wrap items-center gap-2">
+      <select
+        v-model="category"
+        class="rounded-md border border-gray-300 px-2.5 py-1.5 text-sm font-medium text-gray-700 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+      >
+        <option v-for="cat in CATEGORIES" :key="cat.value" :value="cat.value">{{ cat.label }}</option>
+      </select>
+      <button
+        type="button"
+        :disabled="!canFilter"
+        @click="showFilter = true"
+        class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+      >
+        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 4h18M6 12h12M10 20h4" />
+        </svg>
+        筛选
+      </button>
+      <button
+        type="button"
+        :disabled="!canFilter"
+        @click="analyze('quadrant')"
+        class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        分析
+      </button>
+      <input
+        v-model="filter"
+        type="search"
+        placeholder="筛选板块…"
+        class="rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+      />
+      <span v-if="boards.length" class="ml-auto text-sm text-gray-500">
         共 <strong class="text-gray-900">{{ boards.length }}</strong> 个板块
       </span>
     </div>
@@ -157,123 +531,259 @@ watch(category, (cat) => loadBoards(cat))
 
     <!-- Board list -->
     <section
-      class="mt-4 rounded-xl border border-gray-200 bg-white shadow-sm"
+      v-if="view === 'list'"
+      class="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm"
     >
       <table v-if="filteredBoards.length" class="w-full text-left text-sm">
-        <thead
-          class="sticky top-0 border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500"
-        >
+        <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase tracking-wide text-gray-500">
           <tr>
+            <th class="w-12 px-4 py-3 font-medium">#</th>
             <th class="px-4 py-3 font-medium">板块名称</th>
-            <th class="px-4 py-3 text-right font-medium">成分股</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody class="divide-y divide-gray-100">
           <tr
-            v-for="b in filteredBoards"
+            v-for="(b, i) in filteredBoards"
             :key="b.code"
-            class="border-b border-gray-100 hover:bg-gray-50"
+            class="group transition hover:bg-blue-50/40"
           >
-            <td class="px-4 py-2.5">
-              <button
-                type="button"
-                class="text-blue-600 hover:text-blue-800 hover:underline"
-                :title="`查看 ${b.name} K线`"
-                @click="openBoardKline(b.name)"
-              >
-                {{ b.name }}
-              </button>
-            </td>
-            <td class="px-4 py-2.5 text-right">
-              <button
-                type="button"
-                class="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50"
-                :title="`查看 ${b.name} 成分股`"
-                @click="openBoard(b.name)"
-              >
-                成分股
-              </button>
+            <td class="px-4 py-3 tabular-nums text-gray-300 transition group-hover:text-gray-400">{{ i + 1 }}</td>
+            <td class="px-4 py-3">
+              <div class="flex items-center gap-3">
+                <button
+                  type="button"
+                  class="font-medium text-blue-600 hover:text-blue-800 hover:underline"
+                  :title="`查看 ${b.name} K线`"
+                  @click="openBoardKline(b.name)"
+                >
+                  {{ b.name }}
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                  :title="`查看 ${b.name} 成分股`"
+                  @click="openBoard(b.name)"
+                >
+                  成分股
+                </button>
+              </div>
             </td>
           </tr>
         </tbody>
       </table>
-      <p v-else class="px-4 py-10 text-center text-sm text-gray-400">
+      <p v-else class="px-4 py-16 text-center text-sm text-gray-400">
         {{ loadingBoards ? "加载中…" : boards.length ? "没有匹配的板块。" : "暂无板块数据。" }}
       </p>
     </section>
 
-    <!-- 成分股 overlay (full-screen, like the ETF constituent dialog) -->
-    <div
-      v-if="selectedBoard"
-      class="fixed inset-0 z-40 flex flex-col bg-white"
-    >
-      <header
-        class="flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3"
-      >
-        <button
-          type="button"
-          class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
-          title="返回"
-          @click="closeBoard"
-        >
-          <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
-          </svg>
+    <!-- 筛选 results: score matrix -->
+    <section v-else-if="view === 'screen'" class="mt-4">
+      <div class="mb-3 flex items-center gap-3">
+        <button type="button" class="text-sm text-gray-500 hover:text-gray-700" @click="clearResults">← 返回板块</button>
+        <span class="text-sm text-gray-500">
+          筛选结果：命中 <strong class="text-gray-900">{{ rows.length }}</strong> 个板块 · {{ leafColumns.length }} 个条件
+          <template v-if="screening"> · 筛选中…</template>
+        </span>
+      </div>
+      <p v-if="screenError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ screenError }}</p>
+      <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+        <table class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
+          <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+            <tr>
+              <th class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
+              <th v-for="g in columnGroups" :key="g.screener" :colspan="g.leaves.length" class="border-l px-2 py-2 text-center font-medium sm:px-4" :class="groupStartKeys.has(g.leaves[0]?.key) ? 'border-l-gray-200' : ''">
+                {{ g.label }}
+              </th>
+            </tr>
+            <tr>
+              <template v-for="g in columnGroups" :key="g.screener + '-leaves'">
+                <th v-for="leaf in g.leaves" :key="leaf.key" class="border-l border-l-gray-100 px-2 py-2 font-medium sm:px-4">
+                  <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort(leaf.key)">
+                    {{ leaf.label }}
+                    <span v-if="sortKey === leaf.key" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+              </template>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100 hover:bg-gray-50">
+              <td class="px-2 py-2 sm:px-4" :class="firstColCellClass">
+                <div class="flex items-center gap-2">
+                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(row.code)">{{ row.name }}</button>
+                  <button type="button" class="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50" :title="`查看 ${row.name} 成分股`" @click="openBoard(row.code)">成分股</button>
+                </div>
+              </td>
+              <td v-for="leaf in leafColumns" :key="leaf.key" class="px-2 py-2 text-center sm:px-4" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
+                <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(row.scores[leaf.key])" class="font-medium">{{ formatScore(row.scores[leaf.key]) }}</span>
+                <span v-else class="text-gray-300">—</span>
+              </td>
+            </tr>
+            <tr v-if="!rows.length">
+              <td :colspan="leafColumns.length + 1" class="px-4 py-10 text-center text-sm text-gray-400">{{ screening ? "加载中…" : "没有命中的板块。" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 分析 results: quadrant + momentum -->
+    <section v-else class="mt-4">
+      <div class="mb-3 flex flex-wrap items-center gap-3">
+        <button type="button" class="text-sm text-gray-500 hover:text-gray-700" @click="clearResults">← 返回板块</button>
+        <div class="flex rounded-md border border-gray-200 bg-white p-0.5">
+          <button type="button" :class="['rounded px-2.5 py-1 text-sm font-medium transition', analysisTab === 'quadrant' ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-50']" @click="analyze('quadrant')">趋势象限</button>
+          <button type="button" :class="['rounded px-2.5 py-1 text-sm font-medium transition', analysisTab === 'momentum' ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-50']" @click="analyze('momentum')">动量排名</button>
+        </div>
+        <span v-if="analyzing" class="text-sm text-gray-400">分析中…</span>
+      </div>
+
+      <!-- Quadrant -->
+      <template v-if="analysisTab === 'quadrant'">
+        <p v-if="analysisError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ analysisError }}</p>
+        <p v-else-if="analysisSkipped.length" class="mb-3 text-xs text-gray-400">未解析板块：{{ analysisSkipped.join("、") }}</p>
+        <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div v-for="g in analysisGroups" :key="g.group" class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+            <div class="mb-2 flex items-center gap-2">
+              <span class="text-lg font-semibold text-gray-900">{{ g.badge }}</span>
+              <span :class="dirColor(g.short)" class="text-sm font-medium">短{{ g.short }}</span>
+              <span :class="dirColor(g.long)" class="text-sm font-medium">长{{ g.long }}</span>
+              <span class="ml-auto text-xs text-gray-400">{{ g.rows.length }} 个</span>
+            </div>
+            <p class="mb-2 text-xs text-gray-400">{{ g.hint }}</p>
+            <ul class="space-y-0.5">
+              <li v-for="r in g.rows" :key="r.code">
+                <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openBoardKline(r.code)">
+                  <span class="min-w-0 flex-1 truncate text-gray-900">{{ r.name }}</span>
+                  <span class="shrink-0 text-xs tabular-nums text-gray-400">{{ r.short_score.toFixed(1) }} / {{ r.long_score.toFixed(1) }}</span>
+                </button>
+              </li>
+              <li v-if="!g.rows.length" class="py-2 text-center text-xs text-gray-300">—</li>
+            </ul>
+          </div>
+        </div>
+      </template>
+
+      <!-- Momentum -->
+      <template v-else>
+        <p v-if="momentumError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ momentumError }}</p>
+        <p v-else-if="momentumSkipped.length" class="mb-3 text-xs text-gray-400">未解析板块：{{ momentumSkipped.join("、") }}</p>
+        <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+          <table class="w-full text-left text-sm">
+            <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+              <tr>
+                <th class="px-4 py-2.5 font-medium">板块</th>
+                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('score')">综合</th>
+                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_20d')">20d</th>
+                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_40d')">40d</th>
+                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_60d')">60d</th>
+                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_126d')">126d</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 hover:bg-gray-50">
+                <td class="px-4 py-2">
+                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(r.code)">{{ r.name }}</button>
+                </td>
+                <td class="px-3 py-2 text-right tabular-nums" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
+                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_20d?.toFixed(1) ?? "—" }}</td>
+                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_40d?.toFixed(1) ?? "—" }}</td>
+                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_60d?.toFixed(1) ?? "—" }}</td>
+                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_126d?.toFixed(1) ?? "—" }}</td>
+              </tr>
+              <tr v-if="!momentumRows.length">
+                <td colspan="6" class="px-4 py-10 text-center text-sm text-gray-400">{{ analyzing ? "分析中…" : "暂无数据。" }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </section>
+
+    <!-- 筛选 condition builder dialog -->
+    <div v-if="showFilter" class="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center" @click.self="showFilter = false">
+      <div class="w-full max-w-lg rounded-xl bg-white shadow-xl sm:max-w-2xl lg:max-w-3xl">
+        <header class="flex items-center justify-between border-b border-gray-100 px-5 py-3">
+          <h2 class="text-base font-semibold text-gray-900">{{ categoryLabel }}板块筛选</h2>
+          <button type="button" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="showFilter = false">✕</button>
+        </header>
+        <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-gray-700">筛选条件</h3>
+              <button type="button" class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50" @click="addCondition">+ 指标</button>
+            </div>
+            <p class="mt-2 text-xs text-gray-400">对当前 {{ boards.length }} 个板块运行；列表只显示同时满足所有条件的。</p>
+            <div class="mt-3 space-y-3">
+              <div v-for="(cond, ci) in conditions" :key="cond.id">
+                <div class="flex items-center gap-2 px-1 py-1.5">
+                  <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
+                  <select :value="cond.screener" class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500" @change="changeScreener(cond, ($event.target as HTMLSelectElement).value)">
+                    <option v-for="s in screeners" :key="s.name" :value="s.name">{{ s.label }}</option>
+                  </select>
+                  <button type="button" :disabled="conditions.length === 1" class="rounded-md p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除指标" @click="removeCondition(cond.id)">
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
+                  </button>
+                </div>
+                <div class="space-y-1.5 pl-5">
+                  <div v-for="p in cond.periods" :key="p.id" class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap">
+                    <select v-model="p.freq" class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+                      <option v-for="f in frequencies" :key="f.value" :value="f.value">{{ f.label }}</option>
+                    </select>
+                    <template v-for="param in screenerParams(cond.screener)" :key="param.name">
+                      <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
+                        <span class="whitespace-nowrap">{{ param.label }}</span>
+                        <select v-if="param.type === 'enum'" v-model="p.params[param.name]" class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
+                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">{{ opt.label }}</option>
+                        </select>
+                        <input v-else v-model.number="p.params[param.name]" type="number" placeholder="不限" :min="param.min ?? undefined" :max="param.max ?? undefined" :step="param.type === 'float' ? 'any' : 1" class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500" />
+                      </label>
+                    </template>
+                    <button type="button" :disabled="cond.periods.length === 1" class="ml-auto rounded-md p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除周期" @click="removePeriod(cond, p.id)">
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
+                    </button>
+                  </div>
+                  <button type="button" class="text-xs font-medium text-blue-600 hover:text-blue-700" @click="addPeriod(cond)">+ 周期</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">
+          <button type="button" class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50" @click="showFilter = false">取消</button>
+          <button type="button" @click="runFilter" class="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">运行筛选</button>
+        </footer>
+      </div>
+    </div>
+
+    <!-- 成分股 overlay (full-screen) -->
+    <div v-if="selectedBoard" class="fixed inset-0 z-40 flex flex-col bg-white">
+      <header class="flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3">
+        <button type="button" class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" title="返回" @click="closeBoard">
+          <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" /></svg>
         </button>
         <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">
-          <button
-            type="button"
-            class="text-blue-600 hover:text-blue-800 hover:underline"
-            :title="`查看 ${selectedBoard} 板块K线`"
-            @click="openBoardKline(selectedBoard)"
-          >
-            {{ selectedBoard }}
-          </button>
+          <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="`查看 ${selectedBoard} 板块K线`" @click="openBoardKline(selectedBoard)">{{ selectedBoard }}</button>
           <span class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ categoryLabel }}板块</span>
         </h2>
         <div class="ml-auto flex items-center gap-1.5 md:gap-2">
-          <span v-if="members.length" class="text-sm text-gray-500">
-            成分 <strong class="text-gray-900">{{ members.length }}</strong> 只
-          </span>
-          <button
-            type="button"
-            class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
-            @click="closeBoard"
-          >
-            ✕
-          </button>
+          <span v-if="members.length" class="text-sm text-gray-500">成分 <strong class="text-gray-900">{{ members.length }}</strong> 只</span>
+          <button type="button" class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="closeBoard">✕</button>
         </div>
       </header>
-
       <div class="min-h-0 flex-1 overflow-auto">
         <p v-if="loadingMembers" class="py-20 text-center text-sm text-gray-400">加载中…</p>
         <p v-else-if="membersError" class="py-20 text-center text-sm text-red-600">{{ membersError }}</p>
         <p v-else-if="!members.length" class="py-20 text-center text-sm text-gray-400">暂无成分股数据。</p>
         <table v-else class="w-full text-left text-sm">
-          <thead
-            class="sticky top-0 border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500"
-          >
-            <tr>
-              <th class="px-4 py-2.5 font-medium">代码</th>
-              <th class="px-4 py-2.5 font-medium">名称</th>
-            </tr>
+          <thead class="sticky top-0 border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+            <tr><th class="px-4 py-2.5 font-medium">代码</th><th class="px-4 py-2.5 font-medium">名称</th></tr>
           </thead>
           <tbody>
-            <tr
-              v-for="m in members"
-              :key="m.code"
-              class="border-b border-gray-100 hover:bg-gray-50"
-            >
+            <tr v-for="m in members" :key="m.code" class="border-b border-gray-100 hover:bg-gray-50">
               <td class="px-4 py-2 font-mono text-gray-700">{{ m.code }}</td>
               <td class="px-4 py-2">
-                <button
-                  type="button"
-                  class="text-blue-600 hover:text-blue-800 hover:underline"
-                  :title="`查看 ${m.name} K线`"
-                  @click="openKline(m.code, m.name)"
-                >
-                  {{ m.name }}
-                </button>
+                <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="`查看 ${m.name} K线`" @click="openKline(m.code, m.name)">{{ m.name }}</button>
               </td>
             </tr>
           </tbody>
@@ -281,22 +791,9 @@ watch(category, (cat) => loadBoards(cat))
       </div>
     </div>
 
-    <!-- Constituent-stock chart (cover-return) -->
-    <KlineModal
-      v-if="kline"
-      :symbol="kline.code"
-      :name="kline.name"
-      market="cn_stock"
-      @close="kline = null"
-    />
-
+    <!-- Constituent-stock chart -->
+    <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" market="cn_stock" @close="kline = null" />
     <!-- Board chart: address by name, route to tdx via the sector domain -->
-    <KlineModal
-      v-if="boardKline"
-      :symbol="boardKline"
-      :name="`${boardKline}（${categoryLabel}板块）`"
-      :market="category"
-      @close="boardKline = null"
-    />
+    <KlineModal v-if="boardKline" :symbol="boardKline" :name="`${boardKline}（${categoryLabel}板块）`" :market="category" @close="boardKline = null" />
   </div>
 </template>
