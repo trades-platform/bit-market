@@ -38,11 +38,30 @@ import pandas as pd
 import structlog
 
 from app.services.kline.contract import validate_ohlcv
+from app.services.kline.session import is_trading, next_session_open
 
 logger = structlog.get_logger(__name__)
 
-#: Default time-to-live for a cached entry, in seconds (~7 days).
+#: Default SLOW-tier time-to-live for a cached entry, in seconds (~7 days).
 DEFAULT_TTL_SECONDS: float = 7 * 24 * 60 * 60
+
+#: Default FAST-tier time-to-live when fetched outside the trading session (6h).
+DEFAULT_OFFSESSION_TTL_SECONDS: float = 6 * 60 * 60
+
+#: FAST intraday frequencies: freshness tracks the bar cadence and the session.
+#: The mapping is freq -> bar period in seconds. Any frequency NOT listed here
+#: (``2h``, ``1d``, ``1w``, ``1M``) is SLOW: a flat long TTL with no session cap.
+_FAST_PERIOD_SECONDS: dict[str, float] = {
+    "1m": 60.0,
+    "5m": 300.0,
+    "15m": 900.0,
+    "30m": 1800.0,
+    "60m": 3600.0,
+}
+
+#: Margin shaved off an in-session FAST TTL so two reads more than one bar apart
+#: always cross the expiry (never skip a whole closed bar).
+_FAST_MARGIN_SECONDS: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -63,11 +82,19 @@ class CacheKey:
 
 @dataclass(frozen=True)
 class StoredEntry:
-    """A stored value plus its metadata."""
+    """A stored value plus its metadata.
+
+    ``fetched_at`` is retained as the write anchor (and merge TTL anchor);
+    ``expires_at`` is the per-entry freshness deadline computed at write time
+    from the key's frequency and the session state. An entry is fresh while
+    ``now <= expires_at``. A legacy row written before this field existed is
+    surfaced with ``expires_at`` of ``0.0`` and so reads as expired.
+    """
 
     payload: bytes
     fetched_at: float
     bars: int
+    expires_at: float
 
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +169,7 @@ class CacheStore(Protocol):
 
     def delete(self, key: CacheKey) -> None: ...
 
-    def purge(self, older_than: float) -> int: ...
+    def purge(self, now: float) -> int: ...
 
     def close(self) -> None: ...
 
@@ -156,11 +183,12 @@ CREATE TABLE IF NOT EXISTS kline_cache (
     adjust     TEXT NOT NULL,
     bars       INTEGER NOT NULL,
     fetched_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
     payload    BLOB NOT NULL,
     PRIMARY KEY (source, market, code, freq, adjust)
 )
 """
-_CREATE_INDEX = "CREATE INDEX IF NOT EXISTS ix_kline_cache_fetched_at ON kline_cache(fetched_at)"
+_CREATE_INDEX = "CREATE INDEX IF NOT EXISTS ix_kline_cache_expires_at ON kline_cache(expires_at)"
 
 #: Max keys per batched row-value IN read (5 bound params each, kept well under
 #: SQLite's per-statement parameter limit).
@@ -184,8 +212,21 @@ class SQLiteStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self._conn.execute(_CREATE_TABLE)
+        self._migrate()
         self._conn.execute(_CREATE_INDEX)
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add the ``expires_at`` column to a pre-existing (older) cache file.
+
+        ``ALTER TABLE ... ADD COLUMN`` can only add a nullable column to a
+        populated table; legacy rows therefore carry ``NULL``, which :meth:`get`
+        surfaces as ``expires_at=0.0`` (always expired -> refetched, self-healing
+        onto the new policy).
+        """
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(kline_cache)")}
+        if "expires_at" not in cols:
+            self._conn.execute("ALTER TABLE kline_cache ADD COLUMN expires_at REAL")
 
     @staticmethod
     def _key_row(key: CacheKey) -> tuple[str, str, str, str, str]:
@@ -196,15 +237,17 @@ class SQLiteStore:
     def get(self, key: CacheKey) -> StoredEntry | None:
         with self._lock:
             cur = self._conn.execute(
-                "SELECT bars, fetched_at, payload FROM kline_cache "
+                "SELECT bars, fetched_at, expires_at, payload FROM kline_cache "
                 "WHERE source=? AND market=? AND code=? AND freq=? AND adjust=?",
                 self._key_row(key),
             )
             row = cur.fetchone()
         if row is None:
             return None
-        bars, fetched_at, payload = row
-        return StoredEntry(payload=payload, fetched_at=fetched_at, bars=bars)
+        bars, fetched_at, expires_at, payload = row
+        return StoredEntry(
+            payload=payload, fetched_at=fetched_at, bars=bars, expires_at=expires_at or 0.0
+        )
 
     def get_many(self, keys: Iterable[CacheKey]) -> dict[CacheKey, StoredEntry]:
         # Map each composite key-row back to its CacheKey so returned rows
@@ -220,17 +263,22 @@ class SQLiteStore:
             chunk = rows[start : start + _BATCH_READ_KEYS]
             placeholders = ",".join(["(?,?,?,?,?)"] * len(chunk))
             sql = (
-                "SELECT source, market, code, freq, adjust, bars, fetched_at, payload "
+                "SELECT source, market, code, freq, adjust, bars, fetched_at, expires_at, payload "
                 "FROM kline_cache WHERE (source, market, code, freq, adjust) "
                 f"IN (VALUES {placeholders})"
             )
             params = [value for row in chunk for value in row]
             with self._lock:
                 fetched = self._conn.execute(sql, params).fetchall()
-            for source, market, code, freq, adjust, bars, fetched_at, payload in fetched:
+            for source, market, code, freq, adjust, bars, fetched_at, expires_at, payload in fetched:
                 key = by_row.get((source, market, code, freq, adjust))
                 if key is not None:
-                    out[key] = StoredEntry(payload=payload, fetched_at=fetched_at, bars=bars)
+                    out[key] = StoredEntry(
+                        payload=payload,
+                        fetched_at=fetched_at,
+                        bars=bars,
+                        expires_at=expires_at or 0.0,
+                    )
         return out
 
     def put(self, key: CacheKey, entry: StoredEntry) -> None:
@@ -238,11 +286,22 @@ class SQLiteStore:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO kline_cache "
-                "(source, market, code, freq, adjust, bars, fetched_at, payload) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "(source, market, code, freq, adjust, bars, fetched_at, expires_at, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(source, market, code, freq, adjust) DO UPDATE SET "
-                "bars=excluded.bars, fetched_at=excluded.fetched_at, payload=excluded.payload",
-                (source, market, code, freq, adjust, entry.bars, entry.fetched_at, entry.payload),
+                "bars=excluded.bars, fetched_at=excluded.fetched_at, "
+                "expires_at=excluded.expires_at, payload=excluded.payload",
+                (
+                    source,
+                    market,
+                    code,
+                    freq,
+                    adjust,
+                    entry.bars,
+                    entry.fetched_at,
+                    entry.expires_at,
+                    entry.payload,
+                ),
             )
             self._conn.commit()
 
@@ -255,10 +314,13 @@ class SQLiteStore:
             )
             self._conn.commit()
 
-    def purge(self, older_than: float) -> int:
+    def purge(self, now: float) -> int:
+        # Drop entries whose per-entry deadline has passed; legacy rows with a
+        # NULL expires_at (pre-migration) are also reclaimed here.
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM kline_cache WHERE fetched_at < ?", (older_than,)
+                "DELETE FROM kline_cache WHERE expires_at IS NULL OR expires_at < ?",
+                (now,),
             )
             self._conn.commit()
             return cur.rowcount
@@ -281,16 +343,35 @@ class KlineDiskCache:
         store: CacheStore,
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         clock: Callable[[], float] = time.time,
+        offsession_ttl_seconds: float = DEFAULT_OFFSESSION_TTL_SECONDS,
     ) -> None:
         self._store = store
         self._ttl = ttl_seconds
+        self._offsession_ttl = offsession_ttl_seconds
         self._clock = clock
         # Single-flight registry: key -> Event signalling the owning fetch is done.
         self._inflight: dict[CacheKey, threading.Event] = {}
         self._inflight_lock = threading.Lock()
 
+    def _compute_expires_at(self, freq: str, fetched_at: float) -> float:
+        """Freshness deadline for an entry of *freq* written at *fetched_at*.
+
+        FAST intraday tiers (``1m``..``60m``) are session-aware: ``period-30s``
+        in-session, the off-session TTL otherwise, and in both cases capped to
+        the next session open so an off-hours life never leaks into the next
+        trading session. SLOW tiers (``2h``+) get a flat long TTL with no cap.
+        """
+        period = _FAST_PERIOD_SECONDS.get(freq)
+        if period is None:  # SLOW tier (or any unknown freq): flat, uncapped.
+            return fetched_at + self._ttl
+        if is_trading(fetched_at):
+            ttl = period - _FAST_MARGIN_SECONDS
+        else:
+            ttl = self._offsession_ttl
+        return min(fetched_at + ttl, next_session_open(fetched_at))
+
     def _fresh(self, entry: StoredEntry, now: float) -> bool:
-        return (now - entry.fetched_at) <= self._ttl
+        return now <= entry.expires_at
 
     def _load(self, entry: StoredEntry) -> pd.DataFrame | None:
         """Deserialize a stored entry, treating any failure as a miss (self-heal)."""
@@ -304,7 +385,12 @@ class KlineDiskCache:
         cleaned = clean_ohlcv(df)
         self._store.put(
             key,
-            StoredEntry(payload=serialize(cleaned), fetched_at=now, bars=len(cleaned)),
+            StoredEntry(
+                payload=serialize(cleaned),
+                fetched_at=now,
+                bars=len(cleaned),
+                expires_at=self._compute_expires_at(key.freq, now),
+            ),
         )
         return cleaned
 
@@ -489,9 +575,8 @@ class KlineDiskCache:
         return self._store_df(key, combined, fetched_at)
 
     def purge(self) -> int:
-        """Remove all entries older than the TTL. Returns the number removed."""
-        cutoff = self._clock() - self._ttl
-        return self._store.purge(cutoff)
+        """Remove all entries past their per-entry expiry. Returns the count removed."""
+        return self._store.purge(self._clock())
 
     def close(self) -> None:
         self._store.close()
@@ -522,4 +607,8 @@ def get_kline_cache() -> KlineDiskCache | None:
     if not settings.kline_cache_enabled:
         return None
     store = _build_store(settings.kline_cache_store, settings.kline_cache_db_path)
-    return KlineDiskCache(store, ttl_seconds=settings.kline_cache_ttl_seconds)
+    return KlineDiskCache(
+        store,
+        ttl_seconds=settings.kline_cache_ttl_seconds,
+        offsession_ttl_seconds=settings.kline_cache_offsession_ttl_seconds,
+    )

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -15,6 +17,7 @@ from app.services.kline.cache import (
     StoredEntry,
     _BATCH_READ_KEYS,
 )
+from app.services.kline.session import DEFAULT_TZ, is_trading, next_session_open
 from app.services.screening.provider import MarketDataProvider
 
 
@@ -55,6 +58,12 @@ class FakeClock:
 def _key(code: str = "AAA", freq: str = "1m", market: str | None = None) -> CacheKey:
     source = "nanhua" if market and market.startswith("cn_future") else "default"
     return CacheKey(source=source, market=market, code=code, freq=freq, adjust="default")
+
+
+def _slow_key(code: str = "AAA", market: str | None = None) -> CacheKey:
+    """A SLOW-tier key (``1d``): freshness is the flat constructor ``ttl_seconds``,
+    so the clocked TTL tests stay deterministic and session-independent."""
+    return _key(code=code, freq="1d", market=market)
 
 
 @pytest.fixture
@@ -123,7 +132,7 @@ def test_roundtrip_preserves_attrs(cache):
 
 def test_overwrite_replaces_not_merges(clocked_cache):
     cache, clock = clocked_cache
-    k = _key()
+    k = _slow_key()
     cache.get(k, lambda: make_df(n=5, base=100))
     clock.t += 200  # expire the entry
     out = cache.get(k, lambda: make_df(n=3, base=500))
@@ -141,7 +150,7 @@ def test_overwrite_replaces_not_merges(clocked_cache):
 
 def test_fresh_hit_serves_without_backend(clocked_cache):
     cache, clock = clocked_cache
-    k = _key()
+    k = _slow_key()
     calls = []
     cache.get(k, lambda: (calls.append(1), make_df())[1])
     clock.t += 50  # still within TTL
@@ -151,7 +160,7 @@ def test_fresh_hit_serves_without_backend(clocked_cache):
 
 def test_expired_entry_triggers_refetch(clocked_cache):
     cache, clock = clocked_cache
-    k = _key()
+    k = _slow_key()
     cache.get(k, lambda: make_df(base=1))
     clock.t += 150  # past TTL
     calls = []
@@ -273,8 +282,10 @@ def test_clean_collapses_duplicates_and_drops_nan(cache):
 def test_corrupt_entry_refetches(cache):
     k = _key()
     cache.get(k, lambda: make_df(base=1))
+    now = cache._clock()
     cache._store.put(
-        k, StoredEntry(payload=b"not a pickle", fetched_at=cache._clock(), bars=1)
+        k,
+        StoredEntry(payload=b"not a pickle", fetched_at=now, bars=1, expires_at=now + 1000),
     )
     calls = []
     out = cache.get(k, lambda: (calls.append(1), make_df(base=9))[1])
@@ -289,13 +300,13 @@ def test_corrupt_entry_refetches(cache):
 
 def test_purge_removes_only_expired(clocked_cache):
     cache, clock = clocked_cache
-    old = _key(code="OLD")
-    new = _key(code="NEW")
-    cache.get(old, lambda: make_df())  # fetched_at = 1000
+    old = _slow_key(code="OLD")
+    new = _slow_key(code="NEW")
+    cache.get(old, lambda: make_df())  # fetched_at=1000, expires_at=1100
     clock.t += 200
-    cache.get(new, lambda: make_df())  # fetched_at = 1200
+    cache.get(new, lambda: make_df())  # fetched_at=1200, expires_at=1300
 
-    # cutoff = clock(1200) - ttl(100) = 1100; only OLD (1000) is expired.
+    # now=1200; only OLD (expires_at 1100) is past its deadline.
     removed = cache.purge()
     assert removed == 1
     assert cache._store.get(old) is None
@@ -432,7 +443,7 @@ def test_merge_incoming_wins_on_overlap(cache):
 
 def test_merge_does_not_reset_ttl(clocked_cache):
     cache, clock = clocked_cache
-    k = _key()
+    k = _slow_key()
     cache.get(k, lambda: make_df(n=3, attrs={"name": "old"}))  # fetched_at = 1000
     clock.t += 50  # t=1050, still within the TTL of 100
     out = cache.merge(k, make_df(n=2, start="2024-01-01 00:03", attrs={"name": "new"}))
@@ -473,3 +484,142 @@ def test_screening_provider_serves_cached_without_backend(cache):
     data2, _ = provider.fetch(["AAA", "BBB"], min_bars=5)
     assert set(data2) == {"AAA", "BBB"}
     assert calls["n"] == first
+
+
+# --------------------------------------------------------------------------- #
+# Session-aware, frequency-tiered TTL
+# --------------------------------------------------------------------------- #
+
+
+def _ts(local: str) -> float:
+    """Epoch for a ``"YYYY-MM-DD HH:MM"`` wall time in the market timezone."""
+    return datetime.strptime(local, "%Y-%m-%d %H:%M").replace(
+        tzinfo=ZoneInfo(DEFAULT_TZ)
+    ).timestamp()
+
+
+# 2026-06-17 is a Wednesday; 2026-06-20 a Saturday.
+_WED_IN_SESSION = _ts("2026-06-17 10:00")   # mid-session
+_WED_PREDAWN = _ts("2026-06-17 05:00")      # off-session, <6h before the open
+_WED_EVENING = _ts("2026-06-17 20:00")      # off-session, >6h before next open
+_SAT_NOON = _ts("2026-06-20 12:00")         # weekend
+
+
+def _tiered_cache(tmp_path, start: float, *, ttl: float = 100.0, offsession: float = 6 * 3600):
+    clock = FakeClock(start)
+    store = SQLiteStore(tmp_path / f"tiered-{int(start)}.db")
+    cache = KlineDiskCache(
+        store, ttl_seconds=ttl, clock=clock, offsession_ttl_seconds=offsession
+    )
+    return cache, clock
+
+
+# 1.2 session helpers ------------------------------------------------------- #
+
+
+def test_is_trading_boundaries():
+    assert not is_trading(_ts("2026-06-17 09:00"))  # pre-open
+    assert is_trading(_ts("2026-06-17 09:30"))      # exactly open
+    assert is_trading(_ts("2026-06-17 12:30"))      # lunch still counts (coarse)
+    assert is_trading(_ts("2026-06-17 15:00"))      # exactly close
+    assert not is_trading(_ts("2026-06-17 15:01"))  # post-close
+    assert not is_trading(_SAT_NOON)                # weekend
+
+
+def test_next_session_open_rolls_forward():
+    # Mid-session Wednesday -> next open is Thursday 09:30.
+    assert next_session_open(_WED_IN_SESSION) == _ts("2026-06-18 09:30")
+    # Pre-open Wednesday -> the same day's 09:30.
+    assert next_session_open(_WED_PREDAWN) == _ts("2026-06-17 09:30")
+    # Friday evening / weekend -> Monday 09:30.
+    assert next_session_open(_ts("2026-06-19 20:00")) == _ts("2026-06-22 09:30")
+    assert next_session_open(_SAT_NOON) == _ts("2026-06-22 09:30")
+
+
+# 5.1 FAST in-session ------------------------------------------------------- #
+
+
+def test_fast_in_session_expires_within_one_bar(tmp_path):
+    cache, clock = _tiered_cache(tmp_path, _WED_IN_SESSION)
+    k = _key(freq="15m")  # period 900s -> TTL 870s in-session
+    cache.get(k, lambda: make_df(base=1))
+    assert cache._store.get(k).expires_at == pytest.approx(_WED_IN_SESSION + 870)
+
+    clock.t += 600  # still within 870s
+    cache.get(k, _never)  # served from cache
+
+    clock.t += 400  # now 1000s past the write, beyond 870s
+    calls = []
+    out = cache.get(k, lambda: (calls.append(1), make_df(base=9))[1])
+    assert calls == [1]
+    assert out["close"].iloc[0] == 9.5
+
+
+# 5.2 FAST off-session + cap ----------------------------------------------- #
+
+
+def test_fast_off_session_uses_offsession_ttl(tmp_path):
+    # Evening write: next open is >6h away, so the 6h off-session TTL binds.
+    cache, _ = _tiered_cache(tmp_path, _WED_EVENING)
+    k = _key(freq="5m")
+    cache.get(k, lambda: make_df())
+    assert cache._store.get(k).expires_at == pytest.approx(_WED_EVENING + 6 * 3600)
+
+
+def test_fast_off_session_capped_to_next_open(tmp_path):
+    # Pre-dawn write: 6h would cross the open, so expiry caps at 09:30.
+    cache, _ = _tiered_cache(tmp_path, _WED_PREDAWN)
+    k = _key(freq="5m")
+    cache.get(k, lambda: make_df())
+    assert cache._store.get(k).expires_at == pytest.approx(next_session_open(_WED_PREDAWN))
+
+
+# 5.3 SLOW no cap ----------------------------------------------------------- #
+
+
+def test_slow_uses_flat_ttl_without_session_cap(tmp_path):
+    # A SLOW entry written mid-session lives the flat TTL, NOT capped to the open.
+    cache, _ = _tiered_cache(tmp_path, _WED_IN_SESSION, ttl=7 * 24 * 3600)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df())
+    expires = cache._store.get(k).expires_at
+    assert expires == pytest.approx(_WED_IN_SESSION + 7 * 24 * 3600)
+    assert expires > next_session_open(_WED_IN_SESSION)
+
+
+# 5.4 legacy entry ---------------------------------------------------------- #
+
+
+def test_legacy_entry_without_expiry_is_a_miss(tmp_path):
+    cache, clock = _tiered_cache(tmp_path, _WED_IN_SESSION)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df(base=1))
+    # Simulate a pre-migration row: NULL expires_at surfaces as 0.0 -> expired.
+    cache._store.put(
+        k, StoredEntry(payload=b"x", fetched_at=clock.t, bars=1, expires_at=0.0)
+    )
+    assert not cache._fresh(cache._store.get(k), clock.t)
+    calls = []
+    out = cache.get(k, lambda: (calls.append(1), make_df(base=7))[1])
+    assert calls == [1]
+    assert out["close"].iloc[0] == 7.5
+
+
+# 5.5 purge by expires_at --------------------------------------------------- #
+
+
+def test_purge_uses_expires_at_without_deserializing(tmp_path):
+    cache, clock = _tiered_cache(tmp_path, _WED_IN_SESSION)
+    fresh = _key(code="FRESH", freq="1d")
+    cache.get(fresh, lambda: make_df())  # expires_at = now + 100
+    # An expired entry whose payload is unreadable: purge must not load it.
+    stale = _key(code="STALE", freq="1d")
+    cache._store.put(
+        stale,
+        StoredEntry(payload=b"not a pickle", fetched_at=clock.t, bars=1, expires_at=clock.t - 1),
+    )
+    removed = cache.purge()
+    assert removed == 1
+    assert cache._store.get(stale) is None
+    assert cache._store.get(fresh) is not None
+

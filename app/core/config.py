@@ -65,9 +65,13 @@ class Settings(BaseSettings):
     kline_cache_store: str = "sqlite"
     # Dedicated SQLite database file for the cache (separate from the main DB).
     kline_cache_db_path: str = "data/kline-cache.db"
-    # Time-to-live for a cached entry, in seconds (default ~7 days). An expired
-    # entry is treated as a miss and refetched/overwritten wholesale.
+    # SLOW-tier (``2h``/``1d``/``1w``/``1M``) time-to-live, in seconds
+    # (default ~7 days). FAST intraday tiers derive their own session-aware TTL.
+    # An expired entry is treated as a miss and refetched/overwritten wholesale.
     kline_cache_ttl_seconds: float = 7 * 24 * 60 * 60
+    # FAST-tier (``1m``..``60m``) time-to-live when fetched OUTSIDE the trading
+    # session, in seconds (default 6h). In-session FAST entries live ``period-30s``.
+    kline_cache_offsession_ttl_seconds: float = 6 * 60 * 60
     # Screening batch parallelism. The per-code screener compute is pure-Python
     # and GIL-bound, so neither asyncio nor threads parallelize it; a process
     # pool is the only way to use the box's cores. ``0`` = auto (min(cpu, 8)),
