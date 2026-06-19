@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue"
 import { listGroups, type Group } from "../api/groups"
 import {
   getScreeners,
-  runScreen,
+  runScreenBatch,
   type ScreenerDescriptor,
   type ScreenerParamSpec,
   type FrequencyOption,
@@ -265,36 +265,43 @@ async function run() {
     rows.value = [...byCode.values()]
   }
 
-  // Fire all condition × period requests concurrently.
-  const requests = conditions.value.flatMap((cond) =>
+  // Build one batch request for all condition × period columns. The server
+  // resolves the scope once and fetches each frequency once, sharing the frames
+  // across every job — far faster than firing one request per column.
+  const jobs = conditions.value.flatMap((cond) =>
     cond.periods.map((p) => {
-      const leaf = allLeaves.find((l) => l.key === `${cond.screener}:${p.id}`)
-      if (!leaf) return Promise.resolve()
       const cleanedParams: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(p.params)) {
         if (v === "" || v === null || v === undefined) continue
         cleanedParams[k] = v
       }
-      return runScreen({
-        ...screenScope.value,
+      return {
+        key: `${cond.screener}:${p.id}`,
         screener: cond.screener,
         frequency: p.freq,
         params: cleanedParams,
-      })
-        .then((res) => mergeScores(leaf, res.results))
-        .catch((e: unknown) => {
-          const detail =
-            (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-          error.value = error.value || detail || "部分筛选失败"
-        })
-        .finally(() => {
-          loadingKeys.value = loadingKeys.value.filter((k) => k !== leaf.key)
-        })
+      }
     }),
   )
 
-  await Promise.all(requests)
-  loading.value = false
+  try {
+    const { items } = await runScreenBatch({ ...screenScope.value, jobs })
+    for (const item of items) {
+      const leaf = allLeaves.find((l) => l.key === item.key)
+      if (!leaf) continue
+      if (item.run) {
+        mergeScores(leaf, item.run.results)
+      } else if (item.error) {
+        error.value = error.value || item.error || "部分筛选失败"
+      }
+    }
+  } catch (e: unknown) {
+    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    error.value = detail || "筛选失败"
+  } finally {
+    loadingKeys.value = []
+    loading.value = false
+  }
 }
 
 function formatScore(v: number): string {

@@ -59,7 +59,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.core.database import init_db
 
     await init_db()
-    yield
+    try:
+        yield
+    finally:
+        # Tear down the screening process pool so reloads/shutdowns don't leak
+        # the forkserver and its worker processes.
+        from app.services.screening.parallel import shutdown_pool
+
+        shutdown_pool()
 
 
 def create_app() -> FastAPI:

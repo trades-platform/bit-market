@@ -74,3 +74,41 @@ export async function runScreen(req: ScreenRequest): Promise<ScreenRun> {
   const { data } = await client.post<ScreenRun>("/screening/run", req)
   return data
 }
+
+export interface ScreenJob {
+  screener: string
+  frequency: string
+  params: Record<string, unknown>
+  // Opaque correlation id echoed back on the matching result item.
+  key?: string
+}
+
+export interface ScreenBatchRequest {
+  group_ids: number[]
+  instrument_type?: string
+  futures_category?: "index" | "continuous" | "main"
+  codes?: string[]
+  jobs: ScreenJob[]
+}
+
+export interface ScreenBatchItem {
+  key?: string | null
+  screener: string
+  frequency: string
+  run: ScreenRun | null
+  error: string | null
+}
+
+export interface ScreenBatchResponse {
+  items: ScreenBatchItem[]
+}
+
+export async function runScreenBatch(req: ScreenBatchRequest): Promise<ScreenBatchResponse> {
+  // One scope resolution + one fetch per frequency server-side; a batch over a
+  // large universe (esp. a cold cache) can take well past the default 10s, so
+  // raise the timeout for this call only.
+  const { data } = await client.post<ScreenBatchResponse>("/screening/run-batch", req, {
+    timeout: 120000,
+  })
+  return data
+}

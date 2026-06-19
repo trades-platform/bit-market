@@ -127,3 +127,62 @@ def test_run_screen_requires_auth():
         json={"group_ids": [1], "screener": "ma_cross", "params": {}},
     )
     assert resp.status_code == 401
+
+
+def test_run_batch_success_and_keys(seed, fake_service):
+    fake_service({"588000": _df(list(range(1, 330)))})
+    resp = client.post(
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "jobs": [
+                {"key": "a", "screener": "ma_cross", "frequency": "1d", "params": {}},
+                {"key": "b", "screener": "ma_angle", "frequency": "1d", "params": {}},
+            ],
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["items"]
+    assert [it["key"] for it in items] == ["a", "b"]
+    assert all(it["error"] is None and it["run"] is not None for it in items)
+    assert [r["code"] for r in items[0]["run"]["results"]] == ["588000"]
+
+
+def test_run_batch_per_job_error(seed, fake_service):
+    fake_service({"588000": _df(list(range(1, 330)))})
+    resp = client.post(
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "jobs": [
+                {"key": "bad", "screener": "nope", "frequency": "1d", "params": {}},
+                {"key": "ok", "screener": "ma_cross", "frequency": "1d", "params": {}},
+            ],
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["items"]
+    assert items[0]["key"] == "bad" and items[0]["run"] is None and items[0]["error"]
+    assert items[1]["key"] == "ok" and items[1]["run"] is not None
+
+
+def test_run_batch_requires_scope(seed, fake_service):
+    fake_service({})
+    resp = client.post(
+        "/api/v1/screening/run-batch",
+        json={"group_ids": [], "jobs": [{"screener": "ma_cross", "frequency": "1d", "params": {}}]},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 422
+
+
+def test_run_batch_requires_jobs(seed, fake_service):
+    fake_service({})
+    resp = client.post(
+        "/api/v1/screening/run-batch",
+        json={"group_ids": [seed[USER[0]]["group_id"]], "jobs": []},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 422

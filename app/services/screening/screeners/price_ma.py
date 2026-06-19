@@ -60,6 +60,10 @@ class PriceMaScreener:
     def required_bars(self, params: PriceMaParams) -> int:
         return MIN_BARS
 
+    def prewarm_indicators(self, params: PriceMaParams) -> list[tuple[str, dict]]:
+        """Shared columns to compute once per frame for batch dedup."""
+        return [("sma", {"period": params.period})]
+
     def evaluate(
         self, df: pd.DataFrame, params: PriceMaParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:

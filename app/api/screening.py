@@ -1,7 +1,7 @@
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
@@ -9,6 +9,7 @@ from app.core.database import get_db
 from app.models.user import User
 from app.models.instrument import InstrumentType
 from app.services.screening import ScreeningService
+from app.services.screening.service import ScreenJobSpec
 from app.services.screening.provider import SUPPORTED_FREQUENCIES
 
 router = APIRouter(prefix="/screening", tags=["screening"])
@@ -51,6 +52,8 @@ class ScreenRequest(BaseModel):
 
 
 class ScreenResultResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     code: str
     name: str
     score: float
@@ -58,11 +61,50 @@ class ScreenResultResponse(BaseModel):
 
 
 class ScreenRunResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     screener: str
     frequency: str
     results: list[ScreenResultResponse]
     skipped: list[str]
     evaluated: int
+
+
+class ScreenJobRequest(BaseModel):
+    screener: str = Field(min_length=1)
+    frequency: str = Field(default="1d")
+    params: dict[str, Any] = Field(default_factory=dict)
+    # Opaque client correlation id echoed back on the matching result item so
+    # the caller can map outcomes to columns without relying on order.
+    key: str | None = None
+
+
+class ScreenBatchRequest(BaseModel):
+    group_ids: list[int] = Field(default_factory=list)
+    instrument_type: InstrumentType | None = None
+    futures_category: Literal["index", "continuous", "main"] | None = None
+    codes: list[str] = Field(default_factory=list)
+    jobs: list[ScreenJobRequest] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _require_scope(self) -> "ScreenBatchRequest":
+        if self.instrument_type is None and not self.group_ids and not self.codes:
+            raise ValueError("Provide group_ids, instrument_type, or codes")
+        return self
+
+
+class ScreenBatchItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    key: str | None = None
+    screener: str
+    frequency: str
+    run: ScreenRunResponse | None = None
+    error: str | None = None
+
+
+class ScreenBatchResponse(BaseModel):
+    items: list[ScreenBatchItem]
 
 
 class FrequencyOption(BaseModel):
@@ -130,3 +172,39 @@ async def run_screen(
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     return run
+
+
+@router.post("/run-batch", response_model=ScreenBatchResponse)
+async def run_screen_batch(
+    body: ScreenBatchRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Run many screener jobs over one shared scope and data fetch.
+
+    Equivalent to issuing several ``/run`` calls but far cheaper: the scope is
+    resolved once and each distinct frequency is fetched and deserialized once,
+    then shared across every job. Per-job validation errors are reported inline
+    (``item.error``) so one bad job never fails the batch. Items are returned in
+    request order, each echoing the job's ``key``.
+    """
+    outcomes = await _service.run_batch(
+        db,
+        user.id,
+        body.group_ids,
+        [ScreenJobSpec(job.screener, job.frequency, job.params) for job in body.jobs],
+        body.instrument_type,
+        body.futures_category,
+        codes=body.codes,
+    )
+    items = [
+        ScreenBatchItem(
+            key=job.key,
+            screener=outcome.screener,
+            frequency=outcome.frequency,
+            run=outcome.run,
+            error=outcome.error,
+        )
+        for job, outcome in zip(body.jobs, outcomes)
+    ]
+    return {"items": items}

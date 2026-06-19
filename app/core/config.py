@@ -68,6 +68,15 @@ class Settings(BaseSettings):
     # Time-to-live for a cached entry, in seconds (default ~7 days). An expired
     # entry is treated as a miss and refetched/overwritten wholesale.
     kline_cache_ttl_seconds: float = 7 * 24 * 60 * 60
+    # Screening batch parallelism. The per-code screener compute is pure-Python
+    # and GIL-bound, so neither asyncio nor threads parallelize it; a process
+    # pool is the only way to use the box's cores. ``0`` = auto (min(cpu, 8)),
+    # ``1`` = disable (always evaluate inline on the event-loop thread).
+    screening_max_workers: int = 0
+    # Minimum ``codes * jobs`` work units before a batch fans out to the pool.
+    # Below this the fork/pickle overhead outweighs the parallel speedup, so the
+    # batch is evaluated inline.
+    screening_parallel_min_units: int = 1500
     # SMTP for the scheduler's `email` notification channel. Leave smtp_host
     # empty to disable email delivery (the channel then skips with a clear error).
     smtp_host: str = ""

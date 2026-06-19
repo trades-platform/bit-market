@@ -64,6 +64,10 @@ class MaAngleStreakScreener:
     def required_bars(self, params: MaAngleStreakParams) -> int:
         return MIN_BARS
 
+    def prewarm_indicators(self, params: MaAngleStreakParams) -> list[tuple[str, dict]]:
+        """Shared columns to compute once per frame for batch dedup."""
+        return [("ma_angle", {"ma_period": params.period})]
+
     def evaluate(
         self, df: pd.DataFrame, params: MaAngleStreakParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:

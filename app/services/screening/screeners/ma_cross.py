@@ -52,6 +52,10 @@ class MaCrossScreener:
     def required_bars(self, params: MaCrossParams) -> int:
         return MIN_BARS
 
+    def prewarm_indicators(self, params: MaCrossParams) -> list[tuple[str, dict]]:
+        """Shared columns to compute once per frame for batch dedup."""
+        return [("ma_cross", {"fast": _FAST, "slow": _SLOW})]
+
     def evaluate(
         self, df: pd.DataFrame, params: MaCrossParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:

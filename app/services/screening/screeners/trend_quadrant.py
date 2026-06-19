@@ -52,6 +52,10 @@ class TrendQuadrantScreener:
     def required_bars(self, params: TrendQuadrantParams) -> int:
         return MIN_BARS
 
+    def prewarm_indicators(self, params: TrendQuadrantParams) -> list[tuple[str, dict]]:
+        """Shared columns to compute once per frame (both frequencies) for dedup."""
+        return [("ma_angle", {"ma_period": 20}), ("ma_angle", {"ma_period": 60})]
+
     def evaluate_multi(
         self, frames: Mapping[str, pd.DataFrame], params: TrendQuadrantParams
     ) -> ScreenHit | None:

@@ -459,3 +459,165 @@ async def test_service_single_frequency_reports_requested_freq(_seed):
         )
     assert run.frequency == "1d"
     assert "588000" in [r.code for r in run.results]
+
+
+# --- Batch screening (run_batch) -----------------------------------------
+
+
+class _CountingProvider:
+    """Returns the same data for every code and counts fetches per frequency."""
+
+    def __init__(self, data: dict[str, pd.DataFrame]):
+        self._data = data
+        self.fetch_calls: list[str | None] = []
+
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        self.fetch_calls.append(freq)
+        data = {c: df for c, df in self._data.items() if c in codes}
+        skipped = [c for c in codes if c not in data]
+        return data, skipped
+
+
+async def test_run_batch_fetches_each_frequency_once(_seed):
+    from app.core.database import async_session
+    from app.services.screening.service import ScreenJobSpec
+
+    # Three jobs, two of them on the same frequency (1d): the shared frame for a
+    # frequency must be fetched exactly once and reused across jobs.
+    provider = _CountingProvider({"588000": _df(_RISING)})
+    service = ScreeningService(provider=provider)
+    jobs = [
+        ScreenJobSpec("ma_cross", "1d", {"min_value": 0}),
+        ScreenJobSpec("ma_angle", "1d", {}),
+        ScreenJobSpec("price_ma", "1w", {}),
+    ]
+    async with async_session() as session:
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], jobs
+        )
+
+    assert [o.screener for o in outcomes] == ["ma_cross", "ma_angle", "price_ma"]
+    assert all(o.run is not None and o.error is None for o in outcomes)
+    # 1d fetched once (shared by two jobs) + 1w fetched once == 2 fetches total.
+    assert sorted(provider.fetch_calls) == ["1d", "1w"]
+
+
+async def test_run_batch_reports_per_job_errors(_seed):
+    from app.core.database import async_session
+    from app.services.screening.service import ScreenJobSpec
+
+    # A bad job (unknown screener) becomes an inline error; the good job still runs.
+    provider = _CountingProvider({"588000": _df(_RISING)})
+    service = ScreeningService(provider=provider)
+    jobs = [
+        ScreenJobSpec("nope", "1d", {}),
+        ScreenJobSpec("ma_angle", "1d", {}),
+    ]
+    async with async_session() as session:
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], jobs
+        )
+
+    assert outcomes[0].run is None and outcomes[0].error is not None
+    assert outcomes[1].error is None and outcomes[1].run is not None
+    assert "588000" in [r.code for r in outcomes[1].run.results]
+
+
+async def test_run_batch_all_invalid_skips_fetch(_seed):
+    from app.core.database import async_session
+    from app.services.screening.service import ScreenJobSpec
+
+    # Every job invalid -> no scope resolution / fetch happens, all errors returned.
+    provider = _CountingProvider({"588000": _df(_RISING)})
+    service = ScreeningService(provider=provider)
+    async with async_session() as session:
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], [ScreenJobSpec("nope", "1d", {})]
+        )
+
+    assert len(outcomes) == 1
+    assert outcomes[0].error is not None
+    assert provider.fetch_calls == []
+
+
+def _result_tuples(run):
+    """Comparable ``(code, score, snapshot)`` list for a run's ranked results."""
+    return [(r.code, r.score, r.snapshot) for r in run.results]
+
+
+async def test_run_batch_matches_single_run(_seed):
+    """A batched job is numerically identical to the same standalone ``run()``.
+
+    This pins the indicator pre-warm (shared columns computed once per frame):
+    core-ti reuses an already-present column, so a batched screener must produce
+    exactly what it produces computing fresh. Covers a single-frequency screener
+    and the multi-frequency ``trend_quadrant`` (whose scoring reuses the warmed
+    ``ma_angle`` columns).
+    """
+    from app.core.database import async_session
+    from app.services.screening.service import ScreenJobSpec
+
+    data = {"588000": _df(_RISING), "600519": _df(_FALLING)}
+    async with async_session() as session:
+        single_angle = await ScreeningService(provider=_FakeProvider(dict(data))).run(
+            session, _seed["user_id"], _seed["group_ids"], "ma_angle", {}, "1d"
+        )
+        single_tq = await ScreeningService(provider=_FakeProvider(dict(data))).run(
+            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
+        )
+        outcomes = await ScreeningService(provider=_FakeProvider(dict(data))).run_batch(
+            session,
+            _seed["user_id"],
+            _seed["group_ids"],
+            [ScreenJobSpec("ma_angle", "1d", {}), ScreenJobSpec("trend_quadrant", "1d", {})],
+        )
+
+    by_name = {o.screener: o for o in outcomes}
+    assert _result_tuples(by_name["ma_angle"].run) == _result_tuples(single_angle)
+    assert _result_tuples(by_name["trend_quadrant"].run) == _result_tuples(single_tq)
+
+
+async def test_run_batch_parallel_matches_inline(_seed, monkeypatch):
+    """The process-pool path returns exactly what the inline path returns.
+
+    Forces the fan-out by lowering the work threshold, then compares against the
+    inline evaluation of the same jobs over the same data. Sharding + merge +
+    cross-sectional normalization over the full universe must be order- and
+    value-identical to evaluating the whole universe in one pass.
+    """
+    from app.core.config import get_settings
+    from app.core.database import async_session
+    from app.services.screening.parallel import shutdown_pool
+    from app.services.screening.service import ScreenJobSpec
+
+    codes = [f"60000{i:02d}" for i in range(8)]
+    data = {c: _df(_RISING if i % 2 else _FALLING) for i, c in enumerate(codes)}
+    jobs = [
+        ScreenJobSpec("ma_angle", "1d", {}),
+        ScreenJobSpec("ma_cross", "1d", {}),
+        ScreenJobSpec("trend_quadrant", "1d", {}),
+    ]
+    settings = get_settings()
+
+    async def _run():
+        async with async_session() as session:
+            return await ScreeningService(provider=_FakeProvider(dict(data))).run_batch(
+                session, _seed["user_id"], [], jobs, codes=codes
+            )
+
+    monkeypatch.setattr(settings, "screening_parallel_min_units", 10**9)
+    inline = await _run()
+
+    monkeypatch.setattr(settings, "screening_parallel_min_units", 1)
+    monkeypatch.setattr(settings, "screening_max_workers", 2)
+    try:
+        parallel = await _run()
+    finally:
+        shutdown_pool()
+
+    for a, b in zip(inline, parallel, strict=True):
+        assert a.screener == b.screener and a.error == b.error
+        assert _result_tuples(a.run) == _result_tuples(b.run)
+        assert a.run.skipped == b.run.skipped
+        assert a.run.evaluated == b.run.evaluated
+

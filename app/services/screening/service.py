@@ -11,6 +11,7 @@ from core_data import Frequency
 import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.instrument import InstrumentType
 from app.crud.group import list_group_instruments, list_groups
 from app.services.futures import classify_future_category, future_domain_for_code
@@ -24,7 +25,7 @@ from app.services.screening.screener import (
     is_multi_frequency,
 )
 from app.core.timing import log_timing
-from app.services.indicators import MIN_BARS
+from app.services.indicators import MIN_BARS, get_engine
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
 #: Conventional name of the per-user futures group whose members are excluded.
@@ -46,6 +47,161 @@ class ScreenRun:
     results: list[ScreenResult]
     skipped: list[str]
     evaluated: int
+
+
+@dataclass(frozen=True)
+class ScreenJobSpec:
+    """One screener job within a batch: screener + frequency + params."""
+
+    screener: str
+    frequency: str
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BatchOutcome:
+    """Outcome of one batched job: a successful run or a per-job error."""
+
+    screener: str
+    frequency: str
+    run: ScreenRun | None = None
+    error: str | None = None
+
+
+@dataclass
+class _PreparedJob:
+    """A validated batch job carrying everything compute needs."""
+
+    index: int
+    screener_name: str
+    screener: Any
+    parsed: Any
+    params: dict[str, Any]
+    multi: bool
+    frequencies: list[str]
+    run_frequency: str
+    min_bars: int
+
+
+def _eval_single(
+    screener: Screener,
+    parsed: Any,
+    freq: str,
+    min_bars: int,
+    data: dict[str, pd.DataFrame],
+    name_by_code: dict[str, str],
+) -> tuple[list[ScreenResult], list[str], int]:
+    """Per-code evaluation of a single-frequency screener (no sort/normalize).
+
+    Shared by the sequential path and the process-pool workers, so it stays a
+    plain, picklable module-level function. Returns raw ``(results, skipped,
+    evaluated)``; ordering and cross-sectional normalization are the caller's job.
+    """
+    results: list[ScreenResult] = []
+    skipped: list[str] = []
+    evaluated = 0
+    for code, df in data.items():
+        if len(df) < min_bars:
+            skipped.append(code)
+            continue
+        evaluated += 1
+        hit = screener.evaluate(df, parsed, freq)
+        if hit is None:
+            continue
+        results.append(
+            ScreenResult(
+                code=code,
+                name=name_by_code.get(code, code),
+                score=hit.score,
+                snapshot=hit.snapshot,
+            )
+        )
+    return results, skipped, evaluated
+
+
+def _eval_multi(
+    screener: MultiFrequencyScreener,
+    parsed: Any,
+    min_bars: int,
+    frequencies: list[str],
+    data_by_freq: dict[str, dict[str, pd.DataFrame]],
+    screen_codes: list[str],
+    name_by_code: dict[str, str],
+) -> tuple[list[ScreenResult], list[str], int]:
+    """Per-code evaluation of a multi-frequency screener (no sort/normalize)."""
+    results: list[ScreenResult] = []
+    skipped: list[str] = []
+    evaluated = 0
+    for code in screen_codes:
+        frames: dict[str, pd.DataFrame] = {}
+        ok = True
+        for f in frequencies:
+            df = data_by_freq[f].get(code)
+            if df is None or len(df) < min_bars:
+                ok = False
+                break
+            frames[f] = df
+        if not ok:
+            skipped.append(code)
+            continue
+        evaluated += 1
+        hit = screener.evaluate_multi(frames, parsed)
+        if hit is None:
+            continue
+        results.append(
+            ScreenResult(
+                code=code,
+                name=name_by_code.get(code, code),
+                score=hit.score,
+                snapshot=hit.snapshot,
+            )
+        )
+    return results, skipped, evaluated
+
+
+def _prewarm_frames(
+    jobs: list[Any],
+    data_by_freq: dict[str, dict[str, pd.DataFrame]],
+) -> None:
+    """Compute shared indicator columns once per frame so overlapping jobs reuse.
+
+    Several screeners derive the same core-ti columns (e.g. ``ma_angle_20`` is
+    needed by the angle, the angle-streak and the trend-quadrant screeners).
+    Evaluating them as separate jobs would recompute those columns once per job.
+    Each screener may declare a ``prewarm_indicators(params)`` hint; here we take
+    the union per frequency and compute it on every frame in place. core-ti skips
+    a column that is already present, so each job's own engine call then becomes a
+    lookup. The enrichment is numerically identical to per-job computation.
+
+    Frames come from a fresh fetch (the disk cache deserializes a new object per
+    read), so mutating them in place is local to this batch.
+    """
+    wanted: dict[str, set[tuple[str, tuple[tuple[str, Any], ...]]]] = {}
+    for job in jobs:
+        screener = registry.get(job.screener_name)
+        prewarm = getattr(screener, "prewarm_indicators", None)
+        if prewarm is None:
+            continue
+        parsed = screener.params_model(**job.params)
+        for name, kwargs in prewarm(parsed):
+            item = (name, tuple(sorted(kwargs.items())))
+            for f in job.frequencies:
+                wanted.setdefault(f, set()).add(item)
+    if not wanted:
+        return
+    engine = get_engine()
+    for f, items in wanted.items():
+        frames = data_by_freq.get(f)
+        if not frames:
+            continue
+        for df in frames.values():
+            # Mirror the screeners' own warm-up gate: a frame too short to
+            # evaluate is skipped (the screener returns ``None`` for it anyway),
+            # which also keeps the indicator math off barely-warmed windows.
+            if len(df) < MIN_BARS:
+                continue
+            for name, kwitems in items:
+                getattr(engine, name)(df, **dict(kwitems))
 
 
 class ScreeningService:
@@ -78,12 +234,256 @@ class ScreeningService:
         # A multi-frequency screener declares its own frequencies and ignores the
         # request ``frequency``; only single-frequency screeners validate it.
         freq = frequency or _DEFAULT_FREQUENCY
-        if not multi_frequency and freq not in SUPPORTED_FREQUENCIES:
+        if multi_frequency:
+            frequencies = list(cast(MultiFrequencyScreener, screener).frequencies)
+            run_frequency = "+".join(frequencies)
+        else:
+            self._validate_frequency(screener, screener_name, freq)
+            frequencies = [freq]
+            run_frequency = freq
+
+        with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
+            name_by_code, markets, screen_codes = await self._resolve_scope(
+                session, user_id, group_ids, instrument_type, futures_category, codes
+            )
+
+            min_bars = screener.required_bars(parsed)
+            # Screeners share one warm-up threshold (``MIN_BARS``); fetch at
+            # least that much history. ``max`` keeps room for any future screener
+            # that needs more. Codes with less history fail the skip check below.
+            fetch_bars = max(min_bars, MIN_BARS)
+
+            # Each frequency is an independent blocking fetch; run them
+            # concurrently off the event loop so they overlap.
+            fetched = await asyncio.gather(
+                *[
+                    asyncio.to_thread(
+                        self._provider.fetch,
+                        screen_codes,
+                        min_bars=fetch_bars,
+                        freq=f,
+                        markets=markets,
+                    )
+                    for f in frequencies
+                ]
+            )
+            data_by_freq = {f: fetched[i][0] for i, f in enumerate(frequencies)}
+
+            if multi_frequency:
+                base_skipped = sorted({code for _data, sk in fetched for code in sk})
+                results, skipped, evaluated = self._compute_multi(
+                    cast(MultiFrequencyScreener, screener),
+                    parsed,
+                    min_bars,
+                    frequencies,
+                    data_by_freq,
+                    base_skipped,
+                    screen_codes,
+                    name_by_code,
+                )
+            else:
+                results, skipped, evaluated = self._compute_single(
+                    cast(Screener, screener),
+                    parsed,
+                    freq,
+                    min_bars,
+                    data_by_freq[freq],
+                    list(fetched[0][1]),
+                    name_by_code,
+                )
+
+        results = self._normalize(screener, results)
+        return ScreenRun(
+            screener=screener_name,
+            frequency=run_frequency,
+            results=results,
+            skipped=skipped,
+            evaluated=evaluated,
+        )
+
+    async def run_batch(
+        self,
+        session: AsyncSession,
+        user_id: int,
+        group_ids: list[int],
+        jobs: list[ScreenJobSpec],
+        instrument_type: InstrumentType | None = None,
+        futures_category: str | None = None,
+        codes: list[str] | None = None,
+    ) -> list[BatchOutcome]:
+        """Run many screener jobs over a single shared scope and data fetch.
+
+        The frontend issues one ``(screener, frequency, params)`` job per column.
+        Running them as independent requests repeats the scope resolution and —
+        worse — re-fetches and re-deserializes the same per-frequency frames once
+        per job, all contending on the GIL and the single event loop. This
+        batches the work: resolve the scope once, fetch each distinct frequency
+        once, then evaluate every job over the shared frames. Invalid jobs
+        (unknown screener, bad params or frequency) become per-job errors instead
+        of failing the whole batch. Outcomes are returned in input order.
+        """
+        outcomes: list[BatchOutcome | None] = [None] * len(jobs)
+        prepared: list[_PreparedJob] = []
+        for index, job in enumerate(jobs):
+            try:
+                screener = self._registry.get(job.screener)
+                parsed = screener.params_model(**(job.params or {}))
+                multi = is_multi_frequency(screener)
+                freq = job.frequency or _DEFAULT_FREQUENCY
+                if multi:
+                    frequencies = list(cast(MultiFrequencyScreener, screener).frequencies)
+                    run_frequency = "+".join(frequencies)
+                else:
+                    self._validate_frequency(screener, job.screener, freq)
+                    frequencies = [freq]
+                    run_frequency = freq
+            except (KeyError, ValueError, TypeError) as exc:
+                outcomes[index] = BatchOutcome(
+                    screener=job.screener, frequency=job.frequency, error=str(exc)
+                )
+                continue
+            prepared.append(
+                _PreparedJob(
+                    index=index,
+                    screener_name=job.screener,
+                    screener=screener,
+                    parsed=parsed,
+                    params=dict(job.params or {}),
+                    multi=multi,
+                    frequencies=frequencies,
+                    run_frequency=run_frequency,
+                    min_bars=screener.required_bars(parsed),
+                )
+            )
+
+        if prepared:
+            from app.services.screening.parallel import (
+                ShardJob,
+                auto_workers,
+                evaluate_shard,
+                run_parallel,
+            )
+
+            settings = get_settings()
+            workers = auto_workers(settings.screening_max_workers)
+            with log_timing(
+                "screen.batch", threshold_ms=1500, jobs=len(prepared)
+            ) as span:
+                name_by_code, markets, screen_codes = await self._resolve_scope(
+                    session, user_id, group_ids, instrument_type, futures_category, codes
+                )
+
+                # Fetch each distinct frequency once, at the largest bar
+                # requirement across the jobs that use it. Cache hits return the
+                # full stored history regardless, so the per-job ``min_bars`` skip
+                # check inside compute stays correct for jobs needing fewer bars.
+                freq_bars: dict[str, int] = {}
+                for job in prepared:
+                    need = max(job.min_bars, MIN_BARS)
+                    for f in job.frequencies:
+                        freq_bars[f] = max(freq_bars.get(f, 0), need)
+
+                freqs = list(freq_bars)
+                fetched = await asyncio.gather(
+                    *[
+                        asyncio.to_thread(
+                            self._provider.fetch,
+                            screen_codes,
+                            min_bars=freq_bars[f],
+                            freq=f,
+                            markets=markets,
+                        )
+                        for f in freqs
+                    ]
+                )
+                data_by_freq = {f: fetched[i][0] for i, f in enumerate(freqs)}
+                skipped_by_freq = {f: fetched[i][1] for i, f in enumerate(freqs)}
+
+                shard_jobs = [
+                    ShardJob(
+                        index=job.index,
+                        screener_name=job.screener_name,
+                        params=job.params,
+                        multi=job.multi,
+                        frequencies=tuple(job.frequencies),
+                        min_bars=job.min_bars,
+                    )
+                    for job in prepared
+                ]
+
+                # The per-code compute is pure-Python and GIL-bound, so neither
+                # asyncio nor threads parallelize it; a large universe fans out
+                # across CPU cores via a process pool, while small batches run
+                # inline to dodge the fork/pickle overhead. Either way the work
+                # runs off the event loop. ``_prewarm_frames`` (inside the shard)
+                # computes shared indicator columns once so overlapping jobs reuse
+                # them. Results are merged and normalized over the full universe.
+                units = len(screen_codes) * max(1, len(shard_jobs))
+                use_parallel = (
+                    workers > 1
+                    and len(screen_codes) > 1
+                    and units >= settings.screening_parallel_min_units
+                )
+                if use_parallel:
+                    merged = await asyncio.to_thread(
+                        run_parallel,
+                        shard_jobs,
+                        data_by_freq,
+                        screen_codes,
+                        name_by_code,
+                        workers,
+                    )
+                else:
+                    merged = await asyncio.to_thread(
+                        evaluate_shard,
+                        shard_jobs,
+                        data_by_freq,
+                        screen_codes,
+                        name_by_code,
+                    )
+                span["codes"] = len(screen_codes)
+                span["parallel"] = use_parallel
+                if use_parallel:
+                    span["workers"] = min(workers, len(screen_codes))
+
+                # Rank ties by the code's position in the universe so the result
+                # order is independent of how the work was sharded (a shard fan-out
+                # otherwise concatenates equal-score rows in worker order).
+                code_order = {code: i for i, code in enumerate(screen_codes)}
+                for job in prepared:
+                    raw_results, eval_skipped, evaluated = merged[job.index]
+                    base = {
+                        code
+                        for f in job.frequencies
+                        for code in skipped_by_freq.get(f, [])
+                    }
+                    skipped = sorted(base | set(eval_skipped))
+                    ranked = sorted(
+                        raw_results,
+                        key=lambda r: (-r.score, code_order.get(r.code, len(code_order))),
+                    )
+                    results = self._normalize(job.screener, ranked)
+                    outcomes[job.index] = BatchOutcome(
+                        screener=job.screener_name,
+                        frequency=job.run_frequency,
+                        run=ScreenRun(
+                            screener=job.screener_name,
+                            frequency=job.run_frequency,
+                            results=results,
+                            skipped=skipped,
+                            evaluated=evaluated,
+                        ),
+                    )
+
+        return cast("list[BatchOutcome]", outcomes)
+
+    def _validate_frequency(self, screener: Any, screener_name: str, freq: str) -> None:
+        """Reject an unsupported or screener-disallowed single-frequency request."""
+        if freq not in SUPPORTED_FREQUENCIES:
             raise ValueError(
                 f"Unsupported frequency '{freq}'. "
                 f"Supported: {list(SUPPORTED_FREQUENCIES)}"
             )
-
         # Screeners may restrict which frequencies they support (e.g. momentum
         # only supports daily).
         supported = getattr(screener, "supported_frequencies", None)
@@ -93,162 +493,126 @@ class ScreeningService:
                 f"{supported}, got '{freq}'."
             )
 
-        with log_timing("screen.run", threshold_ms=1500, screener=screener_name, freq=freq):
-            # Scope resolution. ``codes`` is an ad-hoc code list (e.g. ETF
-            # constituents) that bypasses the DB entirely: no instrument rows,
-            # no futures category narrowing or blacklist. ``instrument_type``
-            # screens every instrument of that type (including ungrouped ones);
-            # otherwise the union of the given groups.
-            markets: dict[str, str] = {}
-            if codes:
-                name_by_code = {c: c for c in codes}
-            else:
-                if instrument_type is not None:
-                    instruments = await resolve_by_type(session, user_id, instrument_type)
-                else:
-                    instruments = await resolve_instruments(session, user_id, group_ids)
+    async def _resolve_scope(
+        self,
+        session: AsyncSession,
+        user_id: int,
+        group_ids: list[int],
+        instrument_type: InstrumentType | None,
+        futures_category: str | None,
+        codes: list[str] | None,
+    ) -> tuple[dict[str, str], dict[str, str], list[str]]:
+        """Resolve the screen scope to ``(name_by_code, markets, screen_codes)``.
 
-                # Futures-only: narrow to the requested category
-                # (index/continuous/main) and drop blacklisted contracts.
-                # Non-futures instruments are untouched.
-                if futures_category is not None:
-                    instruments = [
-                        inst
-                        for inst in instruments
-                        if inst.type != InstrumentType.FUTURES
-                        or classify_future_category(inst.code) == futures_category
-                    ]
-                blacklist = await self._blacklisted_futures_codes(session, user_id)
-                if blacklist:
-                    instruments = [inst for inst in instruments if inst.code not in blacklist]
+        ``codes`` is an ad-hoc code list (e.g. ETF constituents) that bypasses the
+        DB entirely: no instrument rows, no futures category narrowing or
+        blacklist. ``instrument_type`` screens every instrument of that type
+        (including ungrouped ones); otherwise the union of the given groups.
+        """
+        markets: dict[str, str] = {}
+        if codes:
+            name_by_code = {c: c for c in codes}
+            return name_by_code, markets, list(name_by_code)
 
-                name_by_code = {inst.code: inst.name for inst in instruments}
-                # Route each futures code to its nanhua market domain;
-                # equities/ETFs stay on the default backend.
-                markets = {
-                    inst.code: future_domain_for_code(inst.code)
-                    for inst in instruments
-                    if inst.type == InstrumentType.FUTURES
-                }
+        if instrument_type is not None:
+            instruments = await resolve_by_type(session, user_id, instrument_type)
+        else:
+            instruments = await resolve_instruments(session, user_id, group_ids)
 
-            screen_codes = list(name_by_code)
+        # Futures-only: narrow to the requested category (index/continuous/main)
+        # and drop blacklisted contracts. Non-futures instruments are untouched.
+        if futures_category is not None:
+            instruments = [
+                inst
+                for inst in instruments
+                if inst.type != InstrumentType.FUTURES
+                or classify_future_category(inst.code) == futures_category
+            ]
+        blacklist = await self._blacklisted_futures_codes(session, user_id)
+        if blacklist:
+            instruments = [inst for inst in instruments if inst.code not in blacklist]
 
-            min_bars = screener.required_bars(parsed)
-            # Screeners share one warm-up threshold (``MIN_BARS``); fetch at
-            # least that much history. ``max`` keeps room for any future screener
-            # that needs more. Codes with less history fail the skip check below.
-            fetch_bars = max(min_bars, MIN_BARS)
+        name_by_code = {inst.code: inst.name for inst in instruments}
+        # Route each futures code to its nanhua market domain; equities/ETFs stay
+        # on the default backend.
+        markets = {
+            inst.code: future_domain_for_code(inst.code)
+            for inst in instruments
+            if inst.type == InstrumentType.FUTURES
+        }
+        return name_by_code, markets, list(name_by_code)
 
-            results: list[ScreenResult] = []
-            evaluated = 0
-            if multi_frequency:
-                mf = cast(MultiFrequencyScreener, screener)
-                frequencies = mf.frequencies
-                run_frequency = "+".join(frequencies)
-                # Each declared frequency is an independent blocking fetch; run
-                # them concurrently off the event loop so they overlap.
-                fetched = await asyncio.gather(
-                    *[
-                        asyncio.to_thread(
-                            self._provider.fetch,
-                            screen_codes,
-                            min_bars=fetch_bars,
-                            freq=f,
-                            markets=markets,
-                        )
-                        for f in frequencies
-                    ]
+    def _compute_single(
+        self,
+        screener: Screener,
+        parsed: Any,
+        freq: str,
+        min_bars: int,
+        data: dict[str, pd.DataFrame],
+        base_skipped: list[str],
+        name_by_code: dict[str, str],
+    ) -> tuple[list[ScreenResult], list[str], int]:
+        """Evaluate a single-frequency screener over already-fetched frames."""
+        with log_timing("screen.compute", threshold_ms=200) as span:
+            results, eval_skipped, evaluated = _eval_single(
+                screener, parsed, freq, min_bars, data, name_by_code
+            )
+            results.sort(key=lambda r: r.score, reverse=True)
+            skipped = sorted(set(base_skipped) | set(eval_skipped))
+            span["evaluated"] = evaluated
+            span["matched"] = len(results)
+        return results, skipped, evaluated
+
+    def _compute_multi(
+        self,
+        screener: MultiFrequencyScreener,
+        parsed: Any,
+        min_bars: int,
+        frequencies: list[str],
+        data_by_freq: dict[str, dict[str, pd.DataFrame]],
+        base_skipped: list[str],
+        screen_codes: list[str],
+        name_by_code: dict[str, str],
+    ) -> tuple[list[ScreenResult], list[str], int]:
+        """Evaluate a multi-frequency screener over already-fetched frames."""
+        with log_timing("screen.compute", threshold_ms=200) as span:
+            results, eval_skipped, evaluated = _eval_multi(
+                screener, parsed, min_bars, frequencies, data_by_freq, screen_codes, name_by_code
+            )
+            results.sort(key=lambda r: r.score, reverse=True)
+            skipped = list(base_skipped)
+            seen = set(skipped)
+            for code in eval_skipped:
+                if code not in seen:
+                    skipped.append(code)
+                    seen.add(code)
+            span["evaluated"] = evaluated
+            span["matched"] = len(results)
+        return results, skipped, evaluated
+
+    def _normalize(
+        self, screener: Any, results: list[ScreenResult]
+    ) -> list[ScreenResult]:
+        """Cross-sectional z-score normalization for screeners that declare it."""
+        if not (getattr(screener, "cross_sectional", False) and results):
+            return results
+        scores = np.array([r.score for r in results], dtype=np.float64)
+        mean = scores.mean()
+        std = scores.std(ddof=0)
+        normalized: list[ScreenResult] = []
+        for r in results:
+            snap = dict(r.snapshot)
+            snap["raw_score"] = round(r.score, 4)
+            z = 0.0 if std == 0 else (r.score - mean) / std
+            normalized.append(
+                ScreenResult(
+                    code=r.code,
+                    name=r.name,
+                    score=round(float(z), 4),
+                    snapshot=snap,
                 )
-                data_by_freq = {f: fetched[i][0] for i, f in enumerate(frequencies)}
-                skipped = sorted({code for _data, sk in fetched for code in sk})
-                with log_timing("screen.compute", threshold_ms=200) as span:
-                    for code in screen_codes:
-                        # Evaluable only if every declared frequency has a
-                        # sufficiently warmed-up series; otherwise skip.
-                        frames: dict[str, pd.DataFrame] = {}
-                        ok = True
-                        for f in frequencies:
-                            df = data_by_freq[f].get(code)
-                            if df is None or len(df) < min_bars:
-                                ok = False
-                                break
-                            frames[f] = df
-                        if not ok:
-                            if code not in skipped:
-                                skipped.append(code)
-                            continue
-                        evaluated += 1
-                        hit = mf.evaluate_multi(frames, parsed)
-                        if hit is None:
-                            continue
-                        results.append(
-                            ScreenResult(
-                                code=code,
-                                name=name_by_code.get(code, code),
-                                score=hit.score,
-                                snapshot=hit.snapshot,
-                            )
-                        )
-                    results.sort(key=lambda r: r.score, reverse=True)
-                    span["evaluated"] = evaluated
-                    span["matched"] = len(results)
-            else:
-                sf = cast(Screener, screener)
-                run_frequency = freq
-                # ``fetch`` is blocking (network IO); run it off the event loop so
-                # concurrent screen requests can overlap their data fetches.
-                data, skipped = await asyncio.to_thread(
-                    self._provider.fetch, screen_codes, min_bars=fetch_bars, freq=freq, markets=markets
-                )
-                with log_timing("screen.compute", threshold_ms=200) as span:
-                    for code, df in data.items():
-                        if len(df) < min_bars:
-                            skipped.append(code)
-                            continue
-                        evaluated += 1
-                        hit = sf.evaluate(df, parsed, freq)
-                        if hit is None:
-                            continue
-                        results.append(
-                            ScreenResult(
-                                code=code,
-                                name=name_by_code.get(code, code),
-                                score=hit.score,
-                                snapshot=hit.snapshot,
-                            )
-                        )
-                    results.sort(key=lambda r: r.score, reverse=True)
-                    skipped = sorted(set(skipped))
-                    span["evaluated"] = evaluated
-                    span["matched"] = len(results)
-
-        # Cross-sectional z-score normalization for screeners that declare it.
-        if getattr(screener, "cross_sectional", False) and results:
-            scores = np.array([r.score for r in results], dtype=np.float64)
-            mean = scores.mean()
-            std = scores.std(ddof=0)
-            normalized: list[ScreenResult] = []
-            for r in results:
-                snap = dict(r.snapshot)
-                snap["raw_score"] = round(r.score, 4)
-                z = 0.0 if std == 0 else (r.score - mean) / std
-                normalized.append(
-                    ScreenResult(
-                        code=r.code,
-                        name=r.name,
-                        score=round(float(z), 4),
-                        snapshot=snap,
-                    )
-                )
-            results = sorted(normalized, key=lambda r: r.score, reverse=True)
-
-        return ScreenRun(
-            screener=screener_name,
-            frequency=run_frequency,
-            results=results,
-            skipped=skipped,
-            evaluated=evaluated,
-        )
+            )
+        return sorted(normalized, key=lambda r: r.score, reverse=True)
 
     async def _blacklisted_futures_codes(
         self, session: AsyncSession, user_id: int
