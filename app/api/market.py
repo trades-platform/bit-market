@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from core_data import Adjust
 from core_data import batch_klines as fetch_klines_batch
 from core_data import get_kline as fetch_kline
 from core_data import get_members as fetch_members
@@ -120,9 +121,13 @@ def _load_ohlc_batch_cached(
         return _load_ohlc_batch(codes, interval, start, market)
 
     source = "nanhua" if market and market.startswith("cn_future") else "default"
+    # Match the screening provider's adjust label so both paths share entries.
+    # core-data already fetches forward-adjusted bars by default, so this only
+    # corrects the cache key (no change to the fetched data).
+    adjust = str(Adjust.FORWARD)
     keys: dict[str, CacheKey] = {
         code: CacheKey(
-            source=source, market=market, code=code, freq=interval, adjust="default"
+            source=source, market=market, code=code, freq=interval, adjust=adjust
         )
         for code in codes
     }
