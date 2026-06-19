@@ -22,7 +22,7 @@ import {
   createGroup,
   deleteGroup,
   listGroups,
-  listGroupInstruments,
+  listMemberships,
   removeInstrumentFromGroup,
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
@@ -313,14 +313,15 @@ async function loadAll() {
     instruments.value = instList
     groups.value = groupList
 
+    // One request for the whole membership map (group_id ↔ instrument_id),
+    // instead of a per-group fan-out that floods the server with N requests.
     const map = new Map<number, Set<number>>()
-    const memberLists = await Promise.all(
-      groupList.map((g) => listGroupInstruments(g.id).then((items) => ({ group: g, items }))),
-    )
-    for (const { group, items } of memberLists) {
-      for (const item of items) {
-        if (!map.has(item.id)) map.set(item.id, new Set())
-        map.get(item.id)!.add(group.id)
+    const memberships = await listMemberships()
+    for (const [gid, instrumentIds] of Object.entries(memberships)) {
+      const groupId = Number(gid)
+      for (const instrumentId of instrumentIds) {
+        if (!map.has(instrumentId)) map.set(instrumentId, new Set())
+        map.get(instrumentId)!.add(groupId)
       }
     }
     membership.value = map

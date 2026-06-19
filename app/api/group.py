@@ -65,6 +65,25 @@ async def list_groups(
     return await group_crud.list_groups(db, user.id, type)
 
 
+@router.get("/memberships", response_model=dict[int, list[int]])
+async def list_memberships(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[int, list[int]]:
+    """Map each group id to its member instrument ids, in one query.
+
+    Compact shape (``{group_id: [instrument_id, ...]}``) so the field names are
+    never repeated per link; lets the client build its membership map without a
+    per-group fan-out. The payload is integer-only and gzips well even when a
+    market (e.g. A-shares) has thousands of instruments.
+    """
+    pairs = await group_crud.list_memberships(db, user.id)
+    grouped: dict[int, list[int]] = {}
+    for group_id, instrument_id in pairs:
+        grouped.setdefault(group_id, []).append(instrument_id)
+    return grouped
+
+
 @router.delete(
     "/{group_id}",
     status_code=status.HTTP_204_NO_CONTENT,

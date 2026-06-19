@@ -59,6 +59,22 @@ async def list_group_instruments(
     return list(result.scalars().all())
 
 
+async def list_memberships(
+    session: AsyncSession, user_id: int
+) -> list[tuple[int, int]]:
+    """Return every ``(group_id, instrument_id)`` link for the user's groups.
+
+    One query for the whole membership map, letting the client avoid an N+1
+    fan-out of per-group member requests.
+    """
+    result = await session.execute(
+        select(InstrumentGroupLink.group_id, InstrumentGroupLink.instrument_id)
+        .join(Group, Group.id == InstrumentGroupLink.group_id)
+        .where(Group.user_id == user_id)
+    )
+    return [(gid, iid) for gid, iid in result.all()]
+
+
 async def add_instrument_to_group(
     session: AsyncSession, user_id: int, group: Group, instrument_id: int
 ) -> Instrument | None:

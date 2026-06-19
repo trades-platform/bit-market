@@ -7,6 +7,9 @@ export interface Group {
   name: string
 }
 
+// group_id -> instrument_ids, the compact membership map for one user.
+export type GroupMemberships = Record<number, number[]>
+
 export async function listGroups(type?: InstrumentType): Promise<Group[]> {
   const { data } = await client.get<Group[]>("/groups", {
     params: type ? { type } : undefined,
@@ -25,6 +28,11 @@ export async function deleteGroup(id: number): Promise<void> {
 
 export async function listGroupInstruments(groupId: number): Promise<Instrument[]> {
   const { data } = await client.get<Instrument[]>(`/groups/${groupId}/instruments`)
+  return data
+}
+
+export async function listMemberships(): Promise<GroupMemberships> {
+  const { data } = await client.get<GroupMemberships>("/groups/memberships")
   return data
 }
 
