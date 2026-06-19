@@ -10,10 +10,13 @@ payload is dispatched only when the job emits a non-null one.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import async_session
@@ -21,8 +24,14 @@ from app.models.scheduled_job import JobRun, ScheduledJob
 from app.services.scheduler.channels import ChannelContext, dispatch
 from app.services.scheduler.context import JobContext, KlineAccessor
 from app.services.scheduler.registry import job_registry
+from app.services.scheduler.triggers import AFTER_JOB_KIND, parse_after_job_parent
 
 logger = structlog.get_logger(__name__)
+
+#: Upper bound on how deep a completion chain may propagate. A misconfigured
+#: cycle (A->B->A) or runaway fan-out is stopped once a chained run reaches this
+#: depth, so the scheduler can never start jobs indefinitely.
+MAX_CHAIN_DEPTH = 16
 
 
 @dataclass
@@ -31,6 +40,9 @@ class JobRuntime:
 
     kline: KlineAccessor
     settings: Settings
+    #: Starts a dependent (``after_job``) run as a one-shot. Injected by the
+    #: scheduler entry point; ``None`` (e.g. in unit tests) disables fan-out.
+    start_chained: Callable[[int, int], None] | None = None
 
 
 def _utcnow() -> datetime:
@@ -38,8 +50,13 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-async def run_job(job_id: int, runtime: JobRuntime) -> None:
-    """Run the job identified by ``job_id``. Never raises."""
+async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
+    """Run the job identified by ``job_id``. Never raises.
+
+    ``depth`` is the position of this run within a completion chain (0 for a
+    clock-triggered run). Children started by this run's fan-out receive
+    ``depth + 1`` so a cyclic configuration is bounded by ``MAX_CHAIN_DEPTH``.
+    """
     started_at = _utcnow()
     start_perf = time.perf_counter()
 
@@ -106,3 +123,56 @@ async def run_job(job_id: int, runtime: JobRuntime) -> None:
             await dispatch(job.channels or [], payload, channel_ctx)
 
         await db.commit()
+
+        # Completion fan-out: start dependent ``after_job`` children regardless
+        # of whether this run succeeded or failed. A parent that never executed
+        # (missing/disabled) returns early above and so starts nothing.
+        await _fan_out_children(db, job_id, runtime, depth)
+
+
+async def _fan_out_children(
+    db: AsyncSession, parent_id: int, runtime: JobRuntime, depth: int
+) -> None:
+    """Start every enabled ``after_job`` child whose ``parent_id`` matches.
+
+    Never raises: a fan-out failure must not break the parent's run contract.
+    """
+    if runtime.start_chained is None:
+        return
+    if depth >= MAX_CHAIN_DEPTH:
+        logger.error(
+            "scheduler.chain.depth_exceeded",
+            parent_id=parent_id,
+            depth=depth,
+            max_depth=MAX_CHAIN_DEPTH,
+        )
+        return
+
+    try:
+        rows = (
+            await db.execute(
+                select(ScheduledJob.id, ScheduledJob.trigger_params).where(
+                    ScheduledJob.enabled.is_(True),
+                    ScheduledJob.trigger_kind == AFTER_JOB_KIND,
+                )
+            )
+        ).all()
+    except Exception as exc:  # noqa: BLE001 - fan-out must not break the run
+        logger.error("scheduler.chain.lookup_failed", parent_id=parent_id, error=str(exc))
+        return
+
+    for child_id, trigger_params in rows:
+        try:
+            if parse_after_job_parent(trigger_params or {}) != parent_id:
+                continue
+        except Exception:  # noqa: BLE001 - skip malformed child specs
+            continue
+        try:
+            runtime.start_chained(child_id, depth + 1)
+        except Exception as exc:  # noqa: BLE001 - one bad child must not block others
+            logger.error(
+                "scheduler.chain.start_failed",
+                parent_id=parent_id,
+                child_id=child_id,
+                error=str(exc),
+            )

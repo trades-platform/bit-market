@@ -10,22 +10,25 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import structlog
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 
 from app.core.config import get_settings
 from app.core.database import init_db
 from app.core.logging import init_logging
 from app.main import configure_market_data
-from app.scheduler.manager import SchedulerManager
+from app.scheduler.manager import MAX_INSTANCES, MISFIRE_GRACE_SECONDS, SchedulerManager
 from app.scheduler.prewarm import LOOKAHEAD_SECONDS, KlinePrewarmer
 from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
-from app.services.scheduler.runner import JobRuntime
+from app.services.scheduler.runner import JobRuntime, run_job
 
 logger = structlog.get_logger(__name__)
 
@@ -54,6 +57,26 @@ async def _run() -> None:
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(TIMEZONE))
     kline = KlineCache(ttl_seconds=KLINE_CACHE_TTL_SECONDS)
     runtime = JobRuntime(kline=kline, settings=settings)
+
+    def start_chained(child_id: int, depth: int) -> None:
+        """Start a dependent ``after_job`` run immediately as a one-shot.
+
+        Uses a ``chain-`` id namespace (distinct from the reconcile-managed
+        ``job-`` ids) with a unique token, so a chained run is never cancelled by
+        a reconcile cycle and rapid successive triggers never collide.
+        """
+        scheduler.add_job(
+            run_job,
+            trigger=DateTrigger(run_date=datetime.now(ZoneInfo(TIMEZONE))),
+            args=[child_id, runtime, depth],
+            id=f"chain-{child_id}-{uuid4().hex[:8]}",
+            name=f"chain-{child_id}",
+            max_instances=MAX_INSTANCES,
+            misfire_grace_time=MISFIRE_GRACE_SECONDS,
+            coalesce=True,
+        )
+
+    runtime.start_chained = start_chained
     manager = SchedulerManager(scheduler, runtime)
     prewarmer = KlinePrewarmer(kline)
 

@@ -15,7 +15,7 @@ from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
 from app.services.scheduler.registry import job_registry
 from app.services.scheduler.runner import JobRuntime, run_job
-
+from app.services.scheduler.runner import MAX_CHAIN_DEPTH
 
 class _FakeKline:
     def __init__(self, closes: list[float] | None = None) -> None:
@@ -185,3 +185,157 @@ async def test_scheduler_fires_and_executes_job():
     assert job.last_run_at is not None
     assert job.last_state == {"streak": 3}
     assert len(alerts) == 1
+
+
+# --- Completion fan-out (job chaining) ---------------------------------------
+
+
+class _Recorder:
+    """Records ``start_chained(child_id, depth)`` calls for assertions."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, int]] = []
+
+    def __call__(self, child_id: int, depth: int) -> None:
+        self.calls.append((child_id, depth))
+
+
+async def _make_child(parent_id: int, **overrides) -> int:
+    return await _make_job(
+        trigger_kind="after_job",
+        trigger_params={"parent_id": parent_id},
+        **overrides,
+    )
+
+
+async def test_child_started_on_parent_success():
+    parent = await _make_job(params={"ma_period": 5, "hit_range": [1, 10]})
+    child = await _make_child(parent, name="child")
+
+    rec = _Recorder()
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = rec
+    await run_job(parent, runtime)
+
+    assert rec.calls == [(child, 1)]
+
+
+async def test_child_started_on_parent_failure():
+    @job_registry.job(name="_test_boom_chain")
+    async def _boom(ctx, state, **_):
+        raise RuntimeError("kaboom")
+
+    parent = await _make_job(job_name="_test_boom_chain")
+    child = await _make_child(parent, name="child")
+
+    rec = _Recorder()
+    runtime = _runtime()
+    runtime.start_chained = rec
+    await run_job(parent, runtime)  # parent fails but child must still fire
+
+    assert rec.calls == [(child, 1)]
+
+
+async def test_parent_without_children_starts_nothing():
+    parent = await _make_job(params={"ma_period": 5, "hit_range": [1, 10]})
+
+    rec = _Recorder()
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = rec
+    await run_job(parent, runtime)
+
+    assert rec.calls == []
+
+
+async def test_one_parent_fans_out_to_many():
+    parent = await _make_job(params={"ma_period": 5, "hit_range": [1, 10]})
+    b = await _make_child(parent, name="B")
+    c = await _make_child(parent, name="C")
+
+    rec = _Recorder()
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = rec
+    await run_job(parent, runtime)
+
+    assert sorted(rec.calls) == sorted([(b, 1), (c, 1)])
+
+
+async def test_three_step_chain_runs_in_order():
+    from app.core.database import async_session
+
+    a = await _make_job(name="A", params={"ma_period": 5, "hit_range": [1, 10]})
+    b = await _make_child(a, name="B", params={"ma_period": 5, "hit_range": [1, 10]})
+    c = await _make_child(b, name="C", params={"ma_period": 5, "hit_range": [1, 10]})
+
+    started: list[tuple[int, int]] = []
+    pending: list[tuple[int, int]] = []
+
+    def start_chained(child_id: int, depth: int) -> None:
+        started.append((child_id, depth))
+        pending.append((child_id, depth))
+
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = start_chained
+
+    await run_job(a, runtime)
+    while pending:  # drain the chain like the scheduler would
+        cid, depth = pending.pop(0)
+        await run_job(cid, runtime, depth)
+
+    assert started == [(b, 1), (c, 2)]
+    # Each job in the chain wrote its own audit row.
+    async with async_session() as db:
+        for jid in (a, b, c):
+            runs = (
+                await db.execute(select(JobRun).where(JobRun.job_id == jid))
+            ).scalars().all()
+            assert [r.status for r in runs] == ["ok"]
+
+
+async def test_cyclic_chain_is_bounded():
+    # A and B reference each other; the depth guard must stop the runaway loop.
+    a = await _make_job(name="A", params={"ma_period": 5, "hit_range": [1, 10]})
+    b = await _make_job(name="B", params={"ma_period": 5, "hit_range": [1, 10]})
+    # Make them after_job rows pointing at each other.
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        ja, jb = await db.get(ScheduledJob, a), await db.get(ScheduledJob, b)
+        ja.trigger_kind = jb.trigger_kind = "after_job"
+        ja.trigger_params = {"parent_id": b}
+        jb.trigger_params = {"parent_id": a}
+        await db.commit()
+
+    started: list[tuple[int, int]] = []
+    pending: list[tuple[int, int]] = []
+
+    def start_chained(child_id: int, depth: int) -> None:
+        started.append((child_id, depth))
+        pending.append((child_id, depth))
+
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = start_chained
+
+    await run_job(a, runtime, 0)
+    while pending:
+        cid, depth = pending.pop(0)
+        await run_job(cid, runtime, depth)
+
+    # Terminates, and never propagates beyond the bound.
+    assert len(started) == MAX_CHAIN_DEPTH
+    assert max(depth for _, depth in started) == MAX_CHAIN_DEPTH
+
+
+async def test_disabled_parent_starts_no_children():
+    parent = await _make_job(
+        params={"ma_period": 5, "hit_range": [1, 10]}, enabled=False
+    )
+    await _make_child(parent, name="child")
+
+    rec = _Recorder()
+    runtime = _runtime(_closes_with_streak(3))
+    runtime.start_chained = rec
+    await run_job(parent, runtime)  # disabled -> never executes -> no fan-out
+
+    assert rec.calls == []
+

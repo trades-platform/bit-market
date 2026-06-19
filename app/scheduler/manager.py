@@ -23,7 +23,7 @@ from sqlalchemy import select
 from app.core.database import async_session
 from app.models.scheduled_job import ScheduledJob
 from app.services.scheduler.runner import JobRuntime, run_job
-from app.services.scheduler.triggers import build_trigger
+from app.services.scheduler.triggers import AFTER_JOB_KIND, build_trigger, parse_after_job_parent
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +71,26 @@ class SchedulerManager:
 
     def _add_or_update(self, job: ScheduledJob) -> None:
         job_id = _job_id(job.id)
+        if job.trigger_kind == AFTER_JOB_KIND:
+            # Completion-triggered rows are not clock-scheduled: validate the
+            # parent reference, drop any stale recurring job, and just remember
+            # the signature so reconcile treats them as dormant-but-known.
+            try:
+                parse_after_job_parent(job.trigger_params or {})
+            except Exception as exc:  # noqa: BLE001 - bad spec must not break reconcile
+                logger.error(
+                    "scheduler.reconcile.bad_after_job",
+                    job_id=job.id,
+                    name=job.name,
+                    error=str(exc),
+                )
+                self._signatures.pop(job_id, None)
+                return
+            if self._scheduler.get_job(job_id) is not None:
+                self._scheduler.remove_job(job_id)
+            self._signatures[job_id] = _signature(job)
+            return
+
         try:
             trigger = build_trigger(
                 job.trigger_kind, job.trigger_params or {}, frequency=job.frequency
@@ -120,3 +140,8 @@ class SchedulerManager:
             if existing.id.startswith("job-") and existing.id not in wanted:
                 self._scheduler.remove_job(existing.id)
                 self._signatures.pop(existing.id, None)
+
+        # Drop signatures for rows that vanished. Dormant ``after_job`` rows have
+        # no scheduler job to trigger the removal above, so prune them here too.
+        for stale in self._signatures.keys() - wanted:
+            self._signatures.pop(stale, None)

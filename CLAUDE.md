@@ -58,3 +58,17 @@ uv run ruff check .          # Lint
 - All routes use `async def`
 - Commit messages use `Signed-off-by:` trailer
 
+## Scheduler
+
+- Dedicated single process (`python -m app.scheduler`); DB `scheduled_jobs` is
+  the source of truth, reconciled ~every 60s.
+- Trigger kinds: `fixed_time` (one clock time), `windowed` (in-session grid),
+  and `after_job` (job chaining).
+- **Job chaining** (`after_job`): set `trigger_kind="after_job"` and
+  `trigger_params={"parent_id": <id>}`. The row is **not** clock-scheduled; it
+  starts as a one-shot the moment its parent finishes. Semantics:
+  - Fires on parent **completion regardless of outcome** (`ok` or `error`); a
+    parent that never executes (disabled/missing) starts nothing.
+  - Composes into chains (A→B→C) and fans out 1→N (many children per parent).
+  - Each job writes its own `job_runs` audit row (no pipeline-level record).
+  - A depth guard (`MAX_CHAIN_DEPTH`, runner.py) bounds cyclic/runaway configs.

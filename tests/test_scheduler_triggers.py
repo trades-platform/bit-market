@@ -7,6 +7,7 @@ import pytest
 
 from app.services.scheduler.triggers import (
     build_trigger,
+    parse_after_job_parent,
     parse_duration,
     windowed_points,
 )
@@ -117,6 +118,22 @@ def test_windowed_explicit_every_overrides_frequency():
 def test_windowed_missing_every_without_frequency_raises():
     with pytest.raises(ValueError):
         build_trigger("windowed", {"sessions": [["09:30", "10:00"]]})
+
+
+def test_after_job_has_no_clock_trigger():
+    # after_job rows are started on parent completion, never clock-scheduled.
+    with pytest.raises(ValueError):
+        build_trigger("after_job", {"parent_id": 7})
+
+
+def test_parse_after_job_parent_valid():
+    assert parse_after_job_parent({"parent_id": 7}) == 7
+
+
+@pytest.mark.parametrize("params", [{}, {"parent_id": 0}, {"parent_id": -1}, {"parent_id": "7"}, {"parent_id": True}])
+def test_parse_after_job_parent_invalid(params):
+    with pytest.raises(ValueError):
+        parse_after_job_parent(params)
 
 
 def test_unknown_kind_raises():

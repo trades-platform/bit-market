@@ -25,6 +25,10 @@ DEFAULT_TZ = "Asia/Shanghai"
 # Applied to windowed fire points when the spec omits ``offset``. Negative so the
 # fetch lands a few seconds before each bar boundary.
 DEFAULT_WINDOW_OFFSET = "-5s"
+#: Completion-triggered ("after job") kind. Such rows carry no clock fire times;
+#: they are started by the runner when their parent finishes, so ``build_trigger``
+#: refuses them and the manager keeps them dormant instead.
+AFTER_JOB_KIND = "after_job"
 
 _DURATION_RE = re.compile(r"^\s*(-?\d+)\s*([smh])\s*$", re.IGNORECASE)
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
@@ -114,8 +118,18 @@ def build_trigger(
 
     When a ``windowed`` spec omits ``every``, it falls back to the job's
     ``frequency`` (e.g. a 15m job steps every 15 minutes).
+
+    ``after_job`` rows have no clock fire times and are rejected here: they are
+    started by the runner on parent completion, not by the scheduler clock.
     """
     params = trigger_params or {}
+
+    if trigger_kind == AFTER_JOB_KIND:
+        raise ValueError(
+            "after_job triggers have no clock fire times; they are started on "
+            "parent completion, not via build_trigger"
+        )
+
     tz = ZoneInfo(params.get("tz") or default_tz)
     dow = day_of_week(params.get("days"))
 
@@ -149,3 +163,20 @@ def build_trigger(
         return OrTrigger(triggers)
 
     raise ValueError(f"unknown trigger_kind '{trigger_kind}'")
+
+
+def parse_after_job_parent(trigger_params: dict) -> int:
+    """Validate an ``after_job`` spec and return its ``parent_id``.
+
+    Raises ``ValueError`` if ``parent_id`` is missing or not a positive integer,
+    so a malformed chained row can be logged and skipped rather than silently
+    never firing.
+    """
+    params = trigger_params or {}
+    parent_id = params.get("parent_id")
+    # ``bool`` is an ``int`` subclass; reject it explicitly.
+    if isinstance(parent_id, bool) or not isinstance(parent_id, int) or parent_id <= 0:
+        raise ValueError(
+            f"after_job trigger requires a positive integer `parent_id` (got {parent_id!r})"
+        )
+    return parent_id

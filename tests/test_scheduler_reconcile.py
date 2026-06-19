@@ -87,3 +87,65 @@ async def test_reconcile_skips_invalid_trigger():
     # Bad trigger must be logged and skipped, not raised.
     await manager.reconcile()
     assert scheduler.get_job(f"job-{jid}") is None
+
+
+async def test_reconcile_after_job_not_clock_scheduled():
+    # An enabled after_job row is dormant: no recurring job-<id> is registered.
+    scheduler, manager = _manager()
+    parent = await _add_job()
+    child = await _add_job(
+        trigger_kind="after_job", trigger_params={"parent_id": parent}
+    )
+    await manager.reconcile()
+    assert scheduler.get_job(f"job-{parent}") is not None
+    assert scheduler.get_job(f"job-{child}") is None
+
+
+async def test_reconcile_skips_malformed_after_job():
+    # A malformed after_job (no parent_id) is skipped, others reconcile normally.
+    scheduler, manager = _manager()
+    good = await _add_job()
+    bad = await _add_job(trigger_kind="after_job", trigger_params={})
+    await manager.reconcile()
+    assert scheduler.get_job(f"job-{good}") is not None
+    assert scheduler.get_job(f"job-{bad}") is None
+
+
+async def test_reconcile_prunes_disabled_after_job_signature():
+    # A dormant after_job row leaves no scheduler job, so its signature must be
+    # pruned by reconcile when the row is disabled (no leak across reconciles).
+    from app.core.database import async_session
+
+    scheduler, manager = _manager()
+    parent = await _add_job()
+    child = await _add_job(
+        trigger_kind="after_job", trigger_params={"parent_id": parent}
+    )
+    await manager.reconcile()
+    assert f"job-{child}" in manager._signatures
+
+    async with async_session() as db:
+        job = await db.get(ScheduledJob, child)
+        job.enabled = False
+        await db.commit()
+    await manager.reconcile()
+    assert f"job-{child}" not in manager._signatures
+
+
+async def test_reconcile_does_not_remove_chain_run():
+    # An in-flight chain-* one-shot lives outside the job-* namespace and must
+    # survive a reconcile cycle.
+    from datetime import datetime, timedelta
+
+    scheduler, manager = _manager()
+    jid = await _add_job()
+    await manager.reconcile()
+    # Simulate an in-flight chained one-shot scheduled far enough out to persist.
+    scheduler.add_job(
+        lambda: None,
+        trigger="date",
+        run_date=datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(hours=1),
+        id=f"chain-{jid}-abcd1234",
+    )
+    await manager.reconcile()
+    assert scheduler.get_job(f"chain-{jid}-abcd1234") is not None
