@@ -15,6 +15,7 @@ const navItems: NavItem[] = [
   { label: "Dashboard", icon: "home", path: "/dashboard" },
   { label: "ETF", icon: "chart", path: "/etf" },
   { label: "股票", icon: "stock", path: "/stock" },
+  { label: "板块", icon: "grid", path: "/sectors" },
   { label: "期货", icon: "trending", path: "/futures" },
   { label: "AI 分析", icon: "sparkles", path: "/ai-chat" },
   { label: "系统管理", icon: "settings", path: "/admin", meta: { requiresAdmin: true } },
@@ -83,6 +84,8 @@ const iconMap: Record<string, string> = {
   chart: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
   // 股票: candlestick chart (K-line)
   stock: "M9 4v3M9 13v7M6 7h6v6H6zM15 4v3M15 16v4M12 10h6v6h-6z",
+  // 板块: 2x2 grid (sector blocks)
+  grid: "M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 018.25 20.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z",
   // 期货: up-down arrows (bidirectional)
   trending: "M21 16l-4 4-4-4M17 20V4M3 8l4-4 4 4M7 4v16",
   sparkles: "M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z",

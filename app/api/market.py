@@ -45,6 +45,21 @@ _VALID_MARKETS = frozenset(
     }
 )
 
+# A-share 板块 (sector) domains served only by TDX. These are not part of the
+# default routing chain, so callers must pin ``source="tdx"``. Used by the
+# ``/market/members`` endpoint to list boards (when ``code == domain``) and to
+# drill into a board's 成分股 (when ``code`` is a board name like ``半导体``).
+_SECTOR_DOMAINS = frozenset(
+    {
+        "cn_industry",
+        "cn_concept",
+        "cn_strategy",
+        "cn_sw_l1",
+        "cn_sw_l2",
+        "cn_sw_l3",
+    }
+)
+
 def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None):
     """Fetch real OHLCV data for a symbol via core-data.
 
@@ -52,12 +67,21 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
     ``cn_future_*`` domain) it is validated against the known routing domains and
     forwarded to core-data so the request hits the right backend; futures domains
     additionally route through nanhua. Without a ``market`` the default core-data
-    routing is used.
+    routing is used. A-share 板块 domains (``cn_industry`` … ``cn_sw_l3``) are
+    TDX-only and not in the default chain, so they are pinned to the ``tdx``
+    source; a board is addressed by name (e.g. ``半导体``) or numeric code
+    (``881319``), and the resolver maps the name correctly only when ``market``
+    is the sector domain.
     """
     if market:
-        if market not in _VALID_MARKETS:
+        if market not in _VALID_MARKETS and market not in _SECTOR_DOMAINS:
             raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
-        source = "nanhua" if market.startswith("cn_future") else None
+        if market.startswith("cn_future"):
+            source = "nanhua"
+        elif market in _SECTOR_DOMAINS:
+            source = "tdx"
+        else:
+            source = None
         return fetch_kline(symbol, interval, market=market, start=start, source=source)
     return fetch_kline(symbol, interval, start=start)
 
@@ -391,7 +415,7 @@ async def get_constituents(
     market: str = "cn_etf",
     _: User = Depends(get_current_user),
 ) -> MembersResponse:
-    """Top constituents for an ETF or A-share index via core-data.
+    """Top constituents for an ETF, A-share index, or 板块 via core-data.
 
     The source backend is chosen per market:
 
@@ -401,6 +425,12 @@ async def get_constituents(
       weights; an index TDX doesn't support (e.g. 北证50 / BJ) falls through
       to eastmoney, which returns the full constituent set, typically with
       weights (eastmoney's weight coverage varies by index).
+    * ``cn_industry`` / ``cn_concept`` / ``cn_strategy`` / ``cn_sw_l1`` /
+      ``cn_sw_l2`` / ``cn_sw_l3`` -> TDX only (板块 domains). When ``code``
+      equals the domain it lists every board in that category (each member's
+      ``code``/``name`` is the board name, e.g. ``半导体``); when ``code`` is a
+      board name it returns that board's 成分股 (constituent A-shares). Board
+      name <-> numeric-code resolution happens inside TDX's board-name cache.
 
     TDX resolves a ``cn_index`` by name (e.g. ``科创50``) or code (e.g.
     ``000688``) equivalently. An unavailable/empty result returns an empty
@@ -410,9 +440,15 @@ async def get_constituents(
         source = "eastmoney"
     elif market == "cn_index":
         source = ["tdx", "eastmoney"]
+    elif market in _SECTOR_DOMAINS:
+        source = ["tdx"]
     else:
         raise HTTPException(
-            status_code=422, detail="only market=cn_etf or cn_index is supported"
+            status_code=422,
+            detail=(
+                "only market=cn_etf, cn_index or a 板块 domain "
+                f"({', '.join(sorted(_SECTOR_DOMAINS))}) is supported"
+            ),
         )
     try:
         df = await asyncio.to_thread(

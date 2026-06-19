@@ -36,6 +36,11 @@ const routes: RouteRecordRaw[] = [
   { path: "/stock/hk", redirect: { name: "stock" } },
   { path: "/stock/us", redirect: { name: "stock" } },
   {
+    path: "/sectors",
+    name: "sectors",
+    component: () => import("../views/SectorView.vue"),
+  },
+  {
     path: "/kline",
     name: "kline",
     component: () => import("../views/KlineView.vue"),
