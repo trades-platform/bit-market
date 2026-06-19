@@ -9,6 +9,7 @@ from app.models.instrument import (
 from app.models.llm_provider import LlmProvider
 from app.models.pat import PersonalAccessToken
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
+from app.models.trend_state import TrendState
 from app.models.user import User
 
 __all__ = [
@@ -23,5 +24,6 @@ __all__ = [
     "ScheduledJob",
     "JobRun",
     "Alert",
+    "TrendState",
     "PersonalAccessToken",
 ]
