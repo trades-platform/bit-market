@@ -9,6 +9,7 @@ from core_data import get_members as fetch_members
 from core_data import get_quote as fetch_quote
 
 from app.core.auth import get_current_user
+from app.core.config import get_settings
 from app.core.timing import log_timing
 from app.models.user import User
 from app.services.kline import (
@@ -23,7 +24,10 @@ from app.services.kline.cache import CacheKey, get_kline_cache
 
 import asyncio
 import math
+import threading
 import time
+
+from functools import lru_cache
 
 import pandas as pd
 import structlog
@@ -31,6 +35,18 @@ import structlog
 router = APIRouter(prefix="/market", tags=["market"])
 
 logger = structlog.get_logger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _nanhua_fetch_gate() -> threading.Semaphore:
+    """Per-process cap on concurrent nanhua fetches (see settings docstring).
+
+    Built once from settings. ``def`` handlers run in Starlette's threadpool, so
+    a plain ``threading`` semaphore is the right primitive to throttle the
+    multi-interval fan-out before it saturates nanhua's single WebSocket.
+    """
+    limit = max(1, get_settings().nanhua_max_concurrent_fetches)
+    return threading.Semaphore(limit)
 
 # Market domains core-data is configured to route (see ``configure_market_data``
 # in ``app.main``). A caller-supplied ``market`` must be one of these.
@@ -79,8 +95,14 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
         if market not in _VALID_MARKETS and market not in _SECTOR_DOMAINS:
             raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
         if market.startswith("cn_future"):
-            source = "nanhua"
-        elif market in _SECTOR_DOMAINS:
+            # nanhua multiplexes every request over one WebSocket; cap the
+            # multi-interval fan-out so the slowest paginated query doesn't time
+            # out behind its siblings on a thin uplink.
+            with _nanhua_fetch_gate():
+                return fetch_kline(
+                    symbol, interval, market=market, start=start, source="nanhua"
+                )
+        if market in _SECTOR_DOMAINS:
             source = "tdx"
         else:
             source = None

@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     # Market data (core-data tickflow backend)
     tickflow_api_key: str = ""
     tickflow_base_url: str = ""
+    # Max concurrent nanhua (futures) K-line fetches per worker process. The
+    # nanhua backend multiplexes every request over ONE WebSocket; the chart
+    # page's multi-interval fan-out (~6 parallel requests) can saturate a thin
+    # uplink and make the slowest paginated queries hit the client's 30s
+    # timeout. A small cap serialises the fan-out into a few waves so each fetch
+    # gets enough bandwidth to finish. ``0``/``1`` both mean "one at a time".
+    nanhua_max_concurrent_fetches: int = 2
     # Persistent disk cache for backend K-line DataFrames (non-realtime paths:
     # screening + batch payloads). Disable to fetch directly from the backend.
     kline_cache_enabled: bool = True
