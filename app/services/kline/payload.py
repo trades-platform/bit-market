@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import math
-
+import numpy as np
 import pandas as pd
 
 from app.services.kline.contract import validate_ohlcv
@@ -12,15 +11,20 @@ from app.services.kline.models import ChartPayload, IndicatorConfig, IndicatorSt
 
 
 def _floats(series: pd.Series) -> list[float]:
-    return [float(v) for v in series.to_numpy()]
+    # Vectorised: numpy's ``tolist`` builds the Python list in C, far cheaper
+    # than a per-element ``float(v)`` loop over thousands of bars.
+    return series.to_numpy(dtype="float64").tolist()
 
 
 def _floats_nullable(series: pd.Series) -> list[float | None]:
-    out: list[float | None] = []
-    for v in series.to_numpy():
-        f = float(v)
-        out.append(None if math.isnan(f) else f)
-    return out
+    # Vectorised NaN -> None: convert to an object array and null the NaN slots
+    # in one masked assignment, then ``tolist`` in C. Avoids a Python-level
+    # ``math.isnan`` check per element (indicator series are NaN-heavy at the
+    # warm-up edge).
+    arr = series.to_numpy(dtype="float64")
+    obj = arr.astype(object)
+    obj[np.isnan(arr)] = None
+    return obj.tolist()
 
 
 def to_payload(
@@ -67,12 +71,15 @@ def to_payload(
 
     # Intraday bars carry a time-of-day component; emit it so each bar has a
     # unique, strictly-increasing timestamp. Daily+ bars stay date-only.
-    has_intraday = any(ts.hour or ts.minute or ts.second for ts in data.index)
+    idx = data.index
+    has_intraday = bool(
+        (idx.hour != 0).any() or (idx.minute != 0).any() or (idx.second != 0).any()
+    )
     date_fmt = "%Y-%m-%d %H:%M:%S" if has_intraday else "%Y-%m-%d"
 
     return ChartPayload(
         symbol=symbol,
-        dates=[ts.strftime(date_fmt) for ts in data.index],
+        dates=idx.strftime(date_fmt).tolist(),
         open=_floats(data["open"]),
         high=_floats(data["high"]),
         low=_floats(data["low"]),
