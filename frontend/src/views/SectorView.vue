@@ -22,6 +22,7 @@ import {
 } from "../api/screening"
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
+import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 
 // Category options mirror TDX's board types (core_data ``_BOARD_TYPE_MAP``).
@@ -437,6 +438,17 @@ function openBoardKline(name: string) {
   boardKline.value = name
 }
 
+// 图片墙 (batch K-line grid): shows the screened boards when a 筛选 has run,
+// otherwise the whole category — usable without screening first.
+const showGrid = ref(false)
+const gridItems = computed(() => {
+  const src = rows.value.length ? sortedRows.value : boards.value
+  return src.map((b) => ({ code: b.code, name: b.name, market: category.value }))
+})
+const gridTitle = computed(() =>
+  `${categoryLabel.value}板块${rows.value.length ? "（筛选）" : ""}`,
+)
+
 async function openBoard(name: string) {
   const reqId = ++membersReqId
   selectedBoard.value = name
@@ -514,6 +526,18 @@ watch(category, (cat) => loadBoards(cat))
       >
         分析
       </button>
+      <button
+        type="button"
+        :disabled="!canFilter"
+        title="批量查看板块 K线"
+        @click="showGrid = true"
+        class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z" />
+        </svg>
+        批量看图
+      </button>
       <input
         v-model="filter"
         type="search"
@@ -590,7 +614,7 @@ watch(category, (cat) => loadBoards(cat))
         <table class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
           <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
             <tr>
-              <th class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
+              <th rowspan="2" class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
               <th v-for="g in columnGroups" :key="g.screener" :colspan="g.leaves.length" class="border-l px-2 py-2 text-center font-medium sm:px-4" :class="groupStartKeys.has(g.leaves[0]?.key) ? 'border-l-gray-200' : ''">
                 {{ g.label }}
               </th>
@@ -795,5 +819,13 @@ watch(category, (cat) => loadBoards(cat))
     <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" market="cn_stock" @close="kline = null" />
     <!-- Board chart: address by name, route to tdx via the sector domain -->
     <KlineModal v-if="boardKline" :symbol="boardKline" :name="`${boardKline}（${categoryLabel}板块）`" :market="category" @close="boardKline = null" />
+
+    <!-- 图片墙: batch K-line grid — screened boards if a 筛选 ran, else the whole category -->
+    <KlineGridModal
+      v-if="showGrid"
+      :title="gridTitle"
+      :items="gridItems"
+      @close="showGrid = false"
+    />
   </div>
 </template>
