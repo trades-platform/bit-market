@@ -6,6 +6,7 @@ from app.api.auth import router as auth_router
 from app.api.futures import router as futures_router
 from app.api.group import router as group_router
 from app.api.health import router as health_router
+from app.api.hk_connect import router as hk_connect_router
 from app.api.holding import router as holding_router
 from app.api.instrument import router as instrument_router
 from app.api.llm_provider import router as llm_provider_router
@@ -27,4 +28,5 @@ api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)
 api_router.include_router(scheduled_job_router)
 api_router.include_router(futures_router)
+api_router.include_router(hk_connect_router)
 api_router.include_router(pat_router)

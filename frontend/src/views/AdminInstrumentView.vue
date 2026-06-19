@@ -26,6 +26,7 @@ import {
   removeInstrumentFromGroup,
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
+import { syncHkConnect, type HkConnectSyncResult } from "../api/hkConnect"
 import KlineModal from "../components/chart/KlineModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { futuresMarket } from "../utils/futures"
@@ -221,6 +222,10 @@ const creatingGroup = ref(false)
 // Futures-only: sync contracts from the nanhua backend.
 const syncing = ref(false)
 const syncResult = ref<SyncResult | null>(null)
+
+// hk_stock-only: sync the 港股通 (Stock-Connect) constituents from baidu.
+const syncingHk = ref(false)
+const hkSyncResult = ref<HkConnectSyncResult | null>(null)
 
 // List filters (品种 is handled by activeType, not a filter).
 const searchQuery = ref("")
@@ -486,6 +491,19 @@ async function handleSyncFutures() {
   }
 }
 
+async function handleSyncHkConnect() {
+  syncingHk.value = true
+  error.value = ""
+  try {
+    hkSyncResult.value = await syncHkConnect()
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "同步港股通失败。")
+  } finally {
+    syncingHk.value = false
+  }
+}
+
 // cn_stock-only: one-click import of an index's constituents (e.g. 科创50),
 // auto-creating a same-named group. Mirrors the futures-sync panel.
 const importableIndices = ref<ImportableIndex[]>([])
@@ -599,6 +617,36 @@ onMounted(() => {
       </div>
       <p class="mt-2 text-xs text-gray-500">
         从南华获取主力、指数、连续合约列表；主力换月时会自动把旧合约的分组迁移到新主力合约。
+      </p>
+    </section>
+
+    <!-- hk_stock-only: sync the 港股通 constituents from the baidu backend -->
+    <section
+      v-if="activeType === 'hk_stock'"
+      class="rounded-lg border border-gray-200 bg-white p-4"
+    >
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          :disabled="syncingHk"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          @click="handleSyncHkConnect"
+        >
+          <svg v-if="syncingHk" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+          </svg>
+          {{ syncingHk ? "同步中..." : "同步港股通" }}
+        </button>
+        <span v-if="hkSyncResult" class="text-sm text-gray-500">
+          新增 <strong class="text-gray-900">{{ hkSyncResult.created }}</strong>
+          · 已存在 <strong class="text-gray-900">{{ hkSyncResult.skipped }}</strong>
+          · 加入分组 <strong class="text-gray-900">{{ hkSyncResult.linked }}</strong>
+          · 共 <strong class="text-gray-900">{{ hkSyncResult.total }}</strong> 只（分组：{{ hkSyncResult.group }}）
+        </span>
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        从百度获取港股通（沪深港股通）成分股，导入为港股标的并归入「港股通」分组；不会删除你已有的其它港股。
       </p>
     </section>
 

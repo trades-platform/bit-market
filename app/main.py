@@ -22,6 +22,11 @@ def configure_market_data(settings: Settings) -> None:
     for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
         core_data_config.set_route(domain, default_chain)
 
+    # HK stocks (incl. the 港股通 member list, served by baidu) share the same
+    # free-backend chain. core-data has no built-in route for hk_stock, so it
+    # would otherwise resolve to no backend.
+    core_data_config.set_route("hk_stock", default_chain)
+
     # Futures domains are served only by the nanhua backend.
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
         core_data_config.set_route(domain, ["nanhua"])
