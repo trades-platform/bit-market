@@ -5,12 +5,14 @@ import {
   getScreeners,
   runScreenBatch,
   type ScreenerDescriptor,
-  type ScreenerParamSpec,
   type FrequencyOption,
 } from "../api/screening"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
+import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { useScreenPresets } from "../composables/useScreenPresets"
+import ScreenPresetBar from "../components/screening/ScreenPresetBar.vue"
 
 // Market selector: A 股 / 港股 / 美股
 const MARKETS = [
@@ -56,57 +58,58 @@ const loading = ref(false)
 const configError = ref("")
 const error = ref("")
 
-// Condition builder
-interface PeriodCond {
-  id: number
-  freq: string
-  params: Record<string, unknown>
-}
-interface Condition {
-  id: number
-  screener: string
-  periods: PeriodCond[]
-}
-const conditions = ref<Condition[]>([])
-let condUid = 0
+// Shared condition builder (see composables/useConditionBuilder).
+const {
+  conditions,
+  nextId,
+  screenerParams,
+  makeCondition,
+  addCondition,
+  removeCondition,
+  changeScreener,
+  addPeriod,
+  removePeriod,
+} = useConditionBuilder(screeners, frequencies)
 
-function screenerParams(name: string): ScreenerParamSpec[] {
-  return screeners.value.find((s) => s.name === name)?.params ?? []
+// Quick-select presets for this page (server-backed).
+const {
+  presets,
+  loadError: presetLoadError,
+  load: loadPresets,
+  saveCurrent,
+  overwriteByName,
+  apply: applyPresetById,
+  remove: removePresetById,
+} = useScreenPresets("stock", screeners, frequencies, nextId)
+const presetWarnings = ref<string[]>([])
+const presetFullyInvalid = ref(false)
+
+function onApplyPreset(id: number) {
+  const r = applyPresetById(id)
+  conditions.value = r.conditions
+  presetWarnings.value = r.warnings
+  presetFullyInvalid.value = r.fullyInvalid
 }
-function defaultParams(name: string): Record<string, unknown> {
-  const row: Record<string, unknown> = {}
-  for (const p of screenerParams(name)) row[p.name] = p.default
-  return row
+async function onSavePreset() {
+  if (!canRun.value) return
+  const name = window.prompt("快捷选择名称")?.trim()
+  if (!name) return
+  const res = await saveCurrent(name, conditions.value)
+  if (res.ok) return
+  if (res.reason === "conflict") {
+    if (window.confirm(`已存在名为「${name}」的快捷选择，是否覆盖？`)) {
+      await overwriteByName(name, conditions.value)
+    }
+  } else {
+    window.alert("保存失败，请稍后重试。")
+  }
 }
-function defaultFreq(): string {
-  const has = frequencies.value.some((f) => f.value === "1d")
-  return has ? "1d" : frequencies.value[0]?.value ?? "1d"
+async function onRemovePreset(id: number) {
+  if (window.confirm("删除该快捷选择？")) await removePresetById(id)
 }
-function makePeriod(screener: string): PeriodCond {
-  return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
-}
-function makeCondition(screener: string): Condition {
-  return { id: ++condUid, screener, periods: [makePeriod(screener)] }
-}
-function addCondition() {
-  const first = screeners.value[0]?.name
-  if (!first) return
-  conditions.value.push(makeCondition(first))
-}
-function removeCondition(id: number) {
-  if (conditions.value.length <= 1) return
-  conditions.value = conditions.value.filter((c) => c.id !== id)
-}
-function changeScreener(cond: Condition, name: string) {
-  cond.screener = name
-  for (const p of cond.periods) p.params = defaultParams(name)
-}
-function addPeriod(cond: Condition) {
-  cond.periods.push(makePeriod(cond.screener))
-}
-function removePeriod(cond: Condition, id: number) {
-  if (cond.periods.length <= 1) return
-  cond.periods = cond.periods.filter((p) => p.id !== id)
+function dismissPresetBanner() {
+  presetWarnings.value = []
+  presetFullyInvalid.value = false
 }
 
 // Results
@@ -195,6 +198,7 @@ onMounted(async () => {
     if (catalog.screeners.length) {
       conditions.value = [makeCondition(catalog.screeners[0].name)]
     }
+    await loadPresets()
   } catch {
     configError.value = "加载筛选配置失败"
   }
@@ -478,6 +482,19 @@ function scoreColor(v: number): string {
               </option>
             </select>
           </div>
+
+          <!-- Quick-select presets -->
+          <ScreenPresetBar
+            :presets="presets"
+            :load-error="presetLoadError"
+            :can-save="canRun"
+            :warnings="presetWarnings"
+            :fully-invalid="presetFullyInvalid"
+            @apply="onApplyPreset"
+            @save="onSavePreset"
+            @remove="onRemovePreset"
+            @dismiss="dismissPresetBanner"
+          />
 
           <!-- Conditions: each indicator picks its own periods & ranges (AND) -->
           <div>

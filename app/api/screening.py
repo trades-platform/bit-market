@@ -1,11 +1,14 @@
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import Principal, get_current_user, require_write
 from app.core.database import get_db
+from app.crud import screen_preset as preset_crud
+from app.crud.exceptions import ConflictError
+from app.models.screen_preset import ScreenPreset
 from app.models.user import User
 from app.models.instrument import InstrumentType
 from app.services.screening import ScreeningService
@@ -13,6 +16,9 @@ from app.services.screening.service import ScreenJobSpec
 from app.services.screening.provider import SUPPORTED_FREQUENCIES
 
 router = APIRouter(prefix="/screening", tags=["screening"])
+
+# Screening pages a preset can be scoped to.
+ScreenPage = Literal["stock", "futures", "etf", "sector"]
 
 _service = ScreeningService()
 
@@ -208,3 +214,108 @@ async def run_screen_batch(
         for job, outcome in zip(body.jobs, outcomes)
     ]
     return {"items": items}
+
+
+# --- Screening presets ----------------------------------------------------
+
+
+class ScreenPresetCreate(BaseModel):
+    page: ScreenPage
+    name: str = Field(min_length=1, max_length=255)
+    conditions: list[Any] = Field(default_factory=list)
+
+
+class ScreenPresetUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    conditions: list[Any] | None = None
+
+
+class ScreenPresetResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    page: str
+    name: str
+    conditions: list[Any]
+
+
+def _preset_response(preset: ScreenPreset) -> ScreenPresetResponse:
+    return ScreenPresetResponse(
+        id=preset.id,
+        page=preset.page,
+        name=preset.name,
+        conditions=preset.conditions,
+    )
+
+
+@router.get("/presets", response_model=list[ScreenPresetResponse])
+async def list_screen_presets(
+    page: ScreenPage = Query(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    presets = await preset_crud.list_presets(db, user.id, page)
+    return [_preset_response(p) for p in presets]
+
+
+@router.post(
+    "/presets",
+    response_model=ScreenPresetResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
+async def create_screen_preset(
+    body: ScreenPresetCreate,
+    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_write),
+):
+    try:
+        preset = await preset_crud.create_preset(
+            db, principal.user.id, body.page, body.name, body.conditions
+        )
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    return _preset_response(preset)
+
+
+@router.put(
+    "/presets/{preset_id}",
+    response_model=ScreenPresetResponse,
+    dependencies=[Depends(require_write)],
+)
+async def update_screen_preset(
+    preset_id: int,
+    body: ScreenPresetUpdate,
+    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_write),
+):
+    preset = await preset_crud.get_preset(db, principal.user.id, preset_id)
+    if preset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found"
+        )
+    try:
+        preset = await preset_crud.update_preset(
+            db, preset, name=body.name, conditions=body.conditions
+        )
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    return _preset_response(preset)
+
+
+@router.delete(
+    "/presets/{preset_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_write)],
+)
+async def delete_screen_preset(
+    preset_id: int,
+    db: AsyncSession = Depends(get_db),
+    principal: Principal = Depends(require_write),
+):
+    preset = await preset_crud.get_preset(db, principal.user.id, preset_id)
+    if preset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Preset not found"
+        )
+    await preset_crud.delete_preset(db, preset)
