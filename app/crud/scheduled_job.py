@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from core_data import Frequency
@@ -12,9 +13,9 @@ from app.crud.exceptions import ValidationError
 from app.models.scheduled_job import JobRun, ScheduledJob
 from app.services.scheduler.channels import channel_registry
 from app.services.scheduler.registry import job_registry
-from app.services.scheduler.triggers import build_trigger
+from app.services.scheduler.triggers import AFTER_JOB_KIND, build_trigger, parse_after_job_parent
 
-_TRIGGER_KINDS = {"fixed_time", "windowed"}
+_TRIGGER_KINDS = {"fixed_time", "windowed", AFTER_JOB_KIND}
 
 
 def _validate(
@@ -27,11 +28,13 @@ def _validate(
     channels: list[str],
 ) -> None:
     """Validate a job definition; raise :class:`ValidationError` on bad input."""
-    if code is None or not code.strip():
-        raise ValidationError("code is required and cannot be empty")
     if not job_registry.has(job_name):
         available = ", ".join(job_registry.list_names()) or "(none)"
         raise ValidationError(f"unknown job_name '{job_name}' (available: {available})")
+    # Per-code jobs need a code; universe jobs resolve their own targets and leave
+    # it blank, so only enforce a code when the job actually consumes one.
+    if job_registry.get(job_name).requires_code and (code is None or not code.strip()):
+        raise ValidationError(f"job '{job_name}' requires a non-empty code")
     try:
         Frequency(frequency)
     except ValueError:
@@ -40,16 +43,39 @@ def _validate(
         raise ValidationError(
             f"invalid trigger_kind '{trigger_kind}' (use one of: {', '.join(sorted(_TRIGGER_KINDS))})"
         )
-    try:
-        build_trigger(trigger_kind, trigger_params or {}, frequency=frequency)
-    except Exception as exc:  # noqa: BLE001 - surface as a 422 to the client
-        raise ValidationError(f"invalid trigger params: {exc}") from exc
+    if trigger_kind == AFTER_JOB_KIND:
+        # Chained rows have no clock trigger to build; only the parent reference
+        # is structural. Existence/self-reference is checked where a session is
+        # available (create_job / update_job).
+        try:
+            parse_after_job_parent(trigger_params or {})
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+    else:
+        try:
+            build_trigger(trigger_kind, trigger_params or {}, frequency=frequency)
+        except Exception as exc:  # noqa: BLE001 - surface as a 422 to the client
+            raise ValidationError(f"invalid trigger params: {exc}") from exc
     for channel in channels or []:
         if not channel_registry.has(channel):
             available = ", ".join(channel_registry.list_names()) or "(none)"
             raise ValidationError(
                 f"unknown channel '{channel}' (available: {available})"
             )
+
+
+async def _validate_parent(
+    session: AsyncSession,
+    trigger_params: dict[str, Any],
+    *,
+    self_id: int | None = None,
+) -> None:
+    """Ensure an ``after_job`` parent exists and is not the job itself."""
+    parent_id = (trigger_params or {}).get("parent_id")
+    if self_id is not None and parent_id == self_id:
+        raise ValidationError("a job cannot chain after itself")
+    if await session.get(ScheduledJob, parent_id) is None:
+        raise ValidationError(f"parent job {parent_id} does not exist")
 
 
 async def create_job(
@@ -59,7 +85,7 @@ async def create_job(
     job_name: str,
     frequency: str,
     trigger_kind: str,
-    code: str,
+    code: str | None = None,
     trigger_params: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     channels: list[str] | None = None,
@@ -68,6 +94,7 @@ async def create_job(
     trigger_params = trigger_params or {}
     params = params or {}
     channels = channels or []
+    code = code.strip() if code and code.strip() else None
     _validate(
         job_name=job_name,
         code=code,
@@ -76,6 +103,8 @@ async def create_job(
         trigger_params=trigger_params,
         channels=channels,
     )
+    if trigger_kind == AFTER_JOB_KIND:
+        await _validate_parent(session, trigger_params)
     job = ScheduledJob(
         name=name,
         job_name=job_name,
@@ -105,6 +134,17 @@ async def get_job(session: AsyncSession, job_id: int) -> ScheduledJob | None:
 async def update_job(
     session: AsyncSession, job: ScheduledJob, **fields: Any
 ) -> ScheduledJob:
+    # An explicitly provided blank code clears it (a job may switch from per-code
+    # to universe). Normalize it to ``None`` so it does not linger as "".
+    if "code" in fields:
+        code_value = fields["code"]
+        fields["code"] = code_value.strip() if code_value and code_value.strip() else None
+
+    # ``code`` is the only field whose ``None`` is meaningful (a deliberate
+    # clear). For every other field ``None`` means "not provided", so drop it and
+    # keep the stored value. The same set drives both validation and the writes,
+    # so we never validate one value and persist another.
+    applied = {k: v for k, v in fields.items() if v is not None or k == "code"}
     merged = {
         "job_name": job.job_name,
         "code": job.code,
@@ -112,7 +152,7 @@ async def update_job(
         "trigger_kind": job.trigger_kind,
         "trigger_params": job.trigger_params,
         "channels": job.channels,
-        **{k: v for k, v in fields.items() if v is not None},
+        **applied,
     }
     _validate(
         job_name=merged["job_name"],
@@ -122,7 +162,9 @@ async def update_job(
         trigger_params=merged["trigger_params"],
         channels=merged["channels"],
     )
-    for key, value in fields.items():
+    if merged["trigger_kind"] == AFTER_JOB_KIND:
+        await _validate_parent(session, merged["trigger_params"], self_id=job.id)
+    for key, value in applied.items():
         setattr(job, key, value)
     await session.commit()
     await session.refresh(job)
@@ -133,6 +175,19 @@ async def set_enabled(
     session: AsyncSession, job: ScheduledJob, enabled: bool
 ) -> ScheduledJob:
     job.enabled = enabled
+    await session.commit()
+    await session.refresh(job)
+    return job
+
+
+async def request_run(session: AsyncSession, job: ScheduledJob) -> ScheduledJob:
+    """Mark a job for an immediate one-shot run.
+
+    Only sets a timestamp marker; the dedicated scheduler process picks it up on
+    its next reconcile, fires ``run_job`` once under this job's id (so the run
+    lands in the same audit history), and clears the marker.
+    """
+    job.run_requested_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await session.commit()
     await session.refresh(job)
     return job

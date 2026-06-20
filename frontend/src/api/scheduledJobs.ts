@@ -1,6 +1,6 @@
 import client from "./client"
 
-export type TriggerKind = "fixed_time" | "windowed"
+export type TriggerKind = "fixed_time" | "windowed" | "after_job"
 
 export interface ScheduledJob {
   id: number
@@ -15,6 +15,7 @@ export interface ScheduledJob {
   enabled: boolean
   last_state: Record<string, unknown> | null
   last_run_at: string | null
+  run_requested_at: string | null
   created_at: string | null
   updated_at: string | null
 }
@@ -22,7 +23,7 @@ export interface ScheduledJob {
 export interface ScheduledJobCreate {
   name: string
   job_name: string
-  code: string
+  code: string | null
   frequency: string
   trigger_kind: TriggerKind
   trigger_params: Record<string, unknown>
@@ -43,9 +44,25 @@ export interface JobRun {
   error: string | null
 }
 
+/** One operator-editable `params` field, used to render a structured input. */
+export type JobParamType = "string" | "int" | "float" | "bool" | "enum" | "int_pair"
+
+export interface JobParamField {
+  name: string
+  label: string
+  type: JobParamType
+  required: boolean
+  default: unknown
+  options: string[]
+  placeholder: string
+  help: string
+}
+
 export interface JobNameChoice {
   name: string
   description: string
+  requires_code: boolean
+  params: JobParamField[]
 }
 
 export interface SchedulerMeta {
@@ -85,6 +102,11 @@ export async function enableScheduledJob(id: number): Promise<ScheduledJob> {
 
 export async function disableScheduledJob(id: number): Promise<ScheduledJob> {
   const { data } = await client.post<ScheduledJob>(`/scheduled-jobs/${id}/disable`)
+  return data
+}
+
+export async function runScheduledJob(id: number): Promise<ScheduledJob> {
+  const { data } = await client.post<ScheduledJob>(`/scheduled-jobs/${id}/run`)
   return data
 }
 

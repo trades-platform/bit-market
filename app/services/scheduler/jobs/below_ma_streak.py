@@ -16,7 +16,7 @@ from core_data import Frequency
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import job_registry
+from app.services.scheduler.registry import ParamField, job_registry
 
 _MIN_BARS_PAD = 2
 
@@ -24,6 +24,23 @@ _MIN_BARS_PAD = 2
 @job_registry.job(
     name="below_ma_streak",
     description="Alert when a code closes at/below its SMA for a run of bars within [lo, hi].",
+    requires_code=True,
+    params=(
+        ParamField(
+            name="ma_period",
+            label="均线周期",
+            type="int",
+            default=20,
+            help="收盘价对比的 SMA 周期（>=1）。",
+        ),
+        ParamField(
+            name="hit_range",
+            label="连续区间 [lo, hi]",
+            type="int_pair",
+            default=(2, 10),
+            help="连续收于均线下方的根数落在该闭区间时才告警。",
+        ),
+    ),
 )
 async def below_ma_streak(
     ctx: JobContext,

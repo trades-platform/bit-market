@@ -72,3 +72,17 @@ uv run ruff check .          # Lint
   - Composes into chains (A→B→C) and fans out 1→N (many children per parent).
   - Each job writes its own `job_runs` audit row (no pipeline-level record).
   - A depth guard (`MAX_CHAIN_DEPTH`, runner.py) bounds cyclic/runaway configs.
+- **Built-in jobs** register on import under `app/services/scheduler/jobs/`
+  (referenced by `job_name` in a `scheduled_jobs` row):
+  - `trend_streak_scan` — upsert multi-timeframe trend streaks for a universe.
+  - `below_ma_streak` — alert on instruments below their MA.
+  - `cache_a_share_klines` — warm the persistent K-line disk cache for tracked
+    `cn_stock` codes at 2h/1d/1w/1M. Writes the same cache keys the screening
+    provider reads. Per key it fetches incrementally: absent keys get a full
+    `seed_bars` (300) pull; keys that already have history get a short
+    `refresh_bars` (15) tail merged in. Codes are warmed in `batch_size` chunks.
+    Uses a deliberately gentle backend fan-out (`chunk_size`/`max_workers`
+    default 50/2, far below the interactive 5/8) so the whole-universe sweep
+    stays well under tickflow's rate limit, and re-fetches dropped codes up to
+    `max_retries` (2) times so coverage converges in one run.
+

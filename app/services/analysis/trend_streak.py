@@ -25,12 +25,22 @@ from dataclasses import dataclass
 import pandas as pd
 
 from app.services.analysis.scoring import MA_LONG, MA_SHORT
-from app.services.indicators import MIN_BARS, get_engine, indicator_column
+from app.services.indicators import get_engine, indicator_column
 
 #: Blend weights applied to ``(angle(MA20), angle(MA60))`` within a timeframe.
 #: The slower MA60 carries ``0.7``, mirroring the "slower gets 0.7" split used by
 #: ``scoring.py`` on its frequency axis (here it is the MA-period axis).
 WEIGHTS_MA: tuple[float, float] = (0.3, 0.7)
+
+#: Minimum bars before a timeframe's streak is computed. This is the MA60-angle
+#: *warm-up*: the angle is ``arctan(SMA(60).diff() / ATR(14))``, so the first
+#: usable value lands at ~61 bars; a small margin above leaves room for a
+#: meaningful streak. Crucially this count is the same for every timeframe
+#: (MA60 is MA60 whether weekly or daily). It is deliberately *not*
+#: ``indicators.MIN_BARS`` (250) — that is a daily ≈1-trading-year data floor and
+#: applying it here would demand ~4.8y of weekly / ~20y of monthly history,
+#: silently dropping otherwise-warmed slow timeframes.
+_MIN_TF_BARS = MA_LONG + 15
 
 
 def _angle_series(df: pd.DataFrame, ma_period: int) -> pd.Series:
@@ -68,10 +78,10 @@ def _timeframe(
     """Blend MA20/MA60 angles into a score and reduce it to a signed streak.
 
     Returns ``(score, streak, ma20_angle, ma60_angle)`` for the last bar, or
-    ``(None, None, None, None)`` when the frame is missing or below ``MIN_BARS``
-    bars, or when every angle is still ``NaN`` (not warmed).
+    ``(None, None, None, None)`` when the frame is missing or below
+    ``_MIN_TF_BARS`` bars, or when every angle is still ``NaN`` (not warmed).
     """
-    if df is None or len(df) < MIN_BARS:
+    if df is None or len(df) < _MIN_TF_BARS:
         return None, None, None, None
     a20 = _angle_series(df, MA_SHORT)
     a60 = _angle_series(df, MA_LONG)

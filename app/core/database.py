@@ -42,6 +42,26 @@ async def init_db() -> None:
     except Exception:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+    if _is_sqlite:
+        async with engine.begin() as conn:
+            await conn.run_sync(_add_missing_columns)
+
+
+def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
+    """Apply additive column migrations create_all cannot perform on SQLite.
+
+    ``create_all`` never ALTERs an existing table, so a column added to a model
+    after the table already exists must be backfilled here. Each step is a
+    nullable ``ADD COLUMN`` guarded by a presence check, making it idempotent.
+    """
+    additions = {
+        "scheduled_jobs": {"run_requested_at": "DATETIME"},
+    }
+    for table, columns in additions.items():
+        existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+        for name, ddl_type in columns.items():
+            if name not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

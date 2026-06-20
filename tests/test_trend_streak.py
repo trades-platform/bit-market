@@ -16,6 +16,7 @@ from app.services.analysis.trend_streak import (
     _angle_series,
     _signed_streak,
     _timeframe,
+    _MIN_TF_BARS,
     compute_trend_streak,
 )
 from app.services.indicators import MIN_BARS
@@ -91,15 +92,15 @@ def test_timeframe_falling_path_negative_streak():
     assert streak is not None and streak < 0
 
 
-# --- MIN_BARS warm-up boundary ---------------------------------------------
+# --- warm-up boundary ------------------------------------------------------
 
 
-def test_timeframe_below_min_bars_is_none():
-    assert _timeframe(_rising(MIN_BARS - 1)) == (None, None, None, None)
+def test_timeframe_below_warmup_is_none():
+    assert _timeframe(_rising(_MIN_TF_BARS - 1)) == (None, None, None, None)
 
 
-def test_timeframe_at_min_bars_is_populated():
-    score, streak, ma20, ma60 = _timeframe(_rising(MIN_BARS))
+def test_timeframe_at_warmup_is_populated():
+    score, streak, ma20, ma60 = _timeframe(_rising(_MIN_TF_BARS))
     assert score is not None
     assert streak is not None
     assert ma20 is not None
@@ -130,12 +131,12 @@ def test_compute_happy_path_sets_as_of_and_daily_fields():
 
 def test_unwarmed_timeframes_are_none_while_daily_populated():
     daily = _rising(MIN_BARS + 30)
-    result = compute_trend_streak(_rising(MIN_BARS - 1), daily, None, _rising(5))
+    result = compute_trend_streak(_rising(_MIN_TF_BARS - 1), daily, None, _rising(5))
 
     assert result is not None
     # Daily warmed -> an int streak (not None).
     assert isinstance(result.streak_1d, int)
-    # 2h below MIN_BARS, weekly missing, monthly too short -> all None.
+    # 2h below warm-up, weekly missing, monthly too short -> all None.
     assert result.s_2h is None and result.streak_2h is None
     assert result.s_1w is None and result.streak_1w is None
     assert result.s_1M is None and result.streak_1M is None

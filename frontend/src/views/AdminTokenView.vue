@@ -10,6 +10,7 @@ import {
   listPats,
   revokePat,
 } from "../api/tokens"
+import { formatLocalDateTime, parseBackendDate } from "../utils/datetime"
 
 const tokens = ref<Pat[]>([])
 const loading = ref(false)
@@ -47,15 +48,12 @@ function describeError(err: unknown, fallback: string): string {
 }
 
 function formatDate(value: string | null): string {
-  if (!value) return "—"
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return value
-  return d.toLocaleString()
+  return formatLocalDateTime(value)
 }
 
 function statusLabel(pat: Pat): { text: string; cls: string } {
   if (pat.revoked_at) return { text: "已吊销", cls: "bg-gray-100 text-gray-500" }
-  if (pat.expires_at && new Date(pat.expires_at).getTime() <= Date.now()) {
+  if (pat.expires_at && parseBackendDate(pat.expires_at).getTime() <= Date.now()) {
     return { text: "已过期", cls: "bg-amber-100 text-amber-700" }
   }
   return { text: "有效", cls: "bg-green-100 text-green-700" }

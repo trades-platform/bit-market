@@ -13,8 +13,10 @@ from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentTyp
 from app.models.trend_state import TrendState
 from app.models.user import User
 from app.services.analysis.trend_streak import TrendStreak, compute_trend_streak
+from app.services.futures import future_domain_for_code
 from app.services.indicators import MIN_BARS
 from app.services.scheduler.context import JobContext
+from app.services.scheduler.jobs import trend_streak_scan as job_module
 from app.services.scheduler.jobs.trend_streak_scan import trend_streak_scan
 
 
@@ -73,17 +75,38 @@ def _rising_frame(n: int = MIN_BARS + 10, freq: str = "D") -> pd.DataFrame:
     )
 
 
-class _FakeKline:
-    """Return a pre-built frame per code, ignoring the requested frequency."""
+class _FakeProvider:
+    """Stub of the web ``MarketDataProvider``: serve a pre-built frame per code.
+
+    Mirrors the real provider's ``fetch`` surface — returning ``(data, skipped)``
+    — and records the ``markets`` routing it was asked for, so tests can assert a
+    futures code is routed to its nanhua domain. A code with no frame (``None``)
+    is reported as skipped.
+    """
 
     def __init__(self, frames: dict[str, pd.DataFrame | None]) -> None:
         self._frames = frames
+        self.markets_seen: dict[str, str] = {}
 
-    async def fetch(self, code, freq, bars=300):
-        return self._frames.get(code)
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        if markets:
+            self.markets_seen.update(markets)
+        data = {c: self._frames[c] for c in codes if self._frames.get(c) is not None}
+        skipped = [c for c in codes if c not in data]
+        return data, skipped
 
-    async def fetch_many(self, codes, freq, bars=300):
-        return {c: self._frames.get(c) for c in codes}
+
+def _use_provider(monkeypatch, frames: dict[str, pd.DataFrame | None]) -> _FakeProvider:
+    """Make the job read through a fake provider serving *frames* per code.
+
+    A non-``None`` cache stub satisfies the job's ``cache is None`` guard; it is
+    handed to (and ignored by) the fake provider, exactly as the real provider
+    owns the cache.
+    """
+    provider = _FakeProvider(frames)
+    monkeypatch.setattr(job_module, "get_kline_cache", lambda: object())
+    monkeypatch.setattr(job_module, "MarketDataProvider", lambda *a, **k: provider)
+    return provider
 
 
 async def _seed_instrument(db, user_id, type_, code, name="x") -> Instrument:
@@ -159,7 +182,7 @@ async def test_filter_by_streak_rejects_unknown_timeframe():
 # --- job -------------------------------------------------------------------
 
 
-async def test_job_scans_universe_and_upserts_idempotently():
+async def test_job_scans_universe_and_upserts_idempotently(monkeypatch):
     from app.core.database import async_session
 
     async with async_session() as db:
@@ -168,12 +191,12 @@ async def test_job_scans_universe_and_upserts_idempotently():
         await _seed_instrument(db, user.id, InstrumentType.CN_STOCK, "600519")
 
     frames = {"510300": _rising_frame(), "600519": _rising_frame()}
-    ctx_kline = _FakeKline(frames)
+    _use_provider(monkeypatch, frames)
     settings = get_settings()
 
     async with async_session() as db:
         result = await trend_streak_scan(
-            JobContext(db=db, kline=ctx_kline, settings=settings), None
+            JobContext(db=db, kline=None, settings=settings), None
         )
     assert result["payload"] is None
     assert result["state"]["upserted"] == 2
@@ -184,27 +207,27 @@ async def test_job_scans_universe_and_upserts_idempotently():
     # A rising series yields a positive daily streak.
     assert all(r.streak_1d is not None and r.streak_1d > 0 for r in rows)
 
-    # Re-running recomputes from klines: still two rows, not duplicated.
+    # Re-running recomputes from cached klines: still two rows, not duplicated.
     async with async_session() as db:
         await trend_streak_scan(
-            JobContext(db=db, kline=ctx_kline, settings=settings), None
+            JobContext(db=db, kline=None, settings=settings), None
         )
     async with async_session() as db:
         rows = (await db.execute(select(TrendState))).scalars().all()
     assert len(rows) == 2
 
 
-async def test_job_skips_when_daily_frame_empty():
+async def test_job_skips_when_daily_frame_empty(monkeypatch):
     from app.core.database import async_session
 
     async with async_session() as db:
         user = await create_user(db, "skipuser", "skippass123")
         await _seed_instrument(db, user.id, InstrumentType.ETF, "159915")
 
-    ctx_kline = _FakeKline({"159915": None})
+    _use_provider(monkeypatch, {"159915": None})
     async with async_session() as db:
         result = await trend_streak_scan(
-            JobContext(db=db, kline=ctx_kline, settings=get_settings()), None
+            JobContext(db=db, kline=None, settings=get_settings()), None
         )
     assert result["state"] == {"upserted": 0, "skipped": 1}
 
@@ -213,13 +236,13 @@ async def test_job_skips_when_daily_frame_empty():
     assert rows == []
 
 
-async def test_job_explicit_codes_param_bypasses_instruments_table():
+async def test_job_explicit_codes_param_bypasses_instruments_table(monkeypatch):
     from app.core.database import async_session
 
-    ctx_kline = _FakeKline({"AAPL": _rising_frame()})
+    _use_provider(monkeypatch, {"AAPL": _rising_frame()})
     async with async_session() as db:
         result = await trend_streak_scan(
-            JobContext(db=db, kline=ctx_kline, settings=get_settings()),
+            JobContext(db=db, kline=None, settings=get_settings()),
             None,
             codes=[{"type": "us_stock", "code": "AAPL"}],
         )
@@ -230,7 +253,31 @@ async def test_job_explicit_codes_param_bypasses_instruments_table():
     assert [(r.type, r.code) for r in rows] == [("us_stock", "AAPL")]
 
 
-async def test_job_scope_type_narrows_universe():
+async def test_job_routes_futures_to_nanhua_market(monkeypatch):
+    """Futures are routed to their nanhua domain; equities use default routing."""
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        user = await create_user(db, "futuser", "futpass12345")
+        await _seed_instrument(db, user.id, InstrumentType.FUTURES, "AU8888", "沪金指数")
+        await _seed_instrument(db, user.id, InstrumentType.CN_STOCK, "600519")
+
+    provider = _use_provider(
+        monkeypatch, {"AU8888": _rising_frame(), "600519": _rising_frame()}
+    )
+    async with async_session() as db:
+        result = await trend_streak_scan(
+            JobContext(db=db, kline=None, settings=get_settings()), None
+        )
+    assert result["state"]["upserted"] == 2
+
+    # The futures code carries its nanhua market domain (same as the web path);
+    # the equity is absent from the routing map, so it falls back to tickflow.
+    assert provider.markets_seen.get("AU8888") == future_domain_for_code("AU8888")
+    assert "600519" not in provider.markets_seen
+
+
+async def test_job_scope_type_narrows_universe(monkeypatch):
     from app.core.database import async_session
 
     async with async_session() as db:
@@ -239,9 +286,10 @@ async def test_job_scope_type_narrows_universe():
         await _seed_instrument(db, user.id, InstrumentType.CN_STOCK, "600519")
 
     frames = {"510300": _rising_frame(), "600519": _rising_frame()}
+    _use_provider(monkeypatch, frames)
     async with async_session() as db:
         result = await trend_streak_scan(
-            JobContext(db=db, kline=_FakeKline(frames), settings=get_settings()),
+            JobContext(db=db, kline=None, settings=get_settings()),
             None,
             scope_type="etf",
         )
@@ -250,6 +298,25 @@ async def test_job_scope_type_narrows_universe():
     async with async_session() as db:
         rows = (await db.execute(select(TrendState))).scalars().all()
     assert [(r.type, r.code) for r in rows] == [("etf", "510300")]
+
+
+async def test_job_returns_disabled_when_cache_off(monkeypatch):
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        user = await create_user(db, "offuser", "offpass1234")
+        await _seed_instrument(db, user.id, InstrumentType.CN_STOCK, "600519")
+
+    monkeypatch.setattr(job_module, "get_kline_cache", lambda: None)
+    async with async_session() as db:
+        result = await trend_streak_scan(
+            JobContext(db=db, kline=None, settings=get_settings()), None
+        )
+    assert result["state"] == {"upserted": 0, "skipped": 0, "cache": "disabled"}
+
+    async with async_session() as db:
+        rows = (await db.execute(select(TrendState))).scalars().all()
+    assert rows == []
 
 
 def test_compute_then_persist_roundtrip_uses_real_engine():

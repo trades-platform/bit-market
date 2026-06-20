@@ -1,0 +1,468 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue"
+import { AxiosError } from "axios"
+import {
+  type TrendStateItem,
+  type TrendTimeframe,
+  listTrendStates,
+} from "../api/trendStates"
+import type { InstrumentType } from "../api/instruments"
+import KlineModal from "../components/chart/KlineModal.vue"
+import KlineGridModal from "../components/chart/KlineGridModal.vue"
+
+const TYPE_OPTIONS: { value: InstrumentType; label: string }[] = [
+  { value: "etf", label: "ETF" },
+  { value: "cn_stock", label: "A 股" },
+  { value: "hk_stock", label: "港股" },
+  { value: "us_stock", label: "美股" },
+  { value: "futures", label: "期货" },
+]
+
+const TIMEFRAMES: { value: TrendTimeframe; label: string }[] = [
+  { value: "2h", label: "2小时" },
+  { value: "1d", label: "日线" },
+  { value: "1w", label: "周线" },
+  { value: "1M", label: "月线" },
+]
+
+const STREAK_KEYS: Record<TrendTimeframe, keyof TrendStateItem> = {
+  "2h": "streak_2h",
+  "1d": "streak_1d",
+  "1w": "streak_1w",
+  "1M": "streak_1m",
+}
+
+const SCORE_KEYS: Record<TrendTimeframe, keyof TrendStateItem> = {
+  "2h": "s_2h",
+  "1d": "s_1d",
+  "1w": "s_1w",
+  "1M": "s_1m",
+}
+
+const MA20_KEYS: Record<TrendTimeframe, keyof TrendStateItem> = {
+  "2h": "ma20_2h",
+  "1d": "ma20_1d",
+  "1w": "ma20_1w",
+  "1M": "ma20_1m",
+}
+
+const MA60_KEYS: Record<TrendTimeframe, keyof TrendStateItem> = {
+  "2h": "ma60_2h",
+  "1d": "ma60_1d",
+  "1w": "ma60_1w",
+  "1M": "ma60_1m",
+}
+
+const type = ref<InstrumentType>("cn_stock")
+const timeframe = ref<TrendTimeframe>("1d")
+const order = ref<"desc" | "asc">("desc")
+const minStreak = ref<number | null>(null)
+const maxStreak = ref<number | null>(null)
+
+const loading = ref(false)
+const error = ref("")
+const items = ref<TrendStateItem[]>([])
+const asOf = ref<string | null>(null)
+
+// Multi-select for batch chart viewing.
+const selectedKeys = ref<Set<string>>(new Set())
+
+// Batch chart viewer: a list of items paged through one full-screen chart.
+const batch = ref<{ list: TrendStateItem[]; index: number } | null>(null)
+const current = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
+
+// Image wall (grid of mini charts). Shows checked items, or all when none checked.
+const showWall = ref(false)
+const wallItems = computed(() =>
+  (selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value).map((item) => ({
+    code: item.code,
+    name: item.name,
+    market: item.type,
+  })),
+)
+
+interface TooltipRow {
+  label: string
+  value: string
+  color: string
+}
+
+interface TooltipState {
+  title: string
+  rows: TooltipRow[]
+  x: number
+  y: number
+}
+
+const tooltip = ref<TooltipState | null>(null)
+
+function streakValue(item: TrendStateItem, tf: TrendTimeframe): number | null {
+  return item[STREAK_KEYS[tf]] as number | null
+}
+
+/** Tailwind text color for a signed value: positive red, negative green. */
+function numColor(v: number | null): string {
+  if (v === null || v === undefined) return "text-gray-400"
+  if (v > 0) return "text-red-600"
+  if (v < 0) return "text-green-600"
+  return "text-gray-400"
+}
+
+function showTooltip(item: TrendStateItem, tf: TrendTimeframe, e: MouseEvent): void {
+  const score = item[SCORE_KEYS[tf]] as number | null
+  const streak = item[STREAK_KEYS[tf]] as number | null
+  const ma20 = item[MA20_KEYS[tf]] as number | null
+  const ma60 = item[MA60_KEYS[tf]] as number | null
+  if (score === null || score === undefined) {
+    tooltip.value = {
+      title: `${labelOf(tf)} · 未预热`,
+      rows: [],
+      x: e.clientX,
+      y: e.clientY,
+    }
+    return
+  }
+  const dir = streak === null ? "—" : streak > 0 ? "多头" : streak < 0 ? "空头" : "持平"
+  const fmt = (v: number | null) => (v === null || v === undefined ? "—" : v.toFixed(2))
+  tooltip.value = {
+    title: `${labelOf(tf)}（${dir}）`,
+    rows: [
+      { label: "混合分", value: fmt(score), color: numColor(score) },
+      { label: "MA20 倾角", value: `${fmt(ma20)}°`, color: numColor(ma20) },
+      { label: "MA60 倾角", value: `${fmt(ma60)}°`, color: numColor(ma60) },
+    ],
+    x: e.clientX,
+    y: e.clientY,
+  }
+}
+
+function moveTooltip(e: MouseEvent): void {
+  if (tooltip.value) {
+    tooltip.value.x = e.clientX
+    tooltip.value.y = e.clientY
+  }
+}
+
+function hideTooltip(): void {
+  tooltip.value = null
+}
+
+function labelOf(tf: TrendTimeframe): string {
+  return TIMEFRAMES.find((t) => t.value === tf)?.label ?? tf
+}
+
+function streakText(value: number | null): string {
+  if (value === null || value === undefined) return "—"
+  if (value > 0) return `↑ ${value}`
+  if (value < 0) return `↓ ${Math.abs(value)}`
+  return "0"
+}
+
+function streakClass(value: number | null): string {
+  if (value === null || value === undefined) return "text-gray-300"
+  if (value > 0) return "text-red-600 font-medium"
+  if (value < 0) return "text-green-600 font-medium"
+  return "text-gray-500"
+}
+
+const formattedAsOf = computed(() => {
+  if (!asOf.value) return ""
+  return new Date(asOf.value).toLocaleDateString()
+})
+
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = ""
+  try {
+    const resp = await listTrendStates({
+      timeframe: timeframe.value,
+      type: type.value,
+      min_streak: minStreak.value ?? undefined,
+      max_streak: maxStreak.value ?? undefined,
+      order: order.value,
+    })
+    items.value = resp.results
+    asOf.value = resp.results.length > 0 ? resp.results[0].as_of : null
+    selectedKeys.value = new Set()
+  } catch (err) {
+    error.value =
+      err instanceof AxiosError
+        ? (err.response?.data?.detail ?? "加载趋势数据失败")
+        : "加载趋势数据失败"
+    items.value = []
+  } finally {
+    loading.value = false
+  }
+}
+
+function resetFilters(): void {
+  type.value = "cn_stock"
+  order.value = "desc"
+  minStreak.value = null
+  maxStreak.value = null
+  void load()
+}
+
+function sortBy(tf: TrendTimeframe): void {
+  if (timeframe.value === tf) {
+    order.value = order.value === "desc" ? "asc" : "desc"
+  } else {
+    timeframe.value = tf
+    order.value = "desc"
+  }
+  void load()
+}
+
+function keyOf(item: TrendStateItem): string {
+  return `${item.type}-${item.code}`
+}
+
+function isSelected(item: TrendStateItem): boolean {
+  return selectedKeys.value.has(keyOf(item))
+}
+
+function toggleSelect(item: TrendStateItem): void {
+  const next = new Set(selectedKeys.value)
+  const k = keyOf(item)
+  if (next.has(k)) next.delete(k)
+  else next.add(k)
+  selectedKeys.value = next
+}
+
+const allSelected = computed(
+  () => items.value.length > 0 && selectedKeys.value.size === items.value.length,
+)
+
+function toggleSelectAll(): void {
+  selectedKeys.value = allSelected.value
+    ? new Set()
+    : new Set(items.value.map(keyOf))
+}
+
+/** Open the full-screen viewer on a single item. */
+function openKline(item: TrendStateItem): void {
+  batch.value = { list: [item], index: 0 }
+}
+
+/** Open the viewer paging through all checked items (in table order). */
+function openBatch(): void {
+  const list = items.value.filter(isSelected)
+  if (list.length === 0) return
+  batch.value = { list, index: 0 }
+}
+
+function batchPrev(): void {
+  if (batch.value && batch.value.index > 0) batch.value.index -= 1
+}
+
+function batchNext(): void {
+  if (batch.value && batch.value.index < batch.value.list.length - 1) batch.value.index += 1
+}
+
+onMounted(() => {
+  void load()
+})
+</script>
+
+<template>
+  <div>
+    <header class="mb-4">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 class="text-lg font-semibold text-gray-900">趋势筛选</h2>
+        <span v-if="formattedAsOf" class="text-xs text-gray-400">数据截至 {{ formattedAsOf }}</span>
+      </div>
+      <p class="mt-1 text-sm text-gray-500">
+        基于 trend_streak_scan 任务计算的多周期趋势连续天数。正值表示连续位于均线上方（涨），负值表示连续位于下方（跌）。
+      </p>
+    </header>
+
+    <p v-if="error" class="mb-4 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
+
+    <!-- Filters -->
+    <section class="mb-4 flex flex-wrap items-end gap-3">
+      <label class="block text-sm">
+        <span class="text-gray-700">类型</span>
+        <select
+          v-model="type"
+          class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        >
+          <option v-for="o in TYPE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
+      <label class="block text-sm">
+        <span class="text-gray-700">排序周期</span>
+        <select
+          v-model="timeframe"
+          class="mt-1 block w-28 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        >
+          <option v-for="t in TIMEFRAMES" :key="t.value" :value="t.value">{{ t.label }}</option>
+        </select>
+      </label>
+      <label class="block text-sm">
+        <span class="text-gray-700">方向</span>
+        <select
+          v-model="order"
+          class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        >
+          <option value="desc">连涨优先</option>
+          <option value="asc">连跌优先</option>
+        </select>
+      </label>
+      <label class="block text-sm">
+        <span class="text-gray-700">连续天数 ≥</span>
+        <input
+          v-model.number="minStreak"
+          type="number"
+          placeholder="不限"
+          class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        />
+      </label>
+      <label class="block text-sm">
+        <span class="text-gray-700">连续天数 ≤</span>
+        <input
+          v-model.number="maxStreak"
+          type="number"
+          placeholder="不限"
+          class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        />
+      </label>
+      <button
+        type="button"
+        class="rounded border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
+        @click="resetFilters"
+      >
+        重置
+      </button>
+      <button
+        type="button"
+        class="rounded bg-blue-600 px-3 py-2 text-sm font-medium text-white enabled:hover:bg-blue-700 disabled:opacity-40"
+        :disabled="selectedKeys.size === 0"
+        @click="openBatch"
+      >
+        批量看图（{{ selectedKeys.size }}）
+      </button>
+      <button
+        type="button"
+        class="rounded border border-blue-600 px-3 py-2 text-sm font-medium text-blue-600 enabled:hover:bg-blue-50 disabled:opacity-40"
+        :disabled="items.length === 0"
+        @click="showWall = true"
+      >
+        图片墙{{ selectedKeys.size > 0 ? `（${selectedKeys.size}）` : "" }}
+      </button>
+      <span class="ml-auto text-xs text-gray-400">共 {{ items.length }} 条</span>
+    </section>
+
+    <!-- Table -->
+    <p v-if="loading" class="text-sm text-gray-500">加载中…</p>
+    <p v-else-if="items.length === 0" class="text-sm text-gray-500">
+      暂无数据。请确认 trend_streak_scan 任务已运行。
+    </p>
+    <div v-else class="overflow-x-auto rounded-lg border border-gray-200">
+      <table class="w-full text-left text-sm">
+        <thead class="bg-gray-50 text-xs text-gray-500">
+          <tr>
+            <th class="w-10 px-3 py-2 text-center">
+              <input
+                type="checkbox"
+                class="cursor-pointer"
+                :checked="allSelected"
+                title="全选 / 取消全选"
+                @change="toggleSelectAll"
+              />
+            </th>
+            <th class="px-3 py-2">名称 / 代码</th>
+            <th
+              v-for="t in TIMEFRAMES"
+              :key="t.value"
+              class="cursor-pointer select-none px-3 py-2 text-center hover:bg-blue-100"
+              :class="t.value === timeframe ? 'bg-blue-50 text-blue-700' : ''"
+              :title="`按${t.label}排序`"
+              @click="sortBy(t.value)"
+            >
+              {{ t.label }}
+              <span v-if="t.value === timeframe" class="ml-0.5">{{ order === "desc" ? "▼" : "▲" }}</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="item in items"
+            :key="`${item.type}-${item.code}`"
+            class="cursor-pointer border-t border-gray-100 hover:bg-gray-50"
+            :class="isSelected(item) ? 'bg-blue-50/40' : ''"
+            @click="openKline(item)"
+          >
+            <td class="w-10 px-3 py-2 text-center" @click.stop>
+              <input
+                type="checkbox"
+                class="cursor-pointer"
+                :checked="isSelected(item)"
+                @change="toggleSelect(item)"
+              />
+            </td>
+            <td class="px-3 py-2">
+              <div class="font-medium text-gray-900">{{ item.name }}</div>
+              <div class="text-xs text-gray-400">{{ item.code }}</div>
+            </td>
+            <td
+              v-for="t in TIMEFRAMES"
+              :key="t.value"
+              class="px-3 py-2 text-center"
+              :class="[
+                streakClass(streakValue(item, t.value)),
+                t.value === timeframe ? 'bg-blue-50/50' : '',
+              ]"
+              @mouseenter="showTooltip(item, t.value, $event)"
+              @mousemove="moveTooltip"
+              @mouseleave="hideTooltip"
+            >
+              {{ streakText(streakValue(item, t.value)) }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <KlineModal
+      v-if="current && batch"
+      :key="`${current.type}-${current.code}`"
+      :symbol="current.code"
+      :name="current.name"
+      :market="current.type"
+      :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
+      :has-prev="batch.index > 0"
+      :has-next="batch.index < batch.list.length - 1"
+      @close="batch = null"
+      @prev="batchPrev"
+      @next="batchNext"
+    />
+
+    <!-- Image wall (grid of mini charts) -->
+    <KlineGridModal
+      v-if="showWall"
+      title="趋势筛选图片墙"
+      :items="wallItems"
+      @close="showWall = false"
+    />
+
+    <!-- Custom hover tooltip (native title can't be colored) -->
+    <Teleport to="body">
+      <div
+        v-if="tooltip"
+        class="pointer-events-none fixed z-50 rounded-md bg-white px-3 py-2 text-xs text-gray-700 shadow-lg ring-1 ring-gray-200"
+        :style="{ left: `${tooltip.x + 14}px`, top: `${tooltip.y + 14}px` }"
+      >
+        <div class="mb-1 font-medium text-gray-900">{{ tooltip.title }}</div>
+        <div v-for="row in tooltip.rows" :key="row.label" class="flex justify-between gap-4">
+          <span class="text-gray-500">{{ row.label }}</span>
+          <span :class="row.color">{{ row.value }}</span>
+        </div>
+      </div>
+    </Teleport>
+  </div>
+</template>

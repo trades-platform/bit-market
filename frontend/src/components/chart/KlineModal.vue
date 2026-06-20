@@ -12,12 +12,17 @@ const props = defineProps<{
   symbol: string
   name?: string
   market?: string
+  hasPrev?: boolean
+  hasNext?: boolean
+  position?: string
 }>()
 
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; prev: []; next: [] }>()
 
 function onEsc(e: KeyboardEvent) {
   if (e.key === "Escape") emit("close")
+  else if (e.key === "ArrowLeft" && props.hasPrev) emit("prev")
+  else if (e.key === "ArrowRight" && props.hasNext) emit("next")
 }
 onMounted(() => window.addEventListener("keydown", onEsc))
 onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
@@ -121,6 +126,25 @@ watch(() => props.symbol, () => {
         {{ name || symbol }}
         <span v-if="name" class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ symbol }}</span>
       </h2>
+
+      <!-- Batch navigation (prev / position / next) -->
+      <div v-if="position" class="flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
+          title="上一个 (←)"
+          :disabled="!hasPrev"
+          @click="emit('prev')"
+        >‹</button>
+        <span class="min-w-12 text-center text-xs tabular-nums text-gray-400">{{ position }}</span>
+        <button
+          type="button"
+          class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
+          title="下一个 (→)"
+          :disabled="!hasNext"
+          @click="emit('next')"
+        >›</button>
+      </div>
 
       <!-- Interval toggles (desktop inline) -->
       <div class="hidden flex-wrap gap-1 md:flex">

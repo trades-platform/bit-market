@@ -578,6 +578,18 @@ class KlineDiskCache:
         """Remove all entries past their per-entry expiry. Returns the count removed."""
         return self._store.purge(self._clock())
 
+    def stored_keys(self, keys: list[CacheKey]) -> set[CacheKey]:
+        """Return the subset of *keys* that already have a stored entry.
+
+        Existence is reported irrespective of freshness — an expired entry still
+        counts as stored — so a caller can choose a cheap incremental tail merge
+        over a full re-seed whenever *any* history is already on disk. Batched
+        into one store read.
+        """
+        if not keys:
+            return set()
+        return set(self._store.get_many(keys))
+
     def close(self) -> None:
         self._store.close()
 

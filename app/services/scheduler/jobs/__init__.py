@@ -6,6 +6,7 @@ register as a side effect of importing their modules).
 """
 
 from app.services.scheduler.jobs import below_ma_streak as _below_ma_streak  # noqa: F401
+from app.services.scheduler.jobs import cache_a_share_klines as _cache_a_share_klines  # noqa: F401
 from app.services.scheduler.jobs import trend_streak_scan as _trend_streak_scan  # noqa: F401
 
 

@@ -14,6 +14,7 @@ from app.api.market import router as market_router
 from app.api.pat import router as pat_router
 from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
+from app.api.trend_state import router as trend_state_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -23,6 +24,7 @@ api_router.include_router(instrument_router)
 api_router.include_router(group_router)
 api_router.include_router(holding_router)
 api_router.include_router(screening_router)
+api_router.include_router(trend_state_router)
 api_router.include_router(analysis_router)
 api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)

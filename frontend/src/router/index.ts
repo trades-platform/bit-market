@@ -51,6 +51,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import("../views/FuturesView.vue"),
   },
   {
+    path: "/trend",
+    name: "trend",
+    component: () => import("../views/TrendView.vue"),
+  },
+  {
     path: "/ai-chat",
     name: "ai-chat",
     component: () => import("../views/AiChatView.vue"),

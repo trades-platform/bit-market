@@ -467,6 +467,22 @@ def test_merge_empty_segment_is_noop(cache):
     assert cache.merge(_key(code="MISSING"), make_df(n=0)) is None
 
 
+def test_stored_keys_reports_present_keys_regardless_of_freshness(clocked_cache):
+    cache, clock = clocked_cache
+    present = _slow_key(code="HAS")
+    absent = _slow_key(code="NONE")
+    cache.get(present, lambda: make_df(n=3))  # stored at t=1000
+
+    # Fresh: reported as present.
+    assert cache.stored_keys([present, absent]) == {present}
+
+    # Expired entries still count as "stored" (existence, not freshness).
+    clock.t += 1_000  # well past the 100s TTL
+    assert cache.stored_keys([present, absent]) == {present}
+    assert cache.stored_keys([]) == set()
+
+
+
 def test_screening_provider_serves_cached_without_backend(cache):
     calls = {"n": 0}
 

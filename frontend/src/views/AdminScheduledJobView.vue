@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from "vue"
 import { AxiosError } from "axios"
 import {
+  type JobNameChoice,
   type JobRun,
   type ScheduledJob,
   type ScheduledJobCreate,
@@ -14,8 +15,12 @@ import {
   getSchedulerMeta,
   listJobRuns,
   listScheduledJobs,
+  runScheduledJob,
   updateScheduledJob,
 } from "../api/scheduledJobs"
+import JobParamsEditor from "../components/scheduler/JobParamsEditor.vue"
+import TriggerParamsEditor from "../components/scheduler/TriggerParamsEditor.vue"
+import { formatLocalDateTime } from "../utils/datetime"
 
 interface JobForm {
   name: string
@@ -23,16 +28,16 @@ interface JobForm {
   code: string
   frequency: string
   trigger_kind: TriggerKind
-  trigger_params: string
-  params: string
+  trigger_params: Record<string, unknown>
+  params: Record<string, unknown>
   channels: string[]
   enabled: boolean
 }
 
-const FIXED_TIME_EXAMPLE = JSON.stringify({ time: "15:05", days: "weekdays" }, null, 2)
-function windowedExample(frequency: string): string {
-  return JSON.stringify(
-    {
+/** Sensible starting `trigger_params` for a kind so the structured editor has data. */
+function defaultTriggerParams(kind: TriggerKind, frequency: string): Record<string, unknown> {
+  if (kind === "windowed") {
+    return {
       sessions: [
         ["09:30", "11:30"],
         ["13:00", "15:00"],
@@ -40,14 +45,21 @@ function windowedExample(frequency: string): string {
       every: frequency,
       offset: "-5s",
       days: "weekdays",
-    },
-    null,
-    2,
-  )
+    }
+  }
+  if (kind === "after_job") {
+    return {}
+  }
+  return { time: "15:05", days: "weekdays" }
 }
 
-function exampleTriggerParams(kind: TriggerKind, frequency: string): string {
-  return kind === "windowed" ? windowedExample(frequency) : FIXED_TIME_EXAMPLE
+const TRIGGER_KIND_LABELS: Record<string, string> = {
+  fixed_time: "固定时间",
+  windowed: "时段循环",
+  after_job: "顺序运行（父任务完成后）",
+}
+function triggerKindLabel(kind: string): string {
+  return TRIGGER_KIND_LABELS[kind] ?? kind
 }
 
 function emptyForm(): JobForm {
@@ -57,8 +69,8 @@ function emptyForm(): JobForm {
     code: "",
     frequency: "5m",
     trigger_kind: "fixed_time",
-    trigger_params: FIXED_TIME_EXAMPLE,
-    params: "{}",
+    trigger_params: defaultTriggerParams("fixed_time", "5m"),
+    params: {},
     channels: [],
     enabled: true,
   }
@@ -96,6 +108,108 @@ const filteredJobs = computed(() => {
   })
 })
 
+// Order the filtered jobs as a parent→child tree so `after_job` children render
+// nested under their parent (DFS: each child immediately follows its parent).
+// A child whose parent isn't in the visible set falls back to a root, and a
+// cycle/orphan sweep surfaces anything not reached, so filtering never hides a
+// job. `depth` drives indentation; `parentName` (resolved across *all* jobs)
+// labels the chain even when the parent is filtered out.
+const jobTree = computed(() => {
+  const list = filteredJobs.value
+  const visibleIds = new Set(list.map((j) => j.id))
+  const nameById = new Map(jobs.value.map((j) => [j.id, j.name] as const))
+
+  const parentIdOf = (job: ScheduledJob): number | null => {
+    if (job.trigger_kind !== "after_job") return null
+    const pid = job.trigger_params?.parent_id
+    return typeof pid === "number" ? pid : null
+  }
+
+  const childrenByParent = new Map<number, ScheduledJob[]>()
+  const roots: ScheduledJob[] = []
+  for (const job of list) {
+    const pid = parentIdOf(job)
+    if (pid !== null && visibleIds.has(pid)) {
+      const arr = childrenByParent.get(pid) ?? []
+      arr.push(job)
+      childrenByParent.set(pid, arr)
+    } else {
+      roots.push(job)
+    }
+  }
+
+  const ordered: ScheduledJob[] = []
+  const depth: Record<number, number> = {}
+  const parentName: Record<number, string> = {}
+  // Visible-tree parent edge (only set when the child nests under a visible
+  // parent), so collapse can hide a whole subtree by walking ancestors.
+  const treeParent: Record<number, number> = {}
+  const hasChildren = new Set<number>()
+  const visited = new Set<number>()
+  const visit = (job: ScheduledJob, d: number): void => {
+    if (visited.has(job.id)) return
+    visited.add(job.id)
+    depth[job.id] = d
+    const pid = parentIdOf(job)
+    if (pid !== null) parentName[job.id] = nameById.get(pid) ?? `#${pid}`
+    ordered.push(job)
+    const kids = childrenByParent.get(job.id) ?? []
+    if (kids.length > 0) hasChildren.add(job.id)
+    for (const child of kids) {
+      treeParent[child.id] = job.id
+      visit(child, d + 1)
+    }
+  }
+  for (const root of roots) visit(root, 0)
+  // Cycle / orphan safety: surface anything the root walk didn't reach.
+  for (const job of list) if (!visited.has(job.id)) visit(job, 0)
+
+  return { ordered, depth, parentName, treeParent, hasChildren }
+})
+
+// Parent ids whose `after_job` children are collapsed (hidden) in the list.
+const collapsedParents = ref<Set<number>>(new Set())
+function toggleCollapse(id: number): void {
+  const next = new Set(collapsedParents.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  collapsedParents.value = next
+}
+function jobHasChildren(id: number): boolean {
+  return jobTree.value.hasChildren.has(id)
+}
+function isCollapsed(id: number): boolean {
+  return collapsedParents.value.has(id)
+}
+
+const displayJobs = computed(() => {
+  const { ordered, treeParent } = jobTree.value
+  const collapsed = collapsedParents.value
+  if (collapsed.size === 0) return ordered
+  // Hide a job if any ancestor in the visible tree is collapsed.
+  return ordered.filter((job) => {
+    let pid: number | undefined = treeParent[job.id]
+    while (pid !== undefined) {
+      if (collapsed.has(pid)) return false
+      pid = treeParent[pid]
+    }
+    return true
+  })
+})
+function jobDepth(id: number): number {
+  return jobTree.value.depth[id] ?? 0
+}
+function jobParentName(id: number): string | null {
+  return jobTree.value.parentName[id] ?? null
+}
+// True when an after_job child points at a parent that no longer exists, so the
+// chain can never fire — surfaced as a warning rather than silently dangling.
+function jobParentMissing(job: ScheduledJob): boolean {
+  if (job.trigger_kind !== "after_job") return false
+  const pid = job.trigger_params?.parent_id
+  return typeof pid === "number" && !jobs.value.some((j) => j.id === pid)
+}
+
 function resetFilters(): void {
   search.value = ""
   statusFilter.value = "all"
@@ -105,6 +219,7 @@ function resetFilters(): void {
 
 const createForm = reactive<JobForm>(emptyForm())
 const creating = ref(false)
+const showCreateForm = ref(false)
 
 const editingId = ref<number | null>(null)
 const editForm = reactive<JobForm>(emptyForm())
@@ -131,30 +246,47 @@ function describeError(err: unknown, fallback: string): string {
   return fallback
 }
 
-function parseJsonField(label: string, raw: string): Record<string, unknown> {
-  const trimmed = raw.trim()
-  if (!trimmed) return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    throw new Error(`${label} 不是合法的 JSON`)
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`${label} 必须是 JSON 对象`)
-  }
-  return parsed as Record<string, unknown>
+function jobSpec(jobName: string): JobNameChoice | undefined {
+  return meta.value?.job_names.find((j) => j.name === jobName)
 }
 
-function buildPayload(form: JobForm): ScheduledJobCreate {
+/** Seed `params` from the selected job's declared defaults. */
+function defaultParams(jobName: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const field of jobSpec(jobName)?.params ?? []) {
+    if (field.default !== null && field.default !== undefined) {
+      out[field.name] = Array.isArray(field.default) ? [...field.default] : field.default
+    }
+  }
+  return out
+}
+
+const createParamFields = computed(() => jobSpec(createForm.job_name)?.params ?? [])
+const editParamFields = computed(() => jobSpec(editForm.job_name)?.params ?? [])
+const createRequiresCode = computed(() => jobSpec(createForm.job_name)?.requires_code ?? true)
+const editRequiresCode = computed(() => jobSpec(editForm.job_name)?.requires_code ?? true)
+
+// Candidate parents for an after_job chain (id + name only).
+const parentJobOptions = computed(() => jobs.value.map((j) => ({ id: j.id, name: j.name })))
+
+function buildPayload(form: JobForm, requiresCode: boolean): ScheduledJobCreate {
+  // An after_job chain is defined solely by its parent reference; drop any
+  // clock-trigger leftovers (days/sessions/…) so switching from another kind
+  // never persists stray, ignored keys.
+  const triggerParams =
+    form.trigger_kind === "after_job"
+      ? form.trigger_params.parent_id != null
+        ? { parent_id: form.trigger_params.parent_id }
+        : {}
+      : form.trigger_params
   return {
     name: form.name.trim(),
     job_name: form.job_name,
-    code: form.code.trim(),
+    code: requiresCode ? form.code.trim() : null,
     frequency: form.frequency,
     trigger_kind: form.trigger_kind,
-    trigger_params: parseJsonField("触发参数", form.trigger_params),
-    params: parseJsonField("任务参数", form.params),
+    trigger_params: triggerParams,
+    params: form.params,
     channels: [...form.channels],
     enabled: form.enabled,
   }
@@ -169,6 +301,7 @@ async function load(): Promise<void> {
     jobs.value = list
     if (!createForm.job_name && m.job_names.length > 0) {
       createForm.job_name = m.job_names[0].name
+      createForm.params = defaultParams(createForm.job_name)
     }
   } catch (err) {
     error.value = describeError(err, "加载任务列表失败")
@@ -177,30 +310,17 @@ async function load(): Promise<void> {
   }
 }
 
+function onCreateJobNameChange(): void {
+  createForm.params = defaultParams(createForm.job_name)
+  if (!createRequiresCode.value) createForm.code = ""
+}
+
 function onCreateTriggerKindChange(): void {
-  createForm.trigger_params = exampleTriggerParams(createForm.trigger_kind, createForm.frequency)
+  createForm.trigger_params = defaultTriggerParams(createForm.trigger_kind, createForm.frequency)
 }
 
-/** Keep a windowed spec's `every` in sync with the chosen K-line period. */
-function syncEveryToFrequency(form: JobForm): void {
-  if (form.trigger_kind !== "windowed") return
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(form.trigger_params)
-  } catch {
-    return // leave manually-edited / invalid JSON untouched
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return
-  ;(parsed as Record<string, unknown>).every = form.frequency
-  form.trigger_params = JSON.stringify(parsed, null, 2)
-}
-
-function onCreateFrequencyChange(): void {
-  syncEveryToFrequency(createForm)
-}
-
-function onEditFrequencyChange(): void {
-  syncEveryToFrequency(editForm)
+function onEditTriggerKindChange(): void {
+  editForm.trigger_params = defaultTriggerParams(editForm.trigger_kind, editForm.frequency)
 }
 
 function toggleChannel(form: JobForm, channel: string): void {
@@ -211,19 +331,17 @@ function toggleChannel(form: JobForm, channel: string): void {
 
 async function submitCreate(): Promise<void> {
   error.value = ""
-  let payload: ScheduledJobCreate
-  try {
-    payload = buildPayload(createForm)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : "表单校验失败"
-    return
-  }
+  const payload = buildPayload(createForm, createRequiresCode.value)
   if (!payload.name || !payload.job_name) {
     error.value = "请填写任务名称并选择任务类型"
     return
   }
-  if (!payload.code) {
+  if (createRequiresCode.value && !payload.code) {
     error.value = "请填写标的代码"
+    return
+  }
+  if (payload.trigger_kind === "after_job" && !payload.trigger_params.parent_id) {
+    error.value = "请选择父任务"
     return
   }
   creating.value = true
@@ -232,8 +350,10 @@ async function submitCreate(): Promise<void> {
     Object.assign(createForm, emptyForm())
     if (meta.value && meta.value.job_names.length > 0) {
       createForm.job_name = meta.value.job_names[0].name
+      createForm.params = defaultParams(createForm.job_name)
     }
     await load()
+    showCreateForm.value = false
   } catch (err) {
     error.value = describeError(err, "创建任务失败")
   } finally {
@@ -249,8 +369,8 @@ function startEdit(job: ScheduledJob): void {
     code: job.code ?? "",
     frequency: job.frequency,
     trigger_kind: job.trigger_kind,
-    trigger_params: JSON.stringify(job.trigger_params, null, 2),
-    params: JSON.stringify(job.params, null, 2),
+    trigger_params: { ...job.trigger_params },
+    params: { ...job.params },
     channels: [...job.channels],
     enabled: job.enabled,
   })
@@ -263,15 +383,13 @@ function cancelEdit(): void {
 async function submitEdit(): Promise<void> {
   if (editingId.value === null) return
   error.value = ""
-  let payload: ScheduledJobCreate
-  try {
-    payload = buildPayload(editForm)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : "表单校验失败"
+  const payload = buildPayload(editForm, editRequiresCode.value)
+  if (editRequiresCode.value && !payload.code) {
+    error.value = "请填写标的代码"
     return
   }
-  if (!payload.code) {
-    error.value = "请填写标的代码"
+  if (payload.trigger_kind === "after_job" && !payload.trigger_params.parent_id) {
+    error.value = "请选择父任务"
     return
   }
   savingEdit.value = true
@@ -294,6 +412,16 @@ async function toggleEnabled(job: ScheduledJob): Promise<void> {
     await load()
   } catch (err) {
     error.value = describeError(err, "切换状态失败")
+  }
+}
+
+async function runNow(job: ScheduledJob): Promise<void> {
+  if (!window.confirm(`立即运行 “${job.name}”？约 1 分钟内执行，可在“运行记录”查看结果。`)) return
+  error.value = ""
+  try {
+    await runScheduledJob(job.id)
+  } catch (err) {
+    error.value = describeError(err, "触发立即运行失败")
   }
 }
 
@@ -322,8 +450,7 @@ async function toggleRuns(job: ScheduledJob): Promise<void> {
 }
 
 function formatTime(value: string | null): string {
-  if (!value) return "—"
-  return new Date(value).toLocaleString()
+  return formatLocalDateTime(value)
 }
 
 onMounted(() => {
@@ -334,8 +461,7 @@ onMounted(() => {
 <template>
   <div>
     <header class="mb-4">
-      <h2 class="text-lg font-semibold text-gray-900">定时任务</h2>
-      <p class="mt-1 text-sm text-gray-500">
+      <p class="text-sm text-gray-500">
         管理后台定时/间隔执行的监控任务。任务在独立的调度进程中运行，编辑后约 1 分钟内生效。
       </p>
     </header>
@@ -343,9 +469,17 @@ onMounted(() => {
     <p v-if="error" class="mb-4 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
 
     <!-- Create form -->
-    <section class="mb-8 rounded-lg border border-gray-200 p-4">
-      <h3 class="mb-3 text-sm font-medium text-gray-900">新建任务</h3>
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+    <section class="mb-8 overflow-hidden rounded-lg border border-gray-200">
+      <button
+        type="button"
+        class="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-medium text-gray-900 hover:bg-gray-50"
+        @click="showCreateForm = !showCreateForm"
+      >
+        <span class="flex items-center gap-2"><span class="text-blue-600">＋</span>新建任务</span>
+        <span class="text-xs text-gray-400">{{ showCreateForm ? "收起 ▲" : "展开 ▼" }}</span>
+      </button>
+      <div v-show="showCreateForm" class="border-t border-gray-100 p-4">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="block text-sm">
           <span class="text-gray-700">任务名称</span>
           <input
@@ -360,13 +494,14 @@ onMounted(() => {
           <select
             v-model="createForm.job_name"
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
+            @change="onCreateJobNameChange"
           >
             <option v-for="j in meta?.job_names ?? []" :key="j.name" :value="j.name">
               {{ j.name }}{{ j.description ? ` — ${j.description}` : "" }}
             </option>
           </select>
         </label>
-        <label class="block text-sm">
+        <label v-if="createRequiresCode" class="block text-sm">
           <span class="text-gray-700">标的代码</span>
           <input
             v-model="createForm.code"
@@ -375,12 +510,17 @@ onMounted(() => {
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
           />
         </label>
+        <div v-else class="block text-sm">
+          <span class="text-gray-700">标的代码</span>
+          <p class="mt-1 rounded border border-dashed border-gray-200 px-3 py-2 text-xs text-gray-400">
+            该任务按类型/分组批量扫描，无需指定单个代码。
+          </p>
+        </div>
         <label class="block text-sm">
           <span class="text-gray-700">K线周期</span>
           <select
             v-model="createForm.frequency"
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
-            @change="onCreateFrequencyChange"
           >
             <option v-for="f in frequencyOptions" :key="f" :value="f">{{ f }}</option>
           </select>
@@ -392,7 +532,7 @@ onMounted(() => {
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
             @change="onCreateTriggerKindChange"
           >
-            <option v-for="k in meta?.trigger_kinds ?? []" :key="k" :value="k">{{ k }}</option>
+            <option v-for="k in meta?.trigger_kinds ?? []" :key="k" :value="k">{{ triggerKindLabel(k) }}</option>
           </select>
         </label>
         <div class="block text-sm">
@@ -412,22 +552,23 @@ onMounted(() => {
             </label>
           </div>
         </div>
-        <label class="block text-sm md:col-span-1">
-          <span class="text-gray-700">触发参数 (JSON)</span>
-          <textarea
-            v-model="createForm.trigger_params"
-            rows="6"
-            class="mt-1 w-full rounded border border-gray-300 px-3 py-2 font-mono text-xs"
-          ></textarea>
-        </label>
-        <label class="block text-sm md:col-span-1">
-          <span class="text-gray-700">任务参数 (JSON)</span>
-          <textarea
-            v-model="createForm.params"
-            rows="6"
-            class="mt-1 w-full rounded border border-gray-300 px-3 py-2 font-mono text-xs"
-          ></textarea>
-        </label>
+        <div class="block text-sm md:col-span-2">
+          <span class="text-gray-700">触发参数</span>
+          <div class="mt-1">
+            <TriggerParamsEditor
+              v-model="createForm.trigger_params"
+              :trigger-kind="createForm.trigger_kind"
+              :frequency="createForm.frequency"
+              :jobs="parentJobOptions"
+            />
+          </div>
+        </div>
+        <div class="block text-sm md:col-span-2">
+          <span class="text-gray-700">任务参数</span>
+          <div class="mt-1">
+            <JobParamsEditor v-model="createForm.params" :fields="createParamFields" />
+          </div>
+        </div>
       </div>
       <div class="mt-4 flex items-center gap-3">
         <label class="flex items-center gap-1 text-sm text-gray-700">
@@ -441,11 +582,20 @@ onMounted(() => {
         >
           {{ creating ? "创建中…" : "创建任务" }}
         </button>
+        <button
+          type="button"
+          class="rounded border border-gray-300 px-4 py-2 text-sm text-gray-600"
+          @click="showCreateForm = false"
+        >
+          收起
+        </button>
+      </div>
       </div>
     </section>
 
     <!-- Job list -->
     <section>
+      <h3 class="mb-3 text-sm font-medium text-gray-900">任务列表</h3>
       <div class="mb-4 flex flex-wrap items-center gap-2">
         <input
           v-model="search"
@@ -488,10 +638,25 @@ onMounted(() => {
       <p v-else-if="jobs.length === 0" class="text-sm text-gray-500">暂无任务。</p>
       <p v-else-if="filteredJobs.length === 0" class="text-sm text-gray-500">没有匹配的任务。</p>
       <ul v-else class="space-y-3">
-        <li v-for="job in filteredJobs" :key="job.id" class="rounded-lg border border-gray-200 p-4">
+        <li
+          v-for="job in displayJobs"
+          :key="job.id"
+          class="rounded-lg border border-gray-200 p-4"
+          :class="jobDepth(job.id) > 0 ? 'border-l-4 border-l-blue-300 bg-blue-50/30' : ''"
+          :style="{ marginLeft: jobDepth(job.id) * 1.5 + 'rem' }"
+        >
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div class="flex items-center gap-2">
+                <button
+                  v-if="jobHasChildren(job.id)"
+                  type="button"
+                  class="flex h-5 w-5 items-center justify-center rounded text-xs text-gray-500 hover:bg-gray-100"
+                  :title="isCollapsed(job.id) ? '展开子任务' : '折叠子任务'"
+                  @click="toggleCollapse(job.id)"
+                >
+                  {{ isCollapsed(job.id) ? "▶" : "▼" }}
+                </button>
                 <span class="font-medium text-gray-900">{{ job.name }}</span>
                 <span
                   class="rounded px-2 py-0.5 text-xs"
@@ -500,9 +665,15 @@ onMounted(() => {
                   {{ job.enabled ? "启用" : "停用" }}
                 </span>
               </div>
+              <div v-if="jobParentMissing(job)" class="mt-1 text-xs text-red-600">
+                ⚠ 父任务已删除，本任务不会被触发
+              </div>
+              <div v-else-if="jobParentName(job.id)" class="mt-1 text-xs text-blue-600">
+                ↳ 接在「{{ jobParentName(job.id) }}」完成后运行
+              </div>
               <div class="mt-1 text-xs text-gray-500">
                 {{ job.job_name }} · {{ job.code ?? "批量" }} · {{ job.frequency }} ·
-                {{ job.trigger_kind }} · 渠道：{{ job.channels.join(", ") || "无" }}
+                {{ triggerKindLabel(job.trigger_kind) }} · 渠道：{{ job.channels.join(", ") || "无" }}
               </div>
               <div class="mt-1 text-xs text-gray-400">上次运行：{{ formatTime(job.last_run_at) }}</div>
             </div>
@@ -513,6 +684,14 @@ onMounted(() => {
                 @click="toggleRuns(job)"
               >
                 运行记录
+              </button>
+              <button
+                v-if="job.enabled"
+                type="button"
+                class="rounded border border-blue-300 px-3 py-1 text-xs text-blue-600"
+                @click="runNow(job)"
+              >
+                立即运行
               </button>
               <button
                 type="button"
@@ -585,7 +764,7 @@ onMounted(() => {
                   </option>
                 </select>
               </label>
-              <label class="block text-sm">
+              <label v-if="editRequiresCode" class="block text-sm">
                 <span class="text-gray-700">标的代码</span>
                 <input
                   v-model="editForm.code"
@@ -593,12 +772,17 @@ onMounted(() => {
                   class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
                 />
               </label>
+              <div v-else class="block text-sm">
+                <span class="text-gray-700">标的代码</span>
+                <p class="mt-1 rounded border border-dashed border-gray-200 px-3 py-2 text-xs text-gray-400">
+                  该任务按类型/分组批量扫描，无需指定单个代码。
+                </p>
+              </div>
               <label class="block text-sm">
                 <span class="text-gray-700">K线周期</span>
                 <select
                   v-model="editForm.frequency"
                   class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
-                  @change="onEditFrequencyChange"
                 >
                   <option v-for="f in frequencyOptions" :key="f" :value="f">{{ f }}</option>
                 </select>
@@ -608,8 +792,9 @@ onMounted(() => {
                 <select
                   v-model="editForm.trigger_kind"
                   class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
+                  @change="onEditTriggerKindChange"
                 >
-                  <option v-for="k in meta?.trigger_kinds ?? []" :key="k" :value="k">{{ k }}</option>
+                  <option v-for="k in meta?.trigger_kinds ?? []" :key="k" :value="k">{{ triggerKindLabel(k) }}</option>
                 </select>
               </label>
               <div class="block text-sm">
@@ -629,22 +814,24 @@ onMounted(() => {
                   </label>
                 </div>
               </div>
-              <label class="block text-sm">
-                <span class="text-gray-700">触发参数 (JSON)</span>
-                <textarea
-                  v-model="editForm.trigger_params"
-                  rows="6"
-                  class="mt-1 w-full rounded border border-gray-300 px-3 py-2 font-mono text-xs"
-                ></textarea>
-              </label>
-              <label class="block text-sm">
-                <span class="text-gray-700">任务参数 (JSON)</span>
-                <textarea
-                  v-model="editForm.params"
-                  rows="6"
-                  class="mt-1 w-full rounded border border-gray-300 px-3 py-2 font-mono text-xs"
-                ></textarea>
-              </label>
+              <div class="block text-sm">
+                <span class="text-gray-700">触发参数</span>
+                <div class="mt-1">
+                  <TriggerParamsEditor
+                    v-model="editForm.trigger_params"
+                    :trigger-kind="editForm.trigger_kind"
+                    :frequency="editForm.frequency"
+                    :jobs="parentJobOptions"
+                    :current-id="editingId ?? undefined"
+                  />
+                </div>
+              </div>
+              <div class="block text-sm">
+                <span class="text-gray-700">任务参数</span>
+                <div class="mt-1">
+                  <JobParamsEditor v-model="editForm.params" :fields="editParamFields" />
+                </div>
+              </div>
             </div>
             <div class="mt-3 flex items-center gap-3">
               <label class="flex items-center gap-1 text-sm text-gray-700">

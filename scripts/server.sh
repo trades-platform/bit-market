@@ -13,6 +13,11 @@
 #   --workers <n>        release worker count (default 2; ignored in dev)
 #   --frontend-port <p>  Vite dev server port (default 5173; dev only)
 #   --no-frontend        do not start/stop the frontend in dev mode
+#   --no-scheduler       do not start/stop the scheduler process
+#
+# The scheduler (python -m app.scheduler) is a single background process started
+# by default alongside the backend; it has no auto-reload, so restart to pick up
+# scheduler code changes.
 #
 # Examples:
 #   scripts/server.sh start
@@ -38,9 +43,10 @@ PORT="8000"
 WORKERS=""
 FRONTEND_PORT="5173"
 WITH_FRONTEND=1
+WITH_SCHEDULER=1
 
 usage() {
-  sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # --- Argument parsing ----------------------------------------------------
@@ -61,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --frontend-port) FRONTEND_PORT="${2:?--frontend-port needs a value}"; shift ;;
     --frontend-port=*) FRONTEND_PORT="${1#*=}" ;;
     --no-frontend) WITH_FRONTEND=0 ;;
+    --no-scheduler) WITH_SCHEDULER=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -71,6 +78,9 @@ PID_FILE="$RUN_DIR/server-$PORT.pid"
 LOG_FILE="$RUN_DIR/server-$PORT.log"
 FRONTEND_PID_FILE="$RUN_DIR/frontend-$FRONTEND_PORT.pid"
 FRONTEND_LOG_FILE="$RUN_DIR/frontend-$FRONTEND_PORT.log"
+# The scheduler is a singleton (one process per host), independent of the API port.
+SCHEDULER_PID_FILE="$RUN_DIR/scheduler.pid"
+SCHEDULER_LOG_FILE="$RUN_DIR/scheduler.log"
 
 # --- Helpers -------------------------------------------------------------
 
@@ -84,6 +94,20 @@ resolve_runner() {
     RUNNER=(uvicorn)
   else
     echo "Error: could not find uvicorn (.venv, uv, or PATH)." >&2
+    exit 1
+  fi
+}
+
+# Resolve how to launch python (for the scheduler): venv, then uv, then PATH.
+resolve_python_runner() {
+  if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+    PYRUNNER=("$ROOT_DIR/.venv/bin/python")
+  elif command -v uv >/dev/null 2>&1; then
+    PYRUNNER=(uv run python)
+  elif command -v python >/dev/null 2>&1; then
+    PYRUNNER=(python)
+  else
+    echo "Error: could not find python (.venv, uv, or PATH)." >&2
     exit 1
   fi
 }
@@ -236,6 +260,52 @@ do_stop() {
   stop_pid_file "$PID_FILE" "Backend (port $PORT)"
 }
 
+do_start_scheduler() {
+  local pid
+  pid="$(running_pid "$SCHEDULER_PID_FILE")"
+  if [[ -n "$pid" ]]; then
+    echo "Scheduler already running (pid $pid)."
+    return 0
+  fi
+
+  mkdir -p "$RUN_DIR"
+  resolve_python_runner
+
+  if [[ "$MODE" == "dev" ]]; then
+    export APP_ENV="development" DEBUG="true"
+  else
+    export APP_ENV="production" DEBUG="false"
+  fi
+
+  echo "Starting scheduler (python -m app.scheduler) ..."
+  nohup "${PYRUNNER[@]}" -m app.scheduler >>"$SCHEDULER_LOG_FILE" 2>&1 &
+  pid=$!
+  echo "$pid" >"$SCHEDULER_PID_FILE"
+
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "Scheduler started (pid $pid). Logs: $SCHEDULER_LOG_FILE"
+  else
+    echo "Scheduler failed to start; see $SCHEDULER_LOG_FILE" >&2
+    rm -f "$SCHEDULER_PID_FILE"
+    exit 1
+  fi
+}
+
+do_stop_scheduler() {
+  stop_pid_file "$SCHEDULER_PID_FILE" "Scheduler"
+}
+
+do_status_scheduler() {
+  local pid
+  pid="$(running_pid "$SCHEDULER_PID_FILE")"
+  if [[ -n "$pid" ]]; then
+    echo "Scheduler running (pid $pid). Logs: $SCHEDULER_LOG_FILE"
+  else
+    echo "Scheduler not running."
+  fi
+}
+
 do_stop_frontend() {
   stop_pid_file "$FRONTEND_PID_FILE" "Frontend (port $FRONTEND_PORT)"
 }
@@ -272,23 +342,37 @@ frontend_present() {
   frontend_active || [[ -f "$FRONTEND_PID_FILE" ]]
 }
 
+# The scheduler runs in both dev and release; touch it on stop/status whenever a
+# pid file is lying around even if disabled for this invocation.
+scheduler_active() {
+  [[ "$WITH_SCHEDULER" == "1" ]]
+}
+scheduler_present() {
+  scheduler_active || [[ -f "$SCHEDULER_PID_FILE" ]]
+}
+
 case "$COMMAND" in
   start)
     do_start
+    scheduler_active && do_start_scheduler
     frontend_active && do_start_frontend
     ;;
   stop)
     do_stop
+    scheduler_present && do_stop_scheduler
     frontend_present && do_stop_frontend
     ;;
   restart)
     do_stop
+    scheduler_present && do_stop_scheduler
     frontend_present && do_stop_frontend
     do_start
+    scheduler_active && do_start_scheduler
     frontend_active && do_start_frontend
     ;;
   status)
     do_status
+    scheduler_present && do_status_scheduler
     frontend_present && do_status_frontend
     ;;
   ""|-h|--help) usage ;;

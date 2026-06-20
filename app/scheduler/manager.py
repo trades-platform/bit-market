@@ -15,9 +15,12 @@ reconcile, so one bad job never blocks the rest.
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from uuid import uuid4
 
 import structlog
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import select
 
 from app.core.database import async_session
@@ -121,12 +124,40 @@ class SchedulerManager:
         )
         self._signatures[job_id] = _signature(job)
 
+    def _fire_now(self, job: ScheduledJob) -> None:
+        """Schedule a one-shot run of ``job`` immediately.
+
+        Reuses the job's own id so the run lands in its normal ``job_runs``
+        history. A ``run-`` id namespace (with a unique token) keeps these
+        one-shots out of the reconcile-managed ``job-`` space, so a reconcile
+        cycle never cancels an in-flight manual run.
+        """
+        self._scheduler.add_job(
+            run_job,
+            trigger=DateTrigger(run_date=datetime.now(self._scheduler.timezone)),
+            args=[job.id, self._runtime],
+            id=f"run-{job.id}-{uuid4().hex[:8]}",
+            name=f"run-now-{job.id}",
+            max_instances=MAX_INSTANCES,
+            misfire_grace_time=MISFIRE_GRACE_SECONDS,
+            coalesce=True,
+        )
+
     async def reconcile(self) -> None:
         """Diff the DB against the live schedule and apply add/update/remove."""
         async with async_session() as db:
             rows = (
                 await db.execute(select(ScheduledJob).where(ScheduledJob.enabled.is_(True)))
             ).scalars().all()
+
+            # Honor pending immediate-run requests before reschedule bookkeeping.
+            requested = [job for job in rows if job.run_requested_at is not None]
+            for job in requested:
+                self._fire_now(job)
+                job.run_requested_at = None
+                logger.info("scheduler.run_now", job_id=job.id, name=job.name)
+            if requested:
+                await db.commit()
 
         wanted: set[str] = set()
         for job in rows:

@@ -25,7 +25,7 @@ router = APIRouter(prefix="/scheduled-jobs", tags=["scheduled-jobs"])
 class ScheduledJobCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     job_name: str = Field(min_length=1, max_length=128)
-    code: str = Field(min_length=1, max_length=32)
+    code: str | None = Field(default=None, max_length=32)
     frequency: str = Field(min_length=1, max_length=16)
     trigger_kind: str = Field(min_length=1, max_length=16)
     trigger_params: dict[str, Any] = Field(default_factory=dict)
@@ -37,7 +37,7 @@ class ScheduledJobCreate(BaseModel):
 class ScheduledJobUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     job_name: str | None = Field(default=None, min_length=1, max_length=128)
-    code: str | None = Field(default=None, min_length=1, max_length=32)
+    code: str | None = Field(default=None, max_length=32)
     frequency: str | None = Field(default=None, min_length=1, max_length=16)
     trigger_kind: str | None = Field(default=None, min_length=1, max_length=16)
     trigger_params: dict[str, Any] | None = None
@@ -59,6 +59,7 @@ class ScheduledJobResponse(BaseModel):
     enabled: bool
     last_state: dict[str, Any] | None
     last_run_at: datetime | None
+    run_requested_at: datetime | None
     created_at: datetime | None
     updated_at: datetime | None
 
@@ -77,9 +78,22 @@ class JobRunResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class JobParamField(BaseModel):
+    name: str
+    label: str
+    type: str
+    required: bool
+    default: Any = None
+    options: list[str]
+    placeholder: str
+    help: str
+
+
 class JobNameChoice(BaseModel):
     name: str
     description: str
+    requires_code: bool
+    params: list[JobParamField]
 
 
 class SchedulerMetaResponse(BaseModel):
@@ -94,12 +108,29 @@ async def get_meta(user: User = Depends(get_current_user)):
     """Expose registry choices so the UI can populate its dropdowns."""
     return SchedulerMetaResponse(
         job_names=[
-            JobNameChoice(name=spec.name, description=spec.description)
+            JobNameChoice(
+                name=spec.name,
+                description=spec.description,
+                requires_code=spec.requires_code,
+                params=[
+                    JobParamField(
+                        name=field.name,
+                        label=field.label,
+                        type=field.type,
+                        required=field.required,
+                        default=field.default,
+                        options=list(field.options),
+                        placeholder=field.placeholder,
+                        help=field.help,
+                    )
+                    for field in spec.params
+                ],
+            )
             for spec in job_registry.specs()
         ],
         channels=channel_registry.list_names(),
         frequencies=[f.value for f in Frequency],
-        trigger_kinds=["fixed_time", "windowed"],
+        trigger_kinds=["fixed_time", "windowed", "after_job"],
     )
 
 
@@ -194,6 +225,31 @@ async def disable_job(
 ):
     job = await _get_or_404(db, job_id)
     return await job_crud.set_enabled(db, job, False)
+
+
+@router.post(
+    "/{job_id}/run",
+    response_model=ScheduledJobResponse,
+    dependencies=[Depends(require_write)],
+)
+async def run_job_now(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Request an immediate one-shot run of a job.
+
+    The scheduler process executes it within one reconcile cycle (~60s) and
+    records a normal ``job_runs`` audit row, so the result shows up in this job's
+    run history. Disabled jobs are rejected because the runner skips them.
+    """
+    job = await _get_or_404(db, job_id)
+    if not job.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="job is disabled; enable it before running",
+        )
+    return await job_crud.request_run(db, job)
 
 
 @router.get("/{job_id}/runs", response_model=list[JobRunResponse])

@@ -1,10 +1,16 @@
 """Built-in job: scan a ``(type, code)`` universe and persist trend streaks.
 
-For each instrument in its universe this job fetches the 2h/daily/weekly/monthly
-klines, computes the signed trend streaks via :func:`compute_trend_streak`, and
-upserts one row per ``(type, code)`` into ``trend_state``. It is idempotent: the
-streaks are recomputed from klines each run, so a missed or extra run cannot skew
-them. Instruments whose daily frame is empty are skipped.
+Reads go through the **same market-data provider the web / screening path uses**
+(:class:`MarketDataProvider` bound to the disk cache): a fresh timeframe is
+served from the cache without a backend round-trip, while a missing or stale one
+is fetched from the backend and stored under the same key. Each instrument is
+routed by type exactly as the interactive app routes it — equities and ETFs use
+``source="tickflow"`` with no market hint; futures route to their nanhua market
+domain — so the scan reads, and on a miss writes, the very entries the web and
+the ``cache_a_share_klines`` warm job use. An instrument whose daily frame cannot
+be obtained (no cache, no data) is skipped. The job is idempotent: streaks are
+recomputed from the (re)fetched klines each run, so a missed or extra run cannot
+skew them.
 
 The universe is resolved from the instruments table (distinct across users) and
 narrowed by optional params: ``scope_type`` (one instrument type), ``group_id``
@@ -13,17 +19,21 @@ narrowed by optional params: ``scope_type`` (one instrument type), ``group_id``
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from core_data import Frequency
 from sqlalchemy import select
 
 from app.crud.trend_state import upsert_trend_state
-from app.models.instrument import Instrument, InstrumentGroupLink
+from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.analysis.trend_streak import compute_trend_streak
+from app.services.futures import future_domain_for_code
 from app.services.indicators import MIN_BARS
+from app.services.kline.cache import get_kline_cache
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import job_registry
+from app.services.scheduler.registry import ParamField, job_registry
+from app.services.screening.provider import MarketDataProvider
 
 #: Timeframes computed per instrument, in ``compute_trend_streak`` argument order.
 _FREQUENCIES: tuple[str, str, str, str] = (
@@ -32,9 +42,41 @@ _FREQUENCIES: tuple[str, str, str, str] = (
     Frequency.WEEKLY.value,
     Frequency.MONTHLY.value,
 )
-#: Bars fetched per frequency. Generous so the slower MAs warm up when history
+#: Bars read per frequency. Generous so the slower MAs warm up when history
 #: allows; short-history frames simply leave that timeframe ``None``.
 _BARS = MIN_BARS + 60
+
+#: Codes fetched per provider call. Batching lets the provider's chunked
+#: concurrency (chunk_size / max_workers) parallelise the backend round-trips,
+#: instead of one serial single-code request per code.
+_BATCH_SIZE = 50
+
+
+def _read_batch(
+    provider: MarketDataProvider, pairs: list[tuple[str, str]]
+) -> dict[str, list[Any]]:
+    """Read every code's four analysis frames in batched provider calls.
+
+    One ``fetch`` per frequency for the whole *pairs* batch (rather than per
+    code), so the provider's chunked concurrency does the parallel work. Each
+    timeframe is served from the disk cache when fresh and fetched from the
+    backend (then stored) on a miss, with futures routed to their nanhua domain
+    via *markets* and equities / ETFs left to the default ``tickflow`` routing. A
+    timeframe the backend has no data for reads as ``None``. Returns
+    ``code -> [frame_2h, frame_daily, frame_1w, frame_1M]``. Blocking (disk +
+    possible network), so the caller runs it off the event loop.
+    """
+    codes = [code for _, code in pairs]
+    markets = {
+        code: future_domain_for_code(code)
+        for type_value, code in pairs
+        if type_value == InstrumentType.FUTURES.value
+    }
+    per_freq: list[dict[str, Any]] = []
+    for freq in _FREQUENCIES:
+        data, _ = provider.fetch(codes, _BARS, freq, markets=markets or None)
+        per_freq.append(data)
+    return {code: [data.get(code) for data in per_freq] for code in codes}
 
 
 def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
@@ -76,6 +118,22 @@ async def _resolve_universe(
 @job_registry.job(
     name="trend_streak_scan",
     description="Scan a (type, code) universe and upsert multi-timeframe trend streaks.",
+    requires_code=False,
+    params=(
+        ParamField(
+            name="scope_type",
+            label="标的类型",
+            type="enum",
+            options=tuple(t.value for t in InstrumentType),
+            help="只扫某一类标的；留空表示全部已收录标的。",
+        ),
+        ParamField(
+            name="group_id",
+            label="分组 ID",
+            type="int",
+            help="只扫某个自选分组的成员；留空表示不按分组过滤。",
+        ),
+    ),
 )
 async def trend_streak_scan(
     ctx: JobContext,
@@ -86,19 +144,36 @@ async def trend_streak_scan(
     codes: list[Any] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
+    cache = get_kline_cache()
+    if cache is None:
+        # No disk cache configured: there is nothing to read. Surface a disabled
+        # marker rather than silently upserting streaks from empty frames.
+        return {
+            "state": {"upserted": 0, "skipped": 0, "cache": "disabled"},
+            "payload": None,
+        }
+
     universe = await _resolve_universe(
         ctx, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
+    # The same provider the web / screening path builds: bound to the disk cache,
+    # it serves fresh frames from cache and fetches+stores misses, routing each
+    # code by market the same way the interactive app does.
+    provider = MarketDataProvider(cache=cache)
+
     upserted = 0
     skipped = 0
-    for type_value, code in universe:
-        frames = [await ctx.kline.fetch(code, freq, bars=_BARS) for freq in _FREQUENCIES]
-        streak = compute_trend_streak(frames[0], frames[1], frames[2], frames[3])
-        if streak is None:
-            skipped += 1
-            continue
-        await upsert_trend_state(ctx.db, type_value, code, streak)
-        upserted += 1
+    for start in range(0, len(universe), _BATCH_SIZE):
+        batch = universe[start : start + _BATCH_SIZE]
+        frames_by_code = await asyncio.to_thread(_read_batch, provider, batch)
+        for type_value, code in batch:
+            frames = frames_by_code[code]
+            streak = compute_trend_streak(frames[0], frames[1], frames[2], frames[3])
+            if streak is None:
+                skipped += 1
+                continue
+            await upsert_trend_state(ctx.db, type_value, code, streak)
+            upserted += 1
 
     return {"state": {"upserted": upserted, "skipped": skipped}, "payload": None}

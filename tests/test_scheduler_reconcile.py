@@ -149,3 +149,45 @@ async def test_reconcile_does_not_remove_chain_run():
     )
     await manager.reconcile()
     assert scheduler.get_job(f"chain-{jid}-abcd1234") is not None
+
+
+async def test_reconcile_fires_run_request_and_clears_marker():
+    # A run_requested_at marker schedules a one-shot run-<id>-* and is cleared.
+    from datetime import datetime, timezone
+
+    from app.core.database import async_session
+
+    scheduler, manager = _manager()
+    jid = await _add_job()
+    async with async_session() as db:
+        job = await db.get(ScheduledJob, jid)
+        job.run_requested_at = datetime.now(timezone.utc)
+        await db.commit()
+
+    await manager.reconcile()
+
+    one_shots = [j for j in scheduler.get_jobs() if j.id.startswith(f"run-{jid}-")]
+    assert len(one_shots) == 1
+
+    async with async_session() as db:
+        job = await db.get(ScheduledJob, jid)
+        assert job.run_requested_at is None
+
+
+async def test_reconcile_ignores_run_request_on_disabled_job():
+    # A disabled job is never in the enabled set, so its request is not fired.
+    from datetime import datetime, timezone
+
+    from app.core.database import async_session
+
+    scheduler, manager = _manager()
+    jid = await _add_job(enabled=False)
+    async with async_session() as db:
+        job = await db.get(ScheduledJob, jid)
+        job.run_requested_at = datetime.now(timezone.utc)
+        await db.commit()
+
+    await manager.reconcile()
+
+    assert not [j for j in scheduler.get_jobs() if j.id.startswith(f"run-{jid}-")]
+

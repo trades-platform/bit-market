@@ -16,12 +16,41 @@ JobFn = Callable[..., Awaitable[dict[str, Any]]]
 
 
 @dataclass(frozen=True)
+class ParamField:
+    """One operator-editable ``params`` entry, used to render the admin form.
+
+    The ``type`` drives the input widget the UI shows so operators never hand-type
+    JSON: ``"string"``/``"int"``/``"float"``/``"bool"`` map to the obvious inputs,
+    ``"enum"`` to a ``<select>`` over ``options``, and ``"int_pair"`` to two
+    number inputs producing a ``[lo, hi]`` list. ``code`` and ``frequency`` are
+    not described here: they are dedicated row columns with their own inputs.
+    """
+
+    name: str
+    label: str
+    type: str = "string"
+    required: bool = False
+    default: Any = None
+    options: tuple[str, ...] = ()
+    placeholder: str = ""
+    help: str = ""
+
+
+@dataclass(frozen=True)
 class JobSpec:
-    """A named, registered job function."""
+    """A named, registered job function.
+
+    ``requires_code`` says whether the job analyzes a single instrument (so the
+    admin form must collect a ``code``) or resolves its own universe from
+    ``params`` (so ``code`` is left blank). ``params`` declares the job's
+    operator-editable extras so the UI can render a structured form for them.
+    """
 
     name: str
     fn: JobFn
     description: str = ""
+    requires_code: bool = True
+    params: tuple[ParamField, ...] = ()
 
 
 class JobRegistry:
@@ -34,11 +63,26 @@ class JobRegistry:
         self._jobs[spec.name] = spec
         return spec
 
-    def job(self, name: str, description: str = "") -> Callable[[JobFn], JobFn]:
+    def job(
+        self,
+        name: str,
+        description: str = "",
+        *,
+        requires_code: bool = True,
+        params: tuple[ParamField, ...] = (),
+    ) -> Callable[[JobFn], JobFn]:
         """Decorator form: register ``fn`` under ``name``."""
 
         def decorator(fn: JobFn) -> JobFn:
-            self.register(JobSpec(name=name, fn=fn, description=description))
+            self.register(
+                JobSpec(
+                    name=name,
+                    fn=fn,
+                    description=description,
+                    requires_code=requires_code,
+                    params=tuple(params),
+                )
+            )
             return fn
 
         return decorator

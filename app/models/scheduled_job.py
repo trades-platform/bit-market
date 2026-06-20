@@ -41,6 +41,9 @@ class ScheduledJob(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     last_state: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Set by the web API when an operator asks for an immediate run; the scheduler
+    # process fires a one-shot and clears it on its next reconcile (~60s).
+    run_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
