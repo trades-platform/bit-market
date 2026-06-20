@@ -6,6 +6,10 @@ from app.crud.exceptions import ConflictError, ValidationError
 from app.crud.instrument import get_instrument
 from app.models.instrument import Group, Instrument, InstrumentGroupLink, InstrumentType
 
+#: Conventional name of the per-user futures group whose members are excluded
+#: from screening results and trend views.
+BLACKLIST_GROUP_NAME = "黑名单"
+
 
 async def create_group(
     session: AsyncSession, user_id: int, name: str, type: InstrumentType
@@ -57,6 +61,20 @@ async def list_group_instruments(
         .order_by(Instrument.type, Instrument.id)
     )
     return list(result.scalars().all())
+
+
+async def blacklisted_futures_codes(session: AsyncSession, user_id: int) -> set[str]:
+    """Codes in the user's conventional ``黑名单`` futures group (futures-only).
+
+    Returns an empty set when no such group exists or it is empty, so callers can
+    treat blacklist exclusion as a no-op for users who never created one.
+    """
+    groups = await list_groups(session, user_id, InstrumentType.FUTURES)
+    group = next((g for g in groups if g.name == BLACKLIST_GROUP_NAME), None)
+    if group is None:
+        return set()
+    members = await list_group_instruments(session, group)
+    return {inst.code for inst in members}
 
 
 async def list_memberships(

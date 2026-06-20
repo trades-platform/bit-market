@@ -16,10 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.crud.group import blacklisted_futures_codes
 from app.crud.trend_state import filter_by_streak
 from app.models.instrument import Instrument, InstrumentType
 from app.models.trend_state import TrendState
 from app.models.user import User
+from app.services.futures import classify_future_category
 
 router = APIRouter(prefix="/trend-states", tags=["trend-states"])
 
@@ -100,6 +102,23 @@ async def list_trend_states(
         max_streak=max_streak,
         type=type,
     )
+
+    # Futures are shown as their index contract only (XX8888): the continuous and
+    # dated mains track the same trend but churn on rollover. This guards the
+    # display even if the table still holds non-index rows from an older scan.
+    futures = InstrumentType.FUTURES.value
+    rows = [
+        r
+        for r in rows
+        if r.type != futures or classify_future_category(r.code) == "index"
+    ]
+
+    # Drop futures contracts the user has blacklisted (their conventional 黑名单
+    # futures group), so the 趋势筛选 page never surfaces instruments they have
+    # explicitly muted. Non-futures rows are unaffected.
+    blacklist = await blacklisted_futures_codes(db, current_user.id)
+    if blacklist:
+        rows = [r for r in rows if not (r.type == futures and r.code in blacklist)]
 
     # Sort by the selected timeframe's streak, nulls last, so the strongest
     # trends surface first (or weakest when ascending).

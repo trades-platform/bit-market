@@ -32,16 +32,26 @@ async def seed():
     from app.crud import instrument as instrument_crud
     from app.crud.trend_state import upsert_trend_state
     from app.crud.user import create_user, get_user_by_username
-    from app.models.instrument import InstrumentType
+    from app.models.instrument import Group, Instrument, InstrumentType
     from app.models.trend_state import TrendState
 
     await init_db()
     async with async_session() as session:
         await session.execute(delete(TrendState))
-        await session.commit()
         user = await get_user_by_username(session, USER[0])
         if user is None:
             user = await create_user(session, USER[0], USER[1])
+        # Clear this user's groups and futures instruments so per-test state (e.g.
+        # a 黑名单 group) never leaks into the next test; cn_stock 000001 is kept
+        # for the name-enrichment assertion below.
+        await session.execute(delete(Group).where(Group.user_id == user.id))
+        await session.execute(
+            delete(Instrument).where(
+                Instrument.user_id == user.id,
+                Instrument.type == InstrumentType.FUTURES,
+            )
+        )
+        await session.commit()
         # Name only known for 000001; 600519 is untracked -> falls back to code.
         existing = await instrument_crud.list_instruments(
             session, user.id, InstrumentType.CN_STOCK
@@ -87,6 +97,63 @@ def test_filter_by_type_and_range(seed):
 def test_unknown_timeframe_is_422(seed):
     resp = client.get("/api/v1/trend-states?timeframe=9d", headers=auth_headers())
     assert resp.status_code == 422, resp.text
+
+
+@pytest.fixture
+async def seed_blacklist(seed):
+    """On top of `seed`, add two futures index rows and blacklist one of them."""
+    from app.core.database import async_session
+    from app.crud import group as group_crud
+    from app.crud import instrument as instrument_crud
+    from app.crud.trend_state import upsert_trend_state
+    from app.models.instrument import InstrumentType
+
+    async with async_session() as session:
+        await upsert_trend_state(session, InstrumentType.FUTURES, "AU8888", _streak(streak_1d=15))
+        await upsert_trend_state(session, InstrumentType.FUTURES, "CU8888", _streak(streak_1d=12))
+        au = await instrument_crud.create_instrument(
+            session, seed, InstrumentType.FUTURES, "AU8888", "沪金指数"
+        )
+        group = await group_crud.create_group(
+            session, seed, group_crud.BLACKLIST_GROUP_NAME, InstrumentType.FUTURES
+        )
+        await group_crud.add_instrument_to_group(session, seed, group, au.id)
+    yield seed
+
+
+def test_blacklisted_futures_are_filtered_out(seed_blacklist):
+    """Futures in the user's 黑名单 group are dropped from the trend results."""
+    resp = client.get(
+        "/api/v1/trend-states?timeframe=1d&type=futures", headers=auth_headers()
+    )
+    assert resp.status_code == 200, resp.text
+    codes = [r["code"] for r in resp.json()["results"]]
+    # AU8888 is blacklisted -> excluded; CU8888 remains.
+    assert codes == ["CU8888"]
+
+
+@pytest.fixture
+async def seed_futures_mixed(seed):
+    """On top of `seed`, add an index plus a continuous and a dated main future."""
+    from app.core.database import async_session
+    from app.crud.trend_state import upsert_trend_state
+    from app.models.instrument import InstrumentType
+
+    async with async_session() as session:
+        await upsert_trend_state(session, InstrumentType.FUTURES, "AU8888", _streak(streak_1d=15))
+        await upsert_trend_state(session, InstrumentType.FUTURES, "AU9999", _streak(streak_1d=14))
+        await upsert_trend_state(session, InstrumentType.FUTURES, "au2608", _streak(streak_1d=13))
+    yield seed
+
+
+def test_only_futures_index_is_shown(seed_futures_mixed):
+    """Continuous (9999) and dated main contracts are filtered to index only."""
+    resp = client.get(
+        "/api/v1/trend-states?timeframe=1d&type=futures", headers=auth_headers()
+    )
+    assert resp.status_code == 200, resp.text
+    codes = [r["code"] for r in resp.json()["results"]]
+    assert codes == ["AU8888"]
 
 
 def test_requires_auth():
