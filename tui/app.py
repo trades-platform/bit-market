@@ -16,6 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pandas as pd
+from rich.box import SIMPLE_HEAD
+from rich.console import Group as RenderGroup
+from rich.table import Table
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -212,30 +216,6 @@ _MA60_STREAK_FREQS = (
 )
 #: Frequencies whose bar count is also shown as a trading-day span.
 _MINUTE_FREQS = frozenset({"1m", "5m", "15m", "30m", "60m", "2h"})
-#: Two display rows for the MA60 streak grid: small frames, then larger ones.
-_MA60_STREAK_ROWS = (
-    ("1min", "5min", "15min", "30min"),
-    ("60min", "120min", "日线", "周线"),
-)
-
-
-def _pad(text: str, width: int) -> str:
-    """Left-justify by display width, counting CJK glyphs as 2 cells."""
-    disp = sum(2 if ord(ch) > 0x2E7F else 1 for ch in text)
-    return text + " " * max(0, width - disp)
-
-
-def _streak_cell(label: str, value: int | None, freq: str) -> str:
-    """One fixed-width cell: label, colored signed streak (red above MA60,
-    green below), and the trading-day span for intraday frequencies."""
-    if value is None:
-        body = "[dim]   -[/dim]"
-        day = ""
-    else:
-        col = "red" if value > 0 else ("green" if value < 0 else "white")
-        body = f"[{col}]{value:+4d}[/{col}]"
-        day = f" ({bars_to_days(abs(value), freq):.2f})" if freq in _MINUTE_FREQS else ""
-    return f"{_pad(label, 6)}{body}{day:<9}"
 
 
 def _angle_part(value: float | None) -> str:
@@ -246,10 +226,19 @@ def _angle_part(value: float | None) -> str:
     return f"[{col}]{value:+5.1f}[/{col}]"
 
 
-def _angle_cell(label: str, angle20: float | None, angle60: float | None) -> str:
-    """One fixed-width cell: label and MA20/MA60 slope angles."""
-    body = f"{_angle_part(angle20)}[dim]/[/dim]{_angle_part(angle60)}"
-    return f"{_pad(label, 6)}{body}   "
+def _streak_md(value: int | None, freq: str | None = None) -> str:
+    """Colored signed streak markup (red positive, green negative).
+
+    For intraday ``freq`` the bar count is annotated with its trading-day span;
+    ``None`` (e.g. the cross column) omits the span.
+    """
+    if value is None:
+        return "[dim]-[/dim]"
+    col = "red" if value > 0 else ("green" if value < 0 else "white")
+    body = f"[{col}]{value:+d}[/{col}]"
+    if freq in _MINUTE_FREQS:
+        body += f" [dim]({bars_to_days(abs(value), freq):.2f})[/dim]"
+    return body
 
 
 def _close_side_streak(close: list[float], ma: list[float]) -> int | None:
@@ -463,25 +452,42 @@ class DetailScreen(ModalScreen[None]):
             f"  成交量 {_fmt_int(s.get('volume')):>10}"
         )
         st = self._streaks
-        freq_by_label = {label: freq for label, freq, _ in _MA60_STREAK_FREQS}
         none4: _MaSignals = (None, None, None, None)
 
-        def grid(render_cell) -> str:
-            return "\n".join(
-                "  " + "".join(render_cell(lbl, st.get(lbl) or none4) for lbl in row)
-                for row in _MA60_STREAK_ROWS
+        table = Table(
+            box=SIMPLE_HEAD,
+            padding=(0, 1),
+            expand=False,
+            title="指标分析",
+            title_style="bold",
+            title_justify="left",
+            caption="MA60 +站上/−跌破  金叉死叉 +金叉/−死叉  角度 向上为正",
+            caption_style="dim",
+            caption_justify="left",
+        )
+        table.add_column("周期", justify="left")
+        table.add_column("MA60", justify="right")
+        table.add_column("金叉死叉", justify="right")
+        table.add_column("MA20角度", justify="right")
+        table.add_column("MA60角度", justify="right")
+        for label, freq, _ in _MA60_STREAK_FREQS:
+            ma60, cross, angle20, angle60 = st.get(label) or none4
+            table.add_row(
+                label,
+                _streak_md(ma60, freq),
+                _streak_md(cross),
+                _angle_part(angle20),
+                _angle_part(angle60),
             )
 
-        streaks = (
-            "\n\n[bold]MA60 连续根数[/bold] [dim](+站上 / −跌破)[/dim]\n"
-            + grid(lambda lbl, v: _streak_cell(lbl, v[0], freq_by_label[lbl]))
-            + "\n\n[bold]MA20/MA60 金叉死叉[/bold] [dim](+金叉 / −死叉)[/dim]\n"
-            + grid(lambda lbl, v: _streak_cell(lbl, v[1], freq_by_label[lbl]))
-            + "\n\n[bold]MA20/MA60 角度[/bold] [dim](MA20 / MA60，向上为正)[/dim]\n"
-            + grid(lambda lbl, v: _angle_cell(lbl, v[2], v[3]))
+        hint = "[dim]Esc / 关闭 返回[/dim]"
+        body = RenderGroup(
+            Text.from_markup(quote),
+            table,
+            Text.from_markup(hint),
         )
-        hint = "\n\n[dim]Esc / 关闭 返回[/dim]"
-        self.query_one("#detail-body", Static).update(quote + streaks + hint)
+        self.query_one("#detail-body", Static).update(body)
+
 
 
 def _compute_detail_stats(web_code: str) -> dict[str, float | None]:
