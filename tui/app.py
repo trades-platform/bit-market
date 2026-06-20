@@ -80,9 +80,11 @@ def _change_pct(price: Any, prev_close: Any) -> float | None:
 class SourcePicker(ModalScreen[str | None]):
     """Centered popup for choosing which slice of the portfolio to monitor.
 
-    Lists ETF, A股 and every user group. Selecting an item dismisses the screen
-    with its selection value (e.g. ``"hold:etf"`` or ``"group:3"``); ``Esc``
-    dismisses with ``None`` (no change).
+    Options are grouped into category sections (ETF / A股); each section lists an
+    "all holdings" entry followed by the user's groups of that type. Section
+    headers are non-selectable. Selecting an item dismisses the screen with its
+    selection value (e.g. ``"type:etf"`` or ``"group:3"``); ``Esc`` dismisses
+    with ``None`` (no change).
     """
 
     CSS = """
@@ -111,10 +113,12 @@ class SourcePicker(ModalScreen[str | None]):
     BINDINGS = [Binding("escape", "cancel", "取消")]
 
     def __init__(
-        self, options: list[tuple[str, str]], current: str | None
+        self,
+        sections: list[tuple[str, list[tuple[str, str]]]],
+        current: str | None,
     ) -> None:
         super().__init__()
-        self._options = options
+        self._sections = sections
         self._current = current
 
     def compose(self) -> ComposeResult:
@@ -124,12 +128,25 @@ class SourcePicker(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         option_list = self.query_one("#picker-list", OptionList)
-        highlighted = 0
-        for index, (label, value) in enumerate(self._options):
-            option_list.add_option(Option(label, id=value))
-            if value == self._current:
-                highlighted = index
-        option_list.highlighted = highlighted
+        index = 0
+        first_selectable: int | None = None
+        highlighted: int | None = None
+        for section_i, (title, items) in enumerate(self._sections):
+            # A non-selectable header per category; blank-line spacer above all
+            # but the first section.
+            header = f"\n[b]{title}[/b]" if section_i else f"[b]{title}[/b]"
+            option_list.add_option(Option(header, disabled=True))
+            index += 1
+            for label, value in items:
+                option_list.add_option(Option(f"  {label}", id=value))
+                if first_selectable is None:
+                    first_selectable = index
+                if value == self._current:
+                    highlighted = index
+                index += 1
+        option_list.highlighted = (
+            highlighted if highlighted is not None else (first_selectable or 0)
+        )
         option_list.focus()
 
     def on_option_list_option_selected(
@@ -153,6 +170,11 @@ def _signed(value: float | None, digits: int = 3) -> str:
 
 #: A-share/ETF board lot: ``volume`` is in lots (100 shares), ``amount`` in yuan.
 _LOT_SIZE = 100
+
+#: Upper bound on how many instruments a single selection may resolve to. A
+#: larger watch list (e.g. the whole A-share universe) is impractical to stream
+#: and snapshot, so such a selection is refused rather than displayed.
+_MAX_WATCH_ITEMS = 300
 
 
 def _avg_price(amount: Any, volume: Any) -> float | None:
@@ -559,11 +581,51 @@ class PortfolioApp(App):
         await self._restore_selection()
 
     def _source_options(self) -> list[tuple[str, str]]:
-        """Return (label, selection-value) pairs for the picker popup."""
+        """Return (label, selection-value) pairs for label/selection lookup."""
         options = [("ETF", "type:etf"), ("A股", "type:cn_stock")]
         for g in self._groups:
             options.append((_clean_name(g.name), f"group:{g.id}"))
         return options
+
+    #: (section title, instrument type, "all holdings" selection value or None)
+    #: per supported category, in display order. ``None`` omits the "全部" entry --
+    #: the A股 universe is far too large to watch as a whole.
+    _PICKER_TYPES = (("ETF", "etf", "type:etf"), ("A股", "cn_stock", None))
+
+    #: Group-name keywords pinned to the top of a category's list, in priority
+    #: order (e.g. ETF lists 持仓 / 精选 groups before the rest).
+    _PINNED_GROUP_KEYWORDS = ("持仓", "精选")
+
+    def _group_rank(self, name: str) -> int:
+        """Sort rank for a group name: pinned keywords first, others after."""
+        for rank, keyword in enumerate(self._PINNED_GROUP_KEYWORDS):
+            if keyword in name:
+                return rank
+        return len(self._PINNED_GROUP_KEYWORDS)
+
+    def _picker_sections(self) -> list[tuple[str, list[tuple[str, str]]]]:
+        """Group the picker options by category (ETF / A股).
+
+        ETF starts with an "all holdings" entry; A股 exposes only its groups (its
+        universe is too large to watch wholesale). Empty sections are dropped so
+        a category with no groups shows no lone header. Within a category, 持仓
+        and 精选 groups are pinned to the front (others keep their original
+        order via a stable sort).
+        """
+        sections: list[tuple[str, list[tuple[str, str]]]] = []
+        for title, type_, all_value in self._PICKER_TYPES:
+            items: list[tuple[str, str]] = []
+            if all_value is not None:
+                items.append((f"全部 {title}", all_value))
+            groups = sorted(
+                (g for g in self._groups if g.type == type_),
+                key=lambda g: self._group_rank(g.name),
+            )
+            items.extend((_clean_name(g.name), f"group:{g.id}") for g in groups)
+            if items:
+                sections.append((title, items))
+        return sections
+
 
     def _update_picker_label(self) -> None:
         """Reflect the active selection on the top trigger button."""
@@ -578,7 +640,7 @@ class PortfolioApp(App):
         """Handle the top-bar buttons (open picker / refresh quotes)."""
         if event.button.id == "picker":
             self.push_screen(
-                SourcePicker(self._source_options(), self._selection),
+                SourcePicker(self._picker_sections(), self._selection),
                 self._on_picker_dismissed,
             )
         elif event.button.id == "refresh":
@@ -615,6 +677,12 @@ class PortfolioApp(App):
             return
         except CloudError as exc:
             self._set_status(f"加载失败：{exc}")
+            return
+
+        if len(items) > _MAX_WATCH_ITEMS:
+            self._set_status(
+                f"该选择含 {len(items)} 个标的，超过 {_MAX_WATCH_ITEMS} 上限，未加载"
+            )
             return
 
         self._items = items
