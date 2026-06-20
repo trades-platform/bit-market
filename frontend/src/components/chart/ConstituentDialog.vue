@@ -8,6 +8,7 @@ import {
   type ScreenerParamSpec,
   type FrequencyOption,
 } from "../../api/screening"
+import { runAnalysis, type AnalysisResult } from "../../api/analysis"
 import KlineModal from "./KlineModal.vue"
 import KlineGridModal from "./KlineGridModal.vue"
 import { useResponsiveTable } from "../../composables/useResponsiveTable"
@@ -17,7 +18,7 @@ import { useResponsiveTable } from "../../composables/useResponsiveTable"
 // indicators, each with its own periods, AND-combined — but scoped to the ETF's
 // constituent codes instead of groups/type. Child chart dialogs render at z-50
 // on top of this z-40 dialog; opening one does NOT close us (cover-return).
-const props = defineProps<{ code: string; name?: string }>()
+const props = defineProps<{ code: string; name?: string; market?: string }>()
 const emit = defineEmits<{ close: [] }>()
 
 // --- Holdings ---
@@ -113,7 +114,63 @@ function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
 const showFilter = ref(false)
 const running = ref(false)
 const runError = ref("")
-const hasRun = ref(false)
+// Body mode: holdings list, 筛选 score matrix, or 分析 results.
+const view = ref<"list" | "screen" | "analyze">("list")
+
+// --- 分析 (trend quadrant + momentum), copied from SectorView ---
+const analysisTab = ref<"quadrant" | "momentum">("quadrant")
+const analyzing = ref(false)
+const analysisError = ref("")
+const analysisRows = ref<AnalysisResult[]>([])
+const analysisSkipped = ref<string[]>([])
+const ANALYSIS_GROUPS = [
+  { group: 1, badge: "①", short: "多", long: "多", hint: "短期与长期趋势均向上" },
+  { group: 2, badge: "②", short: "多", long: "空", hint: "短期向上、长期向下" },
+  { group: 3, badge: "③", short: "空", long: "多", hint: "短期向下、长期向上" },
+  { group: 4, badge: "④", short: "空", long: "空", hint: "短期与长期趋势均向下" },
+]
+const analysisGroups = computed(() =>
+  ANALYSIS_GROUPS.map((g) => ({ ...g, rows: analysisRows.value.filter((r) => r.group === g.group) })),
+)
+interface MomentumRow {
+  code: string
+  name: string
+  score: number
+  tier: number
+  signal: string
+  momentum_20d: number | null
+  momentum_40d: number | null
+  momentum_60d: number | null
+  momentum_126d: number | null
+}
+const momentumRows = ref<MomentumRow[]>([])
+const momentumSkipped = ref<string[]>([])
+const momentumError = ref("")
+const momentumSortKey = ref<string>("score")
+const momentumSortDir = ref<"desc" | "asc">("desc")
+
+function toggleMomentumSort(key: string) {
+  if (momentumSortKey.value === key) {
+    momentumSortDir.value = momentumSortDir.value === "desc" ? "asc" : "desc"
+  } else {
+    momentumSortKey.value = key
+    momentumSortDir.value = "desc"
+  }
+}
+const sortedMomentumRows = computed(() => {
+  const key = momentumSortKey.value
+  const sign = momentumSortDir.value === "desc" ? 1 : -1
+  return [...momentumRows.value].sort((a, b) => {
+    const av = (a as Record<string, unknown>)[key]
+    const bv = (b as Record<string, unknown>)[key]
+    if (av == null) return bv == null ? 0 : 1
+    if (bv == null) return -1
+    return ((bv as number) - (av as number)) * sign
+  })
+})
+function dirColor(d: string): string {
+  return d === "多" ? "text-red-600" : "text-green-600"
+}
 
 interface ScoreRow {
   code: string
@@ -178,7 +235,7 @@ async function run() {
   if (!conditions.value.length || conditions.value.some((c) => !c.periods.length)) return
   running.value = true
   runError.value = ""
-  hasRun.value = true
+  view.value = "screen"
 
   interface Leaf {
     key: string
@@ -276,16 +333,80 @@ async function run() {
   running.value = false
 }
 
-function clearFilter() {
-  hasRun.value = false
+function clearResults() {
+  view.value = "list"
   rows.value = []
   columnGroups.value = []
   runError.value = ""
+  analysisRows.value = []
+  analysisSkipped.value = []
+  analysisError.value = ""
+  momentumRows.value = []
+  momentumSkipped.value = []
+  momentumError.value = ""
+}
+
+// 分析 over the constituent codes (plain A-shares — no market routing).
+let analysisReqId = 0
+async function analyze(tab: "quadrant" | "momentum") {
+  const reqId = ++analysisReqId
+  analysisTab.value = tab
+  view.value = "analyze"
+  analyzing.value = true
+  const codes = members.value.map((m) => m.code)
+  if (!codes.length) {
+    analysisError.value = "暂无成分股"
+    analyzing.value = false
+    return
+  }
+  if (tab === "quadrant") {
+    analysisError.value = ""
+    try {
+      const res = await runAnalysis({ group_ids: [], codes })
+      if (reqId !== analysisReqId) return
+      // Ad-hoc codes come back with name=code; enrich from the loaded holdings.
+      analysisRows.value = res.results.map((r) => ({ ...r, name: memberName.value.get(r.code) ?? r.name }))
+      analysisSkipped.value = res.skipped
+    } catch (e: unknown) {
+      if (reqId !== analysisReqId) return
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      analysisError.value = detail || "趋势分析失败"
+      analysisRows.value = []
+      analysisSkipped.value = []
+    }
+  } else {
+    momentumError.value = ""
+    momentumSortKey.value = "score"
+    momentumSortDir.value = "desc"
+    try {
+      const res = await runScreen({ group_ids: [], codes, screener: "momentum", frequency: "1d", params: {} })
+      if (reqId !== analysisReqId) return
+      momentumRows.value = res.results.map((r) => ({
+        code: r.code,
+        name: memberName.value.get(r.code) ?? r.name,
+        score: r.score,
+        tier: (r.snapshot.tier as number) ?? 0,
+        signal: (r.snapshot.signal as string) ?? "weak",
+        momentum_20d: (r.snapshot.momentum_20d as number | null) ?? null,
+        momentum_40d: (r.snapshot.momentum_40d as number | null) ?? null,
+        momentum_60d: (r.snapshot.momentum_60d as number | null) ?? null,
+        momentum_126d: (r.snapshot.momentum_126d as number | null) ?? null,
+      }))
+      momentumSkipped.value = res.skipped
+    } catch (e: unknown) {
+      if (reqId !== analysisReqId) return
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      momentumError.value = detail || "动量分析失败"
+      momentumRows.value = []
+      momentumSkipped.value = []
+    }
+  }
+  if (reqId === analysisReqId) analyzing.value = false
 }
 
 // What the batch wall charts: the intersection (filtered) or all holdings.
 const batchItems = computed(() =>
-  hasRun.value
+  view.value === "screen"
     ? sortedRows.value.map((r) => ({ code: r.code, name: r.name }))
     : members.value.map((m) => ({ code: m.code, name: m.name })),
 )
@@ -314,7 +435,7 @@ onMounted(async () => {
   loading.value = true
   error.value = ""
   try {
-    const [m, cat] = await Promise.all([getMembers(props.code, "cn_etf"), getScreeners()])
+    const [m, cat] = await Promise.all([getMembers(props.code, props.market ?? "cn_etf"), getScreeners()])
     members.value = m.members
     screeners.value = cat.screeners
     frequencies.value = cat.frequencies
@@ -335,15 +456,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
       <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">
         {{ name || code }}<span class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ code }}</span>
       </h2>
-      <div class="ml-auto flex items-center gap-1.5 md:gap-2">
-        <button v-if="hasRun" type="button" class="rounded-md px-2 py-1.5 text-sm text-gray-500 hover:bg-gray-100" @click="clearFilter">清除</button>
+      <div class="flex items-center gap-1.5 md:gap-2">
+        <button v-if="view !== 'list'" type="button" class="rounded-md px-2 py-1.5 text-sm text-gray-500 hover:bg-gray-100" @click="clearResults">清除</button>
         <button type="button" class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700" @click="showFilter = true">
           <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 4h18M6 12h12M10 20h4" /></svg>
           筛选
         </button>
+        <button v-if="members.length" type="button" class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50" @click="analyze('quadrant')">分析</button>
         <button v-if="members.length" type="button" :disabled="!batchItems.length" class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40" @click="showGrid = true">批量看图</button>
-        <button type="button" class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="emit('close')">✕</button>
       </div>
+      <button type="button" class="ml-auto flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="emit('close')">✕</button>
     </header>
 
     <!-- Body -->
@@ -353,7 +475,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
       <p v-else-if="!members.length" class="py-20 text-center text-sm text-gray-400">暂无成分股数据。</p>
 
       <!-- Screening results: score matrix (one column per indicator x period) -->
-      <section v-else-if="hasRun" class="p-3 md:p-4">
+      <section v-else-if="view === 'screen'" class="p-3 md:p-4">
         <p v-if="runError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ runError }}</p>
         <div class="flex items-baseline gap-2 pb-2 text-sm text-gray-500">
           <span>命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只 · {{ columnGroups.length }} 指标 · {{ leafColumns.length }} 条件</span>
@@ -397,6 +519,80 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
             </tbody>
           </table>
         </div>
+      </section>
+
+      <!-- 分析 results: trend quadrant + momentum -->
+      <section v-else-if="view === 'analyze'" class="p-3 md:p-4">
+        <div class="mb-3 flex flex-wrap items-center gap-3">
+          <div class="flex rounded-md border border-gray-200 bg-white p-0.5">
+            <button type="button" :class="['rounded px-2.5 py-1 text-sm font-medium transition', analysisTab === 'quadrant' ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-50']" @click="analyze('quadrant')">趋势象限</button>
+            <button type="button" :class="['rounded px-2.5 py-1 text-sm font-medium transition', analysisTab === 'momentum' ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-50']" @click="analyze('momentum')">动量排名</button>
+          </div>
+          <span v-if="analyzing" class="text-sm text-gray-400">分析中…</span>
+        </div>
+
+        <!-- Quadrant -->
+        <template v-if="analysisTab === 'quadrant'">
+          <p v-if="analysisError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ analysisError }}</p>
+          <p v-else-if="analysisSkipped.length" class="mb-3 text-xs text-gray-400">未解析：{{ analysisSkipped.length }} 只</p>
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div v-for="g in analysisGroups" :key="g.group" class="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+              <div class="mb-2 flex items-center gap-2">
+                <span class="text-lg font-semibold text-gray-900">{{ g.badge }}</span>
+                <span :class="dirColor(g.short)" class="text-sm font-medium">短{{ g.short }}</span>
+                <span :class="dirColor(g.long)" class="text-sm font-medium">长{{ g.long }}</span>
+                <span class="ml-auto text-xs text-gray-400">{{ g.rows.length }} 只</span>
+              </div>
+              <p class="mb-2 text-xs text-gray-400">{{ g.hint }}</p>
+              <ul class="space-y-0.5">
+                <li v-for="r in g.rows" :key="r.code">
+                  <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openKline(r.code, r.name)">
+                    <span class="min-w-0 flex-1 truncate text-gray-900">{{ r.name }}</span>
+                    <span class="shrink-0 text-xs tabular-nums text-gray-400">{{ r.short_score.toFixed(1) }} / {{ r.long_score.toFixed(1) }}</span>
+                  </button>
+                </li>
+                <li v-if="!g.rows.length" class="py-2 text-center text-xs text-gray-300">—</li>
+              </ul>
+            </div>
+          </div>
+        </template>
+
+        <!-- Momentum -->
+        <template v-else>
+          <p v-if="momentumError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ momentumError }}</p>
+          <p v-else-if="momentumSkipped.length" class="mb-3 text-xs text-gray-400">未解析：{{ momentumSkipped.length }} 只</p>
+          <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+            <table class="w-full text-left text-sm">
+              <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+                <tr>
+                  <th class="px-4 py-2.5 font-medium">代码</th>
+                  <th class="px-4 py-2.5 font-medium">名称</th>
+                  <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('score')">综合</th>
+                  <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_20d')">20d</th>
+                  <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_40d')">40d</th>
+                  <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_60d')">60d</th>
+                  <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_126d')">126d</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 hover:bg-gray-50">
+                  <td class="px-4 py-2 font-mono text-gray-700">{{ r.code }}</td>
+                  <td class="px-4 py-2">
+                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(r.code, r.name)">{{ r.name }}</button>
+                  </td>
+                  <td class="px-3 py-2 text-right tabular-nums" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
+                  <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_20d?.toFixed(1) ?? "—" }}</td>
+                  <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_40d?.toFixed(1) ?? "—" }}</td>
+                  <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_60d?.toFixed(1) ?? "—" }}</td>
+                  <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_126d?.toFixed(1) ?? "—" }}</td>
+                </tr>
+                <tr v-if="!momentumRows.length">
+                  <td colspan="7" class="px-4 py-10 text-center text-sm text-gray-400">{{ analyzing ? "分析中…" : "暂无数据。" }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
       </section>
 
       <!-- No filter: holdings list (code/name) -->

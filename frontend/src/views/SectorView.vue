@@ -23,6 +23,7 @@ import {
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
+import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 
 // Category options mirror TDX's board types (core_data ``_BOARD_TYPE_MAP``).
@@ -58,17 +59,14 @@ const boardCodes = computed(() => boards.value.map((b) => b.name))
 type View = "list" | "screen" | "analyze"
 const view = ref<View>("list")
 
-// Monotonic request ids guard against stale responses on category switch.
+// Monotonic request id guards against stale responses on category switch.
 let boardReqId = 0
-let membersReqId = 0
 
 async function loadBoards(cat: Category) {
   const reqId = ++boardReqId
   loadingBoards.value = true
   boardsError.value = ""
   boards.value = []
-  selectedBoard.value = null
-  members.value = []
   filter.value = ""
   view.value = "list"
   try {
@@ -423,16 +421,12 @@ function clearResults() {
 
 const canFilter = computed(() => !!boardCodes.value.length)
 
-// --- 成分股 overlay (existing drill-down) ---
-const selectedBoard = ref<string | null>(null)
-const members = ref<MemberItem[]>([])
-const loadingMembers = ref(false)
-const membersError = ref("")
-
-const kline = ref<{ code: string; name: string } | null>(null)
-function openKline(code: string, name: string) {
-  kline.value = { code, name }
+// --- 成分股 explorer (shared ConstituentDialog; market routes the board load) ---
+const constituentBoard = ref<{ code: string; name: string } | null>(null)
+function openConstituents(name: string) {
+  constituentBoard.value = { code: name, name }
 }
+
 const boardKline = ref<string | null>(null)
 function openBoardKline(name: string) {
   boardKline.value = name
@@ -449,36 +443,14 @@ const gridTitle = computed(() =>
   `${categoryLabel.value}板块${rows.value.length ? "（筛选）" : ""}`,
 )
 
-async function openBoard(name: string) {
-  const reqId = ++membersReqId
-  selectedBoard.value = name
-  loadingMembers.value = true
-  membersError.value = ""
-  members.value = []
-  try {
-    const res = await getMembers(name, category.value)
-    if (reqId !== membersReqId) return
-    members.value = res.members
-  } catch {
-    if (reqId !== membersReqId) return
-    membersError.value = "加载成分股失败"
-  } finally {
-    if (reqId === membersReqId) loadingMembers.value = false
-  }
-}
-function closeBoard() {
-  selectedBoard.value = null
-  members.value = []
-}
-
 function onEsc(e: KeyboardEvent) {
   if (e.key !== "Escape") return
-  if (kline.value || boardKline.value) return
+  if (boardKline.value) return
   if (showFilter.value) {
     showFilter.value = false
     return
   }
-  if (selectedBoard.value) closeBoard()
+  if (constituentBoard.value) return // ConstituentDialog handles its own ESC
 }
 
 onMounted(async () => {
@@ -586,7 +558,7 @@ watch(category, (cat) => loadBoards(cat))
                   type="button"
                   class="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
                   :title="`查看 ${b.name} 成分股`"
-                  @click="openBoard(b.name)"
+                  @click="openConstituents(b.name)"
                 >
                   成分股
                 </button>
@@ -635,7 +607,7 @@ watch(category, (cat) => loadBoards(cat))
               <td class="px-2 py-2 sm:px-4" :class="firstColCellClass">
                 <div class="flex items-center gap-2">
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(row.code)">{{ row.name }}</button>
-                  <button type="button" class="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50" :title="`查看 ${row.name} 成分股`" @click="openBoard(row.code)">成分股</button>
+                  <button type="button" class="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50" :title="`查看 ${row.name} 成分股`" @click="openConstituents(row.code)">成分股</button>
                 </div>
               </td>
               <td v-for="leaf in leafColumns" :key="leaf.key" class="px-2 py-2 text-center sm:px-4" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
@@ -780,43 +752,15 @@ watch(category, (cat) => loadBoards(cat))
       </div>
     </div>
 
-    <!-- 成分股 overlay (full-screen) -->
-    <div v-if="selectedBoard" class="fixed inset-0 z-40 flex flex-col bg-white">
-      <header class="flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3">
-        <button type="button" class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" title="返回" @click="closeBoard">
-          <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" /></svg>
-        </button>
-        <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">
-          <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="`查看 ${selectedBoard} 板块K线`" @click="openBoardKline(selectedBoard)">{{ selectedBoard }}</button>
-          <span class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ categoryLabel }}板块</span>
-        </h2>
-        <div class="ml-auto flex items-center gap-1.5 md:gap-2">
-          <span v-if="members.length" class="text-sm text-gray-500">成分 <strong class="text-gray-900">{{ members.length }}</strong> 只</span>
-          <button type="button" class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="closeBoard">✕</button>
-        </div>
-      </header>
-      <div class="min-h-0 flex-1 overflow-auto">
-        <p v-if="loadingMembers" class="py-20 text-center text-sm text-gray-400">加载中…</p>
-        <p v-else-if="membersError" class="py-20 text-center text-sm text-red-600">{{ membersError }}</p>
-        <p v-else-if="!members.length" class="py-20 text-center text-sm text-gray-400">暂无成分股数据。</p>
-        <table v-else class="w-full text-left text-sm">
-          <thead class="sticky top-0 border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
-            <tr><th class="px-4 py-2.5 font-medium">代码</th><th class="px-4 py-2.5 font-medium">名称</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="m in members" :key="m.code" class="border-b border-gray-100 hover:bg-gray-50">
-              <td class="px-4 py-2 font-mono text-gray-700">{{ m.code }}</td>
-              <td class="px-4 py-2">
-                <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="`查看 ${m.name} K线`" @click="openKline(m.code, m.name)">{{ m.name }}</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <!-- 成分股 explorer (shared ConstituentDialog; market routes the board load) -->
+    <ConstituentDialog
+      v-if="constituentBoard"
+      :code="constituentBoard.code"
+      :name="constituentBoard.name"
+      :market="category"
+      @close="constituentBoard = null"
+    />
 
-    <!-- Constituent-stock chart -->
-    <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" market="cn_stock" @close="kline = null" />
     <!-- Board chart: address by name, route to tdx via the sector domain -->
     <KlineModal v-if="boardKline" :symbol="boardKline" :name="`${boardKline}（${categoryLabel}板块）`" :market="category" @close="boardKline = null" />
 
