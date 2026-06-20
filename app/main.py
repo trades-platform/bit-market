@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import init_logging
+from app.core.markets import SECTOR_DOMAINS
 from app.core.middleware import RequestTimingMiddleware
 
 
@@ -18,14 +19,22 @@ def configure_market_data(settings: Settings) -> None:
     from core_data import config as core_data_config
 
     # Default routing: free backends as fallback for all CN markets.
-    default_chain = ["tencent", "baidu", "tdx"]
+    default_chain = ["tdx", "tencent", "baidu"]
     for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
         core_data_config.set_route(domain, default_chain)
 
-    # HK stocks (incl. the 港股通 member list, served by baidu) share the same
-    # free-backend chain. core-data has no built-in route for hk_stock, so it
-    # would otherwise resolve to no backend.
-    core_data_config.set_route("hk_stock", default_chain)
+    # HK / US stocks share the same free-backend chain (tencent/baidu/tdx are
+    # the only backends serving these domains; incl. the 港股通 member list,
+    # served by baidu). core-data has no built-in route for hk_stock/us_stock,
+    # so without this they'd resolve to no backend.
+    for domain in ("hk_stock", "us_stock"):
+        core_data_config.set_route(domain, default_chain)
+
+    # A-share 板块 (sector boards) are TDX-only; route them centrally so the
+    # market endpoints can pass market=<sector domain> and let routing resolve
+    # the backend instead of pinning source="tdx" at each call site.
+    for domain in SECTOR_DOMAINS:
+        core_data_config.set_route(domain, ["tdx"])
 
     # Futures domains are served only by the nanhua backend.
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):

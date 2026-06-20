@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from core_data import Adjust
 from core_data import batch_klines as fetch_klines_batch
+from core_data import config as core_data_config
 from core_data import get_kline as fetch_kline
 from core_data import get_members as fetch_members
 from core_data import get_quote as fetch_quote
@@ -78,23 +79,34 @@ _VALID_MARKETS = frozenset(
     }
 )
 
-# A-share 板块 (sector) domains served only by TDX, centralised in
-# :mod:`app.core.markets` so the screening pipeline shares the same set.
-# (Imported near the top to satisfy import ordering; aliased to preserve the
-# existing ``_SECTOR_DOMAINS`` references below.)
+# Per-domain backend routing lives in ``configure_market_data`` (app.main):
+# sector boards (``_SECTOR_DOMAINS``) -> tdx, futures -> nanhua, CN/HK/US ->
+# the free-backend chain. The endpoints below pass ``market`` and let core-data
+# route, except where an explicit source label is needed (the K-line disk cache)
+# or a concurrency gate.
+
+
+def _cache_source(market: str | None) -> str:
+    """Cache-key source label, derived from the route table so it tracks how the
+    fetch is actually routed. Single-backend routes (板块 -> tdx, futures ->
+    nanhua) use that backend; multi-backend / default routes share ``"default"``
+    (the cache deliberately doesn't distinguish backends within the chain)."""
+    if not market:
+        return "default"
+    chain = core_data_config.get_route(market)
+    return chain[0] if len(chain) == 1 else "default"
 
 def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None):
     """Fetch real OHLCV data for a symbol via core-data.
 
     When ``market`` is supplied by the caller (e.g. the futures view sends a
     ``cn_future_*`` domain) it is validated against the known routing domains and
-    forwarded to core-data so the request hits the right backend; futures domains
-    additionally route through nanhua. Without a ``market`` the default core-data
-    routing is used. A-share 板块 domains (``cn_industry`` … ``cn_sw_l3``) are
-    TDX-only and not in the default chain, so they are pinned to the ``tdx``
-    source; a board is addressed by name (e.g. ``半导体``) or numeric code
-    (``881319``), and the resolver maps the name correctly only when ``market``
-    is the sector domain.
+    forwarded to core-data so the request hits the right backend; the per-domain
+    backend chain is configured in ``configure_market_data`` (futures -> nanhua,
+    A-share 板块 -> tdx, CN/HK/US -> the free-backend chain), so no explicit
+    source is passed here except where a concurrency gate is needed. A board is
+    addressed by name (e.g. ``半导体``) or numeric code (``881319``), and the
+    resolver maps the name correctly only when ``market`` is the sector domain.
     """
     if market:
         if market not in _VALID_MARKETS and market not in _SECTOR_DOMAINS:
@@ -102,16 +114,12 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
         if market.startswith("cn_future"):
             # nanhua multiplexes every request over one WebSocket; cap the
             # multi-interval fan-out so the slowest paginated query doesn't time
-            # out behind its siblings on a thin uplink.
+            # out behind its siblings on a thin uplink. Routing resolves
+            # cn_future -> nanhua, so no explicit source is needed.
             with _nanhua_fetch_gate():
-                return fetch_kline(
-                    symbol, interval, market=market, start=start, source="nanhua"
-                )
-        if market in _SECTOR_DOMAINS:
-            source = "tdx"
-        else:
-            source = None
-        return fetch_kline(symbol, interval, market=market, start=start, source=source)
+                return fetch_kline(symbol, interval, market=market, start=start)
+        # Sector boards (-> tdx) and CN/HK/US equities route via the route table.
+        return fetch_kline(symbol, interval, market=market, start=start)
     return fetch_kline(symbol, interval, start=start)
 
 
@@ -127,20 +135,16 @@ def _load_ohlc_batch(
     from the result dict (caller renders them as a null image). ``market`` is
     assumed pre-validated by the caller.
     """
-    if market:
-        if market.startswith("cn_future"):
-            source = "nanhua"
-        elif market in _SECTOR_DOMAINS:
-            source = "tdx"
-        else:
-            source = None
-        # Gate TDX (板块) batch fetches so the chart wall's concurrent fan-out
-        # doesn't saturate the small TDX connection pool (see _tdx_fetch_gate).
-        if source == "tdx":
-            with _tdx_fetch_gate():
-                return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
-        return fetch_klines_batch(codes, interval, market=market, start=start, source=source)
-    return fetch_klines_batch(codes, interval, start=start)
+    if not market:
+        return fetch_klines_batch(codes, interval, start=start)
+    # Sector boards route to tdx; gate the batch fetch so the chart wall's
+    # concurrent fan-out doesn't saturate the small tdx connection pool (see
+    # _tdx_fetch_gate). Futures (-> nanhua) and CN/HK/US equities route via the
+    # route table, ungated here.
+    if market in _SECTOR_DOMAINS:
+        with _tdx_fetch_gate():
+            return fetch_klines_batch(codes, interval, market=market, start=start)
+    return fetch_klines_batch(codes, interval, market=market, start=start)
 
 
 def _load_ohlc_batch_cached(
@@ -158,12 +162,10 @@ def _load_ohlc_batch_cached(
     if cache is None:
         return _load_ohlc_batch(codes, interval, start, market)
 
-    if market and market.startswith("cn_future"):
-        source = "nanhua"
-    elif market in _SECTOR_DOMAINS:
-        source = "tdx"
-    else:
-        source = "default"
+    # Source label for the cache key, derived from the route table (matches how
+    # _load_ohlc_batch actually routes): single-backend -> that backend, else
+    # "default". Keeps sector/futures entries aligned with the screening provider.
+    source = _cache_source(market)
     # Match the screening provider's adjust label so both paths share entries.
     # core-data already fetches forward-adjusted bars by default, so this only
     # corrects the cache key (no change to the fetched data).
@@ -545,7 +547,7 @@ async def get_constituents(
     elif market == "cn_index":
         source = ["tdx", "eastmoney"]
     elif market in _SECTOR_DOMAINS:
-        source = ["tdx"]
+        source = None  # routing resolves sector domains -> tdx
     else:
         raise HTTPException(
             status_code=422,
