@@ -15,6 +15,8 @@ skew them.
 The universe is resolved from the instruments table (distinct across users) and
 narrowed by optional params: ``scope_type`` (one instrument type), ``group_id``
 (members of a group), or an explicit ``codes`` list of ``{"type", "code"}``.
+Futures are further restricted to their **index** contract (``XX8888``); the
+continuous and dated main contracts are skipped (see :func:`_keep_pair`).
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from sqlalchemy import select
 from app.crud.trend_state import upsert_trend_state
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.analysis.trend_streak import compute_trend_streak
-from app.services.futures import future_domain_for_code
+from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.indicators import MIN_BARS
 from app.services.kline.cache import get_kline_cache
 from app.services.scheduler.context import JobContext
@@ -91,6 +93,19 @@ def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
     return out
 
 
+def _keep_pair(type_value: str, code: str) -> bool:
+    """Whether a ``(type, code)`` pair belongs in the scan universe.
+
+    Futures are restricted to the **index** contract (``XX8888``): the per-product
+    continuous (``9999``) and dated main contracts share the same trend as their
+    index but churn on rollover, so scanning them adds noise and duplicate work.
+    Every other instrument type is kept as-is.
+    """
+    if type_value == InstrumentType.FUTURES.value:
+        return classify_future_category(code) == "index"
+    return True
+
+
 async def _resolve_universe(
     ctx: JobContext,
     *,
@@ -98,9 +113,14 @@ async def _resolve_universe(
     group_id: int | None,
     codes: list[Any] | None,
 ) -> list[tuple[str, str]]:
-    """Resolve the ``(type, code)`` universe from params or the instruments table."""
+    """Resolve the ``(type, code)`` universe from params or the instruments table.
+
+    Futures are narrowed to the index contract (see :func:`_keep_pair`) on every
+    resolution path, so the rule holds for an explicit ``codes`` list as well as
+    the instruments-table sweep.
+    """
     if codes:
-        return _normalise_codes(codes)
+        return [(t, c) for t, c in _normalise_codes(codes) if _keep_pair(t, c)]
 
     stmt = select(Instrument.type, Instrument.code).distinct()
     if group_id is not None:
@@ -112,7 +132,11 @@ async def _resolve_universe(
         stmt = stmt.where(Instrument.type == str(scope_type))
 
     rows = (await ctx.db.execute(stmt)).all()
-    return [(str(type_value), str(code)) for type_value, code in rows]
+    return [
+        (str(type_value), str(code))
+        for type_value, code in rows
+        if _keep_pair(str(type_value), str(code))
+    ]
 
 
 @job_registry.job(

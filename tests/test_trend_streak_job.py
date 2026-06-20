@@ -277,6 +277,31 @@ async def test_job_routes_futures_to_nanhua_market(monkeypatch):
     assert "600519" not in provider.markets_seen
 
 
+async def test_job_only_scans_futures_index(monkeypatch):
+    """Futures are restricted to the index (XX8888); 9999 / dated mains skipped."""
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        user = await create_user(db, "futidx", "futidxpass12")
+        await _seed_instrument(db, user.id, InstrumentType.FUTURES, "AU8888", "沪金指数")
+        await _seed_instrument(db, user.id, InstrumentType.FUTURES, "AU9999", "沪金连续")
+        await _seed_instrument(db, user.id, InstrumentType.FUTURES, "au2608", "沪金2608")
+
+    _use_provider(
+        monkeypatch,
+        {"AU8888": _rising_frame(), "AU9999": _rising_frame(), "au2608": _rising_frame()},
+    )
+    async with async_session() as db:
+        result = await trend_streak_scan(
+            JobContext(db=db, kline=None, settings=get_settings()), None
+        )
+    assert result["state"]["upserted"] == 1
+
+    async with async_session() as db:
+        rows = (await db.execute(select(TrendState))).scalars().all()
+    assert [(r.type, r.code) for r in rows] == [("futures", "AU8888")]
+
+
 async def test_job_scope_type_narrows_universe(monkeypatch):
     from app.core.database import async_session
 
