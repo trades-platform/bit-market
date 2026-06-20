@@ -75,11 +75,15 @@ function validateCode(market: Market | undefined, code: string): string {
   }
 }
 
-// 港股 codes are left-padded with zeros to 5 digits (e.g. 700 -> 00700).
+// 港股 codes are left-padded with zeros to 5 digits (e.g. 700 -> 00700); 美股
+// codes are upper-cased (e.g. aapl -> AAPL).
 function normalizeCode(type: InstrumentType, code: string): string {
   const value = code.trim()
   if (type === "hk_stock" && /^\d+$/.test(value) && value.length < 5) {
     return value.padStart(5, "0")
+  }
+  if (type === "us_stock") {
+    return value.toUpperCase()
   }
   return value
 }
@@ -103,12 +107,12 @@ const creating = ref(false)
 
 const newCodeWarning = computed(() => validateCode(marketOf(activeType.value), newCode.value))
 
-// --- Name auto-fill (A 股 ETF / A 股) -------------------------------------
-// When the code reaches 6 digits we resolve its name via GET /market/quote and
-// fill it. We never overwrite a name the user typed themselves; but if the name
-// still matches a previous auto-fill and the code changed, we refresh it so a
-// corrected code gets the right name instead of a stale one.
-const CN_CODE_RE = /^\d{6}$/
+// --- Name auto-fill (A 股 ETF / A 股 / 港股 / 美股) ------------------------
+// When the code looks complete for its market we resolve its name via
+// GET /market/quote and fill it (A 股/ETF served by tencent/tickflow, 港股/美股
+// by tencent). We never overwrite a name the user typed themselves; but if the
+// name still matches a previous auto-fill and the code changed, we refresh it so
+// a corrected code gets the right name instead of a stale one.
 const nameCache = new Map<string, string>()
 let nameAbort: AbortController | null = null
 const nameResolving = ref(false)
@@ -120,7 +124,24 @@ const lastAutofill = ref<{ code: string; name: string } | null>(null)
 function quoteDomainOf(type: InstrumentType): string | null {
   if (type === "etf") return "cn_etf"
   if (type === "cn_stock") return "cn_stock"
+  if (type === "hk_stock") return "hk_stock"
+  if (type === "us_stock") return "us_stock"
   return null
+}
+
+// Decide whether a raw code is complete enough to resolve, and return the
+// canonical (quote/store) form. A 股/ETF need exactly 6 digits; 港股 accepts
+// 1-5 digits and is zero-padded to 5; 美股 is an alphabetic ticker, upper-cased
+// (the forms the quote backend expects).
+function resolvableCode(type: InstrumentType, raw: string): string | null {
+  const value = raw.trim()
+  if (type === "hk_stock") {
+    return /^\d{1,5}$/.test(value) ? normalizeCode(type, value) : null
+  }
+  if (type === "us_stock") {
+    return /^[A-Za-z.]+$/.test(value) ? normalizeCode(type, value) : null
+  }
+  return /^\d{6}$/.test(value) ? value : null
 }
 
 async function resolveName(code: string, domain: string) {
@@ -139,7 +160,7 @@ async function resolveName(code: string, domain: string) {
     }
     nameCache.set(`${domain}:${code}`, name)
     // Re-check after the await: code/type/name may have changed in the meantime.
-    if (newCode.value.trim() !== code) return
+    if (resolvableCode(activeType.value, newCode.value) !== code) return
     if (quoteDomainOf(activeType.value) !== domain) return
     if (newName.value.trim() !== "") return
     newName.value = name
@@ -160,10 +181,10 @@ async function resolveName(code: string, domain: string) {
 }
 
 watch([newCode, activeType], () => {
-  const code = newCode.value.trim()
   const domain = quoteDomainOf(activeType.value)
+  const code = domain ? resolvableCode(activeType.value, newCode.value) : null
   nameNotFound.value = false
-  if (!domain || !CN_CODE_RE.test(code)) {
+  if (!domain || !code) {
     nameResolving.value = false
     return
   }

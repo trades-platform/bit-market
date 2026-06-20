@@ -303,7 +303,7 @@ wheels = [
 [[package]]
 name = "core-data"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#f550e49022f3ad7ccf50e9e7c778ada69379a089" }
+source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#ffcecd3fa5960bab93f3a34aa242b348ec693cd4" }
 dependencies = [
     { name = "baidu-finance", marker = "sys_platform == 'linux'" },
     { name = "diskcache-rs", marker = "sys_platform == 'linux'" },
@@ -1204,7 +1204,7 @@ dependencies = [
 [[package]]
 name = "tencent-finance"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/tencent-finance.git#bc495446dc18ebee251c887a54fdf4b92e4f7fcd" }
+source = { git = "ssh://git@github.com/trades-platform/tencent-finance.git#fb8df963ab997bbfa357df93003d8281ffc8827d" }
 dependencies = [
     { name = "httpx", marker = "sys_platform == 'linux'" },
     { name = "pandas", marker = "sys_platform == 'linux'" },

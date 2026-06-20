@@ -27,6 +27,10 @@ def configure_market_data(settings: Settings) -> None:
     # would otherwise resolve to no backend.
     core_data_config.set_route("hk_stock", default_chain)
 
+    # US stocks are served by the tencent backend; core-data has no built-in
+    # route for us_stock, so register the free-backend chain explicitly.
+    core_data_config.set_route("us_stock", default_chain)
+
     # Futures domains are served only by the nanhua backend.
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
         core_data_config.set_route(domain, ["nanhua"])

@@ -44,7 +44,8 @@ def _series(price: float, name: str = "Stub") -> pd.Series:
 
 def test_quote_single_symbol(monkeypatch):
     monkeypatch.setattr(
-        "app.api.market.fetch_quote", lambda code, market=None: _series(10.0, "甲")
+        "app.api.market.fetch_quote",
+        lambda code, market=None, source=None: _series(10.0, "甲"),
     )
     res = client.get(
         "/api/v1/market/quote", params={"symbols": "600000.SH"}, headers=auth_headers()
@@ -60,7 +61,7 @@ def test_quote_multiple_symbols(monkeypatch):
     prices = {"600000.SH": 10.0, "sh600519": 1700.0}
     monkeypatch.setattr(
         "app.api.market.fetch_quote",
-        lambda code, market=None: _series(prices[code]),
+        lambda code, market=None, source=None: _series(prices[code]),
     )
     res = client.get(
         "/api/v1/market/quote",
@@ -74,7 +75,7 @@ def test_quote_multiple_symbols(monkeypatch):
 
 
 def test_quote_unknown_symbol_omitted(monkeypatch):
-    def fake(code, market=None):
+    def fake(code, market=None, source=None):
         if code == "BADCODE":
             raise ValueError("no backend")
         return _series(10.0)
@@ -89,6 +90,50 @@ def test_quote_unknown_symbol_omitted(monkeypatch):
     quotes = res.json()["quotes"]
     assert "600000.SH" in quotes
     assert "BADCODE" not in quotes
+
+
+def test_quote_hk_close_ratio_normalized(monkeypatch):
+    # tencent's HK/US quote schema reports the last price as ``close`` and the
+    # day's move as ``ratio`` (percent) instead of ``price``/``change_pct``. The
+    # endpoint must normalize these so the row isn't dropped and the name (used
+    # by 标的管理 auto-fill) comes through.
+    def fake(code, market=None, source=None):
+        return pd.Series(
+            {"code": "00700", "name": "腾讯控股", "close": 440.2, "ratio": -1.17}
+        )
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params={"symbols": "00700", "market": "hk_stock"},
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quote = res.json()["quotes"]["00700"]
+    assert quote["name"] == "腾讯控股"
+    assert quote["price"] == 440.2
+    assert quote["change_pct"] == -1.17
+
+
+def test_quote_us_stock_accepted_and_normalized(monkeypatch):
+    # us_stock must be a valid market (not rejected with 422) and share the
+    # close/ratio normalization so 标的管理 can auto-fill US names.
+    def fake(code, market=None, source=None):
+        return pd.Series(
+            {"code": "AAPL", "name": "苹果", "close": 298.01, "ratio": 0.7}
+        )
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params={"symbols": "AAPL", "market": "us_stock"},
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quote = res.json()["quotes"]["AAPL"]
+    assert quote["name"] == "苹果"
+    assert quote["price"] == 298.01
+    assert quote["change_pct"] == 0.7
 
 
 def test_quote_requires_auth():

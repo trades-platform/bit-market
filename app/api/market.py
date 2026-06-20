@@ -56,6 +56,8 @@ _VALID_MARKETS = frozenset(
         "cn_index",
         "cn_fund",
         "cn_etf",
+        "hk_stock",
+        "us_stock",
         "cn_future",
         "cn_future_index",
         "cn_future_continuous",
@@ -420,12 +422,23 @@ def _series_to_snapshot(symbol: str, series) -> QuoteSnapshot:
 
     name = _clean(series.get("name"))
     ts = _clean(series.get("timestamp"))
+    # The tencent HK/US quote schema reports the last price as ``close`` and the
+    # day's move as ``ratio`` (percent) instead of the standardized
+    # ``price``/``change_pct`` fields the A-share path provides. Fall back to them
+    # so these markets aren't dropped by the ``price is not None`` filter and the
+    # snapshot still carries a usable price and change.
+    price = num("price")
+    if price is None:
+        price = num("close")
+    change_pct = num("change_pct")
+    if change_pct is None:
+        change_pct = num("ratio")
     return QuoteSnapshot(
         symbol=symbol,
         name=str(name) if name is not None else None,
-        price=num("price"),
+        price=price,
         change=num("change"),
-        change_pct=num("change_pct"),
+        change_pct=change_pct,
         prev_close=num("prev_close"),
         timestamp=str(ts) if ts is not None else None,
     )
