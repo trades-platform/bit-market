@@ -9,6 +9,17 @@ import {
 import type { InstrumentType } from "../api/instruments"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
+import { futuresMarket } from "../utils/futures"
+
+/**
+ * Resolve the K-line routing domain for a row. Futures must be pinned to their
+ * nanhua ``cn_future_*`` domain (the bare ``futures`` type is not a valid market
+ * and the chart endpoint rejects it); every other type uses default routing, so
+ * an empty string omits the ``market`` param entirely.
+ */
+function marketFor(item: TrendStateItem): string {
+  return item.type === "futures" ? futuresMarket(item.code) : ""
+}
 
 const TYPE_OPTIONS: { value: InstrumentType; label: string }[] = [
   { value: "etf", label: "ETF" },
@@ -77,7 +88,7 @@ const wallItems = computed(() =>
   (selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value).map((item) => ({
     code: item.code,
     name: item.name,
-    market: item.type,
+    market: marketFor(item),
   })),
 )
 
@@ -433,7 +444,7 @@ onMounted(() => {
       :key="`${current.type}-${current.code}`"
       :symbol="current.code"
       :name="current.name"
-      :market="current.type"
+      :market="marketFor(current)"
       :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
       :has-prev="batch.index > 0"
       :has-next="batch.index < batch.list.length - 1"
