@@ -88,7 +88,6 @@ const {
   conditions,
   nextId,
   screenerParams,
-  makeCondition,
   addCondition,
   removeCondition,
   changeScreener,
@@ -199,8 +198,7 @@ function toggleSort(key: string) {
 const canRun = computed(
   () =>
     hasScope.value &&
-    conditions.value.length > 0 &&
-    conditions.value.every((c) => c.periods.length > 0) &&
+    (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
     !screening.value,
 )
 
@@ -434,9 +432,6 @@ onMounted(async () => {
     if (holdingGroup.value) groupSelection.value = String(holdingGroup.value.id)
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
-    if (catalog.screeners.length) {
-      conditions.value = [makeCondition(catalog.screeners[0].name)]
-    }
     await loadPresets()
     // Load the 黑名单 group members so the catalog can exclude them.
     const blacklist = groupList.find((g) => g.name === "黑名单")
@@ -459,6 +454,28 @@ async function run() {
   screening.value = true
   screenError.value = ""
   view.value = "screen"
+
+  // No conditions: just list instruments in scope without screening.
+  if (conditions.value.length === 0) {
+    try {
+      let instruments: { code: string; name: string }[]
+      const groupId = Number(groupSelection.value)
+      if (groupSelection.value !== "all" && !Number.isNaN(groupId)) {
+        instruments = await listGroupInstruments(groupId)
+      } else {
+        instruments = await listInstruments("futures")
+      }
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+      columnGroups.value = []
+      hasRun.value = true
+      showDialog.value = false
+    } catch {
+      screenError.value = "加载标的列表失败"
+    } finally {
+      screening.value = false
+    }
+    return
+  }
 
   interface Leaf {
     key: string

@@ -72,7 +72,6 @@ export function useConditionBuilder(
     conditions.value.push(makeCondition(first))
   }
   function removeCondition(id: number) {
-    if (conditions.value.length <= 1) return
     conditions.value = conditions.value.filter((c) => c.id !== id)
   }
   function changeScreener(cond: Condition, name: string) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue"
-import { listGroups, type Group } from "../api/groups"
+import { listGroups, listGroupInstruments, type Group } from "../api/groups"
 import {
   getScreeners,
   runScreenBatch,
@@ -11,6 +11,7 @@ import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { listInstruments } from "../api/instruments"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import ScreenPresetBar from "../components/screening/ScreenPresetBar.vue"
 
@@ -63,7 +64,6 @@ const {
   conditions,
   nextId,
   screenerParams,
-  makeCondition,
   addCondition,
   removeCondition,
   changeScreener,
@@ -172,8 +172,7 @@ function toggleSort(key: string) {
 const canRun = computed(
   () =>
     hasScope.value &&
-    conditions.value.length > 0 &&
-    conditions.value.every((c) => c.periods.length > 0) &&
+    (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
     !loading.value,
 )
 
@@ -195,9 +194,6 @@ onMounted(async () => {
     const [, catalog] = await Promise.all([loadGroups(), getScreeners()])
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
-    if (catalog.screeners.length) {
-      conditions.value = [makeCondition(catalog.screeners[0].name)]
-    }
     await loadPresets()
   } catch {
     configError.value = "加载筛选配置失败"
@@ -230,6 +226,25 @@ async function run() {
   showDialog.value = false
   sortKey.value = ""
   sortDir.value = "desc"
+
+  // No conditions: just list instruments in scope without screening.
+  if (conditions.value.length === 0) {
+    try {
+      let instruments: { code: string; name: string }[]
+      const groupId = Number(groupSelection.value)
+      if (groupSelection.value !== "all" && !Number.isNaN(groupId)) {
+        instruments = await listGroupInstruments(groupId)
+      } else {
+        instruments = await listInstruments(market.value)
+      }
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+    } catch {
+      error.value = "加载标的列表失败"
+    } finally {
+      loading.value = false
+    }
+    return
+  }
 
   // Build column layout from conditions.
   const allLeaves: LeafColumn[] = []

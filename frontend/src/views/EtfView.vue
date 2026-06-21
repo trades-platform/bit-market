@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
-import { listGroups, type Group } from "../api/groups"
+import { listGroups, listGroupInstruments, type Group } from "../api/groups"
 import {
   getScreeners,
   runScreen,
@@ -14,6 +14,7 @@ import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { listInstruments } from "../api/instruments"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import ScreenPresetBar from "../components/screening/ScreenPresetBar.vue"
 
@@ -68,7 +69,6 @@ const {
   screenerParams,
   isMultiFreq,
   multiFreqLabel,
-  makeCondition,
   addCondition,
   removeCondition,
   changeScreener,
@@ -303,8 +303,7 @@ function toggleSort(key: string) {
 const canRun = computed(
   () =>
     hasScope.value &&
-    conditions.value.length > 0 &&
-    conditions.value.every((c) => c.periods.length > 0) &&
+    (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
     !loading.value,
 )
 
@@ -326,9 +325,6 @@ onMounted(async () => {
     if (holdingGroup.value) groupSelection.value = String(holdingGroup.value.id)
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
-    if (catalog.screeners.length) {
-      conditions.value = [makeCondition(catalog.screeners[0].name)]
-    }
     await loadPresets()
   } catch {
     configError.value = "加载筛选配置失败"
@@ -345,6 +341,28 @@ async function run() {
   loading.value = true
   error.value = ""
   view.value = "screen"
+
+  // No conditions: just list instruments in scope without screening.
+  if (conditions.value.length === 0) {
+    try {
+      let instruments: { code: string; name: string }[]
+      const groupId = Number(groupSelection.value)
+      if (groupSelection.value !== "all" && !Number.isNaN(groupId)) {
+        instruments = await listGroupInstruments(groupId)
+      } else {
+        instruments = await listInstruments("etf")
+      }
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+      columnGroups.value = []
+      hasRun.value = true
+      showDialog.value = false
+    } catch {
+      error.value = "加载标的列表失败"
+    } finally {
+      loading.value = false
+    }
+    return
+  }
 
   // Flatten the condition builder into one leaf per indicator × period. Each
   // leaf is a separate screen request; the visible rows are the intersection
