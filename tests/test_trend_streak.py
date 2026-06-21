@@ -100,7 +100,19 @@ def test_timeframe_below_warmup_is_none():
 
 
 def test_timeframe_at_warmup_is_populated():
+    """At _MIN_TF_BARS (MA_SHORT+1) only MA20 is available; MA60 is None."""
     score, streak, ma20, ma60 = _timeframe(_rising(_MIN_TF_BARS))
+    assert score is not None
+    assert streak is not None
+    assert ma20 is not None
+    assert ma60 is None
+
+
+def test_timeframe_with_ma60_available():
+    """At MA_LONG+1 bars both MA20 and MA60 are available."""
+    from app.services.analysis.scoring import MA_LONG
+
+    score, streak, ma20, ma60 = _timeframe(_rising(MA_LONG + 1))
     assert score is not None
     assert streak is not None
     assert ma20 is not None

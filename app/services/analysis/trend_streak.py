@@ -32,15 +32,11 @@ from app.services.indicators import get_engine, indicator_column
 #: ``scoring.py`` on its frequency axis (here it is the MA-period axis).
 WEIGHTS_MA: tuple[float, float] = (0.3, 0.7)
 
-#: Minimum bars before a timeframe's streak is computed. This is the MA60-angle
-#: *warm-up*: the angle is ``arctan(SMA(60).diff() / ATR(14))``, so the first
-#: usable value lands at ~61 bars; a small margin above leaves room for a
-#: meaningful streak. Crucially this count is the same for every timeframe
-#: (MA60 is MA60 whether weekly or daily). It is deliberately *not*
-#: ``indicators.MIN_BARS`` (250) — that is a daily ≈1-trading-year data floor and
-#: applying it here would demand ~4.8y of weekly / ~20y of monthly history,
-#: silently dropping otherwise-warmed slow timeframes.
-_MIN_TF_BARS = MA_LONG + 15
+#: Minimum bars before a timeframe's streak is computed. The MA20 angle needs
+#: ``SMA(20).diff()`` — i.e. 21 bars — so that is the absolute floor. When the
+#: frame has fewer than ``MA_LONG + 1`` bars the MA60 angle is unavailable and
+#: the score falls back to MA20 alone (weight 1.0).
+_MIN_TF_BARS = MA_SHORT + 1
 
 
 def _angle_series(df: pd.DataFrame, ma_period: int) -> pd.Series:
@@ -80,21 +76,44 @@ def _timeframe(
     Returns ``(score, streak, ma20_angle, ma60_angle)`` for the last bar, or
     ``(None, None, None, None)`` when the frame is missing or below
     ``_MIN_TF_BARS`` bars, or when every angle is still ``NaN`` (not warmed).
+
+    When the frame is long enough for MA20 but too short for MA60, the score
+    uses MA20 alone (weight 1.0) and ``ma60_angle`` is returned as ``None``.
     """
     if df is None or len(df) < _MIN_TF_BARS:
         return None, None, None, None
+
     a20 = _angle_series(df, MA_SHORT)
-    a60 = _angle_series(df, MA_LONG)
-    w20, w60 = WEIGHTS_MA
-    score = w20 * a20 + w60 * a60
+    a20_clean = a20.dropna()
+    if a20_clean.empty:
+        return None, None, None, None
+
+    # MA60 available only when frame is long enough.
+    if len(df) >= MA_LONG + 1:
+        a60 = _angle_series(df, MA_LONG)
+        a60_clean = a60.dropna()
+        if not a60_clean.empty:
+            w20, w60 = WEIGHTS_MA
+            score = w20 * a20 + w60 * a60
+            cleaned = score.dropna()
+            if not cleaned.empty:
+                return (
+                    float(cleaned.iloc[-1]),
+                    _signed_streak(score),
+                    float(a20_clean.iloc[-1]),
+                    float(a60_clean.iloc[-1]),
+                )
+
+    # Fallback: MA20 only (MA60 unavailable or all-NaN).
+    score = a20
     cleaned = score.dropna()
     if cleaned.empty:
         return None, None, None, None
     return (
         float(cleaned.iloc[-1]),
         _signed_streak(score),
-        float(a20.dropna().iloc[-1]),
-        float(a60.dropna().iloc[-1]),
+        float(a20_clean.iloc[-1]),
+        None,
     )
 
 
