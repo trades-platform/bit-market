@@ -446,6 +446,26 @@ async function handleCreate() {
     }
     await loadAll()
   } catch (err) {
+    const groupId = Number(newGroupId.value)
+    if (err instanceof AxiosError && err.response?.status === 409 && groupId) {
+      // Instrument exists — try to add it to the selected group instead.
+      const existing = instruments.value.find(
+        (i) => i.type === activeType.value && i.code === code,
+      )
+      if (existing) {
+        try {
+          await addInstrumentToGroup(groupId, existing.id)
+          newCode.value = ""
+          newName.value = ""
+          newGroupId.value = ""
+          await loadAll()
+          return
+        } catch (groupErr) {
+          error.value = describeError(groupErr, "标的已存在，但加入分组失败。")
+          return
+        }
+      }
+    }
     error.value = describeError(err, "创建标的失败。")
   } finally {
     creating.value = false
