@@ -13,6 +13,7 @@ class InstrumentType(str, Enum):
     HK_STOCK = "hk_stock"
     US_STOCK = "us_stock"
     FUTURES = "futures"
+    SECTOR = "sector"
 
 
 class Instrument(Base):
