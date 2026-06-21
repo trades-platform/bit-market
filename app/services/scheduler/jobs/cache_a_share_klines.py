@@ -182,15 +182,19 @@ def _warm_batch(
 
 
 async def _cn_stock_codes(ctx: JobContext) -> list[str]:
-    """Distinct ``cn_stock`` codes across all users, sorted for stable batching."""
+    """Distinct ``cn_stock`` codes across all users, sorted for stable batching.
+
+    Codes whose name contains "ST" (including \*ST, ST, S\*ST variants) are
+    excluded — these stocks have limited trading and rarely useful kline data.
+    """
     rows = (
         await ctx.db.execute(
-            select(Instrument.code)
+            select(Instrument.code, Instrument.name)
             .where(Instrument.type == InstrumentType.CN_STOCK.value)
             .distinct()
         )
     ).all()
-    return sorted({str(code) for (code,) in rows})
+    return sorted({str(code) for code, name in rows if "ST" not in (name or "").upper()})
 
 
 @job_registry.job(

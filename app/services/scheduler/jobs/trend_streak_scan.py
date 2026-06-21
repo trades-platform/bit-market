@@ -93,16 +93,20 @@ def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
     return out
 
 
-def _keep_pair(type_value: str, code: str) -> bool:
+def _keep_pair(type_value: str, code: str, name: str = "") -> bool:
     """Whether a ``(type, code)`` pair belongs in the scan universe.
 
     Futures are restricted to the **index** contract (``XX8888``): the per-product
     continuous (``9999``) and dated main contracts share the same trend as their
     index but churn on rollover, so scanning them adds noise and duplicate work.
+    A-shares whose name contains "ST" (*ST, ST, S*ST …) are excluded — these have
+    limited trading and rarely produce meaningful trend streaks.
     Every other instrument type is kept as-is.
     """
     if type_value == InstrumentType.FUTURES.value:
         return classify_future_category(code) == "index"
+    if type_value == InstrumentType.CN_STOCK.value and "ST" in (name or "").upper():
+        return False
     return True
 
 
@@ -117,12 +121,12 @@ async def _resolve_universe(
 
     Futures are narrowed to the index contract (see :func:`_keep_pair`) on every
     resolution path, so the rule holds for an explicit ``codes`` list as well as
-    the instruments-table sweep.
+    the instruments-table sweep. A-shares with "ST" in their name are excluded.
     """
     if codes:
         return [(t, c) for t, c in _normalise_codes(codes) if _keep_pair(t, c)]
 
-    stmt = select(Instrument.type, Instrument.code).distinct()
+    stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
     if group_id is not None:
         stmt = stmt.join(
             InstrumentGroupLink,
@@ -134,8 +138,8 @@ async def _resolve_universe(
     rows = (await ctx.db.execute(stmt)).all()
     return [
         (str(type_value), str(code))
-        for type_value, code in rows
-        if _keep_pair(str(type_value), str(code))
+        for type_value, code, name in rows
+        if _keep_pair(str(type_value), str(code), str(name or ""))
     ]
 
 
