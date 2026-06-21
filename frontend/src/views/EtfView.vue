@@ -271,6 +271,40 @@ const groupStartKeys = computed(
 )
 const rows = ref<ScoreRow[]>([])
 const hasRun = ref(false)
+const selectedKeys = ref<Set<string>>(new Set())
+
+function isRowSelected(row: ScoreRow): boolean {
+  return selectedKeys.value.has(row.code)
+}
+function toggleRowSelect(row: ScoreRow): void {
+  const next = new Set(selectedKeys.value)
+  if (next.has(row.code)) next.delete(row.code)
+  else next.add(row.code)
+  selectedKeys.value = next
+}
+const allSelected = computed(
+  () => rows.value.length > 0 && selectedKeys.value.size === rows.value.length,
+)
+function toggleSelectAll(): void {
+  selectedKeys.value = allSelected.value
+    ? new Set()
+    : new Set(rows.value.map((r) => r.code))
+}
+const wallItems = computed(() =>
+  sortedRows.value.map((r) => ({ code: r.code, name: r.name })),
+)
+const batch = ref<{ list: ScoreRow[]; index: number } | null>(null)
+const batchCurrent = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
+function openBatch(): void {
+  const list = sortedRows.value.filter((r) => selectedKeys.value.has(r.code))
+  if (list.length) batch.value = { list, index: 0 }
+}
+function batchPrev(): void {
+  if (batch.value && batch.value.index > 0) batch.value.index--
+}
+function batchNext(): void {
+  if (batch.value && batch.value.index < batch.value.list.length - 1) batch.value.index++
+}
 // Leaf-column keys whose request is still in flight (per-column loading state).
 const loadingKeys = ref<string[]>([])
 // Leaf column to sort by and direction; defaults to the first column, desc.
@@ -417,6 +451,7 @@ async function run() {
   showDialog.value = false
   sortKey.value = leaves[0]?.key ?? ""
   sortDir.value = "desc"
+  selectedKeys.value = new Set()
 
   // Per-leaf hit maps (key -> code -> {name, score}); the visible rows are the
   // intersection of codes that hit in EVERY completed leaf (AND filter).
@@ -638,6 +673,15 @@ function formatMomentum(v: number | null): string {
         <button
           v-if="view === 'screen' && hasRun && rows.length"
           type="button"
+          :disabled="selectedKeys.size === 0"
+          @click="openBatch"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"
+        >
+          批量看图（{{ selectedKeys.size }}）
+        </button>
+        <button
+          v-if="view === 'screen' && hasRun && rows.length"
+          type="button"
           @click="showGridModal = true"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
         >
@@ -677,6 +721,9 @@ function formatMomentum(v: number | null): string {
       <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
+            <th rowspan="2" class="w-10 px-2 py-3">
+              <input type="checkbox" class="cursor-pointer" :checked="allSelected" @change="toggleSelectAll" />
+            </th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
             <th
@@ -711,6 +758,9 @@ function formatMomentum(v: number | null): string {
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
+            <td class="w-10 px-2 py-2 text-center" @click.stop>
+              <input type="checkbox" class="cursor-pointer" :checked="isRowSelected(row)" @change="toggleRowSelect(row)" />
+            </td>
             <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" title="查看成分股" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
             </td>
@@ -732,7 +782,7 @@ function formatMomentum(v: number | null): string {
           </tr>
           <tr v-if="!rows.length">
             <td
-              :colspan="leafColumns.length + 2"
+              :colspan="leafColumns.length + 3"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               {{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的 ETF。" }}
@@ -1206,7 +1256,19 @@ function formatMomentum(v: number | null): string {
 
   <!-- Kline Modal -->
   <KlineModal
-    v-if="showKlineModal"
+    v-if="batchCurrent && batch"
+    :key="batchCurrent.code"
+    :symbol="batchCurrent.code"
+    :name="batchCurrent.name"
+    :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
+    :has-prev="batch.index > 0"
+    :has-next="batch.index < batch.list.length - 1"
+    @close="batch = null"
+    @prev="batchPrev"
+    @next="batchNext"
+  />
+  <KlineModal
+    v-else-if="showKlineModal"
     :symbol="klineSymbol"
     :name="klineName"
     @close="showKlineModal = false"
@@ -1216,7 +1278,7 @@ function formatMomentum(v: number | null): string {
   <KlineGridModal
     v-if="showGridModal"
     title="ETF 筛选结果"
-    :items="sortedRows.map((r) => ({ code: r.code, name: r.name }))"
+    :items="wallItems"
     @close="showGridModal = false"
   />
 
