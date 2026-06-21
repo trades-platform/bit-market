@@ -8,7 +8,11 @@ from app.crud import instrument as instrument_crud
 from app.crud.exceptions import ConflictError
 from app.models.instrument import InstrumentType
 from app.models.user import User
-from app.services.instrument_import import delete_index_constituents, import_index_constituents
+from app.services.instrument_import import (
+    delete_index_constituents,
+    import_index_constituents,
+    import_sector_constituents,
+)
 
 router = APIRouter(prefix="/instruments", tags=["instruments"])
 
@@ -192,6 +196,31 @@ async def import_index(
     )
     return ImportIndexResponse(
         group=ImportedGroupInfo.model_validate(summary.group) if summary.group else None,
+        created=summary.created,
+        skipped=summary.skipped,
+        total=summary.total,
+    )
+
+
+@router.post(
+    "/import-sector-constituents",
+    response_model=ImportIndexResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write)],
+)
+async def import_sector(
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ImportIndexResponse:
+    """Import all 申万二级 boards' constituent stocks as cn_stock instruments.
+
+    Each board's constituents are upserted and grouped by the board name (e.g.
+    半导体, 银行), giving the user a ready-made classification. Returns aggregate
+    counts; ``group`` is ``None`` (multiple groups created, one per board).
+    """
+    summary = await import_sector_constituents(db, user.id)
+    return ImportIndexResponse(
+        group=None,
         created=summary.created,
         skipped=summary.skipped,
         total=summary.total,

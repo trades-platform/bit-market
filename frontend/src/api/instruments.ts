@@ -117,6 +117,14 @@ export async function importIndexConstituents(
   return data
 }
 
+// Import all 申万二级 boards' constituent stocks, grouped by board name.
+export async function importSectorConstituents(): Promise<ImportIndexResponse> {
+  const { data } = await client.post<ImportIndexResponse>(
+    "/instruments/import-sector-constituents",
+  )
+  return data
+}
+
 export interface DeleteIndexResponse {
   group: ImportedGroupInfo | null
   deleted: number

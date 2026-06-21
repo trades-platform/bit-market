@@ -11,6 +11,7 @@ import {
   deleteIndexConstituents,
   deleteInstrument,
   importIndexConstituents,
+  importSectorConstituents,
   listImportableIndices,
   listInstrumentPage,
   updateInstrument,
@@ -272,6 +273,15 @@ const groupFilter = ref("all") // "all" | "none" | String(groupId)
 
 // Groups belonging to the active type (groups are type-scoped).
 const activeGroups = computed(() => groups.value.filter((g) => g.type === activeType.value))
+// Collapsible group list — show the first few chips, expand on click.
+const _MAX_GROUP_CHIPS = 8
+const groupsExpanded = ref(false)
+watch(activeType, () => { groupsExpanded.value = false })
+const visibleGroups = computed(() =>
+  groupsExpanded.value || activeGroups.value.length <= _MAX_GROUP_CHIPS
+    ? activeGroups.value
+    : activeGroups.value.slice(0, _MAX_GROUP_CHIPS),
+)
 
 const instrumentRows = computed(() =>
   instruments.value.map((inst) => {
@@ -610,6 +620,12 @@ async function handleSyncSectors() {
 // auto-creating a same-named group. Mirrors the futures-sync panel.
 const importableIndices = ref<ImportableIndex[]>([])
 const selectedImportIndex = ref("")
+// Pseudo-option for the 申万二级 sector-constituent bulk import (grouped by board name).
+const _SECTOR_SW_L2 = "__sector_sw_l2__"
+const importOptions = computed<ImportableIndex[]>(() => [
+  { code: _SECTOR_SW_L2, name: "板块（申万二级成分股）" },
+  ...importableIndices.value,
+])
 const importing = ref(false)
 const importResult = ref<ImportIndexResponse | null>(null)
 const deleting = ref(false)
@@ -631,7 +647,10 @@ async function handleImportIndex() {
   importing.value = true
   error.value = ""
   try {
-    importResult.value = await importIndexConstituents(selectedImportIndex.value)
+    importResult.value =
+      selectedImportIndex.value === _SECTOR_SW_L2
+        ? await importSectorConstituents()
+        : await importIndexConstituents(selectedImportIndex.value)
     deleteResult.value = null
     await loadAll()
   } catch (err) {
@@ -643,7 +662,7 @@ async function handleImportIndex() {
 
 async function handleDeleteIndex() {
   const index = selectedImportIndex.value
-  if (!index || deleting.value) return
+  if (!index || index === _SECTOR_SW_L2 || deleting.value) return
   if (
     !window.confirm(
       `确定撤掉“${index}”吗？将删除该指数分组，以及只属于该分组的成分股（与其它分组共享的会保留）。`,
@@ -796,10 +815,10 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-3">
         <select
           v-model="selectedImportIndex"
-          :disabled="importing || importableIndices.length === 0"
+          :disabled="importing"
           class="rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-sm text-gray-900 disabled:bg-gray-100"
         >
-          <option v-for="idx in importableIndices" :key="idx.code" :value="idx.code">
+          <option v-for="idx in importOptions" :key="idx.code" :value="idx.code">
             {{ idx.name }}
           </option>
         </select>
@@ -813,7 +832,7 @@ onBeforeUnmount(() => {
             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
           </svg>
-          {{ importing ? "导入中..." : "导入指数成分股" }}
+          {{ importing ? "导入中..." : "导入成分股" }}
         </button>
         <span v-if="importResult" class="text-sm text-gray-500">
           新增 <strong class="text-gray-900">{{ importResult.created }}</strong>
@@ -826,11 +845,11 @@ onBeforeUnmount(() => {
         </span>
         <button
           type="button"
-          :disabled="deleting || !selectedImportIndex"
+          :disabled="deleting || !selectedImportIndex || selectedImportIndex === _SECTOR_SW_L2"
           class="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-400 disabled:hover:bg-white"
           @click="handleDeleteIndex"
         >
-          {{ deleting ? "删除中..." : "删除该指数成分股" }}
+          {{ deleting ? "删除中..." : "删除成分股" }}
         </button>
         <span v-if="deleteResult" class="text-sm text-gray-500">
           删除 <strong class="text-gray-900">{{ deleteResult.deleted }}</strong>
@@ -926,7 +945,7 @@ onBeforeUnmount(() => {
         <div class="mt-3 flex flex-wrap gap-2">
           <span v-if="activeGroups.length === 0" class="text-sm text-gray-400">还没有分组。</span>
           <span
-            v-for="group in activeGroups"
+            v-for="group in visibleGroups"
             :key="group.id"
             class="inline-flex items-center gap-1 rounded-full bg-gray-100 px-3 py-1 text-sm text-gray-700"
           >
@@ -940,6 +959,14 @@ onBeforeUnmount(() => {
               ×
             </button>
           </span>
+          <button
+            v-if="activeGroups.length > _MAX_GROUP_CHIPS"
+            type="button"
+            class="rounded-full bg-gray-50 px-3 py-1 text-sm text-blue-600 transition hover:bg-gray-100"
+            @click="groupsExpanded = !groupsExpanded"
+          >
+            {{ groupsExpanded ? "收起" : `展开（共 ${activeGroups.length} 个）` }}
+          </button>
         </div>
       </section>
     </div>

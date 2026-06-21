@@ -78,6 +78,7 @@ async def import_index_constituents(
     index: str,
     market: str = "cn_index",
     group_name: str | None = None,
+    commit: bool = True,
 ) -> ImportSummary:
     """Import every constituent of ``index`` as a ``cn_stock`` instrument.
 
@@ -150,7 +151,8 @@ async def import_index_constituents(
         if instrument.id not in already_linked:
             db.add(InstrumentGroupLink(group_id=group.id, instrument_id=instrument.id))
 
-    await db.commit()
+    if commit:
+        await db.commit()
     return ImportSummary(
         group=GroupRef(id=group.id, type=group.type, name=group.name),
         created=created,
@@ -194,4 +196,48 @@ async def delete_index_constituents(
         deleted=deleted,
         kept=len(members) - deleted,
         total=len(members),
+    )
+
+
+async def import_sector_constituents(
+    db: AsyncSession,
+    user_id: int,
+    category: str = "cn_sw_l2",
+) -> ImportSummary:
+    """Import every board's constituent stocks for a sector category (default
+    申万二级). Each board's constituents land in a group named after the board,
+    so the user gets a ready-made classification.
+
+    Reuses :func:`import_index_constituents` per board with ``commit=False`` so
+    the entire batch is one atomic transaction — a failure rolls back all boards,
+    not just the current one. The ``market=category`` reuse is deliberate:
+    ``_fetch_constituents`` passes ``source=["tdx", "eastmoney"]``, and tdx
+    serves sector domains (``cn_sw_l2`` etc.), so board names resolve correctly
+    even though the function was originally designed for ``cn_index``.
+
+    Returns an aggregate summary; ``group`` is ``None`` (multiple groups created).
+    """
+    boards = await asyncio.to_thread(fetch_members, category, source="tdx")
+    if boards is None or getattr(boards, "empty", True):
+        return ImportSummary(group=None, created=0, skipped=0, total=0)
+
+    board_names = [str(n) for n in boards["name"].tolist()]
+
+    created_total = 0
+    skipped_total = 0
+    grand_total = 0
+    for name in board_names:
+        summary = await import_index_constituents(
+            db, user_id, name, market=category, group_name=name, commit=False
+        )
+        created_total += summary.created
+        skipped_total += summary.skipped
+        grand_total += summary.total
+
+    await db.commit()
+    return ImportSummary(
+        group=None,
+        created=created_total,
+        skipped=skipped_total,
+        total=grand_total,
     )
