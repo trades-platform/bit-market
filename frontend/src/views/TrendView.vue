@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
   type TrendStateItem,
@@ -93,6 +93,23 @@ const batchAssignError = ref("")
 const batchAssignResult = ref<GroupBatchAssignResponse | null>(null)
 const newGroupName = ref("")
 const creatingGroup = ref(false)
+const selectedListExpanded = ref(false)
+const confirmListExpanded = ref(false)
+const failedListExpanded = ref(false)
+const previewItemLimit = ref(20)
+let resizeRaf = 0
+
+function updatePreviewItemLimit(): void {
+  previewItemLimit.value = window.innerWidth < 640 ? 8 : 20
+}
+
+function onResize(): void {
+  if (resizeRaf) return
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0
+    updatePreviewItemLimit()
+  })
+}
 
 // Multi-select for batch chart viewing.
 const selectedKeys = ref<Set<string>>(new Set())
@@ -114,6 +131,23 @@ const selectedGroup = computed(
 )
 
 const failedBatchItems = computed(() => batchAssignResult.value?.items.filter((item) => item.status === "failed") ?? [])
+const hasSelectedOverflow = computed(() => selectedItems.value.length > previewItemLimit.value)
+const selectedPreviewItems = computed(() =>
+  selectedListExpanded.value || !hasSelectedOverflow.value
+    ? selectedItems.value
+    : selectedItems.value.slice(0, previewItemLimit.value),
+)
+const confirmPreviewItems = computed(() =>
+  confirmListExpanded.value || !hasSelectedOverflow.value
+    ? selectedItems.value
+    : selectedItems.value.slice(0, previewItemLimit.value),
+)
+const hasFailedOverflow = computed(() => failedBatchItems.value.length > previewItemLimit.value)
+const failedPreviewItems = computed(() =>
+  failedListExpanded.value || !hasFailedOverflow.value
+    ? failedBatchItems.value
+    : failedBatchItems.value.slice(0, previewItemLimit.value),
+)
 
 // Image wall (grid of mini charts). Shows checked items, or all when none checked.
 const showWall = ref(false)
@@ -322,12 +356,16 @@ function openBatchAssignDialog(): void {
   batchAssignConfirmOpen.value = false
   batchAssignDialogOpen.value = true
   batchAssignResult.value = null
+  selectedListExpanded.value = false
+  confirmListExpanded.value = false
 }
 
 function closeBatchAssignDialog(): void {
   batchAssignDialogOpen.value = false
   batchAssignConfirmOpen.value = false
   batchAssignError.value = ""
+  selectedListExpanded.value = false
+  confirmListExpanded.value = false
 }
 
 function openBatchAssignConfirm(): void {
@@ -337,10 +375,12 @@ function openBatchAssignConfirm(): void {
   }
   batchAssignError.value = ""
   batchAssignConfirmOpen.value = true
+  confirmListExpanded.value = false
 }
 
 function closeBatchAssignConfirm(): void {
   batchAssignConfirmOpen.value = false
+  confirmListExpanded.value = false
 }
 
 async function handleCreateBatchGroup(): Promise<void> {
@@ -378,6 +418,9 @@ async function submitBatchAssign(): Promise<void> {
     selectedKeys.value = new Set()
     batchAssignConfirmOpen.value = false
     batchAssignDialogOpen.value = false
+    selectedListExpanded.value = false
+    confirmListExpanded.value = false
+    failedListExpanded.value = false
   } catch (err) {
     batchAssignError.value =
       err instanceof AxiosError
@@ -409,8 +452,15 @@ function batchNext(): void {
 }
 
 onMounted(() => {
+  updatePreviewItemLimit()
+  window.addEventListener("resize", onResize)
   void loadGroups()
   void load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", onResize)
+  if (resizeRaf) cancelAnimationFrame(resizeRaf)
 })
 </script>
 
@@ -542,9 +592,17 @@ onMounted(() => {
       </div>
       <div v-if="failedBatchItems.length" class="mt-2 text-xs text-emerald-700">
         失败项：
-        <span v-for="item in failedBatchItems" :key="item.code" class="mr-2 inline-block rounded bg-white/80 px-2 py-1">
+        <span v-for="item in failedPreviewItems" :key="item.code" class="mr-2 inline-block rounded bg-white/80 px-2 py-1">
           {{ item.code }}
         </span>
+        <button
+          v-if="hasFailedOverflow"
+          type="button"
+          class="inline-flex rounded border border-emerald-300 bg-white px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+          @click="failedListExpanded = !failedListExpanded"
+        >
+          {{ failedListExpanded ? "收起" : `展开全部（${failedBatchItems.length}）` }}
+        </button>
       </div>
     </section>
 
@@ -671,13 +729,21 @@ onMounted(() => {
             </div>
             <div class="mt-3 flex flex-wrap gap-2">
               <span
-                v-for="item in selectedItems"
+                v-for="item in selectedPreviewItems"
                 :key="`${item.type}-${item.code}`"
                 class="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-xs text-gray-700 ring-1 ring-gray-200"
               >
                 <span class="font-medium text-gray-900">{{ item.name }}</span>
                 <span class="font-mono text-gray-400">{{ item.code }}</span>
               </span>
+              <button
+                v-if="hasSelectedOverflow"
+                type="button"
+                class="inline-flex items-center rounded-full border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-600 hover:bg-gray-100"
+                @click="selectedListExpanded = !selectedListExpanded"
+              >
+                {{ selectedListExpanded ? "收起" : `展开全部（${selectedItems.length}）` }}
+              </button>
             </div>
           </section>
 
@@ -805,13 +871,21 @@ onMounted(() => {
             <div class="mt-1 text-sm text-gray-700">{{ selectedItems.length }} 条标的</div>
             <div class="mt-3 flex flex-wrap gap-2">
               <span
-                v-for="item in selectedItems"
+                v-for="item in confirmPreviewItems"
                 :key="`${item.type}-${item.code}-confirm`"
                 class="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-xs text-gray-700 ring-1 ring-gray-200"
               >
                 <span class="font-medium text-gray-900">{{ item.name }}</span>
                 <span class="font-mono text-gray-400">{{ item.code }}</span>
               </span>
+              <button
+                v-if="hasSelectedOverflow"
+                type="button"
+                class="inline-flex items-center rounded-full border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-600 hover:bg-gray-100"
+                @click="confirmListExpanded = !confirmListExpanded"
+              >
+                {{ confirmListExpanded ? "收起" : `展开全部（${selectedItems.length}）` }}
+              </button>
             </div>
           </div>
 
