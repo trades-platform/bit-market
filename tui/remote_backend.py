@@ -67,21 +67,36 @@ class RemoteBackend:
     def supported_domains(self) -> pd.DataFrame:
         return _DOMAINS.copy()
 
-    def get_quote(self, codes: list, *, domain: str | None = None) -> pd.DataFrame:
-        params: list[tuple[str, str]] = [("symbols", str(c)) for c in codes]
+    def get_quote(
+        self, codes: list | str, *, domain: str | None = None
+    ) -> pd.DataFrame | pd.Series:
+        # core-data may pass one symbol as a scalar string instead of a list.
+        single_input = isinstance(codes, (str, bytes))
+        if single_input:
+            code_list = [str(codes)]
+        else:
+            code_list = [str(c) for c in codes]
+
+        params: list[tuple[str, str]] = [("symbols", c) for c in code_list]
         if domain:
             params.append(("market", domain))
         resp = self._client.get(f"{self._root}/market/quote", params=params)
         resp.raise_for_status()
         quotes = resp.json().get("quotes", {})
         rows: list[dict] = []
-        for code in codes:
-            snap = quotes.get(str(code))
+        for code in code_list:
+            snap = quotes.get(code)
             if not snap:
                 continue
             row = {field: snap.get(field) for field in _QUOTE_FIELDS}
-            row["code"] = str(code)
+            row["code"] = code
             rows.append(row)
+        if single_input:
+            if not rows:
+                return pd.Series(dtype=float, name=code_list[0])
+            row = dict(rows[0])
+            row.pop("code", None)
+            return pd.Series(row, name=code_list[0])
         if not rows:
             return pd.DataFrame()
         return pd.DataFrame(rows)
