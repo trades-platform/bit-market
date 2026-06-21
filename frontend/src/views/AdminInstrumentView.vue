@@ -27,6 +27,7 @@ import {
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
 import { syncHkConnect, type HkConnectSyncResult } from "../api/hkConnect"
+import { syncSectorInstruments, type SectorSyncResult } from "../api/sectorSync"
 import KlineModal from "../components/chart/KlineModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { futuresMarket } from "../utils/futures"
@@ -46,6 +47,7 @@ const TYPE_CONFIG: TypeConfig[] = [
   { type: "hk_stock", label: "港股", market: "hk" },
   { type: "us_stock", label: "美股", market: "us" },
   { type: "futures", label: "期货", market: "cn" },
+  { type: "sector", label: "板块", market: "cn" },
 ]
 
 const typeByValue = new Map<InstrumentType, TypeConfig>(TYPE_CONFIG.map((c) => [c.type, c]))
@@ -223,7 +225,12 @@ const showKlineModal = ref(false)
 function openKline(inst: Instrument) {
   klineSymbol.value = inst.code
   klineName.value = inst.name
-  klineMarket.value = inst.type === "futures" ? futuresMarket(inst.code) : ""
+  // Futures route via nanhua; sector boards route via tdx (numeric board codes
+  // resolve regardless of which sector domain is passed).
+  klineMarket.value =
+    inst.type === "futures" ? futuresMarket(inst.code)
+    : inst.type === "sector" ? "cn_industry"
+    : ""
   showKlineModal.value = true
 }
 
@@ -247,6 +254,10 @@ const syncResult = ref<SyncResult | null>(null)
 // hk_stock-only: sync the 港股通 (Stock-Connect) constituents from baidu.
 const syncingHk = ref(false)
 const hkSyncResult = ref<HkConnectSyncResult | null>(null)
+
+// sector-only: sync 行业/概念/策略/申万 boards from tdx into sector instruments.
+const syncingSectors = ref(false)
+const sectorSyncResult = ref<SectorSyncResult | null>(null)
 
 // List filters (品种 is handled by activeType, not a filter).
 const searchQuery = ref("")
@@ -526,6 +537,20 @@ async function handleSyncHkConnect() {
   }
 }
 
+// sector-only: sync 行业/概念/策略/申万 boards from tdx → sector instruments.
+async function handleSyncSectors() {
+  syncingSectors.value = true
+  error.value = ""
+  try {
+    sectorSyncResult.value = await syncSectorInstruments()
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "同步板块失败。")
+  } finally {
+    syncingSectors.value = false
+  }
+}
+
 // cn_stock-only: one-click import of an index's constituents (e.g. 科创50),
 // auto-creating a same-named group. Mirrors the futures-sync panel.
 const importableIndices = ref<ImportableIndex[]>([])
@@ -672,6 +697,35 @@ onMounted(() => {
       </p>
     </section>
 
+    <!-- sector-only: sync 行业/概念/策略/申万 板块 from tdx -->
+    <section
+      v-if="activeType === 'sector'"
+      class="rounded-lg border border-gray-200 bg-white p-4"
+    >
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          :disabled="syncingSectors"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          @click="handleSyncSectors"
+        >
+          <svg v-if="syncingSectors" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+          </svg>
+          {{ syncingSectors ? "同步中..." : "同步板块" }}
+        </button>
+        <span v-if="sectorSyncResult" class="text-sm text-gray-500">
+          新增 <strong class="text-gray-900">{{ sectorSyncResult.created }}</strong>
+          · 加入分组 <strong class="text-gray-900">{{ sectorSyncResult.linked }}</strong>
+          · 共 <strong class="text-gray-900">{{ sectorSyncResult.total }}</strong> 个板块
+        </span>
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        从 tdx 获取全部六大分类（行业/概念/策略/申万一级/二级/三级）的板块列表，导入为板块标的；每个板块自动归入其分类分组，方便你进一步自定义分组管理。
+      </p>
+    </section>
+
     <!-- cn_stock-only: one-click import of an index's constituents -->
     <section
       v-if="activeType === 'cn_stock'"
@@ -729,8 +783,8 @@ onMounted(() => {
 
     <!-- Top row: Add instrument + Group management (scoped to the active type) -->
     <div class="grid gap-4 lg:grid-cols-2">
-      <!-- Add instrument card -->
-      <section class="rounded-lg border border-gray-200 bg-white p-4">
+      <!-- Add instrument card (hidden for sector — boards are synced, not added manually) -->
+      <section v-if="activeType !== 'sector'" class="rounded-lg border border-gray-200 bg-white p-4">
         <h3 class="text-sm font-semibold text-gray-700">添加{{ labelOf(activeType) }}</h3>
         <p class="mt-1 text-xs text-gray-500">录入你要跟踪的代码与名称。</p>
         <form class="mt-4 space-y-3" @submit.prevent="handleCreate">
@@ -900,7 +954,7 @@ onMounted(() => {
           <thead class="bg-gray-50 text-xs uppercase text-gray-500">
             <tr>
               <th class="px-4 py-3 font-medium">品种</th>
-              <th class="px-4 py-3 font-medium">代码</th>
+              <th v-if="activeType !== 'sector'" class="px-4 py-3 font-medium">代码</th>
               <th class="px-4 py-3 font-medium">名称</th>
               <th class="px-4 py-3 font-medium">分组</th>
               <th class="px-4 py-3 text-right font-medium">操作</th>
@@ -908,13 +962,13 @@ onMounted(() => {
           </thead>
           <tbody class="divide-y divide-gray-100">
             <tr v-if="loading">
-              <td colspan="5" class="px-4 py-10 text-center text-gray-400">加载中...</td>
+              <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">加载中...</td>
             </tr>
             <tr v-else-if="typeInstruments.length === 0">
-              <td colspan="5" class="px-4 py-10 text-center text-gray-400">还没有{{ labelOf(activeType) }}，先在上方添加一个吧。</td>
+              <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">还没有{{ labelOf(activeType) }}，先在上方添加一个吧。</td>
             </tr>
             <tr v-else-if="filteredInstruments.length === 0">
-              <td colspan="5" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的标的。</td>
+              <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的标的。</td>
             </tr>
             <tr v-for="inst in filteredInstruments" v-else :key="inst.id" class="hover:bg-gray-50">
               <td class="px-4 py-3">
@@ -922,7 +976,7 @@ onMounted(() => {
                   {{ labelOf(inst.type) }}
                 </span>
               </td>
-              <td class="px-4 py-3 font-mono text-gray-700">
+              <td v-if="activeType !== 'sector'" class="px-4 py-3 font-mono text-gray-700">
                 <button
                   v-if="inst.type === 'etf'"
                   type="button"

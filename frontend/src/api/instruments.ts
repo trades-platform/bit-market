@@ -1,6 +1,6 @@
 import client from "./client"
 
-export type InstrumentType = "etf" | "cn_stock" | "hk_stock" | "us_stock" | "futures"
+export type InstrumentType = "etf" | "cn_stock" | "hk_stock" | "us_stock" | "futures" | "sector"
 
 export interface Instrument {
   id: number

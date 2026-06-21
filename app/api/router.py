@@ -15,6 +15,7 @@ from app.api.pat import router as pat_router
 from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
 from app.api.trend_state import router as trend_state_router
+from app.api.sector_sync import router as sector_sync_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -31,4 +32,5 @@ api_router.include_router(ai_settings_router)
 api_router.include_router(scheduled_job_router)
 api_router.include_router(futures_router)
 api_router.include_router(hk_connect_router)
+api_router.include_router(sector_sync_router)
 api_router.include_router(pat_router)
