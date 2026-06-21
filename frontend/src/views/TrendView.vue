@@ -555,7 +555,7 @@ onBeforeUnmount(() => {
         :disabled="selectedKeys.size === 0"
         @click="openBatch"
       >
-        批量看图（{{ selectedKeys.size }}）
+        图片墙（{{ selectedKeys.size }}）
       </button>
       <button
         type="button"

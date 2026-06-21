@@ -508,7 +508,7 @@ watch(category, (cat) => loadBoards(cat))
         <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z" />
         </svg>
-        批量看图
+        图片墙
       </button>
       <input
         v-model="filter"

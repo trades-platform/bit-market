@@ -463,7 +463,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
           筛选
         </button>
         <button v-if="members.length" type="button" class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50" @click="analyze('quadrant')">分析</button>
-        <button v-if="members.length" type="button" :disabled="!batchItems.length" class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40" @click="showGrid = true">批量看图</button>
+        <button v-if="members.length" type="button" :disabled="!batchItems.length" class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40" @click="showGrid = true">图片墙</button>
       </div>
       <button type="button" class="ml-auto flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="emit('close')">✕</button>
     </header>
