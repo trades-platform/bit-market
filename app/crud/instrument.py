@@ -1,4 +1,5 @@
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud.exceptions import ConflictError
@@ -49,6 +50,22 @@ async def get_instrument(
     return result.scalar_one_or_none()
 
 
+async def get_instrument_by_code(
+    session: AsyncSession,
+    user_id: int,
+    type: InstrumentType,
+    code: str,
+) -> Instrument | None:
+    result = await session.execute(
+        select(Instrument).where(
+            Instrument.user_id == user_id,
+            Instrument.type == type,
+            Instrument.code == code,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
 async def update_instrument(
     session: AsyncSession, instrument: Instrument, name: str | None = None
 ) -> Instrument:
@@ -84,3 +101,26 @@ async def get_instruments_by_codes(
         )
     )
     return {inst.code: inst for inst in result.scalars().all()}
+
+
+async def get_or_create_instrument(
+    session: AsyncSession,
+    user_id: int,
+    type: InstrumentType,
+    code: str,
+    name: str,
+) -> tuple[Instrument, bool]:
+    existing = await get_instrument_by_code(session, user_id, type, code)
+    if existing is not None:
+        return existing, False
+
+    instrument = Instrument(user_id=user_id, type=type, code=code, name=name)
+    try:
+        async with session.begin_nested():
+            session.add(instrument)
+    except IntegrityError:
+        existing = await get_instrument_by_code(session, user_id, type, code)
+        if existing is None:
+            raise
+        return existing, False
+    return instrument, True

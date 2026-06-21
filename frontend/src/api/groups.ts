@@ -36,6 +36,40 @@ export async function listMemberships(): Promise<GroupMemberships> {
   return data
 }
 
+export interface GroupBatchAssignItemInput {
+  code: string
+  name?: string
+}
+
+export interface GroupBatchAssignRequest {
+  instrument_type: InstrumentType
+  items: GroupBatchAssignItemInput[]
+}
+
+export type GroupBatchAssignStatus = "linked" | "created_linked" | "already_linked" | "failed"
+
+export interface GroupBatchAssignItem {
+  code: string
+  name: string
+  status: GroupBatchAssignStatus
+  instrument_id: number | null
+  error: string | null
+}
+
+export interface GroupBatchAssignSummary {
+  total: number
+  linked: number
+  created_linked: number
+  already_linked: number
+  failed: number
+}
+
+export interface GroupBatchAssignResponse {
+  group: Group
+  summary: GroupBatchAssignSummary
+  items: GroupBatchAssignItem[]
+}
+
 export async function addInstrumentToGroup(
   groupId: number,
   instrumentId: number,
@@ -43,6 +77,17 @@ export async function addInstrumentToGroup(
   const { data } = await client.post<Instrument>(`/groups/${groupId}/instruments`, {
     instrument_id: instrumentId,
   })
+  return data
+}
+
+export async function batchAddInstrumentsToGroup(
+  groupId: number,
+  payload: GroupBatchAssignRequest,
+): Promise<GroupBatchAssignResponse> {
+  const { data } = await client.post<GroupBatchAssignResponse>(
+    `/groups/${groupId}/instruments/batch`,
+    payload,
+  )
   return data
 }
 

@@ -1,14 +1,34 @@
+from dataclasses import dataclass
+
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud.exceptions import ConflictError, ValidationError
-from app.crud.instrument import get_instrument
+from app.crud.instrument import get_instrument, get_instrument_by_code, get_instruments_by_codes
 from app.models.instrument import Group, Instrument, InstrumentGroupLink, InstrumentType
 
 #: Conventional name of the per-user futures group whose members are excluded
 #: from screening results and trend views.
 BLACKLIST_GROUP_NAME = "黑名单"
+
+
+@dataclass(slots=True)
+class BatchAssignItemResult:
+    code: str
+    name: str
+    status: str
+    instrument_id: int | None = None
+    error: str | None = None
+
+
+@dataclass(slots=True)
+class BatchAssignSummary:
+    total: int = 0
+    linked: int = 0
+    created_linked: int = 0
+    already_linked: int = 0
+    failed: int = 0
 
 
 async def create_group(
@@ -116,6 +136,166 @@ async def add_instrument_to_group(
     session.add(InstrumentGroupLink(group_id=group.id, instrument_id=instrument.id))
     await session.commit()
     return instrument
+
+
+async def batch_add_instruments_to_group(
+    session: AsyncSession,
+    user_id: int,
+    group: Group,
+    instrument_type: InstrumentType,
+    items: list[tuple[str, str | None]],
+) -> tuple[BatchAssignSummary, list[BatchAssignItemResult]]:
+    summary = BatchAssignSummary(total=len(items))
+    results: list[BatchAssignItemResult] = []
+
+    normalized_items: list[tuple[str, str]] = []
+    for code, name in items:
+        code = code.strip()
+        fallback_name = (name or code).strip() or code
+        normalized_items.append((code, fallback_name))
+
+    existing = await get_instruments_by_codes(
+        session,
+        user_id,
+        instrument_type,
+        [code for code, _ in normalized_items if code],
+    )
+    linked_ids = await linked_instrument_ids(
+        session,
+        group,
+        [inst.id for inst in existing.values()],
+    )
+
+    for code, fallback_name in normalized_items:
+        if not code:
+            summary.failed += 1
+            results.append(
+                BatchAssignItemResult(
+                    code="",
+                    name=fallback_name,
+                    status="failed",
+                    error="code is required",
+                )
+            )
+            continue
+
+        created = False
+        instrument = existing.get(code)
+
+        try:
+            async with session.begin_nested():
+                if instrument is None:
+                    instrument = Instrument(
+                        user_id=user_id,
+                        type=instrument_type,
+                        code=code,
+                        name=fallback_name,
+                    )
+                    session.add(instrument)
+                    await session.flush()
+                    existing[code] = instrument
+                    created = True
+
+                if instrument.id in linked_ids:
+                    summary.already_linked += 1
+                    results.append(
+                        BatchAssignItemResult(
+                            code=code,
+                            name=instrument.name,
+                            status="already_linked",
+                            instrument_id=instrument.id,
+                        )
+                    )
+                    continue
+
+                session.add(
+                    InstrumentGroupLink(group_id=group.id, instrument_id=instrument.id)
+                )
+                await session.flush()
+                linked_ids.add(instrument.id)
+                if created:
+                    summary.created_linked += 1
+                    status = "created_linked"
+                else:
+                    summary.linked += 1
+                    status = "linked"
+                results.append(
+                    BatchAssignItemResult(
+                        code=code,
+                        name=instrument.name,
+                        status=status,
+                        instrument_id=instrument.id,
+                    )
+                )
+        except IntegrityError:
+            instrument = await get_instrument_by_code(session, user_id, instrument_type, code)
+            if instrument is None:
+                summary.failed += 1
+                results.append(
+                    BatchAssignItemResult(
+                        code=code,
+                        name=fallback_name,
+                        status="failed",
+                        error="failed to create or resolve instrument",
+                    )
+                )
+                continue
+
+            if instrument.id in linked_ids:
+                summary.already_linked += 1
+                results.append(
+                    BatchAssignItemResult(
+                        code=code,
+                        name=instrument.name,
+                        status="already_linked",
+                        instrument_id=instrument.id,
+                    )
+                )
+                continue
+
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        InstrumentGroupLink(group_id=group.id, instrument_id=instrument.id)
+                    )
+                    await session.flush()
+            except IntegrityError:
+                if instrument.id in await linked_instrument_ids(session, group, [instrument.id]):
+                    summary.already_linked += 1
+                    results.append(
+                        BatchAssignItemResult(
+                            code=code,
+                            name=instrument.name,
+                            status="already_linked",
+                            instrument_id=instrument.id,
+                        )
+                    )
+                    continue
+                summary.failed += 1
+                results.append(
+                    BatchAssignItemResult(
+                        code=code,
+                        name=instrument.name,
+                        status="failed",
+                        instrument_id=instrument.id,
+                        error="failed to assign instrument to group",
+                    )
+                )
+                continue
+
+            linked_ids.add(instrument.id)
+            summary.linked += 1
+            results.append(
+                BatchAssignItemResult(
+                    code=code,
+                    name=instrument.name,
+                    status="linked",
+                    instrument_id=instrument.id,
+                )
+            )
+
+    await session.commit()
+    return summary, results
 
 
 async def remove_instrument_from_group(

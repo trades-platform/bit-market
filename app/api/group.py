@@ -1,3 +1,6 @@
+from dataclasses import asdict
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +31,38 @@ class GroupResponse(BaseModel):
 
 class GroupMemberAdd(BaseModel):
     instrument_id: int
+
+
+class GroupBatchMemberAdd(BaseModel):
+    code: str = Field(min_length=1, max_length=32)
+    name: str | None = Field(default=None, max_length=255)
+
+
+class GroupBatchAssignRequest(BaseModel):
+    instrument_type: InstrumentType
+    items: list[GroupBatchMemberAdd] = Field(min_length=1)
+
+
+class GroupBatchAssignItemResponse(BaseModel):
+    code: str
+    name: str
+    status: Literal["linked", "created_linked", "already_linked", "failed"]
+    instrument_id: int | None = None
+    error: str | None = None
+
+
+class GroupBatchAssignSummaryResponse(BaseModel):
+    total: int
+    linked: int
+    created_linked: int
+    already_linked: int
+    failed: int
+
+
+class GroupBatchAssignResponse(BaseModel):
+    group: GroupResponse
+    summary: GroupBatchAssignSummaryResponse
+    items: list[GroupBatchAssignItemResponse]
 
 
 async def _get_owned_group(db: AsyncSession, user: User, group_id: int):
@@ -136,6 +171,42 @@ async def add_instrument_to_group(
             status_code=status.HTTP_404_NOT_FOUND, detail="Instrument not found"
         )
     return instrument
+
+
+@router.post(
+    "/{group_id}/instruments/batch",
+    response_model=GroupBatchAssignResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_write)],
+)
+async def batch_add_instruments_to_group(
+    group_id: int,
+    body: GroupBatchAssignRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> GroupBatchAssignResponse:
+    group = await _get_owned_group(db, user, group_id)
+    if group.type != body.instrument_type:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"instrument_type '{body.instrument_type.value}' does not match "
+                f"group type '{getattr(group.type, 'value', group.type)}'"
+            ),
+        )
+
+    summary, results = await group_crud.batch_add_instruments_to_group(
+        db,
+        user.id,
+        group,
+        body.instrument_type,
+        [(item.code, item.name) for item in body.items],
+    )
+    return GroupBatchAssignResponse(
+        group=GroupResponse.model_validate(group),
+        summary=GroupBatchAssignSummaryResponse(**asdict(summary)),
+        items=[GroupBatchAssignItemResponse(**asdict(item)) for item in results],
+    )
 
 
 @router.delete(
