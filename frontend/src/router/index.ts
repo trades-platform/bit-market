@@ -5,7 +5,7 @@ const routes: RouteRecordRaw[] = [
     path: "/login",
     name: "login",
     component: () => import("../views/LoginView.vue"),
-    meta: { public: true },
+    meta: { public: true, title: "登录" },
   },
   {
     path: "/",
@@ -20,16 +20,19 @@ const routes: RouteRecordRaw[] = [
     path: "/dashboard",
     name: "dashboard",
     component: () => import("../views/DashboardView.vue"),
+    meta: { title: "仪表盘" },
   },
   {
     path: "/etf",
     name: "etf",
     component: () => import("../views/EtfView.vue"),
+    meta: { title: "ETF" },
   },
   {
     path: "/stock",
     name: "stock",
     component: () => import("../views/StockView.vue"),
+    meta: { title: "股票" },
   },
   // Backward-compatible redirects from the former per-market routes.
   { path: "/stock/cn", redirect: { name: "stock" } },
@@ -39,26 +42,31 @@ const routes: RouteRecordRaw[] = [
     path: "/sectors",
     name: "sectors",
     component: () => import("../views/SectorView.vue"),
+    meta: { title: "板块" },
   },
   {
     path: "/kline",
     name: "kline",
     component: () => import("../views/KlineView.vue"),
+    meta: { title: "K线" },
   },
   {
     path: "/futures",
     name: "futures",
     component: () => import("../views/FuturesView.vue"),
+    meta: { title: "期货" },
   },
   {
     path: "/trend",
     name: "trend",
     component: () => import("../views/TrendView.vue"),
+    meta: { title: "趋势筛选" },
   },
   {
     path: "/ai-chat",
     name: "ai-chat",
     component: () => import("../views/AiChatView.vue"),
+    meta: { title: "AI 对话" },
   },
   {
     path: "/admin",
@@ -72,21 +80,25 @@ const routes: RouteRecordRaw[] = [
         path: "instruments",
         name: "admin-instruments",
         component: () => import("../views/AdminInstrumentView.vue"),
+        meta: { title: "标的管理" },
       },
       {
         path: "llm-providers",
         name: "admin-llm-providers",
         component: () => import("../views/AdminLlmProviderView.vue"),
+        meta: { title: "LLM 配置" },
       },
       {
         path: "scheduled-jobs",
         name: "admin-scheduled-jobs",
         component: () => import("../views/AdminScheduledJobView.vue"),
+        meta: { title: "定时任务" },
       },
       {
         path: "tokens",
         name: "admin-tokens",
         component: () => import("../views/AdminTokenView.vue"),
+        meta: { title: "访问令牌" },
       },
       {
         // Futures sync now lives under the 期货 sub-tab of 标的管理.
@@ -104,7 +116,7 @@ const routes: RouteRecordRaw[] = [
     path: "/:pathMatch(.*)*",
     name: "not-found",
     component: () => import("../views/NotFoundView.vue"),
-    meta: { public: true },
+    meta: { public: true, title: "页面未找到" },
   },
 ]
 
@@ -136,6 +148,11 @@ router.beforeEach((to) => {
     localStorage.removeItem("access_token")
     return { name: "login", query: { redirect: to.fullPath } }
   }
+})
+
+router.afterEach((to) => {
+  const title = to.meta.title as string | undefined
+  document.title = title ?? "Bit Market"
 })
 
 export default router
