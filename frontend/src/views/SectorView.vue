@@ -11,7 +11,8 @@
 // 筛选 mirrors StockView's condition builder; 分析 mirrors FuturesView's
 // quadrant + momentum tabs. Board / constituent K-lines open in KlineModal.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
-import { getMembers, type MemberItem } from "../api/members"
+import { type MemberItem } from "../api/members"
+import { getSectorBoards } from "../api/sectorSync"
 import {
   getScreeners,
   runScreen,
@@ -70,12 +71,12 @@ async function loadBoards(cat: Category) {
   filter.value = ""
   view.value = "list"
   try {
-    const res = await getMembers(cat, cat)
+    const res = await getSectorBoards(cat)
     if (reqId !== boardReqId) return
-    boards.value = res.members
+    boards.value = res.boards
   } catch {
     if (reqId !== boardReqId) return
-    boardsError.value = "加载板块列表失败"
+    boardsError.value = "加载板块列表失败（请先在标的管理 → 板块 → 同步板块）"
   } finally {
     if (reqId === boardReqId) loadingBoards.value = false
   }
