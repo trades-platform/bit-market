@@ -85,6 +85,7 @@ const asOf = ref<string | null>(null)
 const groups = ref<Group[]>([])
 const groupLoadError = ref("")
 const selectedGroupId = ref<number | null>(null)
+const trendGroupFilter = ref<"all" | number>("all")
 const batchAssignDialogOpen = ref(false)
 const batchAssignConfirmOpen = ref(false)
 const batchAssignLoading = ref(false)
@@ -103,6 +104,11 @@ const batch = ref<{ list: TrendStateItem[]; index: number } | null>(null)
 const current = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
 
 const activeGroups = computed(() => groups.value.filter((group) => group.type === type.value))
+const trendFilterGroups = computed(() =>
+  activeGroups.value.filter(
+    (group) => !(group.type === "futures" && group.name === "黑名单"),
+  ),
+)
 const selectedGroup = computed(
   () => activeGroups.value.find((group) => group.id === selectedGroupId.value) ?? null,
 )
@@ -219,6 +225,7 @@ async function load(): Promise<void> {
     const resp = await listTrendStates({
       timeframe: timeframe.value,
       type: type.value,
+      group_id: trendGroupFilter.value === "all" ? undefined : trendGroupFilter.value,
       min_streak: minStreak.value ?? undefined,
       max_streak: maxStreak.value ?? undefined,
       order: order.value,
@@ -242,6 +249,12 @@ async function loadGroups(): Promise<void> {
   try {
     const list = await listGroups(type.value)
     groups.value = list
+    if (
+      trendGroupFilter.value !== "all" &&
+      !trendFilterGroups.value.some((group) => group.id === trendGroupFilter.value)
+    ) {
+      trendGroupFilter.value = "all"
+    }
     if (selectedGroupId.value === null || !list.some((group) => group.id === selectedGroupId.value)) {
       selectedGroupId.value = list[0]?.id ?? null
     }
@@ -254,14 +267,17 @@ async function loadGroups(): Promise<void> {
 
 function resetFilters(): void {
   type.value = "cn_stock"
+  trendGroupFilter.value = "all"
   order.value = "desc"
   minStreak.value = null
   maxStreak.value = null
   void load()
 }
 
-watch(type, () => {
-  void loadGroups()
+watch(type, async () => {
+  trendGroupFilter.value = "all"
+  await loadGroups()
+  await load()
 })
 
 function sortBy(tf: TrendTimeframe): void {
@@ -422,6 +438,17 @@ onMounted(() => {
           @change="load"
         >
           <option v-for="o in TYPE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+      </label>
+      <label class="block text-sm">
+        <span class="text-gray-700">分组</span>
+        <select
+          v-model="trendGroupFilter"
+          class="mt-1 block w-40 rounded border border-gray-300 px-3 py-2 text-sm"
+          @change="load"
+        >
+          <option value="all">全部分组</option>
+          <option v-for="group in trendFilterGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
         </select>
       </label>
       <label class="block text-sm">

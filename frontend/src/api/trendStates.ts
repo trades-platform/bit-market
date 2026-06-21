@@ -35,6 +35,7 @@ export interface TrendStateResponse {
 export interface TrendStateQuery {
   timeframe?: TrendTimeframe
   type?: InstrumentType
+  group_id?: number
   min_streak?: number
   max_streak?: number
   order?: "asc" | "desc"
@@ -46,6 +47,7 @@ export async function listTrendStates(
   const params: Record<string, string | number> = {}
   if (query.timeframe) params.timeframe = query.timeframe
   if (query.type) params.type = query.type
+  if (query.group_id !== undefined) params.group_id = query.group_id
   if (query.min_streak !== undefined) params.min_streak = query.min_streak
   if (query.max_streak !== undefined) params.max_streak = query.max_streak
   if (query.order) params.order = query.order

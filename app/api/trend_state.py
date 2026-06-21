@@ -16,9 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
 from app.core.database import get_db
-from app.crud.group import blacklisted_futures_codes
+from app.crud.group import BLACKLIST_GROUP_NAME, blacklisted_futures_codes, get_group, list_group_instruments
 from app.crud.trend_state import filter_by_streak
 from app.models.instrument import Instrument, InstrumentType
+from app.models.instrument import Group as InstrumentGroup
 from app.models.trend_state import TrendState
 from app.models.user import User
 from app.services.futures import classify_future_category
@@ -79,10 +80,48 @@ async def _name_map(
     return {(str(t), c): n for t, c, n in result.all()}
 
 
+def _empty_response(timeframe: str) -> TrendStateResponse:
+    return TrendStateResponse(timeframe=timeframe, count=0, results=[])
+
+
+async def _resolve_group_filter(
+    session: AsyncSession,
+    user: User,
+    group_id: int | None,
+    selected_type: InstrumentType | None,
+) -> tuple[InstrumentGroup | None, InstrumentType | None, set[str] | None, bool]:
+    """Resolve optional group filtering and whether response should be empty.
+
+    Returns ``(group, effective_type, allowed_codes, force_empty)``.
+    """
+    if group_id is None:
+        return None, selected_type, None, False
+
+    group = await get_group(session, user.id, group_id)
+    # Non-owned/nonexistent groups are treated as empty filters.
+    if group is None:
+        return None, selected_type, None, True
+
+    # Product rule: blacklist group never yields visible trend rows.
+    if group.type == InstrumentType.FUTURES and group.name == BLACKLIST_GROUP_NAME:
+        return group, selected_type, set(), True
+
+    # Groups are type-scoped; mismatched type selection yields empty results.
+    if selected_type is not None and group.type != selected_type:
+        return group, selected_type, set(), True
+
+    members = await list_group_instruments(session, group)
+    allowed_codes = {inst.code for inst in members}
+    if not allowed_codes:
+        return group, group.type, allowed_codes, True
+    return group, (selected_type or group.type), allowed_codes, False
+
+
 @router.get("", response_model=TrendStateResponse)
 async def list_trend_states(
     timeframe: str = Query("1d"),
     type: InstrumentType | None = Query(None),
+    group_id: int | None = Query(None),
     min_streak: int | None = Query(None),
     max_streak: int | None = Query(None),
     order: str = Query("desc", pattern="^(asc|desc)$"),
@@ -95,13 +134,25 @@ async def list_trend_states(
             detail=f"unknown timeframe '{timeframe}' (use one of {sorted(_TIMEFRAME_COLUMNS)})",
         )
 
+    _, effective_type, allowed_codes, force_empty = await _resolve_group_filter(
+        db,
+        current_user,
+        group_id,
+        type,
+    )
+    if force_empty:
+        return _empty_response(timeframe)
+
     rows = await filter_by_streak(
         db,
         timeframe=timeframe,
         min_streak=min_streak,
         max_streak=max_streak,
-        type=type,
+        type=effective_type,
     )
+
+    if allowed_codes is not None:
+        rows = [r for r in rows if r.code in allowed_codes]
 
     # Futures are shown as their index contract only (XX8888): the continuous and
     # dated mains track the same trend but churn on rollover. This guards the
