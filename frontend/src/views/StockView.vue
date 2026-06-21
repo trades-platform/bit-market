@@ -29,11 +29,6 @@ const marketLabel = computed(() => MARKETS.find((m) => m.value === market.value)
 const klineSymbol = ref("")
 const klineName = ref("")
 const showKlineModal = ref(false)
-function openKline(code: string, name: string) {
-  klineSymbol.value = code
-  klineName.value = name
-  showKlineModal.value = true
-}
 
 // Batch image-wall modal over the current screening results.
 const showGridModal = ref(false)
@@ -143,39 +138,27 @@ const groupStartKeys = computed(
 )
 const rows = ref<ScoreRow[]>([])
 const hasRun = ref(false)
-const selectedKeys = ref<Set<string>>(new Set())
-
-function isRowSelected(row: ScoreRow): boolean {
-  return selectedKeys.value.has(row.code)
-}
-function toggleRowSelect(row: ScoreRow): void {
-  const next = new Set(selectedKeys.value)
-  if (next.has(row.code)) next.delete(row.code)
-  else next.add(row.code)
-  selectedKeys.value = next
-}
-const allSelected = computed(
-  () => rows.value.length > 0 && selectedKeys.value.size === rows.value.length,
-)
-function toggleSelectAll(): void {
-  selectedKeys.value = allSelected.value
-    ? new Set()
-    : new Set(rows.value.map((r) => r.code))
-}
 const wallItems = computed(() =>
   sortedRows.value.map((r) => ({ code: r.code, name: r.name })),
 )
 const batch = ref<{ list: ScoreRow[]; index: number } | null>(null)
 const batchCurrent = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
-function openBatch(): void {
-  const list = sortedRows.value.filter((r) => selectedKeys.value.has(r.code))
-  if (list.length) batch.value = { list, index: 0 }
-}
 function batchPrev(): void {
   if (batch.value && batch.value.index > 0) batch.value.index--
 }
 function batchNext(): void {
   if (batch.value && batch.value.index < batch.value.list.length - 1) batch.value.index++
+}
+function openKline(code: string, name: string): void {
+  const list = sortedRows.value
+  const index = list.findIndex((r) => r.code === code)
+  if (list.length === 0 || index < 0) {
+    klineSymbol.value = code
+    klineName.value = name
+    showKlineModal.value = true
+    return
+  }
+  batch.value = { list, index }
 }
 const loadingKeys = ref<string[]>([])
 const sortKey = ref<string>("")
@@ -240,7 +223,6 @@ watch(market, async () => {
   columnGroups.value = []
   hasRun.value = false
   error.value = ""
-  selectedKeys.value = new Set()
   await loadGroups()
 })
 
@@ -258,7 +240,6 @@ async function run() {
   columnGroups.value = []
   loadingKeys.value = []
   hasRun.value = true
-  selectedKeys.value = new Set()
   showDialog.value = false
   sortKey.value = ""
   sortDir.value = "desc"
@@ -393,15 +374,6 @@ function scoreColor(v: number): string {
         <button
           v-if="hasRun && rows.length"
           type="button"
-          :disabled="selectedKeys.size === 0"
-          @click="openBatch"
-          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"
-        >
-          批量看图（{{ selectedKeys.size }}）
-        </button>
-        <button
-          v-if="hasRun && rows.length"
-          type="button"
           @click="showGridModal = true"
           class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
         >
@@ -429,9 +401,6 @@ function scoreColor(v: number): string {
       <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
-            <th class="w-10 px-2 py-3" rowspan="2">
-              <input type="checkbox" class="cursor-pointer" :checked="allSelected" @change="toggleSelectAll" />
-            </th>
             <th class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass" rowspan="2">
               <span class="hidden sm:inline">代码</span><span class="sm:hidden">代码/名称</span>
             </th>
@@ -470,9 +439,6 @@ function scoreColor(v: number): string {
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
-            <td class="w-10 px-2 py-2 text-center" @click.stop>
-              <input type="checkbox" class="cursor-pointer" :checked="isRowSelected(row)" @change="toggleRowSelect(row)" />
-            </td>
             <td class="px-2 py-2 font-mono text-gray-900 sm:px-4" :class="firstColCellClass">
               <span class="block text-xs leading-tight text-gray-400 sm:hidden">
                 <button type="button" class="text-blue-600 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
@@ -494,7 +460,7 @@ function scoreColor(v: number): string {
           </tr>
           <tr v-if="!rows.length">
             <td
-              :colspan="leafColumns.length + 3"
+              :colspan="leafColumns.length + 2"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               {{ loadingKeys.length ? "加载中…" : "没有命中的标的。" }}

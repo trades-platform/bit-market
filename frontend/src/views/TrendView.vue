@@ -431,16 +431,12 @@ async function submitBatchAssign(): Promise<void> {
   }
 }
 
-/** Open the full-screen viewer on a single item. */
+/** Open the viewer starting at the given item.
+ *  Uses checked items if any, otherwise all items in table order. */
 function openKline(item: TrendStateItem): void {
-  batch.value = { list: [item], index: 0 }
-}
-
-/** Open the viewer paging through all checked items (in table order). */
-function openBatch(): void {
-  const list = items.value.filter(isSelected)
-  if (list.length === 0) return
-  batch.value = { list, index: 0 }
+  const list = selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value
+  const index = list.indexOf(item)
+  batch.value = { list, index: Math.max(0, index) }
 }
 
 function batchPrev(): void {
@@ -548,14 +544,6 @@ onBeforeUnmount(() => {
         @click="resetFilters"
       >
         重置
-      </button>
-      <button
-        type="button"
-        class="rounded bg-blue-600 px-3 py-2 text-sm font-medium text-white enabled:hover:bg-blue-700 disabled:opacity-40"
-        :disabled="selectedKeys.size === 0"
-        @click="openBatch"
-      >
-        图片墙（{{ selectedKeys.size }}）
       </button>
       <button
         type="button"
