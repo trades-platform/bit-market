@@ -1,9 +1,26 @@
-from sqlalchemy import select
+from dataclasses import dataclass
+
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.crud.exceptions import ConflictError
-from app.models.instrument import Instrument, InstrumentType
+from app.models.instrument import Group, Instrument, InstrumentGroupLink, InstrumentType
+
+
+@dataclass(slots=True)
+class InstrumentTypeCount:
+    type: InstrumentType
+    count: int
+
+
+@dataclass(slots=True)
+class InstrumentPage:
+    items: list[Instrument]
+    total: int
+    page: int
+    page_size: int
+    type_counts: list[InstrumentTypeCount]
 
 
 async def create_instrument(
@@ -37,6 +54,87 @@ async def list_instruments(
         stmt = stmt.where(Instrument.type == type)
     result = await session.execute(stmt.order_by(Instrument.id))
     return list(result.scalars().all())
+
+
+async def list_instruments_page(
+    session: AsyncSession,
+    user_id: int,
+    *,
+    type: InstrumentType | None = None,
+    query: str | None = None,
+    group_filter: str = "all",
+    page: int = 1,
+    page_size: int = 100,
+) -> InstrumentPage:
+    stmt = select(Instrument).where(Instrument.user_id == user_id)
+    count_stmt = select(func.count(func.distinct(Instrument.id))).where(Instrument.user_id == user_id)
+
+    if type is not None:
+        stmt = stmt.where(Instrument.type == type)
+        count_stmt = count_stmt.where(Instrument.type == type)
+
+    if query:
+        term = f"%{query.strip().lower()}%"
+        text_filter = or_(
+            func.lower(Instrument.code).like(term),
+            func.lower(Instrument.name).like(term),
+        )
+        stmt = stmt.where(text_filter)
+        count_stmt = count_stmt.where(text_filter)
+
+    if group_filter == "none":
+        membership_exists = (
+            select(1)
+            .select_from(InstrumentGroupLink)
+            .join(Group, Group.id == InstrumentGroupLink.group_id)
+            .where(
+                Group.user_id == user_id,
+                InstrumentGroupLink.instrument_id == Instrument.id,
+            )
+        )
+        stmt = stmt.where(~membership_exists.exists())
+        count_stmt = count_stmt.where(~membership_exists.exists())
+    elif group_filter != "all":
+        try:
+            group_id = int(group_filter)
+        except ValueError:
+            group_id = -1
+        stmt = (
+            stmt.join(InstrumentGroupLink, InstrumentGroupLink.instrument_id == Instrument.id)
+            .join(Group, Group.id == InstrumentGroupLink.group_id)
+            .where(Group.user_id == user_id, Group.id == group_id)
+        )
+        count_stmt = (
+            count_stmt.join(InstrumentGroupLink, InstrumentGroupLink.instrument_id == Instrument.id)
+            .join(Group, Group.id == InstrumentGroupLink.group_id)
+            .where(Group.user_id == user_id, Group.id == group_id)
+        )
+
+    total = (await session.execute(count_stmt)).scalar_one()
+    page = max(page, 1)
+    page_size = max(page_size, 1)
+    result = await session.execute(
+        stmt.order_by(Instrument.id).offset((page - 1) * page_size).limit(page_size)
+    )
+    items = list(result.scalars().all())
+
+    type_counts_result = await session.execute(
+        select(Instrument.type, func.count())
+        .where(Instrument.user_id == user_id)
+        .group_by(Instrument.type)
+    )
+    type_counts = [
+        InstrumentTypeCount(type=t, count=count)
+        for t, count in type_counts_result.all()
+    ]
+
+    return InstrumentPage(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        type_counts=type_counts,
+    )
 
 
 async def get_instrument(

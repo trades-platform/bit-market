@@ -111,6 +111,51 @@ def test_list_filter_by_type():
     assert [s["id"] for s in stocks] == [stock["id"]]
 
 
+def test_list_paged_and_counts_types():
+    h = auth_headers()
+    create_instrument(h, type="etf", code="512760", name="半导体ETF")
+    create_instrument(h, type="etf", code="510300", name="沪深300ETF")
+    create_instrument(h, type="etf", code="159915", name="创业板ETF")
+    create_instrument(h, type="cn_stock", code="002594", name="比亚迪")
+
+    resp = client.get(
+        "/api/v1/instruments/page?type=etf&page=1&page_size=2",
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 3
+    assert body["page"] == 1
+    assert body["page_size"] == 2
+    assert [item["code"] for item in body["items"]] == ["512760", "510300"]
+    counts = {item["type"]: item["count"] for item in body["type_counts"]}
+    assert counts == {"etf": 3, "cn_stock": 1}
+
+
+def test_list_page_supports_group_filters():
+    h = auth_headers()
+    inst1 = create_instrument(h, type="etf", code="512760", name="半导体ETF")
+    inst2 = create_instrument(h, type="etf", code="510300", name="沪深300ETF")
+    group = create_group(h, name="观察池", type="etf")
+    client.post(
+        f"/api/v1/groups/{group['id']}/instruments",
+        json={"instrument_id": inst1["id"]},
+        headers=h,
+    )
+
+    grouped = client.get(
+        f"/api/v1/instruments/page?type=etf&group_filter={group['id']}",
+        headers=h,
+    )
+    assert [item["id"] for item in grouped.json()["items"]] == [inst1["id"]]
+
+    ungrouped = client.get(
+        "/api/v1/instruments/page?type=etf&group_filter=none",
+        headers=h,
+    )
+    assert [item["id"] for item in ungrouped.json()["items"]] == [inst2["id"]]
+
+
 def test_list_isolation():
     create_instrument(auth_headers(USER))
     assert client.get("/api/v1/instruments", headers=auth_headers(OTHER)).json() == []

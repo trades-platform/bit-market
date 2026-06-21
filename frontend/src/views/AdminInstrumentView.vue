@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
   type DeleteIndexResponse,
@@ -12,7 +12,7 @@ import {
   deleteInstrument,
   importIndexConstituents,
   listImportableIndices,
-  listInstruments,
+  listInstrumentPage,
   updateInstrument,
 } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
@@ -96,6 +96,10 @@ const groups = ref<Group[]>([])
 const membership = ref<Map<number, Set<number>>>(new Map())
 const loading = ref(false)
 const error = ref("")
+const totalInstruments = ref(0)
+const page = ref(1)
+const pageSize = ref(100)
+const typeCounts = ref<Map<InstrumentType, number>>(new Map())
 
 // The instrument type (品种) the page is focused on. The add form, group
 // management, and list are all scoped to this type.
@@ -246,6 +250,9 @@ function openConstituents(inst: Instrument) {
 
 const newGroupName = ref("")
 const creatingGroup = ref(false)
+let searchReloadTimer: ReturnType<typeof setTimeout> | null = null
+const suppressFilterReload = ref(false)
+let pageRequestSeq = 0
 
 // Futures-only: sync contracts from the nanhua backend.
 const syncing = ref(false)
@@ -263,51 +270,81 @@ const sectorSyncResult = ref<SectorSyncResult | null>(null)
 const searchQuery = ref("")
 const groupFilter = ref("all") // "all" | "none" | String(groupId)
 
-// Instrument count per type, for the type-selector badges.
-const typeCounts = computed(() => {
-  const counts = new Map<InstrumentType, number>()
-  for (const inst of instruments.value) {
-    counts.set(inst.type, (counts.get(inst.type) ?? 0) + 1)
-  }
-  return counts
-})
-
 // Groups belonging to the active type (groups are type-scoped).
 const activeGroups = computed(() => groups.value.filter((g) => g.type === activeType.value))
 
-// Instruments of the active type, before search/group filtering.
-const typeInstruments = computed(() =>
-  instruments.value.filter((inst) => inst.type === activeType.value),
+const instrumentRows = computed(() =>
+  instruments.value.map((inst) => {
+    const ids = membership.value.get(inst.id) ?? new Set<number>()
+    const groupsForInst = [...ids]
+      .map((id) => groupById.value.get(id))
+      .filter((group): group is Group => !!group)
+    const availableGroups = groups.value.filter((group) => group.type === inst.type && !ids.has(group.id))
+    return {
+      inst,
+      groups: groupsForInst,
+      availableGroups,
+      hasGroups: groupsForInst.length > 0,
+      addKey: `add-${inst.id}-${groupsForInst.map((group) => group.id).join("-")}`,
+    }
+  }),
 )
 
-const filteredInstruments = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  const gf = groupFilter.value
-  return typeInstruments.value.filter((inst) => {
-    const matchesText =
-      !q || inst.code.toLowerCase().includes(q) || inst.name.toLowerCase().includes(q)
-    if (!matchesText) return false
-    if (gf === "all") return true
-    const ids = membership.value.get(inst.id)
-    if (gf === "none") return !ids || ids.size === 0
-    return ids?.has(Number(gf)) ?? false
-  })
-})
+const totalPages = computed(() => Math.max(1, Math.ceil(totalInstruments.value / pageSize.value)))
+const pageStart = computed(() => (totalInstruments.value === 0 ? 0 : (page.value - 1) * pageSize.value + 1))
+const pageEnd = computed(() => Math.min(page.value * pageSize.value, totalInstruments.value))
+const currentTypeCount = computed(() => typeCounts.value.get(activeType.value) ?? 0)
 
 const isFiltering = computed(
-  () => searchQuery.value.trim() !== "" || groupFilter.value !== "all",
+  () => searchQuery.value.trim() !== "" || groupFilter.value !== "all" || page.value > 1,
 )
 
 function clearFilters() {
   searchQuery.value = ""
   groupFilter.value = "all"
+  page.value = 1
+  void loadPage()
+}
+
+function goPrevPage(): void {
+  if (page.value <= 1) return
+  page.value -= 1
+  void loadPage()
+}
+
+function goNextPage(): void {
+  if (page.value >= totalPages.value) return
+  page.value += 1
+  void loadPage()
 }
 
 // Reset transient list state when the user switches the active type.
 watch(activeType, () => {
+  suppressFilterReload.value = true
   groupFilter.value = "all"
   searchQuery.value = ""
+  page.value = 1
   cancelEdit()
+  void loadAll().finally(() => {
+    suppressFilterReload.value = false
+  })
+})
+
+watch(groupFilter, () => {
+  if (suppressFilterReload.value) return
+  page.value = 1
+  void loadPage()
+})
+
+watch(searchQuery, () => {
+  if (suppressFilterReload.value) return
+  page.value = 1
+  if (searchReloadTimer) {
+    clearTimeout(searchReloadTimer)
+  }
+  searchReloadTimer = setTimeout(() => {
+    void loadPage()
+  }, 250)
 })
 
 function describeError(err: unknown, fallback: string): string {
@@ -325,47 +362,57 @@ const groupById = computed(() => {
   return map
 })
 
-function groupsOf(instrumentId: number): Group[] {
-  const ids = membership.value.get(instrumentId)
-  if (!ids) return []
-  return [...ids].map((id) => groupById.value.get(id)).filter((g): g is Group => !!g)
+async function loadMeta() {
+  const [groupList, memberships] = await Promise.all([listGroups(), listMemberships()])
+  groups.value = groupList
+
+  // One request for the whole membership map (group_id ↔ instrument_id),
+  // instead of a per-group fan-out that floods the server with N requests.
+  const map = new Map<number, Set<number>>()
+  for (const [gid, instrumentIds] of Object.entries(memberships)) {
+    const groupId = Number(gid)
+    for (const instrumentId of instrumentIds) {
+      if (!map.has(instrumentId)) map.set(instrumentId, new Set())
+      map.get(instrumentId)!.add(groupId)
+    }
+  }
+  membership.value = map
+
+  // Reset the group filter if the selected group no longer exists.
+  if (
+    groupFilter.value !== "all" &&
+    groupFilter.value !== "none" &&
+    !groupList.some((g) => String(g.id) === groupFilter.value)
+  ) {
+    suppressFilterReload.value = true
+    groupFilter.value = "all"
+    suppressFilterReload.value = false
+  }
 }
 
-// Only groups of the instrument's own type may be assigned (groups are type-scoped).
-function availableGroupsFor(inst: Instrument): Group[] {
-  const ids = membership.value.get(inst.id) ?? new Set<number>()
-  return groups.value.filter((g) => g.type === inst.type && !ids.has(g.id))
+async function loadPage() {
+  const seq = ++pageRequestSeq
+  const response = await listInstrumentPage({
+    type: activeType.value,
+    q: searchQuery.value.trim() || undefined,
+    group_filter: groupFilter.value,
+    page: page.value,
+    page_size: pageSize.value,
+  })
+  if (seq != pageRequestSeq) return
+  instruments.value = response.items
+  totalInstruments.value = response.total
+  page.value = response.page
+  pageSize.value = response.page_size
+  typeCounts.value = new Map(response.type_counts.map((item) => [item.type, item.count]))
 }
 
 async function loadAll() {
   loading.value = true
   error.value = ""
   try {
-    const [instList, groupList] = await Promise.all([listInstruments(), listGroups()])
-    instruments.value = instList
-    groups.value = groupList
-
-    // One request for the whole membership map (group_id ↔ instrument_id),
-    // instead of a per-group fan-out that floods the server with N requests.
-    const map = new Map<number, Set<number>>()
-    const memberships = await listMemberships()
-    for (const [gid, instrumentIds] of Object.entries(memberships)) {
-      const groupId = Number(gid)
-      for (const instrumentId of instrumentIds) {
-        if (!map.has(instrumentId)) map.set(instrumentId, new Set())
-        map.get(instrumentId)!.add(groupId)
-      }
-    }
-    membership.value = map
-
-    // Reset the group filter if the selected group no longer exists.
-    if (
-      groupFilter.value !== "all" &&
-      groupFilter.value !== "none" &&
-      !groupList.some((g) => String(g.id) === groupFilter.value)
-    ) {
-      groupFilter.value = "all"
-    }
+    await loadMeta()
+    await loadPage()
   } catch (err) {
     error.value = describeError(err, "加载数据失败。")
   } finally {
@@ -483,13 +530,7 @@ async function handleAssign(inst: Instrument, event: Event) {
   error.value = ""
   try {
     await addInstrumentToGroup(groupId, inst.id)
-    // Update membership in place so the list, filters, and scroll position are
-    // preserved while tagging multiple instruments in a row.
-    const next = new Map(membership.value)
-    const ids = new Set(next.get(inst.id) ?? [])
-    ids.add(groupId)
-    next.set(inst.id, ids)
-    membership.value = next
+    await loadAll()
   } catch (err) {
     error.value = describeError(err, "添加到分组失败。")
   }
@@ -499,13 +540,7 @@ async function handleUnassign(inst: Instrument, group: Group) {
   error.value = ""
   try {
     await removeInstrumentFromGroup(group.id, inst.id)
-    // Remove the link in place rather than reloading the whole dataset.
-    const next = new Map(membership.value)
-    const ids = new Set(next.get(inst.id) ?? [])
-    ids.delete(group.id)
-    if (ids.size === 0) next.delete(inst.id)
-    else next.set(inst.id, ids)
-    membership.value = next
+    await loadAll()
   } catch (err) {
     error.value = describeError(err, "移出分组失败。")
   }
@@ -611,6 +646,13 @@ async function handleDeleteIndex() {
 onMounted(() => {
   loadAll()
   loadImportableIndices()
+})
+
+onBeforeUnmount(() => {
+  if (searchReloadTimer) {
+    clearTimeout(searchReloadTimer)
+    searchReloadTimer = null
+  }
 })
 </script>
 
@@ -893,7 +935,7 @@ onMounted(() => {
         <h3 class="flex items-center gap-2 text-sm font-semibold text-gray-700">
           {{ labelOf(activeType) }}列表
           <span class="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-500">
-            {{ isFiltering ? `${filteredInstruments.length} / ${typeInstruments.length}` : typeInstruments.length }}
+            {{ currentTypeCount }}
           </span>
         </h3>
         <button
@@ -949,6 +991,30 @@ onMounted(() => {
         </button>
       </div>
 
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-2.5 text-sm text-gray-500">
+        <span>
+          共 {{ totalInstruments }} 条，显示第 {{ pageStart }} - {{ pageEnd }} 条，当前第 {{ page }} / {{ totalPages }} 页
+        </span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="rounded-md border border-gray-300 px-2.5 py-1 text-sm text-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+            :disabled="page <= 1 || loading"
+            @click="goPrevPage"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            class="rounded-md border border-gray-300 px-2.5 py-1 text-sm text-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+            :disabled="page >= totalPages || loading"
+            @click="goNextPage"
+          >
+            下一页
+          </button>
+        </div>
+      </div>
+
       <div class="overflow-x-auto">
         <table class="w-full min-w-[720px] text-left text-sm">
           <thead class="bg-gray-50 text-xs uppercase text-gray-500">
@@ -964,52 +1030,52 @@ onMounted(() => {
             <tr v-if="loading">
               <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">加载中...</td>
             </tr>
-            <tr v-else-if="typeInstruments.length === 0">
+            <tr v-else-if="!isFiltering && totalInstruments === 0">
               <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">还没有{{ labelOf(activeType) }}，先在上方添加一个吧。</td>
             </tr>
-            <tr v-else-if="filteredInstruments.length === 0">
-              <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">没有符合筛选条件的标的。</td>
+            <tr v-else-if="instrumentRows.length === 0">
+              <td :colspan="activeType === 'sector' ? 4 : 5" class="px-4 py-10 text-center text-gray-400">没有符合当前条件的标的。</td>
             </tr>
-            <tr v-for="inst in filteredInstruments" v-else :key="inst.id" class="hover:bg-gray-50">
+            <tr v-for="row in instrumentRows" v-else :key="row.inst.id" class="hover:bg-gray-50">
               <td class="px-4 py-3">
                 <span class="inline-flex rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600">
-                  {{ labelOf(inst.type) }}
+                  {{ labelOf(row.inst.type) }}
                 </span>
               </td>
               <td v-if="activeType !== 'sector'" class="px-4 py-3 font-mono text-gray-700">
                 <button
-                  v-if="inst.type === 'etf'"
+                  v-if="row.inst.type === 'etf'"
                   type="button"
                   class="font-mono text-blue-600 hover:text-blue-800 hover:underline"
-                  :title="`查看 ${inst.name} 成分股`"
-                  @click="openConstituents(inst)"
+                  :title="`查看 ${row.inst.name} 成分股`"
+                  @click="openConstituents(row.inst)"
                 >
-                  {{ inst.code }}
+                  {{ row.inst.code }}
                 </button>
-                <span v-else>{{ inst.code }}</span>
+                <span v-else>{{ row.inst.code }}</span>
               </td>
               <td class="px-4 py-3 text-gray-900">
                 <input
-                  v-if="editingId === inst.id"
+                  v-if="editingId === row.inst.id"
                   v-model="editName"
                   type="text"
                   class="w-full rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none"
-                  @keyup.enter="saveEdit(inst)"
+                  @keyup.enter="saveEdit(row.inst)"
                 />
                 <button
                   v-else
                   type="button"
                   class="text-left text-blue-600 hover:text-blue-800 hover:underline"
-                  :title="`查看 ${inst.name} K 线`"
-                  @click="openKline(inst)"
+                  :title="`查看 ${row.inst.name} K 线`"
+                  @click="openKline(row.inst)"
                 >
-                  {{ inst.name }}
+                  {{ row.inst.name }}
                 </button>
               </td>
               <td class="px-4 py-3">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span
-                    v-for="group in groupsOf(inst.id)"
+                    v-for="group in row.groups"
                     :key="group.id"
                     class="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-xs text-blue-700"
                   >
@@ -1018,31 +1084,31 @@ onMounted(() => {
                       type="button"
                       class="text-blue-400 hover:text-red-600"
                       :title="`移出分组 ${group.name}`"
-                      @click="handleUnassign(inst, group)"
+                      @click="handleUnassign(row.inst, group)"
                     >
                       ×
                     </button>
                   </span>
                   <select
-                    v-if="availableGroupsFor(inst).length > 0"
-                    :key="'add-' + inst.id + '-' + groupsOf(inst.id).map((g) => g.id).join('-')"
+                    v-if="row.availableGroups.length > 0"
+                    :key="row.addKey"
                     class="rounded-md border border-dashed border-gray-300 bg-white px-2 py-0.5 text-xs text-gray-500 focus:border-blue-500 focus:outline-none"
-                    @change="handleAssign(inst, $event)"
+                    @change="handleAssign(row.inst, $event)"
                   >
                     <option value="">+ 添加分组</option>
-                    <option v-for="group in availableGroupsFor(inst)" :key="group.id" :value="group.id">
+                    <option v-for="group in row.availableGroups" :key="group.id" :value="group.id">
                       {{ group.name }}
                     </option>
                   </select>
-                  <span v-else-if="groupsOf(inst.id).length === 0" class="text-xs text-gray-300">—</span>
+                  <span v-else-if="!row.hasGroups" class="text-xs text-gray-300">—</span>
                 </div>
               </td>
               <td class="px-4 py-3 text-right whitespace-nowrap">
-                <template v-if="editingId === inst.id">
+                <template v-if="editingId === row.inst.id">
                   <button
                     :disabled="savingEdit"
                     class="mr-2 text-sm font-medium text-blue-600 hover:text-blue-800 disabled:opacity-50"
-                    @click="saveEdit(inst)"
+                    @click="saveEdit(row.inst)"
                   >
                     保存
                   </button>
@@ -1053,11 +1119,11 @@ onMounted(() => {
                 <template v-else>
                   <button
                     class="mr-2 text-sm font-medium text-blue-600 hover:text-blue-800"
-                    @click="startEdit(inst)"
+                    @click="startEdit(row.inst)"
                   >
                     编辑
                   </button>
-                  <button class="text-sm font-medium text-red-600 hover:text-red-800" @click="handleDelete(inst)">
+                  <button class="text-sm font-medium text-red-600 hover:text-red-800" @click="handleDelete(row.inst)">
                     删除
                   </button>
                 </template>

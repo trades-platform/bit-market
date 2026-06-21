@@ -32,6 +32,19 @@ class InstrumentResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class InstrumentTypeCountResponse(BaseModel):
+    type: InstrumentType
+    count: int
+
+
+class InstrumentPageResponse(BaseModel):
+    items: list[InstrumentResponse]
+    total: int
+    page: int
+    page_size: int
+    type_counts: list[InstrumentTypeCountResponse]
+
+
 # Curated A-share indices offered by the one-click import dropdown. ``code`` is
 # the identifier passed to core-data (the index name); resolved by name or
 # numeric code equivalently. Served via cn_index (TDX first, eastmoney fallback).
@@ -111,6 +124,37 @@ async def list_instruments(
     user: User = Depends(get_current_user),
 ):
     return await instrument_crud.list_instruments(db, user.id, type)
+
+
+@router.get("/page", response_model=InstrumentPageResponse)
+async def list_instruments_page(
+    type: InstrumentType | None = None,
+    q: str | None = None,
+    group_filter: str = Query("all", pattern="^(all|none|\d+)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> InstrumentPageResponse:
+    page_result = await instrument_crud.list_instruments_page(
+        db,
+        user.id,
+        type=type,
+        query=q,
+        group_filter=group_filter,
+        page=page,
+        page_size=page_size,
+    )
+    return InstrumentPageResponse(
+        items=page_result.items,
+        total=page_result.total,
+        page=page_result.page,
+        page_size=page_result.page_size,
+        type_counts=[
+            InstrumentTypeCountResponse(type=item.type, count=item.count)
+            for item in page_result.type_counts
+        ],
+    )
 
 
 @router.get("/import-index/options", response_model=list[ImportableIndex])

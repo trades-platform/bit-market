@@ -9,6 +9,27 @@ export interface Instrument {
   name: string
 }
 
+export interface InstrumentTypeCount {
+  type: InstrumentType
+  count: number
+}
+
+export interface InstrumentPageResponse {
+  items: Instrument[]
+  total: number
+  page: number
+  page_size: number
+  type_counts: InstrumentTypeCount[]
+}
+
+export interface InstrumentPageQuery {
+  type?: InstrumentType
+  q?: string
+  group_filter?: "all" | "none" | string
+  page?: number
+  page_size?: number
+}
+
 export interface InstrumentCreate {
   type: InstrumentType
   code: string
@@ -22,6 +43,21 @@ export interface InstrumentUpdate {
 export async function listInstruments(type?: InstrumentType): Promise<Instrument[]> {
   const { data } = await client.get<Instrument[]>("/instruments", {
     params: type ? { type } : undefined,
+  })
+  return data
+}
+
+export async function listInstrumentPage(
+  query: InstrumentPageQuery = {},
+): Promise<InstrumentPageResponse> {
+  const params: Record<string, string | number> = {}
+  if (query.type) params.type = query.type
+  if (query.q) params.q = query.q
+  if (query.group_filter) params.group_filter = query.group_filter
+  if (query.page !== undefined) params.page = query.page
+  if (query.page_size !== undefined) params.page_size = query.page_size
+  const { data } = await client.get<InstrumentPageResponse>("/instruments/page", {
+    params,
   })
   return data
 }
