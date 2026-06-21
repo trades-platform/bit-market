@@ -260,8 +260,8 @@ async function load(): Promise<void> {
       timeframe: timeframe.value,
       type: type.value,
       group_id: trendGroupFilter.value === "all" ? undefined : trendGroupFilter.value,
-      min_streak: minStreak.value ?? undefined,
-      max_streak: maxStreak.value ?? undefined,
+      min_streak: typeof minStreak.value === "number" ? minStreak.value : undefined,
+      max_streak: typeof maxStreak.value === "number" ? maxStreak.value : undefined,
       order: order.value,
     })
     items.value = resp.results
