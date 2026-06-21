@@ -8,7 +8,7 @@
 //   * 筛选 / 分析          -> POST /screening/run         (runScreen / runAnalysis)
 // Boards are addressed by NAME and routed to tdx via market=<sector domain>; the
 // screening provider resolves the name → numeric board code internally.
-// 筛选 mirrors StockView's condition builder; 分析 mirrors FuturesView's
+// 筛选 uses the shared condition builder composable; 分析 mirrors FuturesView's
 // quadrant + momentum tabs. Board / constituent K-lines open in KlineModal.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { type MemberItem } from "../api/members"
@@ -17,15 +17,16 @@ import {
   getScreeners,
   runScreen,
   type ScreenerDescriptor,
-  type ScreenerParamSpec,
   type FrequencyOption,
-  type ScreenResult,
 } from "../api/screening"
 import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
+import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { useScreenPresets } from "../composables/useScreenPresets"
+import ScreenPresetBar from "../components/screening/ScreenPresetBar.vue"
 
 // Category options mirror TDX's board types (core_data ``_BOARD_TYPE_MAP``).
 const CATEGORIES = [
@@ -86,61 +87,65 @@ async function loadBoards(cat: Category) {
 const screeners = ref<ScreenerDescriptor[]>([])
 const frequencies = ref<FrequencyOption[]>([])
 
-function screenerParams(name: string): ScreenerParamSpec[] {
-  return screeners.value.find((s) => s.name === name)?.params ?? []
+// Shared condition builder (see composables/useConditionBuilder).
+const {
+  conditions,
+  nextId,
+  screenerParams,
+  isMultiFreq,
+  multiFreqLabel,
+  makeCondition,
+  addCondition,
+  removeCondition,
+  changeScreener,
+  addPeriod,
+  removePeriod,
+} = useConditionBuilder(screeners, frequencies)
+
+// Quick-select presets for this page (server-backed).
+const {
+  presets,
+  loadError: presetLoadError,
+  load: loadPresets,
+  saveCurrent,
+  overwriteByName,
+  apply: applyPresetById,
+  remove: removePresetById,
+} = useScreenPresets("sector", screeners, frequencies, nextId)
+const presetWarnings = ref<string[]>([])
+const presetFullyInvalid = ref(false)
+
+function onApplyPreset(id: number) {
+  const r = applyPresetById(id)
+  conditions.value = r.conditions
+  presetWarnings.value = r.warnings
+  presetFullyInvalid.value = r.fullyInvalid
 }
-function defaultParams(name: string): Record<string, unknown> {
-  const row: Record<string, unknown> = {}
-  for (const p of screenerParams(name)) row[p.name] = p.default
-  return row
+async function onSavePreset() {
+  if (!canRun.value) return
+  const name = window.prompt("快捷选择名称")?.trim()
+  if (!name) return
+  const res = await saveCurrent(name, conditions.value)
+  if (res.ok) return
+  if (res.reason === "conflict") {
+    if (window.confirm(`已存在名为「${name}」的快捷选择，是否覆盖？`)) {
+      await overwriteByName(name, conditions.value)
+    }
+  } else {
+    window.alert("保存失败，请稍后重试。")
+  }
 }
-function defaultFreq(): string {
-  return frequencies.value.some((f) => f.value === "1d")
-    ? "1d"
-    : (frequencies.value[0]?.value ?? "1d")
+async function onRemovePreset(id: number) {
+  if (window.confirm("删除该快捷选择？")) await removePresetById(id)
+}
+function dismissPresetBanner() {
+  presetWarnings.value = []
+  presetFullyInvalid.value = false
 }
 
-// --- 筛选 condition builder (mirrors StockView) ---
-interface PeriodCond {
-  id: number
-  freq: string
-  params: Record<string, unknown>
-}
-interface Condition {
-  id: number
-  screener: string
-  periods: PeriodCond[]
-}
-const conditions = ref<Condition[]>([])
-const showFilter = ref(false)
-let condUid = 0
-
-function makePeriod(screener: string): PeriodCond {
-  return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
-}
-function makeCondition(screener: string): Condition {
-  return { id: ++condUid, screener, periods: [makePeriod(screener)] }
-}
-function addCondition() {
-  const first = screeners.value[0]?.name
-  if (!first) return
-  conditions.value.push(makeCondition(first))
-}
-function removeCondition(id: number) {
-  if (conditions.value.length <= 1) return
-  conditions.value = conditions.value.filter((c) => c.id !== id)
-}
-function changeScreener(cond: Condition, name: string) {
-  cond.screener = name
-  for (const p of cond.periods) p.params = defaultParams(name)
-}
-function addPeriod(cond: Condition) {
-  cond.periods.push(makePeriod(cond.screener))
-}
-function removePeriod(cond: Condition, id: number) {
-  if (cond.periods.length <= 1) return
-  cond.periods = cond.periods.filter((p) => p.id !== id)
-}
+const showDialog = ref(false)
+const loading = ref(false)
+const error = ref("")
 
 // --- 筛选 results (score matrix) ---
 interface ScoreRow {
@@ -170,8 +175,54 @@ const groupStartKeys = computed(
   () => new Set(columnGroups.value.map((g) => g.leaves[0]?.key).filter(Boolean)),
 )
 const rows = ref<ScoreRow[]>([])
-const screenError = ref("")
-const screening = ref(false)
+const hasRun = ref(false)
+
+// Batch K-line navigation: click any board name → traverse the current list with ←/→.
+interface BatchItem { code: string; name: string }
+const batch = ref<{ list: BatchItem[]; index: number } | null>(null)
+const batchCurrent = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
+function batchPrev(): void {
+  if (batch.value && batch.value.index > 0) batch.value.index--
+}
+function batchNext(): void {
+  if (batch.value && batch.value.index < batch.value.list.length - 1) batch.value.index++
+}
+// Open from screening results table.
+function openBoardKline(code: string): void {
+  const list = sortedRows.value
+  const index = list.findIndex((r) => r.code === code)
+  if (index >= 0) {
+    batch.value = { list, index }
+  } else {
+    batch.value = { list: [{ code, name: code }], index: 0 }
+  }
+}
+// Open from board list (uses filteredBoards as the batch source).
+function openBoardKlineFromList(name: string): void {
+  const list = filteredBoards.value
+  const index = list.findIndex((b) => b.name === name)
+  if (index >= 0) {
+    batch.value = { list: list.map((b) => ({ code: b.name, name: b.name })), index }
+  } else {
+    batch.value = { list: [{ code: name, name }], index: 0 }
+  }
+}
+// Open from analysis quadrant (traverse the group's rows).
+function openAnalysisKline(code: string): void {
+  // Flatten all analysis rows (all groups) as batch.
+  const list = analysisRows.value.map((r) => ({ code: r.code, name: r.name }))
+  const index = list.findIndex((r) => r.code === code)
+  batch.value = { list, index: Math.max(index, 0) }
+}
+// Open from momentum table (traverse sorted momentum rows).
+function openMomentumKline(code: string): void {
+  const list = sortedMomentumRows.value.map((r) => ({ code: r.code, name: r.name }))
+  const index = list.findIndex((r) => r.code === code)
+  batch.value = { list, index: Math.max(index, 0) }
+}
+
+// Leaf-column keys whose request is still in flight (per-column loading state).
+const loadingKeys = ref<string[]>([])
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
 
@@ -204,92 +255,151 @@ function scoreColor(v: number): string {
   return "text-gray-900"
 }
 
+const canRun = computed(
+  () =>
+    boardCodes.value.length > 0 &&
+    (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
+    !loading.value,
+)
+
+// Drop blank range bounds so an empty field means "no filter".
+function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === "" || v === null || v === undefined) continue
+    out[k] = v
+  }
+  return out
+}
+
 let screenReqId = 0
-async function runFilter() {
-  if (!conditions.value.length || conditions.value.some((c) => !c.periods.length)) return
-  const reqId = ++screenReqId
-  showFilter.value = false
+async function run() {
+  if (!canRun.value) return
+  loading.value = true
+  error.value = ""
   view.value = "screen"
-  screening.value = true
-  screenError.value = ""
-  rows.value = []
-  columnGroups.value = []
-  sortKey.value = ""
-  sortDir.value = "desc"
 
   const codes = boardCodes.value
-  if (!codes.length) {
-    screenError.value = "当前板块分类无成分"
-    screening.value = false
+
+  // No conditions: just list all boards without screening.
+  if (conditions.value.length === 0) {
+    rows.value = boards.value.map((b) => ({ code: b.code, name: b.name, scores: {} }))
+    columnGroups.value = []
+    hasRun.value = true
+    showDialog.value = false
+    loading.value = false
     return
   }
 
-  // Build column layout from conditions.
-  const allLeaves: LeafColumn[] = []
-  for (const cond of conditions.value) {
-    const grp: ColumnGroup = {
-      screener: cond.screener,
-      label: screeners.value.find((s) => s.name === cond.screener)?.label ?? cond.screener,
-      leaves: [],
-    }
-    for (const p of cond.periods) {
-      const key = `${cond.screener}:${p.id}`
-      const freqLabel = frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
-      const enumParts = screenerParams(cond.screener)
+  // Flatten the condition builder into one leaf per indicator × period.
+  interface Leaf {
+    key: string
+    screener: string
+    freq: string
+    label: string
+    params: Record<string, unknown>
+  }
+  const groupsLayout = conditions.value.map((c) => {
+    const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
+    const leaves: Leaf[] = c.periods.map((p) => {
+      const freqLabel = isMultiFreq(c.screener)
+        ? multiFreqLabel(c.screener)
+        : frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
+      const enumParts = screenerParams(c.screener)
         .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
-        .map((sp) => sp.options?.find((o) => o.value === p.params[sp.name])?.label ?? String(p.params[sp.name]))
-      grp.leaves.push({
-        key,
-        screener: cond.screener,
+        .map((sp) => {
+          const opt = sp.options?.find((o) => o.value === p.params[sp.name])
+          return opt?.label ?? String(p.params[sp.name])
+        })
+      return {
+        key: `${c.id}:${p.id}`,
+        screener: c.screener,
         freq: p.freq,
         label: enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel,
-      })
-      allLeaves.push(grp.leaves[grp.leaves.length - 1])
-    }
-    columnGroups.value.push(grp)
-  }
-
-  const byCode = new Map<string, ScoreRow>()
-  function merge(leaf: LeafColumn, results: ScreenResult[]) {
-    for (const r of results) {
-      let row = byCode.get(r.code)
-      if (!row) {
-        row = { code: r.code, name: r.name, scores: {} }
-        byCode.set(r.code, row)
+        params: cleanParams(p.params),
       }
-      row.scores[leaf.key] = r.score
+    })
+    return { screener: c.screener, label, leaves }
+  })
+  const leaves = groupsLayout.flatMap((g) => g.leaves)
+
+  columnGroups.value = groupsLayout.map((g) => ({
+    screener: g.screener,
+    label: g.label,
+    leaves: g.leaves.map((l) => ({
+      key: l.key,
+      screener: l.screener,
+      freq: l.freq,
+      label: l.label,
+    })),
+  }))
+  rows.value = []
+  loadingKeys.value = leaves.map((l) => l.key)
+  hasRun.value = true
+  showDialog.value = false
+  sortKey.value = leaves[0]?.key ?? ""
+  sortDir.value = "desc"
+
+  const reqId = ++screenReqId
+
+  // Per-leaf hit maps; the visible rows are the intersection (AND) of codes
+  // that hit in EVERY completed leaf.
+  const hits = new Map<string, Map<string, { name: string; score: number }>>()
+
+  function rebuild() {
+    const completed = leaves.filter((l) => hits.has(l.key))
+    if (!completed.length) {
+      rows.value = []
+      return
     }
-    if (reqId === screenReqId) rows.value = [...byCode.values()]
+    let intersectedCodes: string[] | null = null
+    for (const l of completed) {
+      const m = hits.get(l.key)!
+      intersectedCodes = intersectedCodes === null ? [...m.keys()] : intersectedCodes.filter((c) => m.has(c))
+    }
+    const out: ScoreRow[] = []
+    for (const code of intersectedCodes ?? []) {
+      const scores: Record<string, number> = {}
+      let name = code
+      for (const l of completed) {
+        const hit = hits.get(l.key)!.get(code)!
+        scores[l.key] = hit.score
+        name = hit.name
+      }
+      out.push({ code, name, scores })
+    }
+    rows.value = out
   }
 
   await Promise.all(
-    conditions.value.flatMap((cond) =>
-      cond.periods.map((p) => {
-        const leaf = allLeaves.find((l) => l.key === `${cond.screener}:${p.id}`)
-        if (!leaf) return Promise.resolve()
-        const cleanedParams: Record<string, unknown> = {}
-        for (const [k, v] of Object.entries(p.params)) {
-          if (v === "" || v === null || v === undefined) continue
-          cleanedParams[k] = v
-        }
-        return runScreen({
-          group_ids: [],
-          codes,
-          market: category.value,
-          screener: cond.screener,
-          frequency: p.freq,
-          params: cleanedParams,
+    leaves.map((l) =>
+      runScreen({
+        group_ids: [],
+        codes,
+        market: category.value,
+        screener: l.screener,
+        frequency: l.freq,
+        params: l.params,
+      })
+        .then((res) => {
+          if (reqId !== screenReqId) return
+          const m = new Map<string, { name: string; score: number }>()
+          for (const r of res.results) m.set(r.code, { name: r.name, score: r.score })
+          hits.set(l.key, m)
+          rebuild()
         })
-          .then((res) => reqId === screenReqId && merge(leaf, res.results))
-          .catch((e: unknown) => {
-            if (reqId !== screenReqId) return
-            const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-            screenError.value = screenError.value || detail || "部分筛选失败"
-          })
-      }),
+        .catch((e: unknown) => {
+          if (reqId !== screenReqId) return
+          const detail =
+            (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+          error.value = error.value || detail || "部分条件筛选失败"
+        })
+        .finally(() => {
+          loadingKeys.value = loadingKeys.value.filter((v) => v !== l.key)
+        }),
     ),
   )
-  if (reqId === screenReqId) screening.value = false
+  loading.value = false
 }
 
 // --- 分析 (trend quadrant + momentum), mirrors FuturesView ---
@@ -413,24 +523,18 @@ function clearResults() {
   view.value = "list"
   rows.value = []
   columnGroups.value = []
+  hasRun.value = false
   analysisRows.value = []
   momentumRows.value = []
-  screenError.value = ""
+  error.value = ""
   analysisError.value = ""
   momentumError.value = ""
 }
-
-const canFilter = computed(() => !!boardCodes.value.length)
 
 // --- 成分股 explorer (shared ConstituentDialog; market routes the board load) ---
 const constituentBoard = ref<{ code: string; name: string } | null>(null)
 function openConstituents(name: string) {
   constituentBoard.value = { code: name, name }
-}
-
-const boardKline = ref<string | null>(null)
-function openBoardKline(name: string) {
-  boardKline.value = name
 }
 
 // 图片墙 (batch K-line grid): shows the screened boards when a 筛选 has run,
@@ -446,12 +550,17 @@ const gridTitle = computed(() =>
 
 function onEsc(e: KeyboardEvent) {
   if (e.key !== "Escape") return
-  if (boardKline.value) return
-  if (showFilter.value) {
-    showFilter.value = false
+  if (batch.value) return
+  if (showDialog.value) {
+    showDialog.value = false
     return
   }
   if (constituentBoard.value) return // ConstituentDialog handles its own ESC
+}
+
+function openDialog() {
+  error.value = ""
+  showDialog.value = true
 }
 
 onMounted(async () => {
@@ -461,6 +570,7 @@ onMounted(async () => {
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
     if (catalog.screeners.length) conditions.value = [makeCondition(catalog.screeners[0].name)]
+    await loadPresets()
   } catch {
     // 筛选/分析 will be unavailable; board list still loads.
   }
@@ -472,7 +582,7 @@ watch(category, (cat) => loadBoards(cat))
 
 <template>
   <div>
-    <!-- Toolbar: [行业▾][筛选][分析][筛选板块…] -->
+    <!-- Toolbar: [行业▾][筛选][分析][图片墙][筛选板块…] -->
     <div class="flex flex-wrap items-center gap-2">
       <select
         v-model="category"
@@ -482,8 +592,8 @@ watch(category, (cat) => loadBoards(cat))
       </select>
       <button
         type="button"
-        :disabled="!canFilter"
-        @click="showFilter = true"
+        :disabled="!boardCodes.length"
+        @click="openDialog"
         class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
       >
         <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -493,7 +603,7 @@ watch(category, (cat) => loadBoards(cat))
       </button>
       <button
         type="button"
-        :disabled="!canFilter"
+        :disabled="!boardCodes.length"
         @click="analyze('quadrant')"
         class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
       >
@@ -501,7 +611,7 @@ watch(category, (cat) => loadBoards(cat))
       </button>
       <button
         type="button"
-        :disabled="!canFilter"
+        :disabled="!boardCodes.length"
         title="批量查看板块 K线"
         @click="showGrid = true"
         class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -551,7 +661,7 @@ watch(category, (cat) => loadBoards(cat))
                   type="button"
                   class="font-medium text-blue-600 hover:text-blue-800 hover:underline"
                   :title="`查看 ${b.name} K线`"
-                  @click="openBoardKline(b.name)"
+                  @click="openBoardKlineFromList(b.name)"
                 >
                   {{ b.name }}
                 </button>
@@ -578,13 +688,14 @@ watch(category, (cat) => loadBoards(cat))
       <div class="mb-3 flex items-center gap-3">
         <button type="button" class="text-sm text-gray-500 hover:text-gray-700" @click="clearResults">← 返回板块</button>
         <span class="text-sm text-gray-500">
-          筛选结果：命中 <strong class="text-gray-900">{{ rows.length }}</strong> 个板块 · {{ leafColumns.length }} 个条件
-          <template v-if="screening"> · 筛选中…</template>
+          筛选结果：命中 <strong class="text-gray-900">{{ rows.length }}</strong> 个板块
+          <template v-if="leafColumns.length"> · {{ leafColumns.length }} 个条件</template>
+          <template v-if="loadingKeys.length"> · 筛选中…</template>
         </span>
       </div>
-      <p v-if="screenError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ screenError }}</p>
+      <p v-if="error" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
       <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-        <table class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
+        <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
           <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
             <tr>
               <th rowspan="2" class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
@@ -598,6 +709,7 @@ watch(category, (cat) => loadBoards(cat))
                   <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort(leaf.key)">
                     {{ leaf.label }}
                     <span v-if="sortKey === leaf.key" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                    <span v-if="loadingKeys.includes(leaf.key)" class="ml-1 text-gray-300">…</span>
                   </button>
                 </th>
               </template>
@@ -613,14 +725,18 @@ watch(category, (cat) => loadBoards(cat))
               </td>
               <td v-for="leaf in leafColumns" :key="leaf.key" class="px-2 py-2 text-center sm:px-4" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(row.scores[leaf.key])" class="font-medium">{{ formatScore(row.scores[leaf.key]) }}</span>
+                <span v-else-if="loadingKeys.includes(leaf.key)" class="text-gray-300">…</span>
                 <span v-else class="text-gray-300">—</span>
               </td>
             </tr>
             <tr v-if="!rows.length">
-              <td :colspan="leafColumns.length + 1" class="px-4 py-10 text-center text-sm text-gray-400">{{ screening ? "加载中…" : "没有命中的板块。" }}</td>
+              <td :colspan="leafColumns.length + 1" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有命中的板块。" }}</td>
             </tr>
           </tbody>
         </table>
+        <p v-else class="px-4 py-10 text-center text-sm text-gray-400">
+          点击「筛选」选择指标与周期，运行后在此查看结果。
+        </p>
       </div>
     </section>
 
@@ -650,7 +766,7 @@ watch(category, (cat) => loadBoards(cat))
             <p class="mb-2 text-xs text-gray-400">{{ g.hint }}</p>
             <ul class="space-y-0.5">
               <li v-for="r in g.rows" :key="r.code">
-                <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openBoardKline(r.code)">
+                <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openAnalysisKline(r.code)">
                   <span class="min-w-0 flex-1 truncate text-gray-900">{{ r.name }}</span>
                   <span class="shrink-0 text-xs tabular-nums text-gray-400">{{ r.short_score.toFixed(1) }} / {{ r.long_score.toFixed(1) }}</span>
                 </button>
@@ -680,7 +796,7 @@ watch(category, (cat) => loadBoards(cat))
             <tbody>
               <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 hover:bg-gray-50">
                 <td class="px-4 py-2">
-                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(r.code)">{{ r.name }}</button>
+                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openMomentumKline(r.code)">{{ r.name }}</button>
                 </td>
                 <td class="px-3 py-2 text-right tabular-nums" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
                 <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_20d?.toFixed(1) ?? "—" }}</td>
@@ -698,57 +814,155 @@ watch(category, (cat) => loadBoards(cat))
     </section>
 
     <!-- 筛选 condition builder dialog -->
-    <div v-if="showFilter" class="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center" @click.self="showFilter = false">
+    <div v-if="showDialog" class="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center" @click.self="showDialog = false">
       <div class="w-full max-w-lg rounded-xl bg-white shadow-xl sm:max-w-2xl lg:max-w-3xl">
         <header class="flex items-center justify-between border-b border-gray-100 px-5 py-3">
           <h2 class="text-base font-semibold text-gray-900">{{ categoryLabel }}板块筛选</h2>
-          <button type="button" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="showFilter = false">✕</button>
+          <button type="button" class="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600" @click="showDialog = false">✕</button>
         </header>
         <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
+          <!-- Quick-select presets -->
+          <ScreenPresetBar
+            :presets="presets"
+            :load-error="presetLoadError"
+            :can-save="canRun"
+            :warnings="presetWarnings"
+            :fully-invalid="presetFullyInvalid"
+            @apply="onApplyPreset"
+            @save="onSavePreset"
+            @remove="onRemovePreset"
+            @dismiss="dismissPresetBanner"
+          />
+
+          <!-- Conditions: each indicator picks its own periods & ranges (AND) -->
           <div>
             <div class="flex items-center justify-between gap-2">
               <h3 class="text-sm font-semibold text-gray-700">筛选条件</h3>
-              <button type="button" class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50" @click="addCondition">+ 指标</button>
+              <button
+                type="button"
+                @click="addCondition"
+                class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+              >
+                + 指标
+              </button>
             </div>
             <p class="mt-2 text-xs text-gray-400">对当前 {{ boards.length }} 个板块运行；列表只显示同时满足所有条件的。</p>
             <div class="mt-3 space-y-3">
               <div v-for="(cond, ci) in conditions" :key="cond.id">
+                <!-- Indicator picker + remove -->
                 <div class="flex items-center gap-2 px-1 py-1.5">
                   <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
-                  <select :value="cond.screener" class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500" @change="changeScreener(cond, ($event.target as HTMLSelectElement).value)">
-                    <option v-for="s in screeners" :key="s.name" :value="s.name">{{ s.label }}</option>
+                  <select
+                    :value="cond.screener"
+                    @change="changeScreener(cond, ($event.target as HTMLSelectElement).value)"
+                    class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                  >
+                    <option v-for="s in screeners" :key="s.name" :value="s.name">
+                      {{ s.label }}
+                    </option>
                   </select>
-                  <button type="button" :disabled="conditions.length === 1" class="rounded-md p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除指标" @click="removeCondition(cond.id)">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
+                  <button
+                    type="button"
+                    @click="removeCondition(cond.id)"
+                    class="rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                    title="删除指标"
+                  >
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
+                    </svg>
                   </button>
                 </div>
+
+                <!-- Period rows -->
                 <div class="space-y-1.5 pl-5">
-                  <div v-for="p in cond.periods" :key="p.id" class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap">
-                    <select v-model="p.freq" class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
-                      <option v-for="f in frequencies" :key="f.value" :value="f.value">{{ f.label }}</option>
+                  <div
+                    v-for="p in cond.periods"
+                    :key="p.id"
+                    class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap"
+                  >
+                    <select
+                      v-if="!isMultiFreq(cond.screener)"
+                      v-model="p.freq"
+                      class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                    >
+                      <option v-for="f in frequencies" :key="f.value" :value="f.value">
+                        {{ f.label }}
+                      </option>
                     </select>
+                    <span
+                      v-else
+                      class="shrink-0 rounded-md bg-gray-100 px-2 py-1 text-sm text-gray-500"
+                      title="该指标使用固定的多周期组合，无需选择周期"
+                      >{{ multiFreqLabel(cond.screener) }}</span
+                    >
+
                     <template v-for="param in screenerParams(cond.screener)" :key="param.name">
                       <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
                         <span class="whitespace-nowrap">{{ param.label }}</span>
-                        <select v-if="param.type === 'enum'" v-model="p.params[param.name]" class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500">
-                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">{{ opt.label }}</option>
+                        <select
+                          v-if="param.type === 'enum'"
+                          v-model="p.params[param.name]"
+                          class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                        >
+                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">
+                            {{ opt.label }}
+                          </option>
                         </select>
-                        <input v-else v-model.number="p.params[param.name]" type="number" placeholder="不限" :min="param.min ?? undefined" :max="param.max ?? undefined" :step="param.type === 'float' ? 'any' : 1" class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500" />
+                        <input
+                          v-else
+                          v-model.number="p.params[param.name]"
+                          type="number"
+                          placeholder="不限"
+                          :min="param.min ?? undefined"
+                          :max="param.max ?? undefined"
+                          :step="param.type === 'float' ? 'any' : 1"
+                          class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                        />
                       </label>
                     </template>
-                    <button type="button" :disabled="cond.periods.length === 1" class="ml-auto rounded-md p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除周期" @click="removePeriod(cond, p.id)">
-                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
+
+                    <button
+                      type="button"
+                      @click="removePeriod(cond, p.id)"
+                      :disabled="cond.periods.length === 1"
+                      class="ml-auto rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      title="删除周期"
+                    >
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
+                      </svg>
                     </button>
                   </div>
-                  <button type="button" class="text-xs font-medium text-blue-600 hover:text-blue-700" @click="addPeriod(cond)">+ 周期</button>
+
+                  <button
+                    type="button"
+                    @click="addPeriod(cond)"
+                    class="text-xs font-medium text-blue-600 transition hover:text-blue-700"
+                  >
+                    + 周期
+                  </button>
                 </div>
               </div>
             </div>
           </div>
         </div>
+
         <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">
-          <button type="button" class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50" @click="showFilter = false">取消</button>
-          <button type="button" @click="runFilter" class="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">运行筛选</button>
+          <button
+            type="button"
+            class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
+            @click="showDialog = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            :disabled="!canRun"
+            @click="run"
+            class="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          >
+            {{ loading ? "筛选中..." : "运行筛选" }}
+          </button>
         </footer>
       </div>
     </div>
@@ -762,8 +976,20 @@ watch(category, (cat) => loadBoards(cat))
       @close="constituentBoard = null"
     />
 
-    <!-- Board chart: address by name, route to tdx via the sector domain -->
-    <KlineModal v-if="boardKline" :symbol="boardKline" :name="`${boardKline}（${categoryLabel}板块）`" :market="category" @close="boardKline = null" />
+    <!-- Batch K-line modal with prev/next navigation -->
+    <KlineModal
+      v-if="batchCurrent && batch"
+      :key="batchCurrent.code"
+      :symbol="batchCurrent.code"
+      :name="`${batchCurrent.name}（${categoryLabel}板块）`"
+      :market="category"
+      :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
+      :has-prev="batch.index > 0"
+      :has-next="batch.index < batch.list.length - 1"
+      @close="batch = null"
+      @prev="batchPrev"
+      @next="batchNext"
+    />
 
     <!-- 图片墙: batch K-line grid — screened boards if a 筛选 ran, else the whole category -->
     <KlineGridModal
