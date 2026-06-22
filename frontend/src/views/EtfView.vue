@@ -267,7 +267,7 @@ const groupStartKeys = computed(
 const rows = ref<ScoreRow[]>([])
 const hasRun = ref(false)
 const wallItems = computed(() =>
-  sortedRows.value.map((r) => ({ code: r.code, name: r.name })),
+  filteredRows.value.map((r) => ({ code: r.code, name: r.name })),
 )
 const batch = ref<{ list: ScoreRow[]; index: number } | null>(null)
 const batchCurrent = computed(() => (batch.value ? batch.value.list[batch.value.index] : null))
@@ -278,7 +278,7 @@ function batchNext(): void {
   if (batch.value && batch.value.index < batch.value.list.length - 1) batch.value.index++
 }
 function openKline(code: string, name: string): void {
-  const list = sortedRows.value
+  const list = filteredRows.value
   const index = list.findIndex((r) => r.code === code)
   if (list.length === 0 || index < 0) {
     klineSymbol.value = code
@@ -306,6 +306,17 @@ const sortedRows = computed<ScoreRow[]>(() => {
     if (bv === undefined) return -1
     return (bv - av) * sign
   })
+})
+
+// Client-side text filter over the screening results: type a code or name
+// fragment to narrow the table (and the image-wall / kline batch) on the fly.
+const searchQuery = ref("")
+const filteredRows = computed<ScoreRow[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return sortedRows.value
+  return sortedRows.value.filter(
+    (r) => r.code.toLowerCase().includes(q) || r.name.toLowerCase().includes(q),
+  )
 })
 
 function toggleSort(key: string) {
@@ -357,6 +368,7 @@ async function run() {
   if (!canRun.value) return
   loading.value = true
   error.value = ""
+  searchQuery.value = ""
   view.value = "screen"
 
   // No conditions: just list instruments in scope without screening.
@@ -663,9 +675,27 @@ function formatMomentum(v: number | null): string {
           </svg>
           图片墙
         </button>
+        <div v-if="view === 'screen' && hasRun && rows.length" class="relative">
+          <svg
+            class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z" />
+          </svg>
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="过滤代码 / 名称"
+            class="w-40 rounded-md border border-gray-300 py-1.5 pl-8 pr-3 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 sm:w-52"
+          />
+        </div>
       </div>
       <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
+        <template v-if="searchQuery.trim() && filteredRows.length !== rows.length"> · 显示 <strong class="text-gray-900">{{ filteredRows.length }}</strong></template>
         · {{ columnGroups.length }} 指标 · {{ leafColumns.length }} 条件
         <template v-if="loadingKeys.length"> · 加载中…</template>
       </span>
@@ -727,7 +757,7 @@ function formatMomentum(v: number | null): string {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
+          <tr v-for="row in filteredRows" :key="row.code" class="border-b border-gray-100">
             <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" title="查看成分股" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
             </td>
@@ -753,6 +783,14 @@ function formatMomentum(v: number | null): string {
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               {{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的 ETF。" }}
+            </td>
+          </tr>
+          <tr v-else-if="!filteredRows.length">
+            <td
+              :colspan="leafColumns.length + 2"
+              class="px-4 py-10 text-center text-sm text-gray-400"
+            >
+              没有匹配「{{ searchQuery }}」的 ETF。
             </td>
           </tr>
         </tbody>
