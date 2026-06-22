@@ -84,6 +84,10 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   let candleSeries: ReturnType<typeof chart.addSeries> | null = null
   let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
   let lastPayload: ChartPayload | null = null
+  // Maps each bar's Time to the prior bar's close (前收盘价), so the crosshair
+  // tooltip reports the day's change vs. the previous close rather than the
+  // misleading intraday (close-open) body move. Rebuilt each render.
+  let prevCloseByTime = new Map<Time, number | null>()
 
   // (A) Price labels use the magnitude-aware precision computed per render.
   function formatPrice(p: number): string {
@@ -167,9 +171,29 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       return
     }
     const dateStr = formatTimeLabel(param.time as Time)
-    const chg = data.close - data.open
-    const chgPct = data.open ? ((chg / data.open) * 100).toFixed(2) : "0.00"
-    const color = chg >= 0 ? UP_COLOR : DOWN_COLOR
+    // 涨跌幅 is measured against the prior bar's close (前收盘价), not this
+    // bar's open. (close-open)/open is just the intraday body move, which
+    // misstates the day's real return whenever the open gaps off the prior
+    // close (e.g. an ETF that gaps down -1.8% at the open and closes roughly
+    // flat intraday would wrongly read near 0%). The first bar of the loaded
+    // window has no in-payload prior close → shows no percent.
+    const prevCloseRaw = prevCloseByTime.get(param.time as Time)
+    const prevClose = typeof prevCloseRaw === "number" ? prevCloseRaw : null
+    let chg: number | null
+    let chgPct: string | null
+    if (prevClose !== null && prevClose !== 0) {
+      chg = data.close - prevClose
+      chgPct = ((chg / prevClose) * 100).toFixed(2)
+    } else {
+      chg = null
+      chgPct = null
+    }
+    const up = chg !== null && chg >= 0
+    const color = chg === null ? "#666" : up ? UP_COLOR : DOWN_COLOR
+    const chgSpan =
+      chgPct === null
+        ? `<span style="color:#999">—</span>`
+        : `<span style="color:${color}">${up ? "+" : ""}${chgPct}%</span>`
     let maHtml = ""
     for (const { label, color: maColor, series } of maSeriesMap) {
       const maData = param.seriesData.get(series) as { value?: number } | undefined
@@ -182,7 +206,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       `<div>开盘 <b>${data.open.toFixed(3)}</b></div>` +
       `<div>最高 <b>${data.high.toFixed(3)}</b></div>` +
       `<div>最低 <b>${data.low.toFixed(3)}</b></div>` +
-      `<div>收盘 <b style="color:${color}">${data.close.toFixed(3)}</b> <span style="color:${color}">${chg >= 0 ? "+" : ""}${chgPct}%</span></div>` +
+      `<div>收盘 <b style="color:${color}">${data.close.toFixed(3)}</b> ${chgSpan}</div>` +
       maHtml
     // Position near the crosshair point
     const offsetX = 16
@@ -254,6 +278,12 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     chart.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } })
 
     const times: Time[] = payload.dates.map((d) => toTime(d))
+
+    // prevCloseByTime[i] = close[i-1] (前收盘价); the first bar has none.
+    prevCloseByTime = new Map()
+    for (let i = 0; i < times.length; i++) {
+      prevCloseByTime.set(times[i], i > 0 ? payload.close[i - 1] : null)
+    }
 
     const candles = chart.addSeries(CandlestickSeries, {
       upColor: UP_COLOR,
