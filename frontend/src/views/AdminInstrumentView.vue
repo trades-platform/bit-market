@@ -28,7 +28,7 @@ import {
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
 import { syncHkConnect, type HkConnectSyncResult } from "../api/hkConnect"
-import { syncSectorInstruments, type SectorSyncResult } from "../api/sectorSync"
+import { getSectorBoards, syncSectorInstruments, type SectorSyncResult } from "../api/sectorSync"
 import KlineModal from "../components/chart/KlineModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import { futuresMarket } from "../utils/futures"
@@ -271,8 +271,20 @@ const sectorSyncResult = ref<SectorSyncResult | null>(null)
 const searchQuery = ref("")
 const groupFilter = ref("all") // "all" | "none" | String(groupId)
 
-// Groups belonging to the active type (groups are type-scoped).
-const activeGroups = computed(() => groups.value.filter((g) => g.type === activeType.value))
+// 申万二级 board names — used to hide the auto-generated per-board cn_stock
+// groups from the A股 management view (each board import lands as a cn_stock
+// group named after the board). Loaded best-effort in loadMeta; empty until the
+// sector boards are synced, in which case nothing is hidden (graceful no-op).
+const sectorBoardNames = ref<Set<string>>(new Set())
+
+// Groups belonging to the active type (groups are type-scoped). For cn_stock,
+// drop the 申万二级 per-board classification groups so they don't drown out the
+// user's real groups (持仓, 科创50, …); other types are shown verbatim.
+const activeGroups = computed(() => {
+  const base = groups.value.filter((g) => g.type === activeType.value)
+  if (activeType.value !== "cn_stock") return base
+  return base.filter((g) => !sectorBoardNames.value.has(g.name))
+})
 // Collapsible group list — show the first few chips, expand on click.
 const _MAX_GROUP_CHIPS = 8
 const groupsExpanded = ref(false)
@@ -375,6 +387,16 @@ const groupById = computed(() => {
 async function loadMeta() {
   const [groupList, memberships] = await Promise.all([listGroups(), listMemberships()])
   groups.value = groupList
+
+  // 申万二级 board names are best-effort: a fetch failure (or no sync yet)
+  // just leaves the board-group filter as a no-op rather than blocking the
+  // group / membership load that drives the rest of the view.
+  try {
+    const sectorBoards = await getSectorBoards("cn_sw_l2")
+    sectorBoardNames.value = new Set(sectorBoards.boards.map((b) => b.name))
+  } catch {
+    sectorBoardNames.value = new Set()
+  }
 
   // One request for the whole membership map (group_id ↔ instrument_id),
   // instead of a per-group fan-out that floods the server with N requests.
