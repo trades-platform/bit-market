@@ -599,11 +599,12 @@ class PortfolioApp(App):
     _PICKER_TYPES = (("ETF", "etf", "type:etf"), ("A股", "cn_stock", None))
 
     #: Group-name keywords pinned to the top of a category's list, in priority
-    #: order (e.g. ETF lists 持仓 / 精选 groups before the rest).
-    _PINNED_GROUP_KEYWORDS = ("持仓", "精选")
+    #: order — 持仓, then 精选, then any 观察* group (e.g. 观察-半导体, 观察1);
+    #: everything else keeps its original order via the stable sort.
+    _PINNED_GROUP_KEYWORDS = ("持仓", "精选", "观察")
 
     def _group_rank(self, name: str) -> int:
-        """Sort rank for a group name: pinned keywords first, others after."""
+        """Sort rank for a group name: 持仓 → 精选 → 观察* → others (stable)."""
         for rank, keyword in enumerate(self._PINNED_GROUP_KEYWORDS):
             if keyword in name:
                 return rank
@@ -614,9 +615,9 @@ class PortfolioApp(App):
 
         ETF starts with an "all holdings" entry; A股 exposes only its groups (its
         universe is too large to watch wholesale). Empty sections are dropped so
-        a category with no groups shows no lone header. Within a category, 持仓
-        and 精选 groups are pinned to the front (others keep their original
-        order via a stable sort).
+        a category with no groups shows no lone header. Within a category, 持仓 /
+        精选 / 观察* groups are pinned to the front in that order (others keep
+        their original order via a stable sort).
         """
         sections: list[tuple[str, list[tuple[str, str]]]] = []
         for title, type_, all_value in self._PICKER_TYPES:
