@@ -73,7 +73,7 @@ class _BatchFetch(Protocol):
         freq: str,
         start: datetime,
         adjust: str,
-        source: str,
+        source: str | None,
         market: str | None = None,
     ) -> dict[str, pd.DataFrame]: ...
 
@@ -84,7 +84,7 @@ def _default_batch_fetch(
     freq: str,
     start: datetime,
     adjust: str,
-    source: str,
+    source: str | None,
     market: str | None = None,
 ) -> dict[str, pd.DataFrame]:
     return batch_klines(
@@ -118,18 +118,24 @@ class MarketDataProvider:
         days = max(_MIN_LOOKBACK_DAYS, math.ceil(min_bars * per_bar))
         return datetime.now() - timedelta(days=days)
 
-    def _source_for_market(self, market: str | None) -> str:
-        """Route futures and 板块 domains to their backends; everything else default.
+    def _source_for_market(self, market: str | None) -> str | None:
+        """Route a market domain to its backend source, or ``None`` to auto-route.
 
         * ``cn_future*`` -> nanhua (futures).
         * A-share 板块 domains (``cn_industry`` … ``cn_sw_l3``) -> tdx; these are
           not in the default routing chain, so without this the provider would
           skip board names/codes.
+        * ``hk_stock`` / ``us_stock`` -> ``None`` (let core-data route the code
+          through its free-backend chain); tickflow does not serve these domains,
+          so pinning the default source yields "Does not support domain" and the
+          whole screen comes back empty.
         """
         if market and market.startswith("cn_future"):
             return _FUTURES_SOURCE
         if market in SECTOR_DOMAINS:
             return _SECTOR_SOURCE
+        if market in ("hk_stock", "us_stock"):
+            return None
         return self._source
 
     def fetch(
@@ -186,7 +192,12 @@ class MarketDataProvider:
         adjust = str(self._adjust)
         keys: dict[str, CacheKey] = {
             code: CacheKey(
-                source=self._source_for_market(markets.get(code)),
+                # Auto-routed domains (hk/us) fetch with source=None, but the
+                # cache's source column is NOT NULL — label them "default", the
+                # same convention the chart path uses for multi-backend routes,
+                # so HK/US entries share the cache instead of violating the
+                # constraint.
+                source=self._source_for_market(markets.get(code)) or "default",
                 market=markets.get(code),
                 code=code,
                 freq=freq,

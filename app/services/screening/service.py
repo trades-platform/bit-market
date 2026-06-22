@@ -546,6 +546,15 @@ class ScreeningService:
             for inst in instruments
             if inst.type == InstrumentType.FUTURES
         }
+        # HK / US equities must be routed through their own domain (the free-
+        # backend chain) — tickflow doesn't serve hk_stock/us_stock, so leaving
+        # them on the default source makes the whole screen come back empty.
+        # See MarketDataProvider._source_for_market.
+        for inst in instruments:
+            if inst.type == InstrumentType.HK_STOCK:
+                markets[inst.code] = "hk_stock"
+            elif inst.type == InstrumentType.US_STOCK:
+                markets[inst.code] = "us_stock"
         return name_by_code, markets, list(name_by_code)
 
     def _compute_single(
