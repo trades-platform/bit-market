@@ -891,10 +891,7 @@ onBeforeUnmount(() => {
         <h3 class="text-sm font-semibold text-gray-700">添加{{ labelOf(activeType) }}</h3>
         <p class="mt-1 text-xs text-gray-500">录入你要跟踪的代码与名称。</p>
         <form class="mt-4 space-y-3" @submit.prevent="handleCreate">
-          <div
-            class="grid gap-3"
-            :class="activeGroups.length > 0 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'"
-          >
+          <div class="grid gap-3 sm:grid-cols-3">
             <div class="flex flex-col">
               <label class="mb-1 text-xs font-medium text-gray-600" for="inst-code">代码</label>
               <input
@@ -916,7 +913,7 @@ onBeforeUnmount(() => {
                 class="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
               />
             </div>
-            <div v-if="activeGroups.length > 0" class="flex flex-col">
+            <div class="flex flex-col">
               <label class="mb-1 text-xs font-medium text-gray-600" for="inst-group">分组（可选）</label>
               <select
                 id="inst-group"
@@ -928,6 +925,9 @@ onBeforeUnmount(() => {
                   {{ group.name }}
                 </option>
               </select>
+              <p v-if="activeGroups.length === 0" class="mt-1 text-xs text-gray-400">
+                暂无{{ labelOf(activeType) }}分组，可在右侧「分组」新建。
+              </p>
             </div>
           </div>
           <p v-if="newCodeWarning" id="inst-code-warning" class="text-xs text-amber-600">{{ newCodeWarning }}</p>
