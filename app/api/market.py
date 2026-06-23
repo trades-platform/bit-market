@@ -481,7 +481,17 @@ async def get_quote_snapshot(
     """
     if market and market not in _VALID_MARKETS:
         raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
-    source = "nanhua" if market and market.startswith("cn_future") else None
+    if market and market.startswith("cn_future"):
+        source = "nanhua"
+    elif market in ("hk_stock", "us_stock"):
+        # tencent is the only free backend that serves a usable hk/us quote
+        # (name + last close); tdx returns nothing for these domains on quote, so
+        # pin a tencent-first source for THIS call. core-data routes per-domain
+        # across all ops and tencent is bad at hk/us K-lines (screening charts),
+        # so we must not reorder the shared domain route.
+        source = ["tencent", "tdx", "baidu"]
+    else:
+        source = None
 
     quotes: dict[str, QuoteSnapshot] = {}
 

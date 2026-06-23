@@ -136,6 +136,35 @@ def test_quote_us_stock_accepted_and_normalized(monkeypatch):
     assert quote["change_pct"] == 0.7
 
 
+def test_quote_hk_us_route_through_tencent(monkeypatch):
+    # hk_stock/us_stock have no usable quote on tdx (no name/price for these
+    # domains); tencent is the backend that serves them. /market/quote must pin a
+    # tencent-first source for the call so 标的管理 name auto-fill resolves —
+    # without touching the shared domain route (tencent is bad at hk/us K-lines,
+    # which screening depends on).
+    seen: dict = {}
+
+    def fake(code, market=None, source=None):
+        seen["source"] = source
+        chain = [source] if isinstance(source, str) else (source or [])
+        if "tencent" in chain:
+            return pd.Series({"name": "腾讯控股", "close": 414.8, "ratio": -1.2})
+        return pd.Series({"prev_close": 433.0})  # tdx-style: nothing usable
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params={"symbols": "00700", "market": "hk_stock"},
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quote = res.json()["quotes"]["00700"]
+    assert quote["name"] == "腾讯控股"
+    assert quote["price"] == 414.8
+    # Confirms tencent was pinned for the call, not the tdx-first domain route.
+    assert isinstance(seen["source"], list) and seen["source"][0] == "tencent"
+
+
 def test_quote_requires_auth():
     res = client.get("/api/v1/market/quote", params={"symbols": "600000.SH"})
     assert res.status_code == 401
