@@ -13,6 +13,7 @@ from tui.models import Instrument
 from tui.selection import (
     holdings_of_type,
     real_code,
+    sort_items_by_value,
     supported_group_types,
     supported_items,
 )
@@ -162,3 +163,78 @@ def test_client_cloud_error_on_500():
         await client.aclose()
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# Table sorting
+# --------------------------------------------------------------------------- #
+def _watch(code):
+    return supported_items([_inst(1, "cn_stock", code, code)])[0]
+
+
+def _items(*codes):
+    return [_watch(c) for c in codes]
+
+
+def test_sort_descending_by_value():
+    items = _items("a", "b", "c")
+    values = {"a": 2.0, "b": -1.0, "c": 0.5}
+    assert [it.code for it in sort_items_by_value(items, values, desc=True)] == [
+        "a",
+        "c",
+        "b",
+    ]
+
+
+def test_sort_ascending_by_value():
+    items = _items("a", "b", "c")
+    values = {"a": 2.0, "b": -1.0, "c": 0.5}
+    assert [it.code for it in sort_items_by_value(items, values, desc=False)] == [
+        "b",
+        "c",
+        "a",
+    ]
+
+
+def test_sort_missing_values_sink_last_regardless_of_direction():
+    items = _items("a", "b", "c", "d")
+    values = {"a": 1.0}  # b, c, d have no value yet (still loading)
+    # Descending: the one known value first, then the unknowns in input order.
+    assert [it.code for it in sort_items_by_value(items, values, desc=True)] == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+    # Ascending must still keep unknowns at the bottom, not flip them to the top.
+    assert [it.code for it in sort_items_by_value(items, values, desc=False)] == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+
+
+def test_sort_is_stable_for_ties():
+    items = _items("a", "b", "c", "d")
+    values = {"a": 1.0, "b": 1.0, "c": -2.0, "d": -2.0}
+    # a/b tie and c/d tie — input order must be preserved within each group.
+    assert [it.code for it in sort_items_by_value(items, values, desc=True)] == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+
+
+def test_sort_does_not_mutate_input():
+    items = _items("a", "b", "c")
+    values = {"a": 3.0, "b": 1.0, "c": 2.0}
+    result = sort_items_by_value(items, values, desc=True)
+    assert [it.code for it in result] == ["a", "c", "b"]
+    # The original list is untouched (sorting reassigns _items, never sorts in place).
+    assert [it.code for it in items] == ["a", "b", "c"]
+
+
+def test_sort_empty_items():
+    assert sort_items_by_value([], {"a": 1.0}, desc=True) == []

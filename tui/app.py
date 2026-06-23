@@ -3,7 +3,9 @@
 This is the only module that imports Textual. It composes a live ``DataTable``
 of quotes and locally computed moving averages. A top bar offers a mouse-driven
 source picker (ETF / A股 / each group, in a centered popup) and a refresh button;
-``r`` refreshes and ``q`` quits. Symbols are shown with their web codes; realtime
+``r`` refreshes and ``q`` quits. Sort the table by Chg% / Dev% by clicking the
+marked ``↕`` column headers (desc → asc → 原序 on repeated clicks). Symbols are
+shown with their web codes; realtime
 subscription uses the resolved real codes. There is no P&L or trading-signal
 column in v1.
 """
@@ -38,6 +40,7 @@ from tui.realtime import RealtimeFeed
 from tui.selection import (
     WatchItem,
     holdings_of_type,
+    sort_items_by_value,
     supported_group_types,
     tickflow_symbol,
 )
@@ -52,6 +55,11 @@ _COLUMNS = (
     ("AvgPx", "vwap"),
     ("Dev%", "dev"),
 )
+
+#: Display label for each sortable column, shown as a status-bar suffix and
+#: used to tell which headers are click-to-sort. Keys map to the cached float
+#: dicts on ``PortfolioApp`` (``chg`` -> ``_last_chg``, ``dev`` -> ``_last_dev``).
+_SORT_LABELS = {"chg": "Chg%", "dev": "Dev%"}
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -549,6 +557,20 @@ class PortfolioApp(App):
         # recomputed whenever either side updates (they arrive on separate paths)
         self._last_price: dict[str, float] = {}
         self._last_vwap: dict[str, float] = {}
+        # latest numeric Chg% / Dev% per web code, cached so header-click
+        # sorting can rank rows without re-parsing the formatted cell strings
+        self._last_chg: dict[str, float] = {}
+        self._last_dev: dict[str, float] = {}
+        # immutable input order (the API/group order); ``_items`` is reordered by
+        # the active sort, so reverting to 原序 needs the original sequence kept
+        self._items_base: list[WatchItem] = []
+        # active sort mode: ``None`` for 原序, else ``(column_key, descending)``.
+        # Persists across selections so switching groups keeps your sort; the
+        # table only re-renders/sorts on demand or on a refresh, never per tick.
+        self._sort_col: str | None = None
+        self._sort_desc: bool = True
+        # base status message; the sort indicator is appended in _render_status
+        self._status_msg: str = "加载中…"
 
     def compose(self) -> ComposeResult:
         yield Horizontal(
@@ -559,6 +581,9 @@ class PortfolioApp(App):
         yield Static("加载中…", id="status")
         table = DataTable(id="quotes", zebra_stripes=True, cursor_type="row")
         for label, key in _COLUMNS:
+            # Mark the sortable columns so it's clear which headers click-to-sort.
+            if key in _SORT_LABELS:
+                label = f"{label} ↕"
             table.add_column(label, key=key)
         yield table
         yield Footer()
@@ -571,6 +596,15 @@ class PortfolioApp(App):
             await self._feed.stop()
 
     def _set_status(self, text: str) -> None:
+        self._status_msg = text
+        self._render_status()
+
+    def _render_status(self) -> None:
+        """Show the latest status message with the active sort appended."""
+        text = self._status_msg
+        if self._sort_col is not None:
+            arrow = "↓" if self._sort_desc else "↑"
+            text = f"{text}  ·  排序 {_SORT_LABELS[self._sort_col]} {arrow}"
         self.query_one("#status", Static).update(text)
 
     async def _load_sources(self) -> None:
@@ -660,6 +694,25 @@ class PortfolioApp(App):
         if item is not None:
             self.push_screen(DetailScreen(item))
 
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        """Click a sortable column header (Chg% / Dev%) to sort by it.
+
+        Clicking a column sorts it descending first; clicking the already-active
+        column cycles desc → asc → 原序 (a third click clears the sort and
+        restores the original input order).
+        """
+        col = event.column_key.value
+        if col not in _SORT_LABELS:
+            return
+        if col != self._sort_col:
+            self._sort_col = col
+            self._sort_desc = True
+        elif self._sort_desc:
+            self._sort_desc = False  # desc -> asc
+        else:
+            self._sort_col = None  # asc -> 原序
+        self._apply_sort()
+
     def _on_picker_dismissed(self, value: str | None) -> None:
         """Apply the selection chosen in the popup (or do nothing on cancel)."""
         if value:
@@ -674,6 +727,18 @@ class PortfolioApp(App):
     def action_refresh(self) -> None:
         if self._items:
             self._refresh_quotes()
+
+    def _apply_sort(self) -> None:
+        """Reorder ``_items`` by the active sort column (or revert) and redraw."""
+        if self._sort_col is None:
+            self._items = list(self._items_base)
+        else:
+            values = {"chg": self._last_chg, "dev": self._last_dev}[self._sort_col]
+            self._items = sort_items_by_value(
+                self._items_base, values, self._sort_desc
+            )
+        self._render_table()
+        self._render_status()
 
     async def _apply_selection(self, value: str) -> None:
         """Resolve the chosen source into watch items and (re)populate."""
@@ -693,6 +758,7 @@ class PortfolioApp(App):
             return
 
         self._items = items
+        self._items_base = list(items)
         self._real_by_web = {it.code: tickflow_symbol(it.code) for it in items}
         # Map both the suffixed tickflow symbol and the bare code back to the web
         # code, so realtime lookups tolerate either form the server echoes.
@@ -705,6 +771,8 @@ class PortfolioApp(App):
         self._cells = {}
         self._last_price = {}
         self._last_vwap = {}
+        self._last_chg = {}
+        self._last_dev = {}
         self._render_table()
 
         if not items:
@@ -756,6 +824,10 @@ class PortfolioApp(App):
                 "change_pct": snap.change_pct,
             }
             self._update_row(table, code, snap.price, pct)
+        # A snapshot refresh brings fresh values, so re-rank if a sort is active
+        # (realtime ticks alone only update cells in place, never the order).
+        if self._sort_col is not None:
+            self._apply_sort()
 
     @work(exclusive=True, group="vwap")
     async def _refresh_vwap(self) -> None:
@@ -851,6 +923,7 @@ class PortfolioApp(App):
             self._update_deviation(web_code)
         c = _to_float(change_pct)
         if c is not None:
+            self._last_chg[web_code] = c
             self._set_cell(web_code, "chg", _fmt(c))
 
     def _update_deviation(self, web_code: str) -> None:
@@ -860,6 +933,7 @@ class PortfolioApp(App):
         if price is None or not vwap:
             return
         dev = (price - vwap) / vwap * 100
+        self._last_dev[web_code] = dev
         self._set_cell(web_code, "dev", f"{dev:+.2f}")
 
     # -- table rendering & filtering ----------------------------------------

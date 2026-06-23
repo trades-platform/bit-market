@@ -50,6 +50,31 @@ def holdings_of_type(holdings: list[Instrument], type_: str) -> list[WatchItem]:
     return supported_items([h for h in holdings if h.type == type_])
 
 
+def sort_items_by_value(
+    items: list[WatchItem],
+    values: dict[str, float],
+    desc: bool,
+) -> list[WatchItem]:
+    """Stable-order ``items`` by a per-code numeric value.
+
+    Used to sort the watch table by a computed column (e.g. Chg% or Dev%).
+    Codes without a value yet (still loading) always sink to the bottom
+    regardless of direction, so half-populated tables don't surface blanks at
+    the top. Input order is otherwise preserved (Python's sort is stable), so
+    ties keep their original position.
+    """
+    present: list[tuple[WatchItem, float]] = []
+    missing: list[WatchItem] = []
+    for it in items:
+        value = values.get(it.code)
+        if value is None:
+            missing.append(it)
+        else:
+            present.append((it, value))
+    present.sort(key=lambda iv: iv[1], reverse=desc)
+    return [it for it, _ in present] + missing
+
+
 def real_code(web_code: str, market: str | None = None) -> str:
     """Resolve a display (web) code to the real code used for subscription."""
     real, _domain = symbol_resolver.resolve(web_code, market)
