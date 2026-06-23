@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 #: Environment overrides take precedence over the config file.
@@ -20,10 +20,26 @@ ENV_API_URL = "BITMARKET_API_URL"
 ENV_TOKEN = "BITMARKET_TOKEN"
 ENV_TICKFLOW_KEY = "TICKFLOW_API_KEY"
 ENV_TICKFLOW_URL = "TICKFLOW_BASE_URL"
+#: 1min momentum scanner knobs (``[tui.momentum]``); env overrides the file.
+ENV_MOMENTUM_STRIP_BARS = "BITMARKET_TUI_MOMENTUM_STRIP_BARS"
+ENV_MOMENTUM_TURN_CONFIRM_N = "BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N"
 
 
 class ConfigError(Exception):
     """Raised when required configuration is missing or malformed."""
+
+
+@dataclass(frozen=True)
+class MomentumConfig:
+    """User-tunable knobs for the 1min momentum scanner (design D6).
+
+    ``strip_bars``: how many recent 1min bars the scanner column strip shows.
+    ``turn_confirm_n``: bars of sustained move required to confirm a 转多/走弱
+    badge. Structural weights are fixed (not configurable) for v1.
+    """
+
+    strip_bars: int = 30
+    turn_confirm_n: int = 3
 
 
 @dataclass(frozen=True)
@@ -34,6 +50,7 @@ class TuiConfig:
     token: str
     tickflow_api_key: str | None = None
     tickflow_base_url: str | None = None
+    momentum: MomentumConfig = field(default_factory=MomentumConfig)
 
 
 def default_config_dir() -> Path:
@@ -59,6 +76,49 @@ def _read_file(path: Path) -> dict[str, object]:
             return tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as exc:  # pragma: no cover - rare
         raise ConfigError(f"Failed to read config file {path}: {exc}") from exc
+
+
+def _parse_pos_int(value: object, label: str) -> int:
+    """Coerce ``value`` to a positive int, rejecting bools/floats/non-integers.
+
+    TOML yields native types (an int stays an int, a float stays a float), while
+    env vars are always strings; both paths must land on a positive integer or
+    raise :class:`ConfigError`.
+    """
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ConfigError(f"{label} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        ivalue = value
+    else:
+        try:
+            ivalue = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise ConfigError(f"{label} must be an integer, got {value!r}") from None
+    if ivalue < 1:
+        raise ConfigError(f"{label} must be a positive integer, got {ivalue}")
+    return ivalue
+
+
+def _momentum_config(
+    data: dict[str, object], env: dict[str, str]
+) -> MomentumConfig:
+    """Resolve ``[tui.momentum]`` with env > file > default precedence."""
+    section = data.get("tui")
+    sub = section.get("momentum") if isinstance(section, dict) else None
+    table: dict[str, object] = sub if isinstance(sub, dict) else {}
+
+    def resolve(env_key: str, file_key: str, default: int) -> int:
+        raw_env = env.get(env_key)
+        if raw_env and raw_env.strip():
+            return _parse_pos_int(raw_env.strip(), env_key)
+        if file_key in table:
+            return _parse_pos_int(table[file_key], f"[tui.momentum] {file_key}")
+        return default
+
+    return MomentumConfig(
+        strip_bars=resolve(ENV_MOMENTUM_STRIP_BARS, "strip_bars", 30),
+        turn_confirm_n=resolve(ENV_MOMENTUM_TURN_CONFIRM_N, "turn_confirm_n", 3),
+    )
 
 
 def load_config(
@@ -108,6 +168,7 @@ def load_config(
         token=token,
         tickflow_api_key=pick(ENV_TICKFLOW_KEY, "tickflow_api_key"),
         tickflow_base_url=pick(ENV_TICKFLOW_URL, "tickflow_base_url"),
+        momentum=_momentum_config(data, env),
     )
 
 

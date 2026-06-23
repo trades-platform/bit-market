@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -33,6 +34,7 @@ from textual.widgets.option_list import Option
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
 from core_data import get_kline
+from tui import momentum as mom
 from tui.client import AuthError, BitMarketClient, CloudError
 from tui.config import TuiConfig, load_last_selection, save_last_selection
 from tui.models import Group
@@ -40,6 +42,7 @@ from tui.realtime import RealtimeFeed
 from tui.selection import (
     WatchItem,
     holdings_of_type,
+    sort_items_by_momentum,
     sort_items_by_value,
     supported_group_types,
     tickflow_symbol,
@@ -54,12 +57,14 @@ _COLUMNS = (
     ("Chg%", "chg"),
     ("AvgPx", "vwap"),
     ("Dev%", "dev"),
+    ("1min动量", "mom"),
 )
 
 #: Display label for each sortable column, shown as a status-bar suffix and
 #: used to tell which headers are click-to-sort. Keys map to the cached float
-#: dicts on ``PortfolioApp`` (``chg`` -> ``_last_chg``, ``dev`` -> ``_last_dev``).
-_SORT_LABELS = {"chg": "Chg%", "dev": "Dev%"}
+#: dicts on ``PortfolioApp`` (``chg`` -> ``_last_chg``, ``dev`` -> ``_last_dev``,
+#: ``mom`` -> ``_last_mom``).
+_SORT_LABELS = {"chg": "Chg%", "dev": "Dev%", "mom": "1min动量"}
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -351,6 +356,106 @@ def _compute_ma_streaks(web_code: str) -> dict[str, _MaSignals]:
     return {label: fut.result() for label, fut in futures.items()}
 
 
+#: 1min momentum scanner cadence and fetch windows (design D5).
+_MOM_RECOMPUTE_INTERVAL = 2.0  # drain dirty codes off the UI thread
+_MOM_CORRECT_INTERVAL = 300.0  # resync rolling buffers from the kline source
+_MOM_SEED_START = "-1d"  # one trading day warms MA60 + leaves a strip_bars tail
+#: Extra bars retained beyond ``strip_bars`` so MA60 (period 60) + ATR stay warm
+#: across the visible strip.
+_MOM_WARM_MARGIN = 80
+
+#: Rich markup style per badge verdict (design D4 / open-question default):
+#: actionable turns bold, mature/informational states dim.
+_MOM_BADGE_STYLE = {
+    mom.TURN_UP: "bold",
+    mom.TURN_DOWN: "bold",
+    mom.STRONG: "dim",
+    mom.WEAK: "dim",
+    mom.FLAT: "",
+}
+
+#: Sort-action rank per badge (0 = 转多, 1 = 走弱, 2 = other).
+_MOM_ACTION_RANK = {mom.TURN_UP: 0, mom.TURN_DOWN: 1}
+
+
+def _momentum_sort_key(badge_text: str, window: list[float]) -> tuple[int, float]:
+    """Sort key for the ``1min动量`` column: actionable badges first, then |score|."""
+    rank = _MOM_ACTION_RANK.get(badge_text, 2)
+    last = window[-1] if window else 0.0
+    return (rank, -abs(last))
+
+
+def _factor_series(
+    bars: list[tuple[float, float, float]],
+) -> tuple[list[float], list[float], list[float], list[float], list[float]] | None:
+    """Derive the four MA factor series from HLC bars via ``core_ti``.
+
+    ``bars`` is a list of ``(high, low, close)`` 1min bars. Returns
+    ``(ma60_line, cross_state, ma20_angle, ma60_angle, close)`` as plain lists
+    (NaN where not warmed), or ``None`` if too few bars. ``ma_angle`` is
+    ATR-normalized, so high/low are required — hence HLC, not close alone.
+    """
+    if len(bars) < _CROSS_SLOW + 2:
+        return None
+    highs = [b[0] for b in bars]
+    lows = [b[1] for b in bars]
+    closes = [b[2] for b in bars]
+    df = pd.DataFrame({"high": highs, "low": lows, "close": closes})
+    engine = get_engine()
+    engine.sma(df, period=_CROSS_SLOW)  # SMA(60)
+    ma60 = df[indicator_column("sma", period=_CROSS_SLOW)].tolist()
+    engine.ma_cross(df, fast=_CROSS_FAST, slow=_CROSS_SLOW)
+    cross = df[indicator_column("ma_cross", fast=_CROSS_FAST, slow=_CROSS_SLOW)].tolist()
+    engine.ma_angle(df, ma_period=_CROSS_FAST)
+    engine.ma_angle(df, ma_period=_CROSS_SLOW)
+    a20 = df[indicator_column("ma_angle", ma_period=_CROSS_FAST)].tolist()
+    a60 = df[indicator_column("ma_angle", ma_period=_CROSS_SLOW)].tolist()
+    return ma60, cross, a20, a60, closes
+
+
+def _compute_momentum(
+    bars: list[tuple[float, float, float]], strip_bars: int, n: int
+) -> tuple[list[float], str, dict[str, list[int]]] | None:
+    """Combine the four factors into a composite window + badge + per-factor votes.
+
+    Returns ``(window_scores, badge, votes_window)`` over the last ``strip_bars``
+    bars, or ``None`` if the series is too short to compute. ``votes_window`` is
+    the per-factor ±1/0 series (also last ``strip_bars``) for the drill-in panel.
+    """
+    factors = _factor_series(bars)
+    if factors is None:
+        return None
+    ma60, cross, a20, a60, close = factors
+    votes = mom.factor_votes(close, ma60, cross, a20, a60)
+    scores = mom.composite_scores(close, ma60, cross, a20, a60)
+    if not scores:
+        return None
+    window = scores[-strip_bars:]
+    votes_window = {key: vals[-strip_bars:] for key, vals in votes.items()}
+    return window, mom.badge(window, n), votes_window
+
+
+def _fetch_1m_bars(web_code: str) -> list[tuple[float, float, float]]:
+    """Recent 1min ``(high, low, close)`` bars for seeding/correcting a buffer."""
+    try:
+        df = get_kline(web_code, "1m", start=_MOM_SEED_START)
+    except Exception:
+        return []
+    if df is None or df.empty or "close" not in df.columns:
+        return []
+    bars: list[tuple[float, float, float]] = []
+    highs = df.get("high")
+    lows = df.get("low")
+    for i, c in enumerate(df["close"].tolist()):
+        if not pd.notna(c):
+            continue
+        close = float(c)
+        high = float(highs.iloc[i]) if highs is not None and pd.notna(highs.iloc[i]) else close
+        low = float(lows.iloc[i]) if lows is not None and pd.notna(lows.iloc[i]) else close
+        bars.append((high, low, close))
+    return bars
+
+
 class DetailScreen(ModalScreen[None]):
     """Per-instrument popup with live quote and extended indicators.
 
@@ -449,15 +554,11 @@ class DetailScreen(ModalScreen[None]):
         col = _color(chg_pct)
         price_txt = "-" if price is None else f"{price:.3f}"
         quote = (
-            f"[bold]实时行情[/bold]\n"
-            f"  现价   [{col}]{price_txt:>10}[/{col}]"
-            f"    涨跌   [{col}]{_signed(chg_amt):>9}[/{col}]"
-            f" ([{col}]{_fmt(chg_pct):>6}%[/{col}])\n"
-            f"  昨收   {_fmt(prev, 3):>10}"
-            f"    今开   {_fmt(s.get('open'), 3):>9}\n"
-            f"  最高   {_fmt(s.get('high'), 3):>10}"
-            f"    最低   {_fmt(s.get('low'), 3):>9}\n"
-            f"  成交量 {_fmt_int(s.get('volume')):>10}"
+            f"[bold]实时行情[/bold]  "
+            f"现价 [{col}]{price_txt}[/{col}]  "
+            f"涨跌 [{col}]{_signed(chg_amt)}[/{col}] ([{col}]{_fmt(chg_pct)}%[/{col}])\n"
+            f"今开 {_fmt(s.get('open'), 3)}  最高 {_fmt(s.get('high'), 3)}  "
+            f"最低 {_fmt(s.get('low'), 3)}  量 {_fmt_int(s.get('volume'))}"
         )
         st = self._streaks
         none4: _MaSignals = (None, None, None, None)
@@ -469,9 +570,6 @@ class DetailScreen(ModalScreen[None]):
             title="指标分析",
             title_style="bold",
             title_justify="left",
-            caption="MA60 +站上/−跌破  金叉死叉 +金叉/−死叉  角度 向上为正",
-            caption_style="dim",
-            caption_justify="left",
         )
         table.add_column("周期", justify="left")
         table.add_column("MA60", justify="right")
@@ -488,11 +586,10 @@ class DetailScreen(ModalScreen[None]):
                 _angle_part(angle60),
             )
 
-        hint = "[dim]Esc / 关闭 返回[/dim]"
         body = RenderGroup(
             Text.from_markup(quote),
             table,
-            Text.from_markup(hint),
+            app._render_momentum_panel(code),
         )
         self.query_one("#detail-body", Static).update(body)
 
@@ -571,6 +668,21 @@ class PortfolioApp(App):
         self._sort_desc: bool = True
         # base status message; the sort indicator is appended in _render_status
         self._status_msg: str = "加载中…"
+        # 1min momentum scanner state (design D5). Rolling 1min close buffers are
+        # aggregated from the realtime tick stream; the composite/badge/votes are
+        # recomputed off the UI thread when a bar closes.
+        mcfg = config.momentum
+        self._strip_bars: int = mcfg.strip_bars
+        self._turn_n: int = mcfg.turn_confirm_n
+        self._max_bars: int = self._strip_bars + _MOM_WARM_MARGIN
+        self._bar_buf: dict[str, list[tuple[float, float, float]]] = {}
+        self._bar_minute: dict[str, int] = {}
+        self._bar_forming: dict[str, tuple[float, float, float] | None] = {}
+        self._momentum: dict[str, tuple[list[float], str]] = {}
+        self._mom_votes: dict[str, dict[str, list[int]]] = {}
+        self._last_mom: dict[str, tuple[int, float]] = {}
+        self._bars_dirty: set[str] = set()
+        self._correcting: bool = False
 
     def compose(self) -> ComposeResult:
         yield Horizontal(
@@ -590,6 +702,10 @@ class PortfolioApp(App):
 
     async def on_mount(self) -> None:
         await self._load_sources()
+        # Drain closed 1min bars into recomputed momentum, and periodically resync
+        # the rolling buffers from the authoritative kline source (design D5).
+        self.set_interval(_MOM_RECOMPUTE_INTERVAL, self._drain_momentum)
+        self.set_interval(_MOM_CORRECT_INTERVAL, self._correct_bars)
 
     async def on_unmount(self) -> None:
         if self._feed is not None:
@@ -732,6 +848,10 @@ class PortfolioApp(App):
         """Reorder ``_items`` by the active sort column (or revert) and redraw."""
         if self._sort_col is None:
             self._items = list(self._items_base)
+        elif self._sort_col == "mom":
+            self._items = sort_items_by_momentum(
+                self._items_base, self._last_mom, self._sort_desc
+            )
         else:
             values = {"chg": self._last_chg, "dev": self._last_dev}[self._sort_col]
             self._items = sort_items_by_value(
@@ -773,6 +893,14 @@ class PortfolioApp(App):
         self._last_vwap = {}
         self._last_chg = {}
         self._last_dev = {}
+        # Reset the 1min momentum scanner for the new selection.
+        self._bar_buf = {}
+        self._bar_minute = {}
+        self._bar_forming = {}
+        self._momentum = {}
+        self._mom_votes = {}
+        self._last_mom = {}
+        self._bars_dirty.clear()
         self._render_table()
 
         if not items:
@@ -785,6 +913,7 @@ class PortfolioApp(App):
         self._refresh_quotes()
         await self._resubscribe()
         self._refresh_vwap()
+        await self._seed_bars()
 
     async def _resolve_items(self, value: str) -> list[WatchItem]:
         from tui.selection import supported_items
@@ -897,6 +1026,8 @@ class PortfolioApp(App):
                 price = q.get("price") or q.get("last")
             # Cache the raw tick so the detail screen can surface live fields.
             self._quote_raw[web] = q
+            # Fold the tick into the rolling 1min bar buffer (design D5).
+            self._ingest_tick(web, price)
             # Running intraday VWAP (成交均价) from today's turnover/volume.
             vwap = _avg_price(q.get("amount"), q.get("volume"))
             if vwap is not None:
@@ -936,6 +1067,134 @@ class PortfolioApp(App):
         self._last_dev[web_code] = dev
         self._set_cell(web_code, "dev", f"{dev:+.2f}")
 
+    # -- 1min momentum scanner ----------------------------------------------
+
+    def _ingest_tick(self, web_code: str, price: Any) -> None:
+        """Fold a realtime tick into this code's rolling 1min HLC buffer.
+
+        Bars close on minute boundaries: when the wall-clock minute advances, the
+        just-finished bar's (high, low, close) is appended (and the code marked
+        dirty for recompute). Within a minute the forming bar tracks the tick's
+        high/low/close. HLC (not close alone) because ``ma_angle`` is
+        ATR-normalized and ATR needs high/low.
+        """
+        p = _to_float(price)
+        if p is None:
+            return
+        minute = int(time.time() // 60)
+        cur = self._bar_minute.get(web_code)
+        forming = self._bar_forming.get(web_code)
+        if cur is None or forming is None:
+            self._bar_minute[web_code] = minute
+            self._bar_forming[web_code] = (p, p, p)
+            return
+        if cur != minute:
+            buf = self._bar_buf.setdefault(web_code, [])
+            buf.append(forming)
+            del buf[: max(0, len(buf) - self._max_bars)]
+            self._bars_dirty.add(web_code)
+            self._bar_minute[web_code] = minute
+            self._bar_forming[web_code] = (p, p, p)
+        else:
+            hi, lo, _ = forming
+            self._bar_forming[web_code] = (max(hi, p), min(lo, p), p)
+
+    async def _drain_momentum(self) -> None:
+        """Recompute momentum for codes whose 1min bar closed (off the UI thread)."""
+        if not self._bars_dirty:
+            return
+        dirty = sorted(self._bars_dirty)
+        self._bars_dirty.clear()
+        snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
+        results = await asyncio.to_thread(self._compute_batch, snapshots)
+        for code, (window, badge_text, votes) in results.items():
+            self._momentum[code] = (window, badge_text)
+            self._mom_votes[code] = votes
+            self._last_mom[code] = _momentum_sort_key(badge_text, window)
+            self._render_momentum_cell(code)
+        # Cells update in place each drain (no cursor jump); re-ranking by
+        # momentum happens on a refresh (r), mirroring the Chg%/Dev% columns.
+
+    def _compute_batch(
+        self, snapshots: dict[str, list[tuple[float, float, float]]]
+    ) -> dict[str, tuple[list[float], str, dict[str, list[int]]]]:
+        out: dict[str, tuple[list[float], str, dict[str, list[int]]]] = {}
+        for code, bars in snapshots.items():
+            res = _compute_momentum(bars, self._strip_bars, self._turn_n)
+            if res is not None:
+                out[code] = res
+        return out
+
+    async def _seed_bars(self) -> None:
+        """(Re)load each watch code's 1min HLC bars into its buffer, then recompute."""
+        for it in list(self._items):
+            bars = await asyncio.to_thread(_fetch_1m_bars, it.code)
+            if not bars:
+                continue
+            buf = self._bar_buf.setdefault(it.code, [])
+            buf.clear()
+            buf.extend(bars[-self._max_bars:])
+            self._bar_minute[it.code] = int(time.time() // 60)
+            self._bar_forming[it.code] = None
+            self._bars_dirty.add(it.code)
+        await self._drain_momentum()
+
+    async def _correct_bars(self) -> None:
+        """Periodically resync rolling buffers from the authoritative kline source."""
+        if self._correcting or not self._items:
+            return
+        self._correcting = True
+        try:
+            await self._seed_bars()
+        finally:
+            self._correcting = False
+
+    def _render_momentum_cell(self, web_code: str) -> None:
+        """Paint the ``1min动量`` cell from the latest composite strip + badge."""
+        res = self._momentum.get(web_code)
+        if res is None:
+            self._set_cell(web_code, "mom", "[dim]-[/dim]")
+            return
+        window, badge_text = res
+        strip = mom.render_strip(window, self._strip_bars)
+        style = _MOM_BADGE_STYLE.get(badge_text, "")
+        badge_md = f"[{style}]{badge_text}[/]" if style else badge_text
+        self._set_cell(web_code, "mom", f"{strip} {badge_md}")
+
+    def _render_momentum_panel(self, web_code: str) -> RenderGroup:
+        """1min momentum decomposition for the detail screen (composite + 4 factors)."""
+        res = self._momentum.get(web_code)
+        votes = self._mom_votes.get(web_code)
+        window, badge_text = res if res is not None else ([], mom.FLAT)
+        style = _MOM_BADGE_STYLE.get(badge_text, "")
+        badge_md = f"[{style}]{badge_text}[/]" if style else badge_text
+        total = window[-1] if window else 0.0
+        bullish = mom.stage(votes)[0] if votes else 0
+        header = Text.from_markup(
+            f"[bold]1min动量[/bold]  {badge_md}  综合 {total:+.1f}  阶段 {bullish}/4"
+        )
+        table = Table(
+            box=SIMPLE_HEAD,
+            padding=(0, 1),
+            expand=False,
+        )
+        table.add_column("因子", justify="left")
+        table.add_column("近况", justify="left")
+        table.add_column("现", justify="right")
+        for key, name in (
+            ("pos", "MA60位置"),
+            ("cross", "金叉死叉"),
+            ("a20", "MA20角度"),
+            ("a60", "MA60角度"),
+        ):
+            series = votes.get(key, []) if votes else []
+            last = series[-1] if series else 0
+            vote_md = (
+                "[red]+[/red]" if last > 0 else "[green]−[/green]" if last < 0 else "[dim]·[/dim]"
+            )
+            table.add_row(name, mom.render_vote_strip(series, self._strip_bars), vote_md)
+        return RenderGroup(header, table)
+
     # -- table rendering & filtering ----------------------------------------
 
     def _set_cell(self, web_code: str, column: str, text: str) -> None:
@@ -962,6 +1221,7 @@ class PortfolioApp(App):
                 cached.get("chg", "-"),
                 cached.get("vwap", "-"),
                 cached.get("dev", "-"),
+                cached.get("mom", "[dim]-[/dim]"),
                 key=it.code,
             )
 

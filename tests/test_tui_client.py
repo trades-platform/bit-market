@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import httpx
 import pytest
@@ -49,6 +50,70 @@ def test_config_env_overrides_file(tmp_path):
 def test_config_missing_raises(tmp_path):
     with pytest.raises(ConfigError):
         load_config(tmp_path / "absent.toml", env={})
+
+
+# --------------------------------------------------------------------------- #
+# [tui.momentum] scanner knobs
+# --------------------------------------------------------------------------- #
+def _cfg_with(tmp_path, body: str = "") -> Path:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'api_url = "https://example.com/api/v1"\n'
+        'token = "bmpat_filetoken"\n' + body
+    )
+    return cfg
+
+
+def test_momentum_defaults_when_section_absent(tmp_path):
+    config = load_config(_cfg_with(tmp_path), env={})
+    assert config.momentum.strip_bars == 30
+    assert config.momentum.turn_confirm_n == 3
+
+
+def test_momentum_file_values_override_defaults(tmp_path):
+    cfg = _cfg_with(tmp_path, "[tui.momentum]\nstrip_bars = 20\nturn_confirm_n = 5\n")
+    config = load_config(cfg, env={})
+    assert config.momentum.strip_bars == 20
+    assert config.momentum.turn_confirm_n == 5
+
+
+def test_momentum_env_overrides_file(tmp_path):
+    cfg = _cfg_with(tmp_path, "[tui.momentum]\nturn_confirm_n = 3\n")
+    config = load_config(
+        cfg,
+        env={"BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N": "5"},
+    )
+    assert config.momentum.turn_confirm_n == 5
+
+
+def test_momentum_invalid_values_raise(tmp_path):
+    # Non-positive, non-integer (float), and bool values are all rejected.
+    bad_bodies = [
+        "[tui.momentum]\nstrip_bars = 0\n",
+        "[tui.momentum]\nstrip_bars = 1.5\n",
+        "[tui.momentum]\nturn_confirm_n = true\n",
+        "[tui.momentum]\nstrip_bars = \"abc\"\n",
+    ]
+    for body in bad_bodies:
+        with pytest.raises(ConfigError):
+            load_config(_cfg_with(tmp_path, body), env={})
+
+
+def test_momentum_invalid_env_value_raises(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(
+            _cfg_with(tmp_path),
+            env={"BITMARKET_TUI_MOMENTUM_STRIP_BARS": "oops"},
+        )
+
+
+def test_momentum_nested_under_parent_table(tmp_path):
+    # The [tui.momentum] sub-table parses alongside the top-level credentials.
+    cfg = _cfg_with(tmp_path, "[tui.momentum]\nstrip_bars = 12\n")
+    config = load_config(cfg, env={})
+    assert config.api_url == "https://example.com/api/v1"
+    assert config.token == "bmpat_filetoken"
+    assert config.momentum.strip_bars == 12
 
 
 # --------------------------------------------------------------------------- #
