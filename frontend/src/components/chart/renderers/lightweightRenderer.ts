@@ -130,7 +130,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   // safety net so the current level is never lost.
   const lastPriceBadge = document.createElement("div")
   lastPriceBadge.style.cssText =
-    "position:absolute;z-index:21;pointer-events:none;right:4px;" +
+    "position:absolute;z-index:21;pointer-events:none;left:4px;" +
     "font-size:11px;font-weight:600;color:#fff;padding:1px 6px;border-radius:4px;" +
     "display:none;white-space:nowrap;transform:translateY(-50%);"
   el.appendChild(lastPriceBadge)
