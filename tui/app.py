@@ -282,6 +282,9 @@ _MA60_STREAK_PERIOD = 60
 #: MA20/MA60 golden/dead-cross periods (matches the server `ma_cross` screener).
 _CROSS_FAST = 20
 _CROSS_SLOW = 60
+#: ATR window for the momentum ``pos`` dead-band (matches ``ma_angle``'s default
+#: ``atr_period`` so the normalization and the band share one ATR).
+_ATR_PERIOD = 14
 #: (display label, core-data frequency, fetch window) for the MA60 streak section.
 #: Windows are bounded per timeframe to keep the intraday fetch light while still
 #: covering MA60 warm-up plus a long run of bars.
@@ -469,13 +472,14 @@ def _momentum_sort_key(badge_text: str, window: list[float]) -> tuple[int, float
 
 def _factor_series(
     bars: list[tuple[float, float, float]],
-) -> tuple[list[float], list[float], list[float], list[float], list[float]] | None:
-    """Derive the four MA factor series from HLC bars via ``core_ti``.
+) -> tuple[list[float], list[float], list[float], list[float], list[float], list[float]] | None:
+    """Derive the four MA factor series (plus ATR) from HLC bars via ``core_ti``.
 
-    ``bars`` is a list of ``(high, low, close)`` 1min bars. Returns
-    ``(ma60_line, cross_state, ma20_angle, ma60_angle, close)`` as plain lists
-    (NaN where not warmed), or ``None`` if too few bars. ``ma_angle`` is
-    ATR-normalized, so high/low are required — hence HLC, not close alone.
+    ``bars`` is a list of ``(high, low, close)`` bars. Returns
+    ``(ma60_line, cross_state, ma20_angle, ma60_angle, close, atr)`` as plain
+    lists (NaN where not warmed), or ``None`` if too few bars. ``ma_angle`` is
+    ATR-normalized, so high/low are required — hence HLC, not close alone; the
+    same ATR feeds the ``pos`` dead-band in :func:`tui.momentum.factor_votes`.
     """
     if len(bars) < _CROSS_SLOW + 2:
         return None
@@ -492,7 +496,9 @@ def _factor_series(
     engine.ma_angle(df, ma_period=_CROSS_SLOW)
     a20 = df[indicator_column("ma_angle", ma_period=_CROSS_FAST)].tolist()
     a60 = df[indicator_column("ma_angle", ma_period=_CROSS_SLOW)].tolist()
-    return ma60, cross, a20, a60, closes
+    engine.atr(df, period=_ATR_PERIOD)
+    atr = df[indicator_column("atr", period=_ATR_PERIOD)].tolist()
+    return ma60, cross, a20, a60, closes, atr
 
 
 def _compute_momentum(
@@ -507,9 +513,9 @@ def _compute_momentum(
     factors = _factor_series(bars)
     if factors is None:
         return None
-    ma60, cross, a20, a60, close = factors
-    votes = mom.factor_votes(close, ma60, cross, a20, a60)
-    scores = mom.composite_scores(close, ma60, cross, a20, a60)
+    ma60, cross, a20, a60, close, atr = factors
+    votes = mom.factor_votes(close, ma60, cross, a20, a60, atr)
+    scores = mom.composite_scores(close, ma60, cross, a20, a60, atr)
     if not scores:
         return None
     window = scores[-strip_bars:]

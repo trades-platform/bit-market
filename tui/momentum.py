@@ -7,28 +7,42 @@ responsible for turning a close series into the four factor series
 (``ma60`` line, ``cross_state``, ``ma20_angle``, ``ma60_angle``) via ``core_ti``
 and feeding them in.
 
-The composite blends four MA factors per bar with structural weights (design D1):
+The composite blends four MA factors per bar with structural weights (design D2),
+ordered slow/clean → fast/noisy so the noisier, less-confirmed factors carry the
+least weight:
 
-    MA60 position (close vs SMA60) .... ×2.0  (站上/跌破 — regime)
-    MA20/MA60 cross (golden/dead) ..... ×1.5  (金叉/死叉 — transition)
-    MA60 angle ....................... ×1.5  (structure slope)
-    MA20 angle ....................... ×1.0  (short momentum, noisiest)
+    MA60 angle ....................... ×2.0  (structure slope — slowest, cleanest)
+    MA20/MA60 cross (golden/dead) ..... ×1.5  (金叉/死叉 — confirmed transition)
+    MA60 position (close vs SMA60) .... ×1.0  (站上/跌破 — regime side; raw close*)
+    MA20 angle ....................... ×0.5  (short momentum — fastest, noisiest)
 
-Each factor votes ±1 (0 while not warmed up), so a fully-aligned bar scores ±6.
-The four factors flip fast→slow on a turn (MA20 angle → cross → MA60 angle → MA60
-position), so *how many are aligned* also reads the turn's maturity — surfaced by
-:func:`factor_votes` for the drill-in panel.
+Each factor votes ±1 (0 while not warmed up), so a fully-aligned bar scores ±5.
+The weighting favours the slowest, least-noisy factors (MA60 slope, the 20/60
+cross) so the composite's *sign* tracks confirmed structure rather than being
+whipped around by one tick; the faster factors add lead/early-warning but can't
+unilaterally flip the sign. :func:`factor_votes` exposes the per-factor votes for
+the drill-in panel (how many of the four align reads the turn's maturity).
+
+*``pos`` compares the raw, unsmoothed close to SMA60, so it would flip on any poke
+across the line; it is dead-banded by ATR (``POS_ATR_BAND``) to suppress that
+noise — see :func:`factor_votes`.
 """
 
 from __future__ import annotations
 
 from typing import Sequence
 
-#: Structural weights (design D1). Fixed for v1; not user-configurable.
-WEIGHT_POS = 2.0
+#: Structural weights (design D2). Fixed for v1; not user-configurable.
+#: Slowest/cleanest factor (MA60 slope) heaviest; noisiest (MA20 slope) lightest.
+WEIGHT_A60 = 2.0
 WEIGHT_CROSS = 1.5
-WEIGHT_A60 = 1.5
-WEIGHT_A20 = 1.0
+WEIGHT_POS = 1.0
+WEIGHT_A20 = 0.5
+
+#: ``pos`` dead-band: ignore price within this many ATRs of SMA60 so a single
+#: spike across the line doesn't flip the (noisy, unsmoothed-close) regime vote.
+#: 0 disables the band. Fixed for v1.
+POS_ATR_BAND = 0.15
 
 #: Badge verdicts.
 TURN_UP = "转多"
@@ -39,7 +53,7 @@ FLAT = "震荡"
 
 #: Eight-step block ramp for the strip, low→high magnitude.
 _BLOCKS = "▁▂▃▄▅▆▇█"
-_MAX_ABS = WEIGHT_POS + WEIGHT_CROSS + WEIGHT_A60 + WEIGHT_A20  # 6.0
+_MAX_ABS = WEIGHT_POS + WEIGHT_CROSS + WEIGHT_A60 + WEIGHT_A20  # 5.0
 
 #: Muted up/down hues (One Dark palette) — softer than ANSI red/green so the
 #: dense 1min动量 strip reads clearly without looking garish on a dark theme
@@ -66,12 +80,23 @@ def _sign(value: float | None) -> int:
     return 0
 
 
+def _to_float(value: float | None) -> float | None:
+    """``float(value)`` or ``None`` for ``None`` / NaN / non-numeric."""
+    try:
+        v = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
+
+
 def factor_votes(
     close: Sequence[float],
     ma60: Sequence[float],
     cross_state: Sequence[float],
     ma20_angle: Sequence[float],
     ma60_angle: Sequence[float],
+    atr: Sequence[float] | None = None,
+    pos_band: float = POS_ATR_BAND,
 ) -> dict[str, list[int]]:
     """Per-bar ±1/0 vote for each of the four factors (aligned by index).
 
@@ -80,16 +105,27 @@ def factor_votes(
     is the golden(+1)/dead(−1) cross state; ``a20``/``a60`` are the angle signs.
     The drill-in panel uses these to show each factor's recent strip and the turn
     stage (how many of the four are bullish).
+
+    ``pos`` uses the raw (unsmoothed) close, so a single spike can poke it across
+    SMA60. When an ``atr`` series is supplied, ``pos`` votes 0 inside a dead-band
+    of ``pos_band`` ATRs around SMA60 (``|close − SMA60| ≤ pos_band·ATR``), so the
+    regime vote only flips on a decisive break, not on noise. Omitting ``atr`` (or
+    ``pos_band`` ≤ 0) keeps the bare-sign behaviour.
     """
     n = min(len(close), len(ma60), len(cross_state), len(ma20_angle), len(ma60_angle))
     pos: list[int] = []
     cross: list[int] = []
     a20: list[int] = []
     a60: list[int] = []
+    atr_seq = atr if (atr is not None and pos_band > 0) else None
     for i in range(n):
         c = close[i]
         m = ma60[i]
         side = _sign(c - m) if c is not None and m is not None else 0
+        if side != 0 and atr_seq is not None and i < len(atr_seq):
+            a = _to_float(atr_seq[i])
+            if a is not None and a > 0 and abs(float(c) - float(m)) <= pos_band * a:
+                side = 0
         pos.append(side)
         cross.append(_sign(cross_state[i]))
         a20.append(_sign(ma20_angle[i]))
@@ -103,13 +139,16 @@ def composite_scores(
     cross_state: Sequence[float],
     ma20_angle: Sequence[float],
     ma60_angle: Sequence[float],
+    atr: Sequence[float] | None = None,
+    pos_band: float = POS_ATR_BAND,
 ) -> list[float]:
-    """Per-bar structural composite in −6..+6 (design D1).
+    """Per-bar structural composite in −5..+5 (design D2).
 
-    Each bar: ``2·pos + 1.5·cross + 1.5·a60 + 1.0·a20`` where each factor is its
-    ±1/0 vote. Not-yet-warmed factors vote 0, so the range narrows during warmup.
+    Each bar: ``2·a60 + 1.5·cross + 1·pos + 0.5·a20`` where each factor is its
+    ±1/0 vote (``pos`` dead-banded by ``atr``; see :func:`factor_votes`).
+    Not-yet-warmed factors vote 0, so the range narrows during warmup.
     """
-    votes = factor_votes(close, ma60, cross_state, ma20_angle, ma60_angle)
+    votes = factor_votes(close, ma60, cross_state, ma20_angle, ma60_angle, atr, pos_band)
     scores: list[float] = []
     for i in range(len(votes["pos"])):
         scores.append(
@@ -157,7 +196,7 @@ def badge(scores: Sequence[float], n: int) -> str:
 def render_strip(scores: Sequence[float], width: int = 30) -> str:
     """Compact Rich-markup strip of the last ``width`` composite bars.
 
-    One block glyph per bar (``▁▂▃▄▅▆▇█`` by |score|, clamped to the ±6 range),
+    One block glyph per bar (``▁▂▃▄▅▆▇█`` by |score|, clamped to the ±5 range),
     colored by the A-share convention (red for score > 0 = 多/强, green for < 0 =
     空/弱, white at exactly 0). A ``│`` marks the most recent zero-cross so the
     turn is visually located. The string is ready to drop into a DataTable cell.

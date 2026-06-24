@@ -18,28 +18,28 @@ def _plain(markup: str) -> str:
 
 # --- composite_scores -------------------------------------------------------
 
-def test_all_bullish_bar_scores_plus_six():
+def test_all_bullish_bar_scores_plus_five():
     # close > ma60, golden cross, both angles up -> every factor votes +1.
     close = [11.0, 11.0]
     ma60 = [10.0, 10.0]
     cross = [1.0, 1.0]
     a20 = [0.5, 0.5]
     a60 = [0.5, 0.5]
-    assert M.composite_scores(close, ma60, cross, a20, a60) == [6.0, 6.0]
+    assert M.composite_scores(close, ma60, cross, a20, a60) == [5.0, 5.0]
 
 
-def test_all_bearish_bar_scores_minus_six():
+def test_all_bearish_bar_scores_minus_five():
     close = [9.0, 9.0]
     ma60 = [10.0, 10.0]
     cross = [-1.0, -1.0]
     a20 = [-0.5, -0.5]
     a60 = [-0.5, -0.5]
-    assert M.composite_scores(close, ma60, cross, a20, a60) == [-6.0, -6.0]
+    assert M.composite_scores(close, ma60, cross, a20, a60) == [-5.0, -5.0]
 
 
 def test_partial_alignment_reflects_early_turn_stage():
     # MA20 angle + cross bullish; MA60 position + MA60 angle still bearish.
-    # 2*(−1) + 1.5*(+1) + 1.5*(−1) + 1.0*(+1) = −1.0  (structure unconfirmed)
+    # 1.0*(−1) + 1.5*(+1) + 2.0*(−1) + 0.5*(+1) = −1.0  (structure unconfirmed)
     close = [9.0]
     ma60 = [10.0]
     cross = [1.0]
@@ -55,8 +55,8 @@ def test_not_warmed_factor_votes_neutral():
     cross = [1.0]
     a20 = [0.5]
     a60 = [float("nan")]
-    # 2*(+1) + 1.5*(+1) + 1.5*0 + 1.0*(+1) = 4.5
-    assert M.composite_scores(close, ma60, cross, a20, a60) == [4.5]
+    # 1.0*(+1) + 1.5*(+1) + 2.0*0 + 0.5*(+1) = 3.0
+    assert M.composite_scores(close, ma60, cross, a20, a60) == [3.0]
 
 
 def test_factor_votes_align_by_index_and_sign():
@@ -68,6 +68,58 @@ def test_factor_votes_align_by_index_and_sign():
         [0.5, -0.5],
     )
     assert votes == {"pos": [-1, 1], "cross": [-1, 1], "a20": [-1, 1], "a60": [1, -1]}
+
+
+# --- pos ATR dead-band -------------------------------------------------------
+
+def test_pos_within_atr_band_votes_neutral():
+    # close 0.1 above ma60 with ATR 1.0 -> |diff|=0.1 <= 0.15*1.0 -> pos neutral.
+    votes = M.factor_votes(
+        close=[10.1],
+        ma60=[10.0],
+        cross_state=[1.0],
+        ma20_angle=[0.5],
+        ma60_angle=[0.5],
+        atr=[1.0],
+    )
+    assert votes["pos"] == [0]
+    # The other factors are unaffected by the band.
+    assert votes["cross"] == [1] and votes["a20"] == [1] and votes["a60"] == [1]
+
+
+def test_pos_outside_atr_band_keeps_sign():
+    # close 0.5 above ma60 with ATR 1.0 -> 0.5 > 0.15 -> decisive break, pos +1.
+    votes = M.factor_votes(
+        close=[10.5],
+        ma60=[10.0],
+        cross_state=[1.0],
+        ma20_angle=[0.5],
+        ma60_angle=[0.5],
+        atr=[1.0],
+    )
+    assert votes["pos"] == [1]
+
+
+def test_pos_band_disabled_without_atr():
+    # No atr series -> bare sign, a tiny poke across the line still votes.
+    votes = M.factor_votes([10.01], [10.0], [1.0], [0.5], [0.5])
+    assert votes["pos"] == [1]
+
+
+def test_pos_band_ignored_when_atr_nonpositive_or_nan():
+    # ATR 0 / NaN can't form a band -> fall back to the bare sign.
+    assert M.factor_votes([10.05], [10.0], [1.0], [0.5], [0.5], atr=[0.0])["pos"] == [1]
+    assert M.factor_votes(
+        [10.05], [10.0], [1.0], [0.5], [0.5], atr=[float("nan")]
+    )["pos"] == [1]
+
+
+def test_composite_forwards_atr_band_to_pos():
+    # With the band active pos drops out: 1.5*cross + 2.0*a60 + 0.5*a20 = 4.0.
+    scores = M.composite_scores(
+        [10.1], [10.0], [1.0], [0.5], [0.5], atr=[1.0]
+    )
+    assert scores == [4.0]
 
 
 # --- badge (asymmetric, N-bar confirmed) ------------------------------------
