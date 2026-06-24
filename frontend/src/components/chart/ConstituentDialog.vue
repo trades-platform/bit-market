@@ -31,6 +31,41 @@ const memberName = computed(() => {
 const loading = ref(false)
 const error = ref("")
 
+// ETFs are stored under a single `etf` type with no listing-market tag, so a
+// constituent's market has to be inferred from its code shape: A-shares are
+// 6-digit numeric, 港股 are 1-5 digit numeric, 美股 are alphabetic tickers. An
+// HK ETF holds 港股, which must be routed via hk_stock (tickflow can't serve
+// them) for both screening and the K-line wall — otherwise screens come back
+// empty and charts don't render. Constituents are homogeneous within one ETF,
+// so a majority vote over the loaded holdings picks the domain reliably.
+function marketOfCode(code: string): string {
+  const v = code.trim()
+  if (/^[A-Za-z.]+$/.test(v)) return "us_stock"
+  if (/^\d{1,5}$/.test(v)) return "hk_stock"
+  return "cn_stock"
+}
+const constituentMarket = computed<string>(() => {
+  const tally = new Map<string, number>()
+  for (const m of members.value) {
+    const k = marketOfCode(m.code)
+    tally.set(k, (tally.get(k) ?? 0) + 1)
+  }
+  let best = "cn_stock"
+  let max = -1
+  for (const [k, n] of tally) {
+    if (n > max) {
+      max = n
+      best = k
+    }
+  }
+  return best
+})
+// Only A-share constituents stay on the default backend with no hint (current
+// behaviour); 港股/美股 must carry their domain so screen/analysis route right.
+const screenMarket = computed<string | undefined>(() =>
+  constituentMarket.value === "cn_stock" ? undefined : constituentMarket.value,
+)
+
 // --- Screener catalog ---
 const screeners = ref<ScreenerDescriptor[]>([])
 const frequencies = ref<FrequencyOption[]>([])
@@ -314,6 +349,7 @@ async function run() {
         screener: l.screener,
         frequency: l.freq,
         params: l.params,
+        market: screenMarket.value,
       })
         .then((res) => {
           const m = new Map<string, number>()
@@ -346,7 +382,8 @@ function clearResults() {
   momentumError.value = ""
 }
 
-// 分析 over the constituent codes (plain A-shares — no market routing).
+// 分析 over the constituent codes, routed through the inferred constituent
+// market (hk_stock for an HK ETF, default A-share otherwise).
 let analysisReqId = 0
 async function analyze(tab: "quadrant" | "momentum") {
   const reqId = ++analysisReqId
@@ -362,7 +399,7 @@ async function analyze(tab: "quadrant" | "momentum") {
   if (tab === "quadrant") {
     analysisError.value = ""
     try {
-      const res = await runAnalysis({ group_ids: [], codes })
+      const res = await runAnalysis({ group_ids: [], codes, market: screenMarket.value })
       if (reqId !== analysisReqId) return
       // Ad-hoc codes come back with name=code; enrich from the loaded holdings.
       analysisRows.value = res.results.map((r) => ({ ...r, name: memberName.value.get(r.code) ?? r.name }))
@@ -379,7 +416,7 @@ async function analyze(tab: "quadrant" | "momentum") {
     momentumSortKey.value = "score"
     momentumSortDir.value = "desc"
     try {
-      const res = await runScreen({ group_ids: [], codes, screener: "momentum", frequency: "1d", params: {} })
+      const res = await runScreen({ group_ids: [], codes, screener: "momentum", frequency: "1d", params: {}, market: screenMarket.value })
       if (reqId !== analysisReqId) return
       momentumRows.value = res.results.map((r) => ({
         code: r.code,
@@ -668,7 +705,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
     </div>
 
     <!-- Child chart dialogs stack on top (z-50); we stay open underneath. -->
-    <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" market="cn_stock" @close="kline = null" />
-    <KlineGridModal v-if="showGrid" :title="`${name || code} 成分`" :items="batchItems.map((m) => ({ code: m.code, name: m.name, market: 'cn_stock' }))" @close="showGrid = false" />
+    <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" :market="constituentMarket" @close="kline = null" />
+    <KlineGridModal v-if="showGrid" :title="`${name || code} 成分`" :items="batchItems.map((m) => ({ code: m.code, name: m.name, market: constituentMarket }))" @close="showGrid = false" />
   </div>
 </template>
