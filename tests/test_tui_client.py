@@ -117,6 +117,78 @@ def test_momentum_nested_under_parent_table(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# [tui.momentum] period selection
+# --------------------------------------------------------------------------- #
+def test_momentum_period_defaults_to_1m(tmp_path):
+    config = load_config(_cfg_with(tmp_path), env={})
+    assert config.momentum.period == "1m"
+
+
+def test_momentum_period_from_file(tmp_path):
+    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "15m"\n')
+    config = load_config(cfg, env={})
+    assert config.momentum.period == "15m"
+
+
+def test_momentum_period_env_overrides_file(tmp_path):
+    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "5m"\n')
+    config = load_config(cfg, env={"BITMARKET_TUI_MOMENTUM_PERIOD": "30m"})
+    assert config.momentum.period == "30m"
+
+
+def test_momentum_period_invalid_file_value_raises(tmp_path):
+    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "7m"\n')
+    with pytest.raises(ConfigError):
+        load_config(cfg, env={})
+
+
+def test_momentum_period_invalid_env_value_raises(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(
+            _cfg_with(tmp_path),
+            env={"BITMARKET_TUI_MOMENTUM_PERIOD": "nope"},
+        )
+
+
+# --------------------------------------------------------------------------- #
+# UI-state persistence (selection + momentum period)
+# --------------------------------------------------------------------------- #
+def test_momentum_period_persist_roundtrip(tmp_path):
+    from tui.config import load_last_momentum_period, save_last_momentum_period
+
+    state = tmp_path / "tui_state.json"
+    assert load_last_momentum_period(state) is None
+    save_last_momentum_period("15m", state)
+    assert load_last_momentum_period(state) == "15m"
+
+
+def test_momentum_period_unsupported_stored_value_ignored(tmp_path):
+    import json as _json
+
+    from tui.config import load_last_momentum_period
+
+    state = tmp_path / "tui_state.json"
+    state.write_text(_json.dumps({"momentum_period": "7m"}))
+    assert load_last_momentum_period(state) is None
+
+
+def test_selection_and_period_persist_independently(tmp_path):
+    from tui.config import (
+        load_last_momentum_period,
+        load_last_selection,
+        save_last_momentum_period,
+        save_last_selection,
+    )
+
+    state = tmp_path / "tui_state.json"
+    save_last_selection("type:etf", state)
+    save_last_momentum_period("30m", state)
+    # Persisting one must not clobber the other.
+    assert load_last_selection(state) == "type:etf"
+    assert load_last_momentum_period(state) == "30m"
+
+
+# --------------------------------------------------------------------------- #
 # Selection filtering
 # --------------------------------------------------------------------------- #
 def _inst(id_, type_, code, name="x"):

@@ -23,6 +23,14 @@ ENV_TICKFLOW_URL = "TICKFLOW_BASE_URL"
 #: 1min momentum scanner knobs (``[tui.momentum]``); env overrides the file.
 ENV_MOMENTUM_STRIP_BARS = "BITMARKET_TUI_MOMENTUM_STRIP_BARS"
 ENV_MOMENTUM_TURN_CONFIRM_N = "BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N"
+ENV_MOMENTUM_PERIOD = "BITMARKET_TUI_MOMENTUM_PERIOD"
+
+#: Timeframes the momentum column may be computed on (design D1). The watch
+#: screen lets the user pick one of these; ``app.py`` maps each to a display
+#: label and fetch window. Keep this the single source of truth for *which*
+#: periods are valid so config and persistence validate against the same set.
+SUPPORTED_MOMENTUM_PERIODS = ("1m", "5m", "15m", "30m", "60m", "1d")
+DEFAULT_MOMENTUM_PERIOD = "1m"
 
 
 class ConfigError(Exception):
@@ -35,11 +43,14 @@ class MomentumConfig:
 
     ``strip_bars``: how many recent 1min bars the scanner column strip shows.
     ``turn_confirm_n``: bars of sustained move required to confirm a 转多/走弱
-    badge. Structural weights are fixed (not configurable) for v1.
+    badge. ``period``: the default timeframe the momentum column starts on (one
+    of :data:`SUPPORTED_MOMENTUM_PERIODS`); the user can switch it at runtime.
+    Structural weights are fixed (not configurable) for v1.
     """
 
     strip_bars: int = 30
     turn_confirm_n: int = 3
+    period: str = DEFAULT_MOMENTUM_PERIOD
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,14 @@ def _parse_pos_int(value: object, label: str) -> int:
     return ivalue
 
 
+def _parse_period(value: object, label: str) -> str:
+    """Coerce ``value`` to a supported momentum period or raise ``ConfigError``."""
+    if not isinstance(value, str) or value not in SUPPORTED_MOMENTUM_PERIODS:
+        allowed = ", ".join(SUPPORTED_MOMENTUM_PERIODS)
+        raise ConfigError(f"{label} must be one of {allowed}, got {value!r}")
+    return value
+
+
 def _momentum_config(
     data: dict[str, object], env: dict[str, str]
 ) -> MomentumConfig:
@@ -115,9 +134,18 @@ def _momentum_config(
             return _parse_pos_int(table[file_key], f"[tui.momentum] {file_key}")
         return default
 
+    def resolve_period() -> str:
+        raw_env = env.get(ENV_MOMENTUM_PERIOD)
+        if raw_env and raw_env.strip():
+            return _parse_period(raw_env.strip(), ENV_MOMENTUM_PERIOD)
+        if "period" in table:
+            return _parse_period(table["period"], "[tui.momentum] period")
+        return DEFAULT_MOMENTUM_PERIOD
+
     return MomentumConfig(
         strip_bars=resolve(ENV_MOMENTUM_STRIP_BARS, "strip_bars", 30),
         turn_confirm_n=resolve(ENV_MOMENTUM_TURN_CONFIRM_N, "turn_confirm_n", 3),
+        period=resolve_period(),
     )
 
 
@@ -177,25 +205,52 @@ def default_state_path() -> Path:
     return default_config_dir() / "tui_state.json"
 
 
-def load_last_selection(path: Path | None = None) -> str | None:
-    """Return the watch selection saved on the previous run, if any."""
-    path = default_state_path() if path is None else path
+def _load_state(path: Path) -> dict[str, object]:
+    """Read the persisted UI state map (empty dict on any read/parse failure)."""
     try:
         with path.open("rb") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError):
-        return None
-    selection = data.get("selection") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_state(updates: dict[str, object], path: Path) -> None:
+    """Merge ``updates`` into the persisted state (best-effort; failures ignored)."""
+    state = _load_state(path)
+    state.update(updates)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+    except OSError:  # pragma: no cover - best-effort persistence
+        pass
+
+
+def load_last_selection(path: Path | None = None) -> str | None:
+    """Return the watch selection saved on the previous run, if any."""
+    path = default_state_path() if path is None else path
+    selection = _load_state(path).get("selection")
     return selection if isinstance(selection, str) and selection else None
 
 
 def save_last_selection(selection: str | None, path: Path | None = None) -> None:
     """Persist the current watch selection (best-effort; failures are ignored)."""
     path = default_state_path() if path is None else path
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as fh:
-            json.dump({"selection": selection}, fh)
-    except OSError:  # pragma: no cover - best-effort persistence
-        pass
+    _save_state({"selection": selection}, path)
+
+
+def load_last_momentum_period(path: Path | None = None) -> str | None:
+    """Return the momentum period saved on the previous run, if still supported."""
+    path = default_state_path() if path is None else path
+    period = _load_state(path).get("momentum_period")
+    if isinstance(period, str) and period in SUPPORTED_MOMENTUM_PERIODS:
+        return period
+    return None
+
+
+def save_last_momentum_period(period: str | None, path: Path | None = None) -> None:
+    """Persist the active momentum period (best-effort; failures are ignored)."""
+    path = default_state_path() if path is None else path
+    _save_state({"momentum_period": period}, path)
 

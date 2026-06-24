@@ -50,6 +50,7 @@ class _StubClient:
 @pytest.fixture
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
@@ -135,7 +136,7 @@ async def test_drain_noop_without_dirty(app):
 
 async def test_seed_bars_loads_buffer_and_recomputes(app, monkeypatch):
     synthetic = _rising_bars(120)
-    monkeypatch.setattr(appmod, "_fetch_1m_bars", lambda code: synthetic)
+    monkeypatch.setattr(appmod, "_fetch_period_bars", lambda code, period: synthetic)
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
@@ -153,11 +154,11 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
         app._bar_buf["a"] = _rising_bars(50)  # stale / gapped buffer
         calls = {"n": 0}
 
-        def fake_fetch(code):
+        def fake_fetch(code, period):
             calls["n"] += 1
             return _rising_bars(120)
 
-        monkeypatch.setattr(appmod, "_fetch_1m_bars", fake_fetch)
+        monkeypatch.setattr(appmod, "_fetch_period_bars", fake_fetch)
         await app._correct_bars()
         assert calls["n"] == 1  # reconciled from the authoritative source
         assert len(app._bar_buf["a"]) == app._max_bars  # replaced, not appended
@@ -165,7 +166,9 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
 
 async def test_apply_selection_seeds_momentum(app, monkeypatch):
     """The full selection path awaits ``_seed_bars`` so the column populates."""
-    monkeypatch.setattr(appmod, "_fetch_1m_bars", lambda code: _rising_bars(120))
+    monkeypatch.setattr(
+        appmod, "_fetch_period_bars", lambda code, period: _rising_bars(120)
+    )
     monkeypatch.setattr(appmod, "save_last_selection", lambda *a, **k: None)
     items = [WatchItem("a", "a", "cn_stock")]
 
@@ -186,6 +189,90 @@ async def test_apply_selection_seeds_momentum(app, monkeypatch):
         assert app._items == items
         assert "a" in app._momentum  # seeded through the awaited path
         assert app._cells["a"]["mom"] != "[dim]-[/dim]"
+
+
+# --- selectable period (data sourcing) -------------------------------------
+
+def test_fetch_period_bars_uses_period_window(monkeypatch):
+    """Each period fetches its own freq + window from the kline source."""
+    import pandas as pd
+
+    captured: dict[str, str] = {}
+
+    def fake_get_kline(code, freq, start):
+        captured["freq"] = freq
+        captured["start"] = start
+        return pd.DataFrame({"high": [1.0], "low": [1.0], "close": [1.0]})
+
+    monkeypatch.setattr(appmod, "get_kline", fake_get_kline)
+    appmod._fetch_period_bars("a", "15m")
+    assert captured["freq"] == "15m"
+    assert captured["start"] == appmod._MOM_PERIODS["15m"][1]
+
+
+async def test_ticks_ignored_for_slower_period(app, monkeypatch):
+    """A non-1m period is kline-only: realtime ticks never form bars."""
+    clock = {"t": 1_700_000_000}
+    monkeypatch.setattr(appmod.time, "time", lambda: clock["t"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._period = "5m"
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        app._ingest_tick("a", 10.0)
+        clock["t"] += 120  # would have closed a 1m bar
+        app._ingest_tick("a", 10.8)
+        assert "a" not in app._bar_buf
+        assert "a" not in app._bar_forming
+        assert "a" not in app._bars_dirty
+
+
+async def test_apply_period_switches_and_reseeds_from_klines(app, monkeypatch):
+    """Switching period updates state and re-seeds the column from that interval."""
+    seen: dict[str, str] = {}
+
+    def fake_fetch(code, period):
+        seen["period"] = period
+        return _rising_bars(120)
+
+    monkeypatch.setattr(appmod, "_fetch_period_bars", fake_fetch)
+    monkeypatch.setattr(appmod, "save_last_momentum_period", lambda *a, **k: None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_period("15m")
+        assert app._period == "15m"
+        assert seen["period"] == "15m"  # sourced at the new interval
+        assert "a" in app._momentum
+        assert app._momentum_title() == "15min动量"
+
+
+async def test_one_minute_period_keeps_live_tick_path(app, monkeypatch):
+    """The default 1m period still aggregates ticks into closing bars."""
+    clock = {"t": 1_700_000_000}
+    monkeypatch.setattr(appmod.time, "time", lambda: clock["t"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app._period == "1m"
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        app._ingest_tick("a", 10.0)
+        clock["t"] += 120
+        app._ingest_tick("a", 10.8)  # closes the prior 1m bar
+        assert app._bar_buf["a"] == [(10.0, 10.0, 10.0)]
+        assert "a" in app._bars_dirty
+
+
+async def test_restore_period_adopts_persisted_choice(monkeypatch):
+    """On launch the column starts at the persisted period, not the config default."""
+    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: "30m")
+    restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
+    async with restored.run_test() as pilot:
+        await pilot.pause()
+        assert restored._period == "30m"  # config default is 1m
+        assert restored._momentum_title() == "30min动量"
 
 
 # --- detail-screen panel (5.4) ---------------------------------------------

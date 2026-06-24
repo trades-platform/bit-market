@@ -36,7 +36,14 @@ from app.services.screening.screener import bars_to_days
 from core_data import get_kline
 from tui import momentum as mom
 from tui.client import AuthError, BitMarketClient, CloudError
-from tui.config import TuiConfig, load_last_selection, save_last_selection
+from tui.config import (
+    SUPPORTED_MOMENTUM_PERIODS,
+    TuiConfig,
+    load_last_momentum_period,
+    load_last_selection,
+    save_last_momentum_period,
+    save_last_selection,
+)
 from tui.models import Group
 from tui.realtime import RealtimeFeed
 from tui.selection import (
@@ -164,6 +171,67 @@ class SourcePicker(ModalScreen[str | None]):
         option_list.highlighted = (
             highlighted if highlighted is not None else (first_selectable or 0)
         )
+        option_list.focus()
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        self.dismiss(event.option.id)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class PeriodPicker(ModalScreen[str | None]):
+    """Centered popup for choosing the momentum column's timeframe.
+
+    Lists the supported periods (1min .. 日线); the active one is highlighted.
+    Selecting an item dismisses with its core-data freq (e.g. ``"15m"``); ``Esc``
+    dismisses with ``None`` (no change).
+    """
+
+    CSS = """
+    PeriodPicker {
+        align: center middle;
+    }
+    #period-dialog {
+        width: 30;
+        height: auto;
+        max-height: 80%;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #period-title {
+        height: 1;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #period-list {
+        height: auto;
+        max-height: 20;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    def __init__(self, current: str | None) -> None:
+        super().__init__()
+        self._current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="period-dialog"):
+            yield Static("选择动量周期", id="period-title")
+            yield OptionList(id="period-list")
+
+    def on_mount(self) -> None:
+        option_list = self.query_one("#period-list", OptionList)
+        highlighted = 0
+        for index, (freq, (label, _window)) in enumerate(_MOM_PERIODS.items()):
+            option_list.add_option(Option(f"  {label}", id=freq))
+            if freq == self._current:
+                highlighted = index
+        option_list.highlighted = highlighted
         option_list.focus()
 
     def on_option_list_option_selected(
@@ -364,6 +432,20 @@ _MOM_SEED_START = "-1d"  # one trading day warms MA60 + leaves a strip_bars tail
 #: across the visible strip.
 _MOM_WARM_MARGIN = 80
 
+#: Selectable momentum periods (design D1): core-data freq -> (display label,
+#: seed/fetch window). Each window comfortably warms MA60 (60 bars) plus a
+#: ``strip_bars`` tail at that interval. The ``1m`` window matches the legacy
+#: ``_MOM_SEED_START``. Keys mirror :data:`SUPPORTED_MOMENTUM_PERIODS`.
+_MOM_PERIODS: dict[str, tuple[str, str]] = {
+    "1m": ("1min", _MOM_SEED_START),
+    "5m": ("5min", "-10d"),
+    "15m": ("15min", "-20d"),
+    "30m": ("30min", "-40d"),
+    "60m": ("60min", "-90d"),
+    "1d": ("日线", "-2y"),
+}
+assert tuple(_MOM_PERIODS) == SUPPORTED_MOMENTUM_PERIODS  # keep config + UI in sync
+
 #: Rich markup style per badge verdict (design D4 / open-question default):
 #: actionable turns bold, mature/informational states dim.
 _MOM_BADGE_STYLE = {
@@ -435,10 +517,13 @@ def _compute_momentum(
     return window, mom.badge(window, n), votes_window
 
 
-def _fetch_1m_bars(web_code: str) -> list[tuple[float, float, float]]:
-    """Recent 1min ``(high, low, close)`` bars for seeding/correcting a buffer."""
+def _fetch_period_bars(
+    web_code: str, period: str
+) -> list[tuple[float, float, float]]:
+    """Recent ``(high, low, close)`` bars at ``period`` for seeding/correcting a buffer."""
+    _label, start = _MOM_PERIODS.get(period, _MOM_PERIODS["1m"])
     try:
-        df = get_kline(web_code, "1m", start=_MOM_SEED_START)
+        df = get_kline(web_code, period, start=start)
     except Exception:
         return []
     if df is None or df.empty or "close" not in df.columns:
@@ -627,6 +712,7 @@ class PortfolioApp(App):
     """
     BINDINGS = [
         Binding("r", "refresh", "刷新"),
+        Binding("p", "period", "周期"),
         Binding("q", "quit", "退出"),
         Binding("ctrl+q", "quit", "退出", show=False),
     ]
@@ -674,6 +760,11 @@ class PortfolioApp(App):
         mcfg = config.momentum
         self._strip_bars: int = mcfg.strip_bars
         self._turn_n: int = mcfg.turn_confirm_n
+        #: Active momentum timeframe (one of ``_MOM_PERIODS``); seeded from config
+        #: and overridden by the persisted choice on startup. Drives both the data
+        #: source (``1m`` aggregates ticks; slower periods are kline-only) and the
+        #: column/badge/panel labels.
+        self._period: str = mcfg.period
         self._max_bars: int = self._strip_bars + _MOM_WARM_MARGIN
         self._bar_buf: dict[str, list[tuple[float, float, float]]] = {}
         self._bar_minute: dict[str, int] = {}
@@ -684,15 +775,26 @@ class PortfolioApp(App):
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
 
+    def _period_label(self) -> str:
+        """Display label for the active period (e.g. ``1m`` -> ``1min``)."""
+        return _MOM_PERIODS[self._period][0]
+
+    def _momentum_title(self) -> str:
+        """Momentum column / badge title for the active period (e.g. ``15min动量``)."""
+        return f"{self._period_label()}动量"
+
     def compose(self) -> ComposeResult:
         yield Horizontal(
             Button("监控：未选择 ▾", id="picker"),
+            Button(f"周期：{self._period_label()} ▾", id="period"),
             Button("刷新", id="refresh"),
             id="topbar",
         )
         yield Static("加载中…", id="status")
         table = DataTable(id="quotes", zebra_stripes=True, cursor_type="row")
         for label, key in _COLUMNS:
+            if key == "mom":
+                label = self._momentum_title()
             # Mark the sortable columns so it's clear which headers click-to-sort.
             if key in _SORT_LABELS:
                 label = f"{label} ↕"
@@ -701,6 +803,7 @@ class PortfolioApp(App):
         yield Footer()
 
     async def on_mount(self) -> None:
+        self._restore_period()
         await self._load_sources()
         # Drain closed 1min bars into recomputed momentum, and periodically resync
         # the rolling buffers from the authoritative kline source (design D5).
@@ -720,7 +823,12 @@ class PortfolioApp(App):
         text = self._status_msg
         if self._sort_col is not None:
             arrow = "↓" if self._sort_desc else "↑"
-            text = f"{text}  ·  排序 {_SORT_LABELS[self._sort_col]} {arrow}"
+            label = (
+                self._momentum_title()
+                if self._sort_col == "mom"
+                else _SORT_LABELS[self._sort_col]
+            )
+            text = f"{text}  ·  排序 {label} {arrow}"
         self.query_one("#status", Static).update(text)
 
     async def _load_sources(self) -> None:
@@ -794,12 +902,14 @@ class PortfolioApp(App):
         self.query_one("#picker", Button).label = f"监控：{label} ▾"
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Handle the top-bar buttons (open picker / refresh quotes)."""
+        """Handle the top-bar buttons (open picker / pick period / refresh)."""
         if event.button.id == "picker":
             self.push_screen(
                 SourcePicker(self._picker_sections(), self._selection),
                 self._on_picker_dismissed,
             )
+        elif event.button.id == "period":
+            self.action_period()
         elif event.button.id == "refresh":
             self.action_refresh()
 
@@ -839,6 +949,66 @@ class PortfolioApp(App):
         saved = load_last_selection()
         if saved:
             await self._apply_selection(saved)
+
+    def _restore_period(self) -> None:
+        """Adopt the persisted momentum period (falling back to the config default)."""
+        saved = load_last_momentum_period()
+        if saved and saved != self._period:
+            self._period = saved
+            self._update_period_label()
+            self._update_momentum_header()
+
+    def _update_period_label(self) -> None:
+        """Reflect the active period on the top period button."""
+        self.query_one("#period", Button).label = f"周期：{self._period_label()} ▾"
+
+    def _update_momentum_header(self) -> None:
+        """Re-label the momentum column header for the active period."""
+        table = self.query_one("#quotes", DataTable)
+        try:
+            table.columns["mom"].label = Text(f"{self._momentum_title()} ↕")
+        except KeyError:  # pragma: no cover - table not yet built
+            return
+        table.refresh(layout=True)
+
+    def action_period(self) -> None:
+        """Open the momentum-period picker."""
+        self.push_screen(PeriodPicker(self._period), self._on_period_dismissed)
+
+    def _on_period_dismissed(self, value: str | None) -> None:
+        """Apply the period chosen in the popup (or do nothing on cancel/no-op)."""
+        if value and value != self._period:
+            self.run_worker(self._apply_period(value))
+
+    async def _apply_period(self, period: str) -> None:
+        """Switch the momentum column to ``period``: persist, clear, re-seed."""
+        if period == self._period or period not in _MOM_PERIODS:
+            return
+        self._period = period
+        save_last_momentum_period(period)
+        self._update_period_label()
+        self._update_momentum_header()
+        # Drop the old timeframe's buffers/composite so nothing stale lingers.
+        self._bar_buf = {}
+        self._bar_minute = {}
+        self._bar_forming = {}
+        self._momentum = {}
+        self._mom_votes = {}
+        self._last_mom = {}
+        self._bars_dirty.clear()
+        for it in self._items:
+            self._set_cell(it.code, "mom", "[dim]-[/dim]")
+        if not self._items:
+            return
+        self._set_status(f"重新计算 {self._period_label()}动量…")
+        # Hold the correction guard so the periodic resync can't double-seed the
+        # freshly-cleared buffers concurrently mid-switch.
+        self._correcting = True
+        try:
+            await self._seed_bars()
+        finally:
+            self._correcting = False
+        self._set_status(f"监控 {len(self._items)} 个标的")
 
     def action_refresh(self) -> None:
         if self._items:
@@ -1078,6 +1248,10 @@ class PortfolioApp(App):
         high/low/close. HLC (not close alone) because ``ma_angle`` is
         ATR-normalized and ATR needs high/low.
         """
+        # Only the 1m column is built live from ticks; slower periods are
+        # kline-only and refresh on the correction cadence (design D2).
+        if self._period != "1m":
+            return
         p = _to_float(price)
         if p is None:
             return
@@ -1126,9 +1300,9 @@ class PortfolioApp(App):
         return out
 
     async def _seed_bars(self) -> None:
-        """(Re)load each watch code's 1min HLC bars into its buffer, then recompute."""
+        """(Re)load each watch code's HLC bars at the active period, then recompute."""
         for it in list(self._items):
-            bars = await asyncio.to_thread(_fetch_1m_bars, it.code)
+            bars = await asyncio.to_thread(_fetch_period_bars, it.code, self._period)
             if not bars:
                 continue
             buf = self._bar_buf.setdefault(it.code, [])
@@ -1150,7 +1324,7 @@ class PortfolioApp(App):
             self._correcting = False
 
     def _render_momentum_cell(self, web_code: str) -> None:
-        """Paint the ``1min动量`` cell from the latest composite strip + badge."""
+        """Paint the momentum cell from the latest composite strip + badge."""
         res = self._momentum.get(web_code)
         if res is None:
             self._set_cell(web_code, "mom", "[dim]-[/dim]")
@@ -1162,7 +1336,7 @@ class PortfolioApp(App):
         self._set_cell(web_code, "mom", f"{strip} {badge_md}")
 
     def _render_momentum_panel(self, web_code: str) -> RenderGroup:
-        """1min momentum decomposition for the detail screen (composite + 4 factors)."""
+        """Momentum decomposition for the detail screen (composite + 4 factors)."""
         res = self._momentum.get(web_code)
         votes = self._mom_votes.get(web_code)
         window, badge_text = res if res is not None else ([], mom.FLAT)
@@ -1171,7 +1345,7 @@ class PortfolioApp(App):
         total = window[-1] if window else 0.0
         bullish = mom.stage(votes)[0] if votes else 0
         header = Text.from_markup(
-            f"[bold]1min动量[/bold]  {badge_md}  综合 {total:+.1f}  阶段 {bullish}/4"
+            f"[bold]{self._momentum_title()}[/bold]  {badge_md}  综合 {total:+.1f}  阶段 {bullish}/4"
         )
         table = Table(
             box=SIMPLE_HEAD,

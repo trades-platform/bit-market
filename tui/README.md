@@ -53,6 +53,40 @@ Any value can be overridden by environment variables, which take precedence:
 | `BITMARKET_TOKEN`    | `token`              |
 | `TICKFLOW_API_KEY`   | `tickflow_api_key`   |
 | `TICKFLOW_BASE_URL`  | `tickflow_base_url`  |
+| `BITMARKET_TUI_MOMENTUM_STRIP_BARS`    | `[tui.momentum] strip_bars`     |
+| `BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N`| `[tui.momentum] turn_confirm_n` |
+| `BITMARKET_TUI_MOMENTUM_PERIOD`        | `[tui.momentum] period`         |
+
+### Momentum column (动量)
+
+The watch table has a momentum column whose **timeframe is selectable**. Press
+`p` (or click the **周期** button) to switch it between `1m`, `5m`, `15m`, `30m`,
+`60m`, and `1d`; the column header, badge, and detail panel re-label to the
+active period (e.g. `15min动量`). The choice is **remembered across runs**.
+
+- The `1m` period is live: it aggregates realtime ticks into one-minute bars.
+- Slower periods are computed from kline fetches and refresh on the periodic
+  correction cadence (not per tick).
+
+**How many bars the column shows** is the `strip_bars` knob (default `30`): the
+strip renders that many of the most recent bars at the active period. A larger
+value shows more history per row (and needs a wider terminal); a smaller value
+is more compact. `turn_confirm_n` (default `3`) is the number of consecutive
+bars of sustained move required before a 转多/走弱 turn badge is emitted —
+raise it to suppress noisier flips, lower it for earlier signals.
+
+Set the startup period and these knobs in the config file
+(`~/.config/bitmarket/tui.toml`):
+
+```toml
+[tui.momentum]
+period         = "1m"   # one of: 1m, 5m, 15m, 30m, 60m, 1d
+strip_bars     = 30     # recent bars shown in the column strip
+turn_confirm_n = 3      # bars of sustained move to confirm a 转多/走弱 badge
+```
+
+Each knob also has an environment-variable override (see the table above), e.g.
+`BITMARKET_TUI_MOMENTUM_STRIP_BARS=40` wins over the config file for one run.
 
 ### Personal access token (PAT)
 

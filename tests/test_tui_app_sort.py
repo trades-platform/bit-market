@@ -44,6 +44,7 @@ class _StubClient:
 def app(monkeypatch):
     # Don't restore a real saved selection (would trigger a network fetch).
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
