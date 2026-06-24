@@ -1,0 +1,106 @@
+"""Bollinger Band derived measures (pure logic).
+
+Textual-/core_ti-/pandas-free: works over the band series ``core_ti``'s ``bb``
+indicator produces, so %B (price position in the band) and bandwidth (band
+width) unit-test headlessly. The app layer runs ``bb`` and feeds the
+upper/mid/lower series in.
+"""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+
+def _last(values: Sequence[float]) -> float | None:
+    """Last non-NaN value of a series (skips a trailing NaN forming bar)."""
+    for v in reversed(values):
+        if v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if f == f:  # not NaN
+            return f
+    return None
+
+
+def percent_b(
+    close: Sequence[float], upper: Sequence[float], lower: Sequence[float]
+) -> float | None:
+    """Latest %B = (close − lower) / (upper − lower), or ``None`` if no data.
+
+    Anchors: 0 = price at the lower band, 0.5 = at the mid (SMA), 1 = at the
+    upper band; >1 / <0 mean price has broken a band. A collapsed band
+    (``upper == lower``, i.e. a flat/halted last ~20 bars drives BB std to 0)
+    returns ``0.5`` — the price is pinned at the mid, so the position is neutral.
+    """
+    c = _last(close)
+    u = _last(upper)
+    low = _last(lower)
+    if c is None or u is None or low is None:
+        return None
+    width = u - low
+    if width == 0:
+        return 0.5  # collapsed band -> price at mid, neutral
+    return (c - low) / width
+
+
+def bandwidth(
+    upper: Sequence[float], lower: Sequence[float], mid: Sequence[float]
+) -> float | None:
+    """Latest bandwidth = (upper − lower) / mid (a volatility-width ratio)."""
+    u = _last(upper)
+    low = _last(lower)
+    m = _last(mid)
+    if u is None or low is None or m is None or m == 0:
+        return None
+    return (u - low) / m
+
+
+def position_tag(p: float | None) -> str:
+    """One-line read of where %B sits: 破上轨 / 中轨上 / 中轨 / 中轨下 / 破下轨."""
+    if p is None:
+        return "-"
+    if p > 1.0:
+        return "破上轨"
+    if p > 0.5:
+        return "中轨上"
+    if p == 0.5:
+        return "中轨"
+    if p > 0.0:
+        return "中轨下"
+    return "破下轨"
+
+
+#: %B color-gradient endpoints (A-share convention: red above mid, green below).
+#: Pale near the mid, vivid at/beyond the bands — vividness encodes distance.
+#: Tuned for >=4.5:1 contrast on Textual's default dark ``$panel`` (#1e1e2e); the
+#: deep firebrick/forest-green band endpoints used previously dropped to ~2.5:1
+#: there, so band-breaking %B cells (price at/over a band) rendered blank.
+_PB_RED_LO = "#ecb8b8"  # pale red near the mid
+_PB_RED_HI = "#ff6b6b"  # vivid red at/above the upper band
+_PB_GREEN_LO = "#b8dcb8"  # pale green near the mid
+_PB_GREEN_HI = "#5fd070"  # vivid green at/below the lower band
+
+
+def _lerp_hex(lo: str, hi: str, t: float) -> str:
+    """Linear-interpolate two ``#rrggbb`` colors at ``t`` in [0, 1]."""
+    r0, g0, b0 = int(lo[1:3], 16), int(lo[3:5], 16), int(lo[5:7], 16)
+    r1, g1, b1 = int(hi[1:3], 16), int(hi[3:5], 16), int(hi[5:7], 16)
+    r = round(r0 + (r1 - r0) * t)
+    g = round(g0 + (g1 - g0) * t)
+    b = round(b0 + (b1 - b0) * t)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def percent_b_color(pb: float) -> str:
+    """Hex color whose intensity tracks %B's distance from the mid (0.5).
+
+    Pale near the mid, vivid at and beyond the bands; red above the mid, green
+    below. Callers render a dim ``-`` for the not-warmed case themselves.
+    """
+    depth = min(1.0, abs(pb - 0.5) / 0.5)  # 0 at mid, 1 at a band or beyond
+    if pb >= 0.5:
+        return _lerp_hex(_PB_RED_LO, _PB_RED_HI, depth)
+    return _lerp_hex(_PB_GREEN_LO, _PB_GREEN_HI, depth)

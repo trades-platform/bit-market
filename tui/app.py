@@ -34,6 +34,7 @@ from textual.widgets.option_list import Option
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
 from core_data import get_kline
+from tui import bollinger as boll
 from tui import momentum as mom
 from tui.client import AuthError, BitMarketClient, CloudError
 from tui.config import (
@@ -369,22 +370,31 @@ def _last_angle(frame: pd.DataFrame, period: int) -> float | None:
     return float(val) if pd.notna(val) else None
 
 
-_MaSignals = tuple[int | None, int | None, float | None, float | None]
+def _pct_b_part(value: float | None) -> str:
+    """Bollinger %B shaded by distance from the mid (deep at the bands)."""
+    if value is None:
+        return "[dim]  -  [/dim]"
+    color = boll.percent_b_color(value)
+    return f"[{color}]{value:5.2f}[/{color}]"
+
+
+_MaSignals = tuple[int | None, int | None, float | None, float | None, float | None]
 
 
 def _ma_signals(web_code: str, freq: str, start: str) -> _MaSignals:
     """Fetch one kline series and derive every MA signal from it.
 
-    Returns ``(ma60_streak, cross_streak, ma20_angle, ma60_angle)``: the close
-    vs MA60 side run, the signed MA20/MA60 golden/dead cross day count, and the
-    MA20/MA60 slope angles (degrees). The kline is fetched once and reused.
+    Returns ``(ma60_streak, cross_streak, ma20_angle, ma60_angle, pct_b)``: the
+    close vs MA60 side run, the signed MA20/MA60 golden/dead cross day count, the
+    MA20/MA60 slope angles (degrees), and the latest Bollinger %B. The kline is
+    fetched once and reused across all signals.
     """
     try:
         df = get_kline(web_code, freq, start=start)
     except Exception:
-        return None, None, None, None
+        return None, None, None, None, None
     if df is None or df.empty or "close" not in df.columns:
-        return None, None, None, None
+        return None, None, None, None, None
 
     frame = df.copy()
     engine = get_engine()
@@ -409,7 +419,14 @@ def _ma_signals(web_code: str, freq: str, start: str) -> _MaSignals:
         angle20 = _last_angle(frame, _CROSS_FAST)
         angle60 = _last_angle(frame, _CROSS_SLOW)
 
-    return ma60, cross, angle20, angle60
+    pct_b: float | None = None
+    if len(frame) >= _BB_PERIOD + 2:
+        engine.bb(frame, period=_BB_PERIOD, std=_BB_STD)
+        upper = frame[f"bb_{_BB_PERIOD}_upper"].tolist()
+        lower = frame[f"bb_{_BB_PERIOD}_lower"].tolist()
+        pct_b = boll.percent_b(close, upper, lower)
+
+    return ma60, cross, angle20, angle60, pct_b
 
 
 def _compute_ma_streaks(web_code: str) -> dict[str, _MaSignals]:
@@ -547,6 +564,52 @@ def _fetch_period_bars(
     return bars
 
 
+#: Bollinger Band params for the %B / bandwidth read in the detail panel.
+_BB_PERIOD = 20
+_BB_STD = 2.0
+
+
+def _bb_series(
+    bars: list[tuple[float, float, float]],
+) -> tuple[list[float], list[float], list[float]] | None:
+    """Run ``core_ti`` bb (close-only) over 1min bars; return (upper, mid, lower)."""
+    if len(bars) < _BB_PERIOD + 2:
+        return None
+    closes = [b[2] for b in bars]
+    df = pd.DataFrame({"close": closes})
+    get_engine().bb(df, period=_BB_PERIOD, std=_BB_STD)
+    p = _BB_PERIOD
+    return (
+        df[f"bb_{p}_upper"].tolist(),
+        df[f"bb_{p}_mid"].tolist(),
+        df[f"bb_{p}_lower"].tolist(),
+    )
+
+
+def _compute_code(
+    bars: list[tuple[float, float, float]], strip_bars: int, n: int
+) -> tuple[list[float], str, dict[str, list[int]], float | None, float | None] | None:
+    """Momentum + Bollinger for one code's 1min bars (runs off the UI thread).
+
+    Returns ``(window, badge, votes, pct_b, bandwidth)`` or ``None`` if the MA
+    composite can't warm up yet. ``pct_b`` / ``bandwidth`` are ``None`` when the
+    bands aren't warm (shorter warm-up than MA60, but kept consistent here).
+    """
+    res = _compute_momentum(bars, strip_bars, n)
+    if res is None:
+        return None
+    window, badge, votes = res
+    bands = _bb_series(bars)
+    pct_b: float | None = None
+    bw: float | None = None
+    if bands is not None:
+        upper, mid, lower = bands
+        closes = [b[2] for b in bars]
+        pct_b = boll.percent_b(closes, upper, lower)
+        bw = boll.bandwidth(upper, lower, mid)
+    return window, badge, votes, pct_b, bw
+
+
 class DetailScreen(ModalScreen[None]):
     """Per-instrument popup with live quote and extended indicators.
 
@@ -652,7 +715,7 @@ class DetailScreen(ModalScreen[None]):
             f"最低 {_fmt(s.get('low'), 3)}  量 {_fmt_int(s.get('volume'))}"
         )
         st = self._streaks
-        none4: _MaSignals = (None, None, None, None)
+        none5: _MaSignals = (None, None, None, None, None)
 
         table = Table(
             box=SIMPLE_HEAD,
@@ -667,14 +730,16 @@ class DetailScreen(ModalScreen[None]):
         table.add_column("金叉死叉", justify="right")
         table.add_column("MA20角度", justify="right")
         table.add_column("MA60角度", justify="right")
+        table.add_column("%B", justify="right")
         for label, freq, _ in _MA60_STREAK_FREQS:
-            ma60, cross, angle20, angle60 = st.get(label) or none4
+            ma60, cross, angle20, angle60, pct_b = st.get(label) or none5
             table.add_row(
                 label,
                 _streak_md(ma60, freq),
                 _streak_md(cross),
                 _angle_part(angle20),
                 _angle_part(angle60),
+                _pct_b_part(pct_b),
             )
 
         body = RenderGroup(
@@ -778,6 +843,7 @@ class PortfolioApp(App):
         self._momentum: dict[str, tuple[list[float], str]] = {}
         self._mom_votes: dict[str, dict[str, list[int]]] = {}
         self._last_mom: dict[str, tuple[int, float]] = {}
+        self._boll: dict[str, tuple[float | None, float | None]] = {}
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
 
@@ -1001,6 +1067,7 @@ class PortfolioApp(App):
         self._momentum = {}
         self._mom_votes = {}
         self._last_mom = {}
+        self._boll = {}
         self._bars_dirty.clear()
         for it in self._items:
             self._set_cell(it.code, "mom", "[dim]-[/dim]")
@@ -1076,6 +1143,7 @@ class PortfolioApp(App):
         self._momentum = {}
         self._mom_votes = {}
         self._last_mom = {}
+        self._boll = {}
         self._bars_dirty.clear()
         self._render_table()
 
@@ -1287,9 +1355,10 @@ class PortfolioApp(App):
         self._bars_dirty.clear()
         snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
         results = await asyncio.to_thread(self._compute_batch, snapshots)
-        for code, (window, badge_text, votes) in results.items():
+        for code, (window, badge_text, votes, pct_b, bw) in results.items():
             self._momentum[code] = (window, badge_text)
             self._mom_votes[code] = votes
+            self._boll[code] = (pct_b, bw)
             self._last_mom[code] = _momentum_sort_key(badge_text, window)
             self._render_momentum_cell(code)
         # Cells update in place each drain (no cursor jump); re-ranking by
@@ -1297,10 +1366,12 @@ class PortfolioApp(App):
 
     def _compute_batch(
         self, snapshots: dict[str, list[tuple[float, float, float]]]
-    ) -> dict[str, tuple[list[float], str, dict[str, list[int]]]]:
-        out: dict[str, tuple[list[float], str, dict[str, list[int]]]] = {}
+    ) -> dict[str, tuple[list[float], str, dict[str, list[int]], float | None, float | None]]:
+        out: dict[
+            str, tuple[list[float], str, dict[str, list[int]], float | None, float | None]
+        ] = {}
         for code, bars in snapshots.items():
-            res = _compute_momentum(bars, self._strip_bars, self._turn_n)
+            res = _compute_code(bars, self._strip_bars, self._turn_n)
             if res is not None:
                 out[code] = res
         return out
@@ -1353,6 +1424,10 @@ class PortfolioApp(App):
         header = Text.from_markup(
             f"[bold]{self._momentum_title()}[/bold]  {badge_md}  综合 {total:+.1f}  阶段 {bullish}/4"
         )
+        pb, bw = self._boll.get(web_code, (None, None))
+        pb_md = f"{pb:+.2f} {boll.position_tag(pb)}" if pb is not None else "[dim]-[/dim]"
+        bw_md = f"{bw * 100:.1f}%" if bw is not None else "[dim]-[/dim]"
+        boll_line = Text.from_markup(f"布林%B {pb_md}  带宽 {bw_md}")
         table = Table(
             box=SIMPLE_HEAD,
             padding=(0, 1),
@@ -1373,7 +1448,7 @@ class PortfolioApp(App):
                 "[red]+[/red]" if last > 0 else "[green]−[/green]" if last < 0 else "[dim]·[/dim]"
             )
             table.add_row(name, mom.render_vote_strip(series, self._strip_bars), vote_md)
-        return RenderGroup(header, table)
+        return RenderGroup(header, boll_line, table)
 
     # -- table rendering & filtering ----------------------------------------
 

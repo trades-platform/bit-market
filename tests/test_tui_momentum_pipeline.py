@@ -293,6 +293,26 @@ async def test_momentum_panel_shows_four_factors_and_composite(app):
             assert token in out
 
 
+async def test_panel_shows_percent_b_after_drain(app):
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        app._bar_buf["a"] = _rising_bars(120)
+        app._bars_dirty.add("a")
+        await app._drain_momentum()
+        # %B + bandwidth are computed alongside the composite and stored.
+        assert "a" in app._boll
+        pct_b, bw = app._boll["a"]
+        assert pct_b is not None and 0.0 <= pct_b <= 2.0
+        assert bw is not None and bw > 0
+        panel = app._render_momentum_panel("a")
+        buf = io.StringIO()
+        Console(file=buf, width=100, color_system=None).print(panel)
+        out = buf.getvalue()
+        assert "布林%B" in out and "带宽" in out
+
+
 async def test_momentum_panel_without_data_is_safe(app):
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -300,3 +320,40 @@ async def test_momentum_panel_without_data_is_safe(app):
         buf = io.StringIO()
         Console(file=buf, width=100, color_system=None).print(panel)
         assert "1min动量" in buf.getvalue()
+
+
+# --- per-timeframe %B in the 指标分析 table --------------------------------
+
+def test_ma_signals_returns_percent_b(monkeypatch):
+    import pandas as pd
+
+    n = 120
+    base = [10 + i * 0.05 for i in range(n)]
+    df = pd.DataFrame(
+        {"high": [b + 0.02 for b in base], "low": [b - 0.02 for b in base], "close": base}
+    )
+    monkeypatch.setattr(appmod, "get_kline", lambda code, freq, start=None: df)
+    res = appmod._ma_signals("600519", "1d", "-2y")
+    assert len(res) == 5
+    _ma60, _cross, _a20, _a60, pct_b = res
+    assert pct_b is not None
+    assert -1.0 <= pct_b <= 3.0  # a steady rise lands high in/above the band
+
+
+def test_ma_signals_empty_returns_none_percent_b(monkeypatch):
+    import pandas as pd
+
+    monkeypatch.setattr(
+        appmod, "get_kline", lambda code, freq, start=None: pd.DataFrame({"close": []})
+    )
+    res = appmod._ma_signals("600519", "1d", "-2y")
+    assert res[4] is None  # pct_b
+
+
+def test_pct_b_part_uses_shaded_color():
+    from tui import bollinger as boll
+
+    part = appmod._pct_b_part(0.8)
+    assert boll.percent_b_color(0.8) in part  # the shaded hex is applied
+    assert "0.80" in part
+    assert appmod._pct_b_part(None) == "[dim]  -  [/dim]"
