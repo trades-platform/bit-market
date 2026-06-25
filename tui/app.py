@@ -106,11 +106,16 @@ class SourcePicker(ModalScreen[str | None]):
     """Centered popup for choosing which slice of the portfolio to monitor.
 
     Options are grouped into category sections (ETF / A股); each section lists an
-    "all holdings" entry followed by the user's groups of that type. Section
-    headers are non-selectable. Selecting an item dismisses the screen with its
-    selection value (e.g. ``"type:etf"`` or ``"group:3"``); ``Esc`` dismisses
-    with ``None`` (no change).
+    "all holdings" entry followed by the user's groups of that type. Each section
+    header is selectable and toggles (folds/unfolds) its items — handy when a
+    category (e.g. ETF) has many groups. Selecting an item dismisses the screen
+    with its selection value (e.g. ``"type:etf"`` or ``"group:3"``); ``Esc``
+    dismisses with ``None`` (no change).
     """
+
+    #: Option-id prefix marking a (selectable) section header; selecting one
+    #: folds/unfolds that section rather than dismissing the picker.
+    _SECTION_PREFIX = "__section__:"
 
     CSS = """
     SourcePicker {
@@ -145,6 +150,8 @@ class SourcePicker(ModalScreen[str | None]):
         super().__init__()
         self._sections = sections
         self._current = current
+        #: Indices of sections the user has folded (empty = all expanded).
+        self._collapsed: set[int] = set()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-dialog"):
@@ -152,32 +159,68 @@ class SourcePicker(ModalScreen[str | None]):
             yield OptionList(id="picker-list")
 
     def on_mount(self) -> None:
+        self._rebuild(initial=True)
+        self.query_one("#picker-list", OptionList).focus()
+
+    def _rebuild(self, *, initial: bool = False) -> None:
+        """(Re)populate the list, honouring each section's folded state.
+
+        Section headers carry a ``▾``/``▸`` marker and a ``_SECTION_PREFIX`` id so
+        selecting one folds/unfolds it. On rebuild the highlight is kept on the
+        same option (by id) so a fold/unfold doesn't jump the cursor; initially
+        it lands on the active selection (or the first option).
+        """
         option_list = self.query_one("#picker-list", OptionList)
+        keep_id: str | None = None
+        if not initial and option_list.highlighted is not None:
+            try:
+                keep_id = option_list.get_option_at_index(option_list.highlighted).id
+            except IndexError:
+                keep_id = None
+        option_list.clear_options()
+
         index = 0
         first_selectable: int | None = None
         highlighted: int | None = None
+
+        def _consider(opt_id: str | None) -> None:
+            nonlocal first_selectable, highlighted
+            if first_selectable is None:
+                first_selectable = index
+            target = keep_id if (keep_id is not None or not initial) else self._current
+            if opt_id is not None and opt_id == target:
+                highlighted = index
+
         for section_i, (title, items) in enumerate(self._sections):
-            # A non-selectable header per category; blank-line spacer above all
-            # but the first section.
-            header = f"\n[b]{title}[/b]" if section_i else f"[b]{title}[/b]"
-            option_list.add_option(Option(header, disabled=True))
+            collapsed = section_i in self._collapsed
+            marker = "▸" if collapsed else "▾"
+            # Blank-line spacer above every section but the first.
+            spacer = "\n" if section_i else ""
+            header_id = f"{self._SECTION_PREFIX}{section_i}"
+            option_list.add_option(Option(f"{spacer}[b]{marker} {title}[/b]", id=header_id))
+            _consider(header_id)
             index += 1
+            if collapsed:
+                continue
             for label, value in items:
                 option_list.add_option(Option(f"  {label}", id=value))
-                if first_selectable is None:
-                    first_selectable = index
-                if value == self._current:
-                    highlighted = index
+                _consider(value)
                 index += 1
+
         option_list.highlighted = (
             highlighted if highlighted is not None else (first_selectable or 0)
         )
-        option_list.focus()
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
     ) -> None:
-        self.dismiss(event.option.id)
+        option_id = event.option.id
+        if option_id and option_id.startswith(self._SECTION_PREFIX):
+            section_i = int(option_id[len(self._SECTION_PREFIX):])
+            self._collapsed ^= {section_i}  # toggle fold state
+            self._rebuild()
+            return
+        self.dismiss(option_id)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
