@@ -67,6 +67,74 @@ def test_remote_get_members_unsupported():
         backend.get_members("000300")
 
 
+def test_remote_batch_klines_hits_batch_endpoint():
+    """One POST to /market/klines returns one frame per resolved code."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path.endswith("/market/klines")
+        return httpx.Response(
+            200,
+            json={
+                "klines": [
+                    {
+                        "code": "600519",
+                        "dates": ["2024-01-02", "2024-01-03"],
+                        "open": [10.0, 11.0],
+                        "high": [10.5, 11.5],
+                        "low": [9.8, 10.9],
+                        "close": [10.2, 11.2],
+                        "volume": [100, 200],
+                    },
+                    {
+                        "code": "000001",
+                        "dates": ["2024-01-02"],
+                        "open": [5.0],
+                        "high": [5.2],
+                        "low": [4.9],
+                        "close": [5.1],
+                        "volume": [50],
+                    },
+                ]
+            },
+        )
+
+    backend = _backend(handler)
+    out = backend.batch_klines(
+        ["600519", "000001"], "1d", datetime(2024, 1, 1), datetime(2024, 1, 31), "none"
+    )
+    assert set(out) == {"600519", "000001"}
+    assert out["600519"]["close"].iloc[-1] == 11.2
+    assert list(out["600519"].columns) == ["open", "high", "low", "close", "volume"]
+
+
+def test_remote_batch_klines_falls_back_to_per_code_on_error():
+    """A transport error on the batch POST degrades to per-code GETs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            raise httpx.ConnectError("boom")
+        # Per-code fallback fetches each code individually.
+        return httpx.Response(
+            200,
+            json={
+                "dates": ["2024-01-02"],
+                "open": [1.0],
+                "high": [1.1],
+                "low": [0.9],
+                "close": [1.0],
+                "volume": [10],
+            },
+        )
+
+    backend = _backend(handler)
+    out = backend.batch_klines(
+        ["600519", "000001"], "1d", datetime(2024, 1, 1), datetime(2024, 1, 31), "none"
+    )
+    assert set(out) == {"600519", "000001"}
+    assert out["000001"]["close"].iloc[-1] == 1.0
+
+
 def test_local_first_chain_falls_back_to_remote():
     """An unregistered local backend is skipped and ``remote`` serves the quote."""
 

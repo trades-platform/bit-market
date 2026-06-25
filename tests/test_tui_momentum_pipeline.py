@@ -134,16 +134,43 @@ async def test_drain_noop_without_dirty(app):
 
 # --- seed / correction pull (3.3 / 3.5) -------------------------------------
 
-async def test_seed_bars_loads_buffer_and_recomputes(app, monkeypatch):
+async def test_seed_bars_loads_buffer_in_one_batch(app, monkeypatch):
     synthetic = _rising_bars(120)
-    monkeypatch.setattr(appmod, "_fetch_period_bars", lambda code, period: synthetic)
+    calls = {"n": 0, "codes": None}
+
+    def fake_batch(codes, period):
+        calls["n"] += 1
+        calls["codes"] = list(codes)
+        return {code: synthetic for code in codes}
+
+    monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_batch)
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._items = [WatchItem("a", "a", "cn_stock"), WatchItem("b", "b", "cn_stock")]
         app._render_table()
         await app._seed_bars()
+        # One batched fetch for the whole watchlist, not one per code.
+        assert calls["n"] == 1
+        assert calls["codes"] == ["a", "b"]
         assert len(app._bar_buf["a"]) == app._max_bars  # trimmed to the rolling cap
+        assert "a" in app._momentum and "b" in app._momentum
+
+
+async def test_seed_bars_missing_code_degrades_gracefully(app, monkeypatch):
+    """A code the batch omits is left unseeded; the others still compute."""
+
+    def fake_batch(codes, period):
+        return {"a": _rising_bars(120)}  # "b" not served
+
+    monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_batch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock"), WatchItem("b", "b", "cn_stock")]
+        app._render_table()
+        await app._seed_bars()
         assert "a" in app._momentum
+        assert "b" not in app._bar_buf
+        assert "b" not in app._momentum
 
 
 async def test_correct_bars_replaces_buffer(app, monkeypatch):
@@ -154,11 +181,11 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
         app._bar_buf["a"] = _rising_bars(50)  # stale / gapped buffer
         calls = {"n": 0}
 
-        def fake_fetch(code, period):
+        def fake_fetch(codes, period):
             calls["n"] += 1
-            return _rising_bars(120)
+            return {code: _rising_bars(120) for code in codes}
 
-        monkeypatch.setattr(appmod, "_fetch_period_bars", fake_fetch)
+        monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
         await app._correct_bars()
         assert calls["n"] == 1  # reconciled from the authoritative source
         assert len(app._bar_buf["a"]) == app._max_bars  # replaced, not appended
@@ -167,7 +194,9 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
 async def test_apply_selection_seeds_momentum(app, monkeypatch):
     """The full selection path awaits ``_seed_bars`` so the column populates."""
     monkeypatch.setattr(
-        appmod, "_fetch_period_bars", lambda code, period: _rising_bars(120)
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
     )
     monkeypatch.setattr(appmod, "save_last_selection", lambda *a, **k: None)
     items = [WatchItem("a", "a", "cn_stock")]
@@ -231,11 +260,11 @@ async def test_apply_period_switches_and_reseeds_from_klines(app, monkeypatch):
     """Switching period updates state and re-seeds the column from that interval."""
     seen: dict[str, str] = {}
 
-    def fake_fetch(code, period):
+    def fake_fetch(codes, period):
         seen["period"] = period
-        return _rising_bars(120)
+        return {code: _rising_bars(120) for code in codes}
 
-    monkeypatch.setattr(appmod, "_fetch_period_bars", fake_fetch)
+    monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
     monkeypatch.setattr(appmod, "save_last_momentum_period", lambda *a, **k: None)
     async with app.run_test() as pilot:
         await pilot.pause()

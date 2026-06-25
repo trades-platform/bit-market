@@ -117,6 +117,13 @@ class RemoteBackend:
         resp = self._client.get(f"{self._root}/market/kline/{code}", params=params)
         resp.raise_for_status()
         payload = resp.json()
+        return self._frame_from_payload(payload, start, end)
+
+    @staticmethod
+    def _frame_from_payload(
+        payload: dict, start: datetime, end: datetime
+    ) -> pd.DataFrame:
+        """Build a ``[start, end]``-windowed OHLCV frame from a raw payload dict."""
         dates = payload.get("dates") or []
         if not dates:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
@@ -134,6 +141,34 @@ class RemoteBackend:
         return frame.loc[(frame.index >= start) & (frame.index <= end)]
 
     def batch_klines(
+        self, codes: list, freq: str, start: datetime, end: datetime, adjust: str
+    ) -> dict[str, pd.DataFrame]:
+        """Fetch K-lines for many codes in one request via ``POST /market/klines``.
+
+        Collapses what would be N single-code round-trips into one batched call,
+        building one ``[start, end]``-windowed frame per code the server resolved
+        (codes the server can't serve are simply absent). On a transport error
+        the cloud path degrades to the per-code loop rather than failing.
+        """
+        code_list = [str(c) for c in codes]
+        body = {
+            "symbols": [{"code": c} for c in code_list],
+            "interval": freq,
+            "start": start.date().isoformat(),
+        }
+        try:
+            resp = self._client.post(f"{self._root}/market/klines", json=body)
+            resp.raise_for_status()
+            klines = resp.json().get("klines", [])
+        except httpx.HTTPError:
+            return self._batch_klines_per_code(code_list, freq, start, end, adjust)
+        return {
+            entry["code"]: self._frame_from_payload(entry, start, end)
+            for entry in klines
+            if entry.get("code")
+        }
+
+    def _batch_klines_per_code(
         self, codes: list, freq: str, start: datetime, end: datetime, adjust: str
     ) -> dict[str, pd.DataFrame]:
         out: dict[str, pd.DataFrame] = {}

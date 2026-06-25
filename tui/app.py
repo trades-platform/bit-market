@@ -33,7 +33,7 @@ from textual.widgets.option_list import Option
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
-from core_data import get_kline
+from core_data import batch_klines, get_kline
 from tui import bollinger as boll
 from tui import momentum as mom
 from tui.client import AuthError, BitMarketClient, CloudError
@@ -540,16 +540,13 @@ def _compute_momentum(
     return window, mom.badge(window, n), votes_window
 
 
-def _fetch_period_bars(
-    web_code: str, period: str
-) -> list[tuple[float, float, float]]:
-    """Recent ``(high, low, close)`` bars at ``period`` for seeding/correcting a buffer."""
-    _label, start = _MOM_PERIODS.get(period, _MOM_PERIODS["1m"])
-    try:
-        df = get_kline(web_code, period, start=start)
-    except Exception:
-        return []
-    if df is None or df.empty or "close" not in df.columns:
+def _bars_from_frame(df) -> list[tuple[float, float, float]]:
+    """Project an OHLCV frame to ``(high, low, close)`` bars (NaN closes dropped).
+
+    high/low fall back to close when missing so a close-only frame still yields
+    usable bars; ``ma_angle``/ATR need high/low when present.
+    """
+    if df is None or getattr(df, "empty", True) or "close" not in df.columns:
         return []
     bars: list[tuple[float, float, float]] = []
     highs = df.get("high")
@@ -562,6 +559,44 @@ def _fetch_period_bars(
         low = float(lows.iloc[i]) if lows is not None and pd.notna(lows.iloc[i]) else close
         bars.append((high, low, close))
     return bars
+
+
+def _fetch_period_bars(
+    web_code: str, period: str
+) -> list[tuple[float, float, float]]:
+    """Recent ``(high, low, close)`` bars at ``period`` for seeding/correcting a buffer."""
+    _label, start = _MOM_PERIODS.get(period, _MOM_PERIODS["1m"])
+    try:
+        df = get_kline(web_code, period, start=start)
+    except Exception:
+        return []
+    return _bars_from_frame(df)
+
+
+def _fetch_period_bars_batch(
+    codes: list[str], period: str
+) -> dict[str, list[tuple[float, float, float]]]:
+    """Batched ``(high, low, close)`` bars at ``period`` for many codes.
+
+    One ``core_data.batch_klines`` call collapses the per-code seed loop into a
+    single native batch (tickflow) / chunked-concurrent fetch, routed to
+    whichever backend core-data has registered (direct tickflow or the cloud
+    ``remote`` backend). Codes the backend can't return are simply absent from
+    the result dict, so the caller leaves their buffer unseeded.
+    """
+    if not codes:
+        return {}
+    _label, start = _MOM_PERIODS.get(period, _MOM_PERIODS["1m"])
+    try:
+        frames = batch_klines(codes, period, start=start)
+    except Exception:
+        return {}
+    out: dict[str, list[tuple[float, float, float]]] = {}
+    for code, df in frames.items():
+        bars = _bars_from_frame(df)
+        if bars:
+            out[code] = bars
+    return out
 
 
 #: Bollinger Band params for the %B / bandwidth read in the detail panel.
@@ -1377,17 +1412,30 @@ class PortfolioApp(App):
         return out
 
     async def _seed_bars(self) -> None:
-        """(Re)load each watch code's HLC bars at the active period, then recompute."""
-        for it in list(self._items):
-            bars = await asyncio.to_thread(_fetch_period_bars, it.code, self._period)
+        """(Re)load every watch code's HLC bars at the active period, then recompute.
+
+        Seeds the whole watchlist in a single batched fetch (off the UI thread)
+        instead of a per-code serial loop, cutting first-load / period-switch /
+        300s-resync latency to roughly one round-trip's worth. Codes the batch
+        omits leave their buffer unseeded (the momentum cell stays ``-``).
+        """
+        codes = [it.code for it in list(self._items)]
+        if not codes:
+            return
+        bars_by_code = await asyncio.to_thread(
+            _fetch_period_bars_batch, codes, self._period
+        )
+        now_minute = int(time.time() // 60)
+        for code in codes:
+            bars = bars_by_code.get(code)
             if not bars:
                 continue
-            buf = self._bar_buf.setdefault(it.code, [])
+            buf = self._bar_buf.setdefault(code, [])
             buf.clear()
             buf.extend(bars[-self._max_bars:])
-            self._bar_minute[it.code] = int(time.time() // 60)
-            self._bar_forming[it.code] = None
-            self._bars_dirty.add(it.code)
+            self._bar_minute[code] = now_minute
+            self._bar_forming[code] = None
+            self._bars_dirty.add(code)
         await self._drain_momentum()
 
     async def _correct_bars(self) -> None:
