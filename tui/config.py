@@ -259,23 +259,32 @@ def save_last_momentum_period(period: str | None, path: Path | None = None) -> N
 SUPPORTED_INDICATORS: tuple[str, ...] = ("mom", "boll", "swing")
 
 
-def load_last_indicator(path: Path | None = None) -> str | None:
-    """Return the watch-table indicator saved on the previous run, if still supported.
+def load_last_indicators(path: Path | None = None) -> list[str]:
+    """Return the set of watch-table indicators active on the previous run.
 
-    ``None`` (the default) means no indicator column is shown — momentum is
-    opt-in, so a fresh install starts with the indicator column hidden.
+    Indicators are returned in :data:`SUPPORTED_INDICATORS` (canonical) order and
+    filtered to currently-supported ids. An empty list means no indicator column
+    is shown. For backwards compatibility a legacy single ``"indicator"`` string
+    (the old single-select state) is migrated to a one-element list.
     """
     path = default_state_path() if path is None else path
-    indicator = _load_state(path).get("indicator")
-    if isinstance(indicator, str) and indicator in SUPPORTED_INDICATORS:
-        return indicator
-    return None
+    state = _load_state(path)
+    raw = state.get("indicators")
+    chosen: set[str] = set()
+    if isinstance(raw, list):
+        chosen = {item for item in raw if isinstance(item, str)}
+    else:
+        legacy = state.get("indicator")
+        if isinstance(legacy, str):
+            chosen = {legacy}
+    return [ind for ind in SUPPORTED_INDICATORS if ind in chosen]
 
 
-def save_last_indicator(indicator: str | None, path: Path | None = None) -> None:
-    """Persist the active watch-table indicator (best-effort; failures are ignored)."""
+def save_last_indicators(indicators: list[str], path: Path | None = None) -> None:
+    """Persist the active set of watch-table indicators (best-effort)."""
     path = default_state_path() if path is None else path
-    _save_state({"indicator": indicator}, path)
+    ordered = [ind for ind in SUPPORTED_INDICATORS if ind in set(indicators)]
+    _save_state({"indicators": ordered}, path)
 
 
 #: Bounds for the 涨跌幅 indicator's lookback N (bars), and its default.

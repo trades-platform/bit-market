@@ -57,13 +57,16 @@ Any value can be overridden by environment variables, which take precedence:
 | `BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N`| `[tui.momentum] turn_confirm_n` |
 | `BITMARKET_TUI_MOMENTUM_PERIOD`        | `[tui.momentum] period`         |
 
-### Indicator column (指标)
+### Indicator columns (指标)
 
-The watch table has one **optional indicator column** that is **off by default**.
-Press `i` (or click the **指标** button) to choose what it shows:
+The watch table has **optional indicator columns** that are **off by default**.
+Press `i` (or click the **指标** button) to open a **multi-select toggle**: each
+indicator is a checkbox row — press <kbd>Enter</kbd> (or click) to toggle it on
+or off, and <kbd>Esc</kbd> to close. **Any combination** can be active at once,
+and each one gets its **own column** (laid out in the fixed order 动量 · 布林%B ·
+涨跌幅). With nothing selected the rolling-bar scanner stays idle, so nothing
+extra is fetched.
 
-- **无** — no indicator column (the default; the rolling-bar scanner stays idle,
-  so nothing extra is fetched).
 - **动量** — the momentum strip + 转多/走弱 badge (see below).
 - **布林%B** — the latest Bollinger %B (the price's position in the band) as a
   single color-graded number (`+0.00`); `0` = lower band, `0.5` = mid, `1` =
@@ -83,10 +86,11 @@ Press `i` (or click the **指标** button) to choose what it shows:
   top bar (or press `n`) to type a value (`2`–`1000`, default `360`); the choice
   is remembered across runs.
 
-The choice is **remembered across runs**. The column header is click-to-sort
-while an indicator is active (涨跌幅 sorts by total swing range). The **周期**
-button selects the timeframe of the rolling bars feeding the indicator, so it
-applies to 动量, 布林%B and 涨跌幅 (it's hidden only in the 无 state).
+The active **set** is **remembered across runs**. Each indicator column header is
+independently click-to-sort while that indicator is active (涨跌幅 sorts by total
+swing range). The **周期** button selects the timeframe of the rolling bars
+feeding the indicators, so it applies to 动量, 布林%B and 涨跌幅 alike (it's hidden
+only when no indicator is active).
 
 
 %B uses Bollinger Bands `BB(20, 2)` with the **population** standard deviation

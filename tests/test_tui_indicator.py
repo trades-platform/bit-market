@@ -1,10 +1,11 @@
-"""Headless tests for the opt-in watch-table indicator column.
+"""Headless tests for the opt-in watch-table indicator columns.
 
-Momentum (动量) is no longer shown by default: the user opts in via the 指标
-picker, which can also switch to other indicators (布林%B). These tests cover the
-default-hidden state, the picker, switching/clearing the indicator column, the
-pipeline gating (idle while no indicator is active), and config persistence — all
-without a TTY or network.
+No indicator is shown by default: the user opts in via the 指标 picker, which is
+a multi-select toggle, so any subset of (动量 / 布林%B / 涨跌幅) can be active at
+once — each active indicator gets its own table column. These tests cover the
+default-hidden state, the multi-select picker, adding/removing columns, the
+pipeline gating (idle while no indicator is active), and config persistence —
+all without a TTY or network.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from textual.widgets import Button, DataTable, OptionList
 
 import tui.app as appmod
 from tui.app import IndicatorPicker, PortfolioApp
-from tui.config import TuiConfig, load_last_indicator, save_last_indicator
+from tui.config import TuiConfig, load_last_indicators, save_last_indicators
 from tui.selection import WatchItem
 
 
@@ -47,22 +48,23 @@ def _has_column(table: DataTable, key: str) -> bool:
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_indicator", lambda: None)
-    monkeypatch.setattr(appmod, "save_last_indicator", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
+    monkeypatch.setattr(appmod, "save_last_indicators", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_swing_n", lambda *a, **k: 30)
     monkeypatch.setattr(appmod, "save_last_swing_n", lambda *a, **k: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
-# --- default: indicator hidden, pipeline idle -------------------------------
+# --- default: indicators hidden, pipeline idle ------------------------------
 
-async def test_default_hides_indicator_column_and_period_button(app):
+async def test_default_hides_indicator_columns_and_period_button(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app._indicator is None
+        assert app._indicators == []
         table = app.query_one("#quotes", DataTable)
-        assert not _has_column(table, "ind")
-        # The 周期 button is momentum-only, so it's hidden until 动量 is selected.
+        for key in ("mom", "boll", "swing"):
+            assert not _has_column(table, key)
+        # The 周期 button is indicator-only, so it's hidden until one is active.
         assert app.query_one("#period", Button).display is False
         assert str(app.query_one("#indicator", Button).label) == "指标：无 ▾"
 
@@ -90,32 +92,61 @@ async def test_pipeline_idle_without_indicator(app, monkeypatch):
         assert app._momentum == {}
 
 
-# --- indicator picker -------------------------------------------------------
+# --- indicator picker (multi-select toggle) ---------------------------------
 
-async def test_indicator_picker_lists_options_and_highlights_current(app):
+async def test_indicator_picker_lists_all_options_with_marks(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        picker = IndicatorPicker(current="boll")
+        picker = IndicatorPicker(current=["boll"])
         await app.push_screen(picker)
         await pilot.pause()
         olist = picker.query_one("#indicator-list", OptionList)
-        # 无 + 动量 + 布林%B + 涨跌幅
-        assert olist.option_count == 4
-        assert olist.get_option_at_index(olist.highlighted).id == "boll"
+        # 动量 + 布林%B + 涨跌幅, in canonical order (no 无 entry).
+        assert olist.option_count == 3
+        assert [olist.get_option_at_index(i).id for i in range(3)] == [
+            "mom",
+            "boll",
+            "swing",
+        ]
+        # The active indicator shows the checked glyph; the others the empty one.
+        assert IndicatorPicker._CHECKED in str(olist.get_option_at_index(1).prompt)
+        assert IndicatorPicker._UNCHECKED in str(olist.get_option_at_index(0).prompt)
 
 
-async def test_indicator_picker_selecting_dismisses_with_id(app):
+async def test_indicator_picker_toggle_then_done_returns_set(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        picker = IndicatorPicker(current=None)
-        result: dict[str, str | None] = {}
+        picker = IndicatorPicker(current=[])
+        result: dict[str, list[str] | None] = {}
         await app.push_screen(picker, lambda v: result.update(value=v))
         await pilot.pause()
         olist = picker.query_one("#indicator-list", OptionList)
+        olist.highlighted = olist.get_option_index("boll")
+        await olist.run_action("select")
+        await pilot.pause()
         olist.highlighted = olist.get_option_index("mom")
         await olist.run_action("select")
         await pilot.pause()
-        assert result["value"] == "mom"
+        picker.action_done()
+        await pilot.pause()
+        # Canonical order regardless of selection order.
+        assert result["value"] == ["mom", "boll"]
+
+
+async def test_indicator_picker_toggle_off_returns_empty(app):
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        picker = IndicatorPicker(current=["boll"])
+        result: dict[str, list[str] | None] = {}
+        await app.push_screen(picker, lambda v: result.update(value=v))
+        await pilot.pause()
+        olist = picker.query_one("#indicator-list", OptionList)
+        olist.highlighted = olist.get_option_index("boll")
+        await olist.run_action("select")  # toggle the only active one off
+        await pilot.pause()
+        picker.action_done()
+        await pilot.pause()
+        assert result["value"] == []
 
 
 async def test_indicator_button_opens_picker(app):
@@ -127,7 +158,7 @@ async def test_indicator_button_opens_picker(app):
         assert isinstance(app.screen, IndicatorPicker)
 
 
-# --- switching the indicator on/off ----------------------------------------
+# --- switching indicators on/off -------------------------------------------
 
 async def test_apply_indicator_momentum_adds_column_and_seeds(app, monkeypatch):
     monkeypatch.setattr(
@@ -139,12 +170,12 @@ async def test_apply_indicator_momentum_adds_column_and_seeds(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("mom")
+        await app._apply_indicators(["mom"])
         table = app.query_one("#quotes", DataTable)
-        assert _has_column(table, "ind")
+        assert _has_column(table, "mom")
         assert app.query_one("#period", Button).display is True
         assert "a" in app._momentum
-        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
+        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
 
 
 async def test_apply_indicator_bollinger_renders_percent_b(app, monkeypatch):
@@ -157,15 +188,58 @@ async def test_apply_indicator_bollinger_renders_percent_b(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         table = app.query_one("#quotes", DataTable)
-        assert _has_column(table, "ind")
+        assert _has_column(table, "boll")
         # %B reads the same period-driven bars, so 周期 is selectable for it too.
         assert app.query_one("#period", Button).display is True
         pb, _bw = app._boll["a"]
         assert pb is not None
-        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
+        assert app._cells["a"]["boll"] != "[dim]-[/dim]"
         assert str(app.query_one("#indicator", Button).label) == "指标：布林%B ▾"
+
+
+async def test_multiple_indicators_show_separate_columns(app, monkeypatch):
+    """Activating several indicators lays out one column each, canonical order."""
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicators(["swing", "mom", "boll"])  # any order in
+        assert app._indicators == ["mom", "boll", "swing"]  # canonical out
+        table = app.query_one("#quotes", DataTable)
+        for key in ("mom", "boll", "swing"):
+            assert _has_column(table, key)
+        # Each indicator paints its own cell from the shared pipeline.
+        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
+        assert app._cells["a"]["boll"] != "[dim]-[/dim]"
+        assert app._cells["a"]["swing"] != "[dim]-[/dim]"
+        # The top button lists every active indicator.
+        assert str(app.query_one("#indicator", Button).label) == "指标：动量·布林%B·涨跌幅 ▾"
+
+
+async def test_toggling_one_indicator_off_keeps_others(app, monkeypatch):
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicators(["mom", "boll"])
+        table = app.query_one("#quotes", DataTable)
+        assert _has_column(table, "mom") and _has_column(table, "boll")
+        await app._apply_indicators(["mom"])  # drop %B
+        assert _has_column(table, "mom")
+        assert not _has_column(table, "boll")
+        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
 
 
 async def test_boll_cell_shows_band_state_next_to_percent_b(app, monkeypatch):
@@ -179,10 +253,10 @@ async def test_boll_cell_shows_band_state_next_to_percent_b(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         # Steady ramp -> flat std, rising mid -> bandwidth narrows -> 收缩.
         assert app._band_state["a"] == "收缩"
-        assert "收缩" in app._cells["a"]["ind"]
+        assert "收缩" in app._cells["a"]["boll"]
 
 
 async def test_boll_cell_expansion_shows_direction(app):
@@ -194,10 +268,10 @@ async def test_boll_cell_expansion_shows_direction(app):
         app._band_state["a"] = "扩张"
         app._boll["a"] = (0.85, 0.05)  # price above the mid -> 向上
         app._render_boll_cell("a")
-        assert "扩张↑" in app._cells["a"]["ind"]
+        assert "扩张↑" in app._cells["a"]["boll"]
         app._boll["a"] = (0.15, 0.05)  # price below the mid -> 向下
         app._render_boll_cell("a")
-        assert "扩张↓" in app._cells["a"]["ind"]
+        assert "扩张↓" in app._cells["a"]["boll"]
 
 
 async def test_bollinger_shows_without_momentum_warmup(app, monkeypatch):
@@ -215,12 +289,12 @@ async def test_bollinger_shows_without_momentum_warmup(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         pb, _bw = app._boll["a"]
         assert pb is not None
         assert app._band_state["a"]  # the squeeze read also warmed
         assert "a" not in app._momentum  # momentum composite couldn't warm
-        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
+        assert app._cells["a"]["boll"] != "[dim]-[/dim]"
 
 
 async def test_momentum_dash_without_warmup_but_boll_unaffected(app, monkeypatch):
@@ -234,9 +308,9 @@ async def test_momentum_dash_without_warmup_but_boll_unaffected(app, monkeypatch
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("mom")
+        await app._apply_indicators(["mom"])
         assert "a" not in app._momentum
-        assert app._cells["a"]["ind"] == "[dim]-[/dim]"
+        assert app._cells["a"]["mom"] == "[dim]-[/dim]"
 
 
 async def test_swing_cell_shows_runup_and_drawdown(app, monkeypatch):
@@ -252,11 +326,11 @@ async def test_swing_cell_shows_runup_and_drawdown(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("swing")
+        await app._apply_indicators(["swing"])
         ru, dd = app._swing["a"]
         assert ru is not None and ru > 0  # rose during the window
         assert dd is not None and dd < 0  # then fell back
-        cell = app._cells["a"]["ind"]
+        cell = app._cells["a"]["swing"]
         assert appmod.swing_mod.swing_color(ru * 100) in cell
         assert appmod.swing_mod.swing_color(dd * 100) in cell
 
@@ -266,16 +340,16 @@ async def test_swing_picker_lists_and_persists(app, monkeypatch):
     from tui.config import SUPPORTED_INDICATORS
 
     assert "swing" in SUPPORTED_INDICATORS
-    saved: list[str | None] = []
-    monkeypatch.setattr(appmod, "save_last_indicator", lambda v: saved.append(v))
+    saved: list[list[str]] = []
+    monkeypatch.setattr(appmod, "save_last_indicators", lambda v: saved.append(v))
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("swing")
-        assert app._indicator == "swing"
-        assert saved[-1] == "swing"
-        assert app._indicator_title() == "涨跌幅"
+        await app._apply_indicators(["swing"])
+        assert app._indicators == ["swing"]
+        assert saved[-1] == ["swing"]
+        assert app._indicator_label("swing") == "涨跌幅"
 
 
 async def test_swing_n_input_changes_lookback_window(app, monkeypatch):
@@ -298,7 +372,7 @@ async def test_swing_n_input_changes_lookback_window(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("swing")
+        await app._apply_indicators(["swing"])
         # Default N=30 captures the earlier swing.
         ru30, dd30 = app._swing["a"]
         assert ru30 > 0 and dd30 < 0
@@ -321,9 +395,9 @@ async def test_swing_n_button_hidden_for_other_indicators(app):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         assert app.query_one("#swing-n", Button).display is False
-        await app._apply_indicator("swing")
+        await app._apply_indicators(["swing"])
         assert app.query_one("#swing-n", Button).display is True
 
 
@@ -346,8 +420,6 @@ def test_swing_span_label_from_period_and_n(app):
 
 async def test_swing_column_header_shows_day_span(app, monkeypatch):
     """The 涨跌幅 column header carries the ≈N天 span and updates with N."""
-    from textual.widgets import DataTable
-
     monkeypatch.setattr(
         appmod,
         "_fetch_period_bars_batch",
@@ -357,14 +429,14 @@ async def test_swing_column_header_shows_day_span(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("swing")  # default N=30 at 1m
+        await app._apply_indicators(["swing"])  # default N=30 at 1m
         table = app.query_one("#quotes", DataTable)
-        header = str(table.columns["ind"].label)
+        header = str(table.columns["swing"].label)
         assert header.startswith("涨跌幅")
         assert app._swing_span_label() in header
         # Changing N relabels the header span.
         await app._apply_swing_n(240)
-        header = str(table.columns["ind"].label)
+        header = str(table.columns["swing"].label)
         assert "≈1.0天" in header
 
 
@@ -382,7 +454,7 @@ async def test_period_applies_to_bollinger(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         await app._apply_period("15m")
         assert app._period == "15m"
         assert seen["period"] == "15m"  # %B re-sourced at the new interval
@@ -406,7 +478,7 @@ async def test_slower_period_boll_folds_live_price(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")
+        await app._apply_indicators(["boll"])
         await app._apply_period("30m")  # slower period -> live folding active
         before, _ = app._boll["a"]
         assert before is not None
@@ -427,7 +499,7 @@ async def test_one_minute_boll_does_not_fold_ticks(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("boll")  # default period is 1m
+        await app._apply_indicators(["boll"])  # default period is 1m
         assert app._period == "1m"
         before, _ = app._boll["a"]
         app._ingest_tick("a", 1.0)
@@ -435,7 +507,7 @@ async def test_one_minute_boll_does_not_fold_ticks(app, monkeypatch):
         assert after == before  # 1m %B unchanged by a single sub-minute tick
 
 
-async def test_apply_indicator_none_removes_column(app, monkeypatch):
+async def test_apply_empty_set_removes_columns(app, monkeypatch):
     monkeypatch.setattr(
         appmod,
         "_fetch_period_bars_batch",
@@ -445,56 +517,68 @@ async def test_apply_indicator_none_removes_column(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicator("mom")
+        await app._apply_indicators(["mom"])
         table = app.query_one("#quotes", DataTable)
-        assert _has_column(table, "ind")
-        await app._apply_indicator(None)
-        assert not _has_column(table, "ind")
+        assert _has_column(table, "mom")
+        await app._apply_indicators([])
+        assert not _has_column(table, "mom")
         assert app.query_one("#period", Button).display is False
 
 
-async def test_restore_indicator_adopts_persisted_choice(monkeypatch):
+async def test_restore_indicators_adopts_persisted_set(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_indicator", lambda: "boll")
+    monkeypatch.setattr(
+        appmod, "load_last_indicators", lambda *a, **k: ["boll", "swing"]
+    )
     restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
     async with restored.run_test() as pilot:
         await pilot.pause()
-        assert restored._indicator == "boll"
+        assert restored._indicators == ["boll", "swing"]
         table = restored.query_one("#quotes", DataTable)
-        assert _has_column(table, "ind")
+        assert _has_column(table, "boll")
+        assert _has_column(table, "swing")
 
 
-# --- sorting the indicator column ------------------------------------------
+# --- sorting an indicator column -------------------------------------------
 
 async def test_indicator_column_is_sortable_when_active(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._indicator = "boll"
-        app._sync_indicator_column()
+        app._indicators = ["boll"]
+        app._rebuild_indicator_columns()
         items = [WatchItem(c, c, "cn_stock") for c in ("a", "b", "c")]
         app._items_base = list(items)
         app._items = list(items)
         app._boll = {"a": (0.1, 0.0), "b": (0.9, 0.0), "c": (0.5, 0.0)}
         app.on_data_table_header_selected(
-            type("E", (), {"column_key": type("K", (), {"value": "ind"})()})()
+            type("E", (), {"column_key": type("K", (), {"value": "boll"})()})()
         )
-        assert app._sort_col == "ind"
+        assert app._sort_col == "boll"
         assert [it.code for it in app._items] == ["b", "c", "a"]
 
 
 # --- config persistence -----------------------------------------------------
 
-def test_indicator_persist_roundtrip(tmp_path):
+def test_indicators_persist_roundtrip(tmp_path):
     state = tmp_path / "tui_state.json"
-    assert load_last_indicator(state) is None
-    save_last_indicator("boll", state)
-    assert load_last_indicator(state) == "boll"
+    assert load_last_indicators(state) == []
+    save_last_indicators(["swing", "mom"], state)
+    # Stored / returned in canonical order regardless of input order.
+    assert load_last_indicators(state) == ["mom", "swing"]
 
 
-def test_indicator_unsupported_stored_value_ignored(tmp_path):
+def test_indicators_unsupported_values_filtered(tmp_path):
     import json
 
     state = tmp_path / "tui_state.json"
-    state.write_text(json.dumps({"indicator": "rsi"}))
-    assert load_last_indicator(state) is None
+    state.write_text(json.dumps({"indicators": ["rsi", "boll"]}))
+    assert load_last_indicators(state) == ["boll"]
+
+
+def test_indicators_legacy_single_value_migrated(tmp_path):
+    import json
+
+    state = tmp_path / "tui_state.json"
+    state.write_text(json.dumps({"indicator": "boll"}))
+    assert load_last_indicators(state) == ["boll"]
