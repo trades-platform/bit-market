@@ -70,11 +70,24 @@ Press `i` (or click the **指标** button) to choose what it shows:
   upper band, with values above/below those marking band breaks. A band
   **squeeze/expansion** tag (收缩 / 扩张 / 平稳) is shown right next to it (in both
   the table cell and the detail panel).
+- **涨跌幅** — the **run-up** (红) and **draw-down** (绿) of the **current tick**
+  versus the last **N** bars, shown as two signed percentages (`+1.20 -0.80`).
+  Run-up is how far the live price sits above the window's lowest low
+  (`(now − min_low) / min_low`, ≥ 0); draw-down how far below its highest high
+  (`(now − max_high) / max_high`, ≤ 0). Both are anchored to the latest tick and
+  recomputed on every tick, so they track the live distance from the window
+  extremes rather than the largest swing anywhere inside it. Each side is
+  **intensity-coloured**: a move within ±2% stays white, beyond that the colour
+  ramps by magnitude toward deep red (up) / deep green (down), saturating at
+  10%. **N** is user-set: while 涨跌幅 is active an **N** button appears in the
+  top bar (or press `n`) to type a value (`2`–`1000`, default `360`); the choice
+  is remembered across runs.
 
 The choice is **remembered across runs**. The column header is click-to-sort
-while an indicator is active. The **周期** button selects the timeframe of the
-rolling bars feeding the indicator, so it applies to both 动量 and 布林%B (it's
-hidden only in the 无 state).
+while an indicator is active (涨跌幅 sorts by total swing range). The **周期**
+button selects the timeframe of the rolling bars feeding the indicator, so it
+applies to 动量, 布林%B and 涨跌幅 (it's hidden only in the 无 state).
+
 
 %B uses Bollinger Bands `BB(20, 2)` with the **population** standard deviation
 (`ddof=0`) — the convention used by 通达信 / 同花顺 / TradingView — so it matches

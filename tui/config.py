@@ -256,7 +256,7 @@ def save_last_momentum_period(period: str | None, path: Path | None = None) -> N
 
 
 #: Watch-table indicators the user can opt into (``None`` = no indicator column).
-SUPPORTED_INDICATORS: tuple[str, ...] = ("mom", "boll")
+SUPPORTED_INDICATORS: tuple[str, ...] = ("mom", "boll", "swing")
 
 
 def load_last_indicator(path: Path | None = None) -> str | None:
@@ -276,4 +276,29 @@ def save_last_indicator(indicator: str | None, path: Path | None = None) -> None
     """Persist the active watch-table indicator (best-effort; failures are ignored)."""
     path = default_state_path() if path is None else path
     _save_state({"indicator": indicator}, path)
+
+
+#: Bounds for the 涨跌幅 indicator's lookback N (bars), and its default.
+SWING_N_MIN = 2
+SWING_N_MAX = 1000
+SWING_N_DEFAULT = 360
+
+
+def load_last_swing_n(path: Path | None = None) -> int:
+    """Return the 涨跌幅 lookback N saved on the previous run (clamped to bounds).
+
+    Falls back to :data:`SWING_N_DEFAULT` when unset or out of range.
+    """
+    path = default_state_path() if path is None else path
+    n = _load_state(path).get("swing_n")
+    if isinstance(n, int) and SWING_N_MIN <= n <= SWING_N_MAX:
+        return n
+    return SWING_N_DEFAULT
+
+
+def save_last_swing_n(n: int, path: Path | None = None) -> None:
+    """Persist the 涨跌幅 lookback N (best-effort; failures are ignored)."""
+    path = default_state_path() if path is None else path
+    _save_state({"swing_n": n}, path)
+
 

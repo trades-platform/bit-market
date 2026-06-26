@@ -54,6 +54,10 @@ def app(monkeypatch):
     # These tests exercise the momentum pipeline, so default the (opt-in)
     # indicator to 动量 — a fresh install shows no indicator column.
     monkeypatch.setattr(appmod, "load_last_indicator", lambda: "mom")
+    # Pin the 涨跌幅 lookback so the rolling-buffer cap (_max_bars) is
+    # deterministic regardless of any persisted value.
+    monkeypatch.setattr(appmod, "load_last_swing_n", lambda *a, **k: 30)
+    monkeypatch.setattr(appmod, "save_last_swing_n", lambda *a, **k: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 

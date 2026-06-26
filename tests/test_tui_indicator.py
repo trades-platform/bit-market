@@ -49,6 +49,8 @@ def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
     monkeypatch.setattr(appmod, "load_last_indicator", lambda: None)
     monkeypatch.setattr(appmod, "save_last_indicator", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_swing_n", lambda *a, **k: 30)
+    monkeypatch.setattr(appmod, "save_last_swing_n", lambda *a, **k: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
@@ -97,8 +99,8 @@ async def test_indicator_picker_lists_options_and_highlights_current(app):
         await app.push_screen(picker)
         await pilot.pause()
         olist = picker.query_one("#indicator-list", OptionList)
-        # 无 + 动量 + 布林%B
-        assert olist.option_count == 3
+        # 无 + 动量 + 布林%B + 涨跌幅
+        assert olist.option_count == 4
         assert olist.get_option_at_index(olist.highlighted).id == "boll"
 
 
@@ -235,6 +237,135 @@ async def test_momentum_dash_without_warmup_but_boll_unaffected(app, monkeypatch
         await app._apply_indicator("mom")
         assert "a" not in app._momentum
         assert app._cells["a"]["ind"] == "[dim]-[/dim]"
+
+
+async def test_swing_cell_shows_runup_and_drawdown(app, monkeypatch):
+    """涨跌幅 renders the max run-up / draw-down over the seeded window."""
+    # Up then down so both a run-up and a draw-down exist in the window.
+    bars = _rising_bars(20) + _rising_bars(20, start=10.95, step=-0.05)
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: list(bars) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("swing")
+        ru, dd = app._swing["a"]
+        assert ru is not None and ru > 0  # rose during the window
+        assert dd is not None and dd < 0  # then fell back
+        cell = app._cells["a"]["ind"]
+        assert appmod.swing_mod.swing_color(ru * 100) in cell
+        assert appmod.swing_mod.swing_color(dd * 100) in cell
+
+
+async def test_swing_picker_lists_and_persists(app, monkeypatch):
+    """涨跌幅 is a supported, persisted indicator with its own header label."""
+    from tui.config import SUPPORTED_INDICATORS
+
+    assert "swing" in SUPPORTED_INDICATORS
+    saved: list[str | None] = []
+    monkeypatch.setattr(appmod, "save_last_indicator", lambda v: saved.append(v))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("swing")
+        assert app._indicator == "swing"
+        assert saved[-1] == "swing"
+        assert app._indicator_title() == "涨跌幅"
+
+
+async def test_swing_n_input_changes_lookback_window(app, monkeypatch):
+    """Lowering N via the input shrinks the 涨跌幅 window (re-seeds + recomputes)."""
+    # 25 bars of up-then-down swing, then 5 flat bars: a 5-bar window sees no
+    # movement while a 30-bar window captures the earlier swing.
+    swing_then_flat = (
+        _rising_bars(15)
+        + _rising_bars(10, start=10.7, step=-0.05)
+        + [(10.0, 10.0, 10.0)] * 5
+    )
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: list(swing_then_flat) for c in codes},
+    )
+    saved: list[int] = []
+    monkeypatch.setattr(appmod, "save_last_swing_n", lambda v: saved.append(v))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("swing")
+        # Default N=30 captures the earlier swing.
+        ru30, dd30 = app._swing["a"]
+        assert ru30 > 0 and dd30 < 0
+        # The N button is visible and reflects the current value.
+        btn = app.query_one("#swing-n", Button)
+        assert btn.display is True
+        assert "30" in str(btn.label)
+        # Shrink the window to the flat tail → no run-up / draw-down.
+        await app._apply_swing_n(5)
+        assert app._swing_n == 5
+        assert saved[-1] == 5
+        assert "5" in str(app.query_one("#swing-n", Button).label)
+        ru5, dd5 = app._swing["a"]
+        assert ru5 == 0.0 and dd5 == 0.0
+
+
+async def test_swing_n_button_hidden_for_other_indicators(app):
+    """The N button only shows while 涨跌幅 is active."""
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("boll")
+        assert app.query_one("#swing-n", Button).display is False
+        await app._apply_indicator("swing")
+        assert app.query_one("#swing-n", Button).display is True
+
+
+def test_swing_span_label_from_period_and_n(app):
+    """The ≈N天 hint converts N bars at the active period into trading days."""
+    app._period = "1m"
+    app._swing_n = 240  # one A-share session
+    assert app._swing_span_label() == "≈1.0天"
+    app._swing_n = 480
+    assert app._swing_span_label() == "≈2.0天"
+    app._period = "60m"
+    app._swing_n = 4  # 4 * 60min = one session
+    assert app._swing_span_label() == "≈1.0天"
+    app._period = "1d"
+    app._swing_n = 21
+    assert app._swing_span_label() == "≈1月"
+    app._swing_n = 252
+    assert app._swing_span_label() == "≈1.0年"
+
+
+async def test_swing_column_header_shows_day_span(app, monkeypatch):
+    """The 涨跌幅 column header carries the ≈N天 span and updates with N."""
+    from textual.widgets import DataTable
+
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("swing")  # default N=30 at 1m
+        table = app.query_one("#quotes", DataTable)
+        header = str(table.columns["ind"].label)
+        assert header.startswith("涨跌幅")
+        assert app._swing_span_label() in header
+        # Changing N relabels the header span.
+        await app._apply_swing_n(240)
+        header = str(table.columns["ind"].label)
+        assert "≈1.0天" in header
 
 
 async def test_period_applies_to_bollinger(app, monkeypatch):

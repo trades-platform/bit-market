@@ -28,7 +28,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Footer, OptionList, Static
+from textual.widgets import Button, DataTable, Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from app.services.indicators import get_engine, indicator_column
@@ -36,16 +36,21 @@ from app.services.screening.screener import bars_to_days
 from core_data import batch_klines, get_kline
 from tui import bollinger as boll
 from tui import momentum as mom
+from tui import swing as swing_mod
 from tui.client import AuthError, BitMarketClient, CloudError
 from tui.config import (
     SUPPORTED_MOMENTUM_PERIODS,
+    SWING_N_MAX,
+    SWING_N_MIN,
     TuiConfig,
     load_last_indicator,
     load_last_momentum_period,
     load_last_selection,
+    load_last_swing_n,
     save_last_indicator,
     save_last_momentum_period,
     save_last_selection,
+    save_last_swing_n,
 )
 from tui.models import Group
 from tui.realtime import RealtimeFeed
@@ -78,7 +83,13 @@ _INDICATOR_COL = "ind"
 _INDICATORS: dict[str, str] = {
     "mom": "动量",
     "boll": "布林%B",
+    "swing": "涨跌幅",
 }
+
+#: Minimum bars before the 涨跌幅 indicator shows a reading. The window length
+#: itself (N) is user-adjustable (see ``self._swing_n`` / the N input) and at
+#: 1min spans the last N minutes up to the live tick.
+_SWING_MIN = 2
 
 #: Display label for each sortable column, shown as a status-bar suffix and
 #: used to tell which headers are click-to-sort. Keys map to the cached float
@@ -367,6 +378,73 @@ class IndicatorPicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class SwingNPrompt(ModalScreen[int | None]):
+    """Centered popup with a number field for the 涨跌幅 lookback N (bars).
+
+    Pre-fills the current N; ``Enter`` (or 确定) dismisses with the parsed value
+    clamped to ``[SWING_N_MIN, SWING_N_MAX]``; ``Esc`` dismisses with ``None``.
+    Non-numeric input is rejected (the field stays open).
+    """
+
+    CSS = """
+    SwingNPrompt {
+        align: center middle;
+    }
+    #swing-n-dialog {
+        width: 36;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #swing-n-title {
+        height: auto;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #swing-n-input {
+        margin-bottom: 1;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    def __init__(self, current: int) -> None:
+        super().__init__()
+        self._current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="swing-n-dialog"):
+            yield Static(
+                f"涨跌幅 回看 N 根 bar（{SWING_N_MIN}–{SWING_N_MAX}）",
+                id="swing-n-title",
+            )
+            yield Input(
+                value=str(self._current),
+                placeholder=str(self._current),
+                type="integer",
+                id="swing-n-input",
+            )
+
+    def on_mount(self) -> None:
+        field = self.query_one("#swing-n-input", Input)
+        field.focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._submit(event.value)
+
+    def _submit(self, raw: str) -> None:
+        try:
+            n = int(raw.strip())
+        except (TypeError, ValueError):
+            return  # keep the field open on bad input
+        n = max(SWING_N_MIN, min(SWING_N_MAX, n))
+        self.dismiss(n)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 def _fmt_int(value: Any) -> str:
     """Format a volume/amount value with thousands separators."""
     f = _to_float(value)
@@ -570,7 +648,12 @@ def _compute_ma_streaks(web_code: str) -> dict[str, _MaSignals]:
 #: 1min momentum scanner cadence and fetch windows (design D5).
 _MOM_RECOMPUTE_INTERVAL = 2.0  # drain dirty codes off the UI thread
 _MOM_CORRECT_INTERVAL = 300.0  # resync rolling buffers from the kline source
-_MOM_SEED_START = "-1d"  # one trading day warms MA60 + leaves a strip_bars tail
+#: 1min seed window. Eight calendar days (~1200+ 1min bars) comfortably exceeds
+#: the max 涨跌幅 lookback (``SWING_N_MAX`` = 1000) so the first screen fills the
+#: full window for any N, while still warming MA60 + a ``strip_bars`` tail. The
+#: buffer is trimmed to ``_max_bars`` after the fetch, so the extra history is
+#: cheap.
+_MOM_SEED_START = "-8d"
 #: Extra bars retained beyond ``strip_bars`` so MA60 (period 60) + ATR stay warm
 #: across the visible strip.
 _MOM_WARM_MARGIN = 80
@@ -588,6 +671,18 @@ _MOM_PERIODS: dict[str, tuple[str, str]] = {
     "1d": ("日线", "-2y"),
 }
 assert tuple(_MOM_PERIODS) == SUPPORTED_MOMENTUM_PERIODS  # keep config + UI in sync
+
+#: A-share session length (minutes) and the trading-day span of one bar at each
+#: period, used to label the 涨跌幅 window's approximate wall-clock reach.
+_TRADING_MINUTES_PER_DAY = 240
+_PERIOD_BAR_DAYS: dict[str, float] = {
+    "1m": 1 / _TRADING_MINUTES_PER_DAY,
+    "5m": 5 / _TRADING_MINUTES_PER_DAY,
+    "15m": 15 / _TRADING_MINUTES_PER_DAY,
+    "30m": 30 / _TRADING_MINUTES_PER_DAY,
+    "60m": 60 / _TRADING_MINUTES_PER_DAY,
+    "1d": 1.0,
+}
 
 #: Rich markup style per badge verdict (design D4 / open-question default):
 #: actionable turns bold, mature/informational states dim.
@@ -772,21 +867,24 @@ def _percent_b_from_closes(
 
 #: One code's computed indicators: an optional momentum part (window, badge,
 #: votes) — ``None`` when the MA composite can't warm yet — plus the Bollinger
-#: %B / bandwidth / squeeze-state read (independently warmed).
+#: %B / bandwidth / squeeze-state read and the 涨跌幅 run-up / draw-down read
+#: (each independently warmed).
 _MomResult = tuple[list[float], str, dict[str, list[int]]]
-_CodeResult = tuple[_MomResult | None, float | None, float | None, str]
+_SwingResult = tuple[float | None, float | None]
+_CodeResult = tuple[_MomResult | None, float | None, float | None, str, _SwingResult]
 
 
 def _compute_code(
-    bars: list[tuple[float, float, float]], strip_bars: int, n: int
+    bars: list[tuple[float, float, float]], strip_bars: int, n: int, swing_n: int
 ) -> _CodeResult | None:
-    """Momentum + Bollinger for one code's bars (runs off the UI thread).
+    """Momentum + Bollinger + 涨跌幅 for one code's bars (runs off the UI thread).
 
-    Returns ``(mom_result, pct_b, bandwidth, band_state)`` or ``None`` when
-    *neither* is available. ``mom_result`` is ``None`` when the MA composite
-    can't warm (needs ~MA60 bars); %B / bandwidth / state are computed
-    independently and shown as soon as the shorter Bollinger window warms, so a
-    code with only enough history for the bands still gets a %B reading.
+    Returns ``(mom_result, pct_b, bandwidth, band_state, (runup, drawdown))`` or
+    ``None`` when *nothing* is available. ``mom_result`` is ``None`` when the MA
+    composite can't warm (needs ~MA60 bars); %B / bandwidth / state and the
+    run-up / draw-down are computed independently and shown as soon as their
+    (shorter) windows warm, so a code with little history still gets a reading.
+    ``swing_n`` is the user-set 涨跌幅 lookback (bars).
     """
     mom_res = _compute_momentum(bars, strip_bars, n)
     bands = _bb_series(bars)
@@ -799,9 +897,19 @@ def _compute_code(
         pct_b = boll.percent_b(closes, upper, lower)
         bw = boll.bandwidth(upper, lower, mid)
         state = boll.band_state(boll.bandwidth_series(upper, lower, mid))
-    if mom_res is None and bands is None:
+    runup: float | None = None
+    drawdown: float | None = None
+    if len(bars) >= _SWING_MIN:
+        win = bars[-swing_n:]
+        sw = swing_mod.runup_drawdown(
+            [b[0] for b in win], [b[1] for b in win], win[-1][2]
+        )
+        if sw is not None:
+            runup, drawdown = sw
+    if mom_res is None and bands is None and runup is None:
         return None
-    return mom_res, pct_b, bw, state
+    return mom_res, pct_b, bw, state, (runup, drawdown)
+
 
 
 
@@ -981,6 +1089,7 @@ class PortfolioApp(App):
         Binding("r", "refresh", "刷新"),
         Binding("i", "indicator", "指标"),
         Binding("p", "period", "周期"),
+        Binding("n", "swing_n", "N"),
         Binding("q", "quit", "退出"),
         Binding("ctrl+q", "quit", "退出", show=False),
     ]
@@ -1038,7 +1147,9 @@ class PortfolioApp(App):
         #: persisted choice is adopted on mount (see ``_restore_indicator``). The
         #: rolling-bar pipeline only runs while an indicator is active.
         self._indicator: str | None = None
-        self._max_bars: int = self._strip_bars + _MOM_WARM_MARGIN
+        #: 涨跌幅 lookback N (bars), user-adjustable via the N input and persisted.
+        self._swing_n: int = load_last_swing_n()
+        self._max_bars: int = self._max_bars_for(self._swing_n)
         self._bar_buf: dict[str, list[tuple[float, float, float]]] = {}
         self._bar_minute: dict[str, int] = {}
         self._bar_forming: dict[str, tuple[float, float, float] | None] = {}
@@ -1048,6 +1159,8 @@ class PortfolioApp(App):
         self._boll: dict[str, tuple[float | None, float | None]] = {}
         #: Latest band squeeze/expansion read per code (收缩/扩张/平稳; "" = unknown).
         self._band_state: dict[str, str] = {}
+        #: Latest 涨跌幅 read per code: (runup, drawdown) vs the window, signed.
+        self._swing: dict[str, tuple[float | None, float | None]] = {}
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
 
@@ -1067,11 +1180,35 @@ class PortfolioApp(App):
             return _INDICATORS[self._indicator]
         return ""
 
+    def _max_bars_for(self, swing_n: int) -> int:
+        """Rolling-buffer depth: enough for the MA composite *and* the 涨跌幅 window."""
+        return max(self._strip_bars + _MOM_WARM_MARGIN, swing_n)
+
+    def _swing_span_label(self) -> str:
+        """Approx wall-clock span of the 涨跌幅 window (N bars at the active period).
+
+        Expressed in trading days (~240min/day), rolled up to months (~21d) or
+        years (~252d) when long. Empty when the period has no known cadence.
+        """
+        days = self._swing_n * _PERIOD_BAR_DAYS.get(self._period, 0.0)
+        if days <= 0:
+            return ""
+        if days >= 252:
+            return f"≈{days / 252:.1f}年"
+        if days >= 21:
+            return f"≈{days / 21:.0f}月"
+        if days >= 10:
+            return f"≈{days:.0f}天"
+        if days >= 1:
+            return f"≈{days:.1f}天"
+        return f"≈{days:.2f}天"
+
     def compose(self) -> ComposeResult:
         yield Horizontal(
             Button("监控：未选择 ▾", id="picker"),
             Button("指标：无 ▾", id="indicator"),
             Button(f"周期：{self._period_label()} ▾", id="period"),
+            Button(f"N：{self._swing_n} ▾", id="swing-n"),
             Button("刷新", id="refresh"),
             id="topbar",
         )
@@ -1196,6 +1333,8 @@ class PortfolioApp(App):
             self.action_indicator()
         elif event.button.id == "period":
             self.action_period()
+        elif event.button.id == "swing-n":
+            self.action_swing_n()
         elif event.button.id == "refresh":
             self.action_refresh()
 
@@ -1253,6 +1392,7 @@ class PortfolioApp(App):
         self._update_indicator_label()
         self._sync_indicator_column()
         self._sync_period_button()
+        self._sync_swing_n_button()
 
     def _update_period_label(self) -> None:
         """Reflect the active period on the top period button."""
@@ -1271,6 +1411,12 @@ class PortfolioApp(App):
         """
         self.query_one("#period", Button).display = self._indicator is not None
 
+    def _sync_swing_n_button(self) -> None:
+        """Show/label the N button only while 涨跌幅 is the active indicator."""
+        btn = self.query_one("#swing-n", Button)
+        btn.display = self._indicator == "swing"
+        btn.label = f"N：{self._swing_n} ▾"
+
     def _sync_indicator_column(self) -> None:
         """Add/relabel/remove the optional indicator column for the active choice."""
         table = self.query_one("#quotes", DataTable)
@@ -1282,7 +1428,12 @@ class PortfolioApp(App):
             if existing is not None:
                 table.remove_column("ind")
             return
-        label = Text(f"{self._indicator_title()} ↕")
+        title = self._indicator_title()
+        if self._indicator == "swing":
+            span = self._swing_span_label()
+            if span:
+                title = f"{title}·{span}"
+        label = Text(f"{title} ↕")
         if existing is not None:
             existing.label = label
         else:
@@ -1317,6 +1468,7 @@ class PortfolioApp(App):
         self._update_indicator_label()
         self._sync_indicator_column()
         self._sync_period_button()
+        self._sync_swing_n_button()
         # A dropped indicator can't stay the active sort column.
         if indicator is None and self._sort_col == _INDICATOR_COL:
             self._sort_col = None
@@ -1336,6 +1488,37 @@ class PortfolioApp(App):
             self._correcting = False
         self._set_status(f"监控 {len(self._items)} 个标的")
 
+    def action_swing_n(self) -> None:
+        """Open the 涨跌幅 N input (a no-op unless 涨跌幅 is the active indicator)."""
+        if self._indicator != "swing":
+            return
+        self.push_screen(SwingNPrompt(self._swing_n), self._on_swing_n_dismissed)
+
+    def _on_swing_n_dismissed(self, value: int | None) -> None:
+        """Apply the N entered in the popup (or do nothing on cancel/no-op)."""
+        if value is not None and value != self._swing_n:
+            self.run_worker(self._apply_swing_n(value))
+
+    async def _apply_swing_n(self, n: int) -> None:
+        """Change the 涨跌幅 lookback N: persist, grow the buffer, re-seed/recompute."""
+        self._swing_n = n
+        save_last_swing_n(n)
+        self._max_bars = self._max_bars_for(n)
+        self.query_one("#swing-n", Button).label = f"N：{n} ▾"
+        if self._indicator == "swing":
+            self._sync_indicator_column()  # refresh the ≈N天 span in the header
+        if self._indicator != "swing" or not self._items:
+            return
+        self._set_status(f"重新计算{self._indicator_title()}…")
+        # Hold the correction guard so the periodic resync can't double-seed the
+        # freshly-cleared buffers concurrently mid-change.
+        self._correcting = True
+        try:
+            await self._seed_bars()
+        finally:
+            self._correcting = False
+        self._set_status(f"监控 {len(self._items)} 个标的")
+
     def _reset_bar_state(self) -> None:
         """Clear the rolling-bar buffers and derived indicator state."""
         self._bar_buf = {}
@@ -1346,6 +1529,7 @@ class PortfolioApp(App):
         self._last_mom = {}
         self._boll = {}
         self._band_state = {}
+        self._swing = {}
         self._bars_dirty.clear()
 
     async def _apply_period(self, period: str) -> None:
@@ -1389,6 +1573,16 @@ class PortfolioApp(App):
             if self._indicator == "boll":
                 values = {
                     code: pb for code, (pb, _bw) in self._boll.items() if pb is not None
+                }
+                self._items = sort_items_by_value(
+                    self._items_base, values, self._sort_desc
+                )
+            elif self._indicator == "swing":
+                # Rank by total swing range (run-up plus the depth of draw-down).
+                values = {
+                    code: ru - dd
+                    for code, (ru, dd) in self._swing.items()
+                    if ru is not None and dd is not None
                 }
                 self._items = sort_items_by_value(
                     self._items_base, values, self._sort_desc
@@ -1622,11 +1816,13 @@ class PortfolioApp(App):
             return
         # Only the 1m column is built live from ticks; slower periods are
         # kline-only for momentum and refresh on the correction cadence
-        # (design D2). %B is the exception: it folds the live price into the
-        # (still-forming) current bar so it tracks the live price like a chart.
+        # (design D2). %B / 涨跌幅 are the exception: they fold the live price so
+        # they track it like a chart even on slower periods.
         if self._period != "1m":
             if self._indicator == "boll":
                 self._refresh_live_boll(web_code, _to_float(price))
+            elif self._indicator == "swing":
+                self._refresh_live_swing(web_code, _to_float(price))
             return
         p = _to_float(price)
         if p is None:
@@ -1637,8 +1833,7 @@ class PortfolioApp(App):
         if cur is None or forming is None:
             self._bar_minute[web_code] = minute
             self._bar_forming[web_code] = (p, p, p)
-            return
-        if cur != minute:
+        elif cur != minute:
             buf = self._bar_buf.setdefault(web_code, [])
             buf.append(forming)
             del buf[: max(0, len(buf) - self._max_bars)]
@@ -1648,6 +1843,9 @@ class PortfolioApp(App):
         else:
             hi, lo, _ = forming
             self._bar_forming[web_code] = (max(hi, p), min(lo, p), p)
+        # 涨跌幅 reflects the live tick within the forming minute too.
+        if self._indicator == "swing":
+            self._refresh_live_swing(web_code, p)
 
     async def _drain_momentum(self) -> None:
         """Recompute the active indicator for codes whose bar closed (off the UI thread)."""
@@ -1658,7 +1856,7 @@ class PortfolioApp(App):
         self._bars_dirty.clear()
         snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
         results = await asyncio.to_thread(self._compute_batch, snapshots)
-        for code, (mom_res, pct_b, bw, state) in results.items():
+        for code, (mom_res, pct_b, bw, state, sw) in results.items():
             if mom_res is not None:
                 window, badge_text, votes = mom_res
                 self._momentum[code] = (window, badge_text)
@@ -1666,12 +1864,17 @@ class PortfolioApp(App):
                 self._last_mom[code] = _momentum_sort_key(badge_text, window)
             self._boll[code] = (pct_b, bw)
             self._band_state[code] = state
+            self._swing[code] = sw
             self._render_indicator_cell(code)
         # Slower-period %B tracks the live price by folding it into the forming
         # bar (the completed-bar value computed above is the baseline).
         if self._indicator == "boll" and self._period != "1m":
             for code in results:
                 self._refresh_live_boll(code)
+        # 涨跌幅 always folds the live tick (any period) onto the completed bars.
+        if self._indicator == "swing":
+            for code in results:
+                self._refresh_live_swing(code)
         # Cells update in place each drain (no cursor jump); re-ranking by
         # momentum happens on a refresh (r), mirroring the Chg%/Dev% columns.
 
@@ -1680,7 +1883,7 @@ class PortfolioApp(App):
     ) -> dict[str, _CodeResult]:
         out: dict[str, _CodeResult] = {}
         for code, bars in snapshots.items():
-            res = _compute_code(bars, self._strip_bars, self._turn_n)
+            res = _compute_code(bars, self._strip_bars, self._turn_n, self._swing_n)
             if res is not None:
                 out[code] = res
         return out
@@ -1723,11 +1926,64 @@ class PortfolioApp(App):
             self._correcting = False
 
     def _render_indicator_cell(self, web_code: str) -> None:
-        """Paint the active indicator's cell (动量 strip+badge or 布林%B reading)."""
+        """Paint the active indicator's cell (动量 strip+badge / 布林%B / 涨跌幅)."""
         if self._indicator == "boll":
             self._render_boll_cell(web_code)
+        elif self._indicator == "swing":
+            self._render_swing_cell(web_code)
         else:
             self._render_momentum_cell(web_code)
+
+    def _render_swing_cell(self, web_code: str) -> None:
+        """Paint the 涨跌幅 cell: run-up (red) / draw-down (green) of the live tick.
+
+        Each side is intensity-coloured: |move| <= 2% stays white, beyond it
+        ramps toward deep red (up) / deep green (down).
+        """
+        ru, dd = self._swing.get(web_code, (None, None))
+        if ru is None and dd is None:
+            self._set_cell(web_code, _INDICATOR_COL, "[dim]-[/dim]")
+            return
+        up = (
+            f"[{swing_mod.swing_color(ru * 100)}]{ru * 100:+.2f}[/]"
+            if ru is not None
+            else "-"
+        )
+        down = (
+            f"[{swing_mod.swing_color(dd * 100)}]{dd * 100:+.2f}[/]"
+            if dd is not None
+            else "-"
+        )
+        self._set_cell(web_code, _INDICATOR_COL, f"{up} {down}")
+
+    def _refresh_live_swing(self, web_code: str, price: float | None = None) -> None:
+        """Recompute 涨跌幅 of the latest tick vs the last ``self._swing_n`` bars.
+
+        Anchors to the current tick: on ``1m`` the forming bar's high/low extend
+        the window and its close is the live price; on slower periods the live
+        price is folded in as a degenerate point. With no settled buffer yet
+        (un-seeded code) it leaves the cell untouched.
+        """
+        if self._indicator != "swing":
+            return
+        bars = self._bar_buf.get(web_code)
+        if not bars:
+            return
+        win = bars[-self._swing_n:]
+        highs = [b[0] for b in win]
+        lows = [b[1] for b in win]
+        forming = self._bar_forming.get(web_code)
+        if forming is not None:
+            highs.append(forming[0])
+            lows.append(forming[1])
+            current = forming[2]
+        else:
+            p = price if price is not None else self._last_price.get(web_code)
+            current = float(p) if p is not None else win[-1][2]
+        sw = swing_mod.runup_drawdown(highs, lows, current)
+        if sw is not None:
+            self._swing[web_code] = sw
+            self._render_swing_cell(web_code)
 
     def _render_boll_cell(self, web_code: str) -> None:
         """Paint the 布林%B cell: the signed %B value + the band squeeze/expand tag."""
@@ -1797,6 +2053,20 @@ class PortfolioApp(App):
             label, style = boll.band_state_render(state, pb)
             state_md = f"  [{style}]{label}[/]"
         boll_line = Text.from_markup(f"布林%B {pb_md}{state_md}  带宽 {bw_md}")
+        ru, dd = self._swing.get(web_code, (None, None))
+        ru_md = (
+            f"[{swing_mod.swing_color(ru * 100)}]{ru * 100:+.2f}%[/]"
+            if ru is not None
+            else "[dim]-[/dim]"
+        )
+        dd_md = (
+            f"[{swing_mod.swing_color(dd * 100)}]{dd * 100:+.2f}%[/]"
+            if dd is not None
+            else "[dim]-[/dim]"
+        )
+        swing_line = Text.from_markup(
+            f"涨跌幅(近{self._swing_n}{self._period_label()})  涨 {ru_md}  跌 {dd_md}"
+        )
         table = Table(
             box=SIMPLE_HEAD,
             padding=(0, 1),
@@ -1817,7 +2087,7 @@ class PortfolioApp(App):
                 "[red]+[/red]" if last > 0 else "[green]−[/green]" if last < 0 else "[dim]·[/dim]"
             )
             table.add_row(name, mom.render_vote_strip(series, self._strip_bars), vote_md)
-        return RenderGroup(header, boll_line, table)
+        return RenderGroup(header, boll_line, swing_line, table)
 
     # -- table rendering & filtering ----------------------------------------
 
