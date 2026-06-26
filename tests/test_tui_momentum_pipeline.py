@@ -51,6 +51,9 @@ class _StubClient:
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    # These tests exercise the momentum pipeline, so default the (opt-in)
+    # indicator to 动量 — a fresh install shows no indicator column.
+    monkeypatch.setattr(appmod, "load_last_indicator", lambda: "mom")
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
@@ -121,7 +124,7 @@ async def test_drain_momentum_populates_cell(app):
         assert "a" in app._momentum
         window, badge = app._momentum["a"]
         assert len(window) == 30
-        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
+        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
         assert app._last_mom["a"][0] == 0 or app._last_mom["a"][0] in (1, 2)
 
 
@@ -217,7 +220,7 @@ async def test_apply_selection_seeds_momentum(app, monkeypatch):
         await app._apply_selection("type:cn_stock")
         assert app._items == items
         assert "a" in app._momentum  # seeded through the awaited path
-        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
+        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
 
 
 # --- selectable period (data sourcing) -------------------------------------
@@ -297,6 +300,7 @@ async def test_restore_period_adopts_persisted_choice(monkeypatch):
     """On launch the column starts at the persisted period, not the config default."""
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: "30m")
+    monkeypatch.setattr(appmod, "load_last_indicator", lambda: "mom")
     restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
     async with restored.run_test() as pilot:
         await pilot.pause()

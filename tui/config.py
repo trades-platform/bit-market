@@ -254,3 +254,26 @@ def save_last_momentum_period(period: str | None, path: Path | None = None) -> N
     path = default_state_path() if path is None else path
     _save_state({"momentum_period": period}, path)
 
+
+#: Watch-table indicators the user can opt into (``None`` = no indicator column).
+SUPPORTED_INDICATORS: tuple[str, ...] = ("mom", "boll")
+
+
+def load_last_indicator(path: Path | None = None) -> str | None:
+    """Return the watch-table indicator saved on the previous run, if still supported.
+
+    ``None`` (the default) means no indicator column is shown — momentum is
+    opt-in, so a fresh install starts with the indicator column hidden.
+    """
+    path = default_state_path() if path is None else path
+    indicator = _load_state(path).get("indicator")
+    if isinstance(indicator, str) and indicator in SUPPORTED_INDICATORS:
+        return indicator
+    return None
+
+
+def save_last_indicator(indicator: str | None, path: Path | None = None) -> None:
+    """Persist the active watch-table indicator (best-effort; failures are ignored)."""
+    path = default_state_path() if path is None else path
+    _save_state({"indicator": indicator}, path)
+

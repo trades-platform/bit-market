@@ -57,9 +57,32 @@ Any value can be overridden by environment variables, which take precedence:
 | `BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N`| `[tui.momentum] turn_confirm_n` |
 | `BITMARKET_TUI_MOMENTUM_PERIOD`        | `[tui.momentum] period`         |
 
+### Indicator column (指标)
+
+The watch table has one **optional indicator column** that is **off by default**.
+Press `i` (or click the **指标** button) to choose what it shows:
+
+- **无** — no indicator column (the default; the rolling-bar scanner stays idle,
+  so nothing extra is fetched).
+- **动量** — the momentum strip + 转多/走弱 badge (see below).
+- **布林%B** — the latest Bollinger %B (the price's position in the band) as a
+  single color-graded number (`+0.00`); `0` = lower band, `0.5` = mid, `1` =
+  upper band, with values above/below those marking band breaks.
+
+The choice is **remembered across runs**. The column header is click-to-sort
+while an indicator is active. The **周期** button selects the timeframe of the
+rolling bars feeding the indicator, so it applies to both 动量 and 布林%B (it's
+hidden only in the 无 state).
+
+%B uses Bollinger Bands `BB(20, 2)` with the **population** standard deviation
+(`ddof=0`) — the convention used by 通达信 / 同花顺 / TradingView — so it matches
+mainstream charts. On slower periods (`5m`–`1d`) the current bar hasn't settled
+yet, so %B **folds the live price into the forming bar** and tracks it tick by
+tick (momentum, by contrast, stays on completed bars).
+
 ### Momentum column (动量)
 
-The watch table has a momentum column whose **timeframe is selectable**. Press
+When **动量** is the selected indicator, its **timeframe is selectable**. Press
 `p` (or click the **周期** button) to switch it between `1m`, `5m`, `15m`, `30m`,
 `60m`, and `1d`; the column header, badge, and detail panel re-label to the
 active period (e.g. `15min动量`). The choice is **remembered across runs**.

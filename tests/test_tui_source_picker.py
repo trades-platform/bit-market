@@ -27,6 +27,7 @@ class _StubClient:
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_indicator", lambda: None)
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
