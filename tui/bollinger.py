@@ -81,11 +81,16 @@ def bandwidth_series(
 #: Bandwidth-percentile cutoffs for the squeeze/expansion read.
 SQUEEZE_PCT = 0.10
 EXPAND_PCT = 0.90
+#: Default look-back (bars) for the percentile rank. Kept short so the state
+#: reflects the *recent* regime: a long window keeps stale high-vol bars in
+#: range, so a freshly-narrowing band never reaches the low percentile and
+#: everything reads 平稳.
+STATE_LOOKBACK = 40
 #: Minimum warmed bandwidth samples before a state is called (else neutral "").
 _STATE_MIN_SAMPLES = 20
 
 
-def band_state(bw_series: Sequence[float], lookback: int = 120) -> str:
+def band_state(bw_series: Sequence[float], lookback: int = STATE_LOOKBACK) -> str:
     """Classify the band as 收缩 / 扩张 / 平稳 from recent bandwidth.
 
     Ranks the latest bandwidth against the last ``lookback`` warmed values: at or
