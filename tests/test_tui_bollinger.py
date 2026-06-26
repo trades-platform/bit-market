@@ -87,6 +87,11 @@ def test_band_state_empty_without_enough_history():
     assert B.band_state([0.1, 0.2, 0.3]) == ""
 
 
+def test_band_state_flat_width_is_neutral():
+    # A perfectly flat bandwidth window (e.g. halted) is neither 收缩 nor 扩张.
+    assert B.band_state([0.05] * 30) == "平稳"
+
+
 def test_band_state_style_maps_known_states():
     assert B.band_state_style("收缩") == "yellow"
     assert B.band_state_style("扩张") == "bright_cyan"

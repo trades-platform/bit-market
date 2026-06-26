@@ -101,6 +101,8 @@ def band_state(bw_series: Sequence[float], lookback: int = STATE_LOOKBACK) -> st
     vals = [b for b in bw_series if b is not None and b == b][-lookback:]
     if len(vals) < _STATE_MIN_SAMPLES:
         return ""
+    if max(vals) == min(vals):
+        return "平稳"  # flat width (e.g. halted) — neither coiling nor opening
     latest = vals[-1]
     rank = sum(1 for v in vals if v <= latest) / len(vals)
     if rank <= SQUEEZE_PCT:
