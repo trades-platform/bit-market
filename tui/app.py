@@ -770,20 +770,25 @@ def _percent_b_from_closes(
     return pb, bw
 
 
+#: One code's computed indicators: an optional momentum part (window, badge,
+#: votes) — ``None`` when the MA composite can't warm yet — plus the Bollinger
+#: %B / bandwidth / squeeze-state read (independently warmed).
+_MomResult = tuple[list[float], str, dict[str, list[int]]]
+_CodeResult = tuple[_MomResult | None, float | None, float | None, str]
+
+
 def _compute_code(
     bars: list[tuple[float, float, float]], strip_bars: int, n: int
-) -> tuple[list[float], str, dict[str, list[int]], float | None, float | None, str] | None:
-    """Momentum + Bollinger for one code's 1min bars (runs off the UI thread).
+) -> _CodeResult | None:
+    """Momentum + Bollinger for one code's bars (runs off the UI thread).
 
-    Returns ``(window, badge, votes, pct_b, bandwidth, band_state)`` or ``None``
-    if the MA composite can't warm up yet. ``pct_b`` / ``bandwidth`` are ``None``
-    and ``band_state`` is ``""`` when the bands aren't warm (shorter warm-up than
-    MA60, but kept consistent here).
+    Returns ``(mom_result, pct_b, bandwidth, band_state)`` or ``None`` when
+    *neither* is available. ``mom_result`` is ``None`` when the MA composite
+    can't warm (needs ~MA60 bars); %B / bandwidth / state are computed
+    independently and shown as soon as the shorter Bollinger window warms, so a
+    code with only enough history for the bands still gets a %B reading.
     """
-    res = _compute_momentum(bars, strip_bars, n)
-    if res is None:
-        return None
-    window, badge, votes = res
+    mom_res = _compute_momentum(bars, strip_bars, n)
     bands = _bb_series(bars)
     pct_b: float | None = None
     bw: float | None = None
@@ -794,7 +799,10 @@ def _compute_code(
         pct_b = boll.percent_b(closes, upper, lower)
         bw = boll.bandwidth(upper, lower, mid)
         state = boll.band_state(boll.bandwidth_series(upper, lower, mid))
-    return window, badge, votes, pct_b, bw, state
+    if mom_res is None and bands is None:
+        return None
+    return mom_res, pct_b, bw, state
+
 
 
 
@@ -1650,12 +1658,14 @@ class PortfolioApp(App):
         self._bars_dirty.clear()
         snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
         results = await asyncio.to_thread(self._compute_batch, snapshots)
-        for code, (window, badge_text, votes, pct_b, bw, state) in results.items():
-            self._momentum[code] = (window, badge_text)
-            self._mom_votes[code] = votes
+        for code, (mom_res, pct_b, bw, state) in results.items():
+            if mom_res is not None:
+                window, badge_text, votes = mom_res
+                self._momentum[code] = (window, badge_text)
+                self._mom_votes[code] = votes
+                self._last_mom[code] = _momentum_sort_key(badge_text, window)
             self._boll[code] = (pct_b, bw)
             self._band_state[code] = state
-            self._last_mom[code] = _momentum_sort_key(badge_text, window)
             self._render_indicator_cell(code)
         # Slower-period %B tracks the live price by folding it into the forming
         # bar (the completed-bar value computed above is the baseline).
@@ -1667,11 +1677,8 @@ class PortfolioApp(App):
 
     def _compute_batch(
         self, snapshots: dict[str, list[tuple[float, float, float]]]
-    ) -> dict[str, tuple[list[float], str, dict[str, list[int]], float | None, float | None, str]]:
-        out: dict[
-            str,
-            tuple[list[float], str, dict[str, list[int]], float | None, float | None, str],
-        ] = {}
+    ) -> dict[str, _CodeResult]:
+        out: dict[str, _CodeResult] = {}
         for code, bars in snapshots.items():
             res = _compute_code(bars, self._strip_bars, self._turn_n)
             if res is not None:

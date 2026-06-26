@@ -198,6 +198,45 @@ async def test_boll_cell_expansion_shows_direction(app):
         assert "扩张↓" in app._cells["a"]["ind"]
 
 
+async def test_bollinger_shows_without_momentum_warmup(app, monkeypatch):
+    """%B / band-state render even when there aren't enough bars for momentum.
+
+    50 bars warm the BB(20) window (and the squeeze look-back) but fall short of
+    the MA60 composite, so %B must still show instead of being gated to ``-``.
+    """
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(50) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("boll")
+        pb, _bw = app._boll["a"]
+        assert pb is not None
+        assert app._band_state["a"]  # the squeeze read also warmed
+        assert "a" not in app._momentum  # momentum composite couldn't warm
+        assert app._cells["a"]["ind"] != "[dim]-[/dim]"
+
+
+async def test_momentum_dash_without_warmup_but_boll_unaffected(app, monkeypatch):
+    """With too few bars the 动量 cell reads ``-`` (momentum stays gated)."""
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(50) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("mom")
+        assert "a" not in app._momentum
+        assert app._cells["a"]["ind"] == "[dim]-[/dim]"
+
+
 async def test_period_applies_to_bollinger(app, monkeypatch):
     """Switching period while %B is active re-seeds its bars at the new timeframe."""
     seen: dict[str, str] = {}
