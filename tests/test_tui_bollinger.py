@@ -94,6 +94,26 @@ def test_band_state_style_maps_known_states():
     assert B.band_state_style("") == "dim"
 
 
+def test_band_state_render_expansion_direction_from_percent_b():
+    # 扩张 splits by the %B midline: >=0.5 -> 向上 (↑), <0.5 -> 向下 (↓).
+    up_label, up_style = B.band_state_render("扩张", 0.9)
+    assert up_label == "扩张↑" and up_style == B._PB_RED_HI
+    mid_label, _ = B.band_state_render("扩张", 0.5)
+    assert mid_label == "扩张↑"  # exactly at the mid reads as 向上
+    down_label, down_style = B.band_state_render("扩张", 0.1)
+    assert down_label == "扩张↓" and down_style == B._PB_GREEN_HI
+
+
+def test_band_state_render_expansion_without_percent_b_has_no_arrow():
+    label, style = B.band_state_render("扩张", None)
+    assert label == "扩张" and style == "bright_cyan"
+
+
+def test_band_state_render_non_expansion_states_carry_no_direction():
+    assert B.band_state_render("收缩", 0.9) == ("收缩", "yellow")
+    assert B.band_state_render("平稳", 0.1) == ("平稳", "dim")
+
+
 # --- position_tag -----------------------------------------------------------
 
 def test_position_tag_boundaries():

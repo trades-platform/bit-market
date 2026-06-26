@@ -84,7 +84,9 @@ tick (momentum, by contrast, stays on completed bars).
 
 The **squeeze/expansion** tag ranks the latest band width against its recent
 history (≤10th percentile → 收缩, ≥90th → 扩张, else 平稳), so it reads whether the
-bands are coiling (low volatility, often pre-breakout) or opening up.
+bands are coiling (low volatility, often pre-breakout) or opening up. **扩张** is
+split by direction from the %B midline: **扩张↑** (price above the mid, breakout,
+红) vs **扩张↓** (below, breakdown, 绿).
 
 ### Momentum column (动量)
 

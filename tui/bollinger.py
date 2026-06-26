@@ -120,6 +120,21 @@ def band_state_style(state: str) -> str:
     return _BAND_STATE_STYLE.get(state, "dim")
 
 
+def band_state_render(state: str, pct_b: float | None) -> tuple[str, str]:
+    """``(display label, Rich style)`` for a band state, given the latest %B.
+
+    **扩张** is split by where price sits in the band (the %B midline): at or
+    above the mid → ``扩张↑`` (向上扩张, breakout, A-share red), below → ``扩张↓``
+    (向下扩张, breakdown, green). 收缩 / 平稳 carry no direction. Deriving the
+    arrow from the live %B keeps it in step with the displayed %B color.
+    """
+    if state == "扩张" and pct_b is not None:
+        if pct_b >= 0.5:
+            return "扩张↑", _PB_RED_HI
+        return "扩张↓", _PB_GREEN_HI
+    return state, band_state_style(state)
+
+
 
 def position_tag(p: float | None) -> str:
     """One-line read of where %B sits: 破上轨 / 中轨上 / 中轨 / 中轨下 / 破下轨."""

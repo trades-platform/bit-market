@@ -183,6 +183,21 @@ async def test_boll_cell_shows_band_state_next_to_percent_b(app, monkeypatch):
         assert "收缩" in app._cells["a"]["ind"]
 
 
+async def test_boll_cell_expansion_shows_direction(app):
+    """扩张 carries a ↑/↓ arrow from the live %B (above vs below the mid)."""
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        app._band_state["a"] = "扩张"
+        app._boll["a"] = (0.85, 0.05)  # price above the mid -> 向上
+        app._render_boll_cell("a")
+        assert "扩张↑" in app._cells["a"]["ind"]
+        app._boll["a"] = (0.15, 0.05)  # price below the mid -> 向下
+        app._render_boll_cell("a")
+        assert "扩张↓" in app._cells["a"]["ind"]
+
+
 async def test_period_applies_to_bollinger(app, monkeypatch):
     """Switching period while %B is active re-seeds its bars at the new timeframe."""
     seen: dict[str, str] = {}

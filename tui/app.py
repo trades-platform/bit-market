@@ -1732,7 +1732,8 @@ class PortfolioApp(App):
         cell = f"[{color}]{pb:+.2f}[/]"
         state = self._band_state.get(web_code, "")
         if state:
-            cell = f"{cell} [{boll.band_state_style(state)}]{state}[/]"
+            label, style = boll.band_state_render(state, pb)
+            cell = f"{cell} [{style}]{label}[/]"
         self._set_cell(web_code, _INDICATOR_COL, cell)
 
     def _refresh_live_boll(self, web_code: str, price: float | None = None) -> None:
@@ -1784,7 +1785,10 @@ class PortfolioApp(App):
         pb_md = f"{pb:+.2f} {boll.position_tag(pb)}" if pb is not None else "[dim]-[/dim]"
         bw_md = f"{bw * 100:.1f}%" if bw is not None else "[dim]-[/dim]"
         state = self._band_state.get(web_code, "")
-        state_md = f"  [{boll.band_state_style(state)}]{state}[/]" if state else ""
+        state_md = ""
+        if state:
+            label, style = boll.band_state_render(state, pb)
+            state_md = f"  [{style}]{label}[/]"
         boll_line = Text.from_markup(f"布林%B {pb_md}{state_md}  带宽 {bw_md}")
         table = Table(
             box=SIMPLE_HEAD,
