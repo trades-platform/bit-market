@@ -166,6 +166,23 @@ async def test_apply_indicator_bollinger_renders_percent_b(app, monkeypatch):
         assert str(app.query_one("#indicator", Button).label) == "指标：布林%B ▾"
 
 
+async def test_boll_cell_shows_band_state_next_to_percent_b(app, monkeypatch):
+    """The 布林%B cell appends the squeeze/expansion tag beside the %B number."""
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicator("boll")
+        # Steady ramp -> flat std, rising mid -> bandwidth narrows -> 收缩.
+        assert app._band_state["a"] == "收缩"
+        assert "收缩" in app._cells["a"]["ind"]
+
+
 async def test_period_applies_to_bollinger(app, monkeypatch):
     """Switching period while %B is active re-seeds its bars at the new timeframe."""
     seen: dict[str, str] = {}

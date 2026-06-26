@@ -67,7 +67,9 @@ Press `i` (or click the **指标** button) to choose what it shows:
 - **动量** — the momentum strip + 转多/走弱 badge (see below).
 - **布林%B** — the latest Bollinger %B (the price's position in the band) as a
   single color-graded number (`+0.00`); `0` = lower band, `0.5` = mid, `1` =
-  upper band, with values above/below those marking band breaks.
+  upper band, with values above/below those marking band breaks. A band
+  **squeeze/expansion** tag (收缩 / 扩张 / 平稳) is shown right next to it (in both
+  the table cell and the detail panel).
 
 The choice is **remembered across runs**. The column header is click-to-sort
 while an indicator is active. The **周期** button selects the timeframe of the
@@ -79,6 +81,10 @@ hidden only in the 无 state).
 mainstream charts. On slower periods (`5m`–`1d`) the current bar hasn't settled
 yet, so %B **folds the live price into the forming bar** and tracks it tick by
 tick (momentum, by contrast, stays on completed bars).
+
+The **squeeze/expansion** tag ranks the latest band width against its recent
+history (≤10th percentile → 收缩, ≥90th → 扩张, else 平稳), so it reads whether the
+bands are coiling (low volatility, often pre-breakout) or opening up.
 
 ### Momentum column (动量)
 

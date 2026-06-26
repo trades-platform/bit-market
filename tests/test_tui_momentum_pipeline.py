@@ -344,6 +344,10 @@ async def test_panel_shows_percent_b_after_drain(app):
         Console(file=buf, width=100, color_system=None).print(panel)
         out = buf.getvalue()
         assert "布林%B" in out and "带宽" in out
+        # A steady ramp keeps std flat while the mid rises, so bandwidth narrows
+        # toward the latest bar -> the panel reads 收缩 next to %B.
+        assert app._band_state["a"] == "收缩"
+        assert "收缩" in out
 
 
 async def test_momentum_panel_without_data_is_safe(app):

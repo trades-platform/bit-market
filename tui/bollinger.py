@@ -58,6 +58,64 @@ def bandwidth(
     return (u - low) / m
 
 
+def bandwidth_series(
+    upper: Sequence[float], lower: Sequence[float], mid: Sequence[float]
+) -> list[float]:
+    """Per-bar bandwidth ``(upper − lower) / mid`` over the warmed bars.
+
+    NaN warm-up entries and zero-mid bars are skipped, so the result is the
+    clean, in-order width history used to judge band squeeze/expansion.
+    """
+    out: list[float] = []
+    for u, low, m in zip(upper, lower, mid):
+        try:
+            uf, lf, mf = float(u), float(low), float(m)
+        except (TypeError, ValueError):
+            continue
+        if uf != uf or lf != lf or mf != mf or mf == 0:  # skip NaN / zero mid
+            continue
+        out.append((uf - lf) / mf)
+    return out
+
+
+#: Bandwidth-percentile cutoffs for the squeeze/expansion read.
+SQUEEZE_PCT = 0.10
+EXPAND_PCT = 0.90
+#: Minimum warmed bandwidth samples before a state is called (else neutral "").
+_STATE_MIN_SAMPLES = 20
+
+
+def band_state(bw_series: Sequence[float], lookback: int = 120) -> str:
+    """Classify the band as 收缩 / 扩张 / 平稳 from recent bandwidth.
+
+    Ranks the latest bandwidth against the last ``lookback`` warmed values: at or
+    below the 10th percentile → **收缩** (squeeze, coiling), at or above the 90th
+    → **扩张** (expansion, volatility opening up), otherwise **平稳**. Returns
+    ``""`` when there isn't enough history to judge.
+    """
+    vals = [b for b in bw_series if b is not None and b == b][-lookback:]
+    if len(vals) < _STATE_MIN_SAMPLES:
+        return ""
+    latest = vals[-1]
+    rank = sum(1 for v in vals if v <= latest) / len(vals)
+    if rank <= SQUEEZE_PCT:
+        return "收缩"
+    if rank >= EXPAND_PCT:
+        return "扩张"
+    return "平稳"
+
+
+#: Rich styles for the band-state tag (neutral hues so they don't read as the
+#: red/green %B): 收缩 coiling = gold, 扩张 opening = cyan, 平稳 = dim.
+_BAND_STATE_STYLE = {"收缩": "yellow", "扩张": "bright_cyan", "平稳": "dim"}
+
+
+def band_state_style(state: str) -> str:
+    """Rich style/color for a :func:`band_state` tag (``"dim"`` when unknown)."""
+    return _BAND_STATE_STYLE.get(state, "dim")
+
+
+
 def position_tag(p: float | None) -> str:
     """One-line read of where %B sits: 破上轨 / 中轨上 / 中轨 / 中轨下 / 破下轨."""
     if p is None:

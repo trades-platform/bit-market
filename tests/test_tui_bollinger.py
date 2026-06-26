@@ -53,6 +53,47 @@ def test_bandwidth_none_when_mid_zero():
     assert B.bandwidth([1.0], [-1.0], [0.0]) is None
 
 
+# --- bandwidth_series / band_state ------------------------------------------
+
+def test_bandwidth_series_ratios_and_skips_nan():
+    nan = float("nan")
+    out = B.bandwidth_series([2.0, nan, 4.0], [1.0, 1.0, 1.0], [1.5, 2.0, 2.5])
+    assert len(out) == 2  # the NaN-upper bar is dropped
+    assert abs(out[0] - (1.0 / 1.5)) < 1e-9
+    assert abs(out[1] - (3.0 / 2.5)) < 1e-9
+
+
+def test_bandwidth_series_skips_zero_mid():
+    assert B.bandwidth_series([2.0], [1.0], [0.0]) == []
+
+
+def test_band_state_expansion_when_latest_is_widest():
+    # Monotonically widening -> latest is the max -> 扩张.
+    assert B.band_state([float(i) for i in range(1, 41)]) == "扩张"
+
+
+def test_band_state_squeeze_when_latest_is_narrowest():
+    # Monotonically narrowing -> latest is the min -> 收缩.
+    assert B.band_state([float(i) for i in range(40, 0, -1)]) == "收缩"
+
+
+def test_band_state_flat_when_latest_is_mid_ranked():
+    # Latest sits in the middle of the distribution -> 平稳.
+    series = [float(i) for i in range(1, 40)] + [20.0]
+    assert B.band_state(series) == "平稳"
+
+
+def test_band_state_empty_without_enough_history():
+    assert B.band_state([0.1, 0.2, 0.3]) == ""
+
+
+def test_band_state_style_maps_known_states():
+    assert B.band_state_style("收缩") == "yellow"
+    assert B.band_state_style("扩张") == "bright_cyan"
+    assert B.band_state_style("平稳") == "dim"
+    assert B.band_state_style("") == "dim"
+
+
 # --- position_tag -----------------------------------------------------------
 
 def test_position_tag_boundaries():

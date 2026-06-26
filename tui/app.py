@@ -772,12 +772,13 @@ def _percent_b_from_closes(
 
 def _compute_code(
     bars: list[tuple[float, float, float]], strip_bars: int, n: int
-) -> tuple[list[float], str, dict[str, list[int]], float | None, float | None] | None:
+) -> tuple[list[float], str, dict[str, list[int]], float | None, float | None, str] | None:
     """Momentum + Bollinger for one code's 1min bars (runs off the UI thread).
 
-    Returns ``(window, badge, votes, pct_b, bandwidth)`` or ``None`` if the MA
-    composite can't warm up yet. ``pct_b`` / ``bandwidth`` are ``None`` when the
-    bands aren't warm (shorter warm-up than MA60, but kept consistent here).
+    Returns ``(window, badge, votes, pct_b, bandwidth, band_state)`` or ``None``
+    if the MA composite can't warm up yet. ``pct_b`` / ``bandwidth`` are ``None``
+    and ``band_state`` is ``""`` when the bands aren't warm (shorter warm-up than
+    MA60, but kept consistent here).
     """
     res = _compute_momentum(bars, strip_bars, n)
     if res is None:
@@ -786,12 +787,15 @@ def _compute_code(
     bands = _bb_series(bars)
     pct_b: float | None = None
     bw: float | None = None
+    state = ""
     if bands is not None:
         upper, mid, lower = bands
         closes = [b[2] for b in bars]
         pct_b = boll.percent_b(closes, upper, lower)
         bw = boll.bandwidth(upper, lower, mid)
-    return window, badge, votes, pct_b, bw
+        state = boll.band_state(boll.bandwidth_series(upper, lower, mid))
+    return window, badge, votes, pct_b, bw, state
+
 
 
 class DetailScreen(ModalScreen[None]):
@@ -1034,6 +1038,8 @@ class PortfolioApp(App):
         self._mom_votes: dict[str, dict[str, list[int]]] = {}
         self._last_mom: dict[str, tuple[int, float]] = {}
         self._boll: dict[str, tuple[float | None, float | None]] = {}
+        #: Latest band squeeze/expansion read per code (收缩/扩张/平稳; "" = unknown).
+        self._band_state: dict[str, str] = {}
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
 
@@ -1331,6 +1337,7 @@ class PortfolioApp(App):
         self._mom_votes = {}
         self._last_mom = {}
         self._boll = {}
+        self._band_state = {}
         self._bars_dirty.clear()
 
     async def _apply_period(self, period: str) -> None:
@@ -1643,10 +1650,11 @@ class PortfolioApp(App):
         self._bars_dirty.clear()
         snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
         results = await asyncio.to_thread(self._compute_batch, snapshots)
-        for code, (window, badge_text, votes, pct_b, bw) in results.items():
+        for code, (window, badge_text, votes, pct_b, bw, state) in results.items():
             self._momentum[code] = (window, badge_text)
             self._mom_votes[code] = votes
             self._boll[code] = (pct_b, bw)
+            self._band_state[code] = state
             self._last_mom[code] = _momentum_sort_key(badge_text, window)
             self._render_indicator_cell(code)
         # Slower-period %B tracks the live price by folding it into the forming
@@ -1659,9 +1667,10 @@ class PortfolioApp(App):
 
     def _compute_batch(
         self, snapshots: dict[str, list[tuple[float, float, float]]]
-    ) -> dict[str, tuple[list[float], str, dict[str, list[int]], float | None, float | None]]:
+    ) -> dict[str, tuple[list[float], str, dict[str, list[int]], float | None, float | None, str]]:
         out: dict[
-            str, tuple[list[float], str, dict[str, list[int]], float | None, float | None]
+            str,
+            tuple[list[float], str, dict[str, list[int]], float | None, float | None, str],
         ] = {}
         for code, bars in snapshots.items():
             res = _compute_code(bars, self._strip_bars, self._turn_n)
@@ -1714,13 +1723,17 @@ class PortfolioApp(App):
             self._render_momentum_cell(web_code)
 
     def _render_boll_cell(self, web_code: str) -> None:
-        """Paint the 布林%B cell: just the signed, color-graded %B value."""
+        """Paint the 布林%B cell: the signed %B value + the band squeeze/expand tag."""
         pb, _bw = self._boll.get(web_code, (None, None))
         if pb is None:
             self._set_cell(web_code, _INDICATOR_COL, "[dim]-[/dim]")
             return
         color = boll.percent_b_color(pb)
-        self._set_cell(web_code, _INDICATOR_COL, f"[{color}]{pb:+.2f}[/]")
+        cell = f"[{color}]{pb:+.2f}[/]"
+        state = self._band_state.get(web_code, "")
+        if state:
+            cell = f"{cell} [{boll.band_state_style(state)}]{state}[/]"
+        self._set_cell(web_code, _INDICATOR_COL, cell)
 
     def _refresh_live_boll(self, web_code: str, price: float | None = None) -> None:
         """Fold the live price into the forming bar so slower-period %B tracks it.
@@ -1770,7 +1783,9 @@ class PortfolioApp(App):
         pb, bw = self._boll.get(web_code, (None, None))
         pb_md = f"{pb:+.2f} {boll.position_tag(pb)}" if pb is not None else "[dim]-[/dim]"
         bw_md = f"{bw * 100:.1f}%" if bw is not None else "[dim]-[/dim]"
-        boll_line = Text.from_markup(f"布林%B {pb_md}  带宽 {bw_md}")
+        state = self._band_state.get(web_code, "")
+        state_md = f"  [{boll.band_state_style(state)}]{state}[/]" if state else ""
+        boll_line = Text.from_markup(f"布林%B {pb_md}{state_md}  带宽 {bw_md}")
         table = Table(
             box=SIMPLE_HEAD,
             padding=(0, 1),
