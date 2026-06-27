@@ -10,7 +10,7 @@ falling back to the bare code for not-yet-tracked symbols.
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +56,15 @@ class TrendStateItem(BaseModel):
     ma60_1d: float | None
     ma60_1w: float | None
     ma60_1m: float | None
+
+    @field_serializer(
+        "s_2h", "s_1d", "s_1w", "s_1m",
+        "ma20_2h", "ma20_1d", "ma20_1w", "ma20_1m",
+        "ma60_2h", "ma60_1d", "ma60_1w", "ma60_1m",
+    )
+    def _round_angles(self, value: float | None) -> float | None:
+        """Trim the stored slope/angle floats to 2 decimals for the response."""
+        return round(value, 2) if value is not None else None
 
 
 class TrendStateResponse(BaseModel):

@@ -9,19 +9,31 @@ from app.services.kline.contract import validate_ohlcv
 from app.services.kline.indicators import compute_indicators
 from app.services.kline.models import ChartPayload, IndicatorConfig, IndicatorStyle
 
+#: Decimal places kept for emitted price-scale series (OHLC + indicators). Four
+#: is well beyond any tracked market's real tick precision (A-share/HK/US ~2-3dp,
+#: futures ~0-2dp) and just trims the long float-arithmetic tails off the JSON
+#: payload; it also keeps small oscillators (e.g. %B, bandwidth) readable.
+_PRICE_DECIMALS = 4
 
-def _floats(series: pd.Series) -> list[float]:
+
+def _floats(series: pd.Series, ndigits: int | None = None) -> list[float]:
     # Vectorised: numpy's ``tolist`` builds the Python list in C, far cheaper
-    # than a per-element ``float(v)`` loop over thousands of bars.
-    return series.to_numpy(dtype="float64").tolist()
+    # than a per-element ``float(v)`` loop over thousands of bars. ``ndigits``
+    # rounds in C too (used to trim float noise off price columns).
+    arr = series.to_numpy(dtype="float64")
+    if ndigits is not None:
+        arr = np.round(arr, ndigits)
+    return arr.tolist()
 
 
-def _floats_nullable(series: pd.Series) -> list[float | None]:
+def _floats_nullable(series: pd.Series, ndigits: int | None = None) -> list[float | None]:
     # Vectorised NaN -> None: convert to an object array and null the NaN slots
     # in one masked assignment, then ``tolist`` in C. Avoids a Python-level
     # ``math.isnan`` check per element (indicator series are NaN-heavy at the
-    # warm-up edge).
+    # warm-up edge). ``ndigits`` rounds the finite values in C first.
     arr = series.to_numpy(dtype="float64")
+    if ndigits is not None:
+        arr = np.round(arr, ndigits)
     obj = arr.astype(object)
     obj[np.isnan(arr)] = None
     return obj.tolist()
@@ -59,7 +71,7 @@ def to_payload(
     for names in indicator_map.values():
         for name in names:
             if name in data.columns:
-                indicators[name] = _floats_nullable(data[name])
+                indicators[name] = _floats_nullable(data[name], _PRICE_DECIMALS)
 
     # Build indicator styles from config so renderers know colors/widths.
     indicator_styles: dict[str, IndicatorStyle] = {}
@@ -80,10 +92,10 @@ def to_payload(
     return ChartPayload(
         symbol=symbol,
         dates=idx.strftime(date_fmt).tolist(),
-        open=_floats(data["open"]),
-        high=_floats(data["high"]),
-        low=_floats(data["low"]),
-        close=_floats(data["close"]),
+        open=_floats(data["open"], _PRICE_DECIMALS),
+        high=_floats(data["high"], _PRICE_DECIMALS),
+        low=_floats(data["low"], _PRICE_DECIMALS),
+        close=_floats(data["close"], _PRICE_DECIMALS),
         # OHLC is NaN-free after the dropna above; volume may still be missing on
         # an otherwise-valid bar, so coerce it to 0 rather than leak a JSON null.
         volume=_floats(data["volume"].fillna(0.0)),
