@@ -119,10 +119,14 @@ const iconMap: Record<string, string> = {
   <!-- Sidebar -->
   <aside
     :class="[
-      'z-40 flex flex-col border-r border-gray-200 bg-white transition-all duration-200',
+      'z-40 flex flex-col border-r border-gray-200 bg-white transition-transform duration-200',
       // Desktop/tablet: inline sidebar
       'max-md:fixed max-md:inset-y-0 max-md:left-0',
-      mobileOpen ? 'max-md:translate-x-0' : 'max-md:-translate-x-full',
+      // Closed: pointer-events-none so the off-screen / sliding-out drawer can't
+      // swallow taps meant for the hamburger button or page content beneath it.
+      mobileOpen
+        ? 'max-md:translate-x-0 max-md:pointer-events-auto'
+        : 'max-md:-translate-x-full max-md:pointer-events-none',
       collapsed ? 'w-16' : 'w-56',
     ]"
   >
