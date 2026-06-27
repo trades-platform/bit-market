@@ -698,7 +698,7 @@ wheels = [
 [[package]]
 name = "nanhua"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/nanhua.git#bd47959df9753e3bb82c9eaf978cef210990166e" }
+source = { git = "ssh://git@github.com/trades-platform/nanhua.git#260efcdda28cf27eb31b1e5021123653775bfad6" }
 dependencies = [
     { name = "pandas", marker = "sys_platform == 'linux'" },
     { name = "protobuf", marker = "sys_platform == 'linux'" },
