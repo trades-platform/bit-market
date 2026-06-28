@@ -484,8 +484,6 @@ class KlineDiskCache:
         self,
         keys: list[CacheKey],
         fetch_missing: Callable[[list[CacheKey]], dict[CacheKey, pd.DataFrame | None]],
-        *,
-        min_bars: int | None = None,
     ) -> dict[CacheKey, pd.DataFrame]:
         """Return fresh cached DataFrames for *keys*, fetching only the misses.
 
@@ -495,12 +493,12 @@ class KlineDiskCache:
         under per-key single-flight, so concurrent batches overlapping on a key
         fetch it once and the other batch awaits that result.
 
-        ``min_bars`` (when given) treats a fresh entry whose frame is shorter than
-        needed as a miss and refetches it. The cache key has no window/length, so
-        without this a short-window fetch elsewhere (e.g. a small ``start``) would
-        shadow a request needing more history — a screening run would then skip
-        the code for insufficient bars. Refetching overwrites the short frame with
-        the longer one, repairing the entry for later reads.
+        A fresh entry is served as-is regardless of its bar count. Sufficiency is
+        the caller's concern (the indicator / screening layer skips a too-short
+        frame), not the cache's: a fixed bar-count floor here would trap any code
+        whose real history is shorter than it — weekly/monthly especially, but
+        also recent listings — in a miss→refetch→write-back-same-short→miss loop,
+        refetching data the backend simply does not have.
         """
         if not keys:
             return {}
@@ -513,7 +511,7 @@ class KlineDiskCache:
             entry = entries.get(key)
             if entry is not None and self._fresh(entry, now):
                 df = self._load(entry)
-                if df is not None and (min_bars is None or len(df) >= min_bars):
+                if df is not None:
                     result[key] = df
                     continue
             missing.append(key)

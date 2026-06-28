@@ -351,36 +351,11 @@ def test_get_many_reports_hits_and_misses(cache):
     assert set(out2) == {k1, k2}
 
 
-def test_get_many_refetches_short_frame_below_min_bars(cache):
-    # The cache key has no window/length, so a short frame cached by a small-
-    # window fetch elsewhere must not shadow a request needing more history
-    # (e.g. screening, which would otherwise skip the code for insufficient
-    # bars). With ``min_bars`` the short fresh entry is a miss and is refetched;
-    # the longer frame replaces it.
-    k = _key(code="A")
-    cache.get(k, lambda: make_df(n=5))  # seed a short frame (5 bars)
-
-    fetched: list[CacheKey] = []
-
-    def fetch_missing(missing):
-        fetched.extend(missing)
-        return {k: make_df(n=300)}
-
-    out = cache.get_many([k], fetch_missing, min_bars=250)
-    assert fetched == [k]  # short frame refetched despite being fresh
-    assert len(out[k]) == 300
-
-    # The entry is repaired: a later min_bars read needs no refetch.
-    out2 = cache.get_many(
-        [k], lambda m: pytest.fail("repaired entry should be fresh"), min_bars=250
-    )
-    assert len(out2[k]) == 300
-
-
-def test_get_many_without_min_bars_serves_short_frame(cache):
-    # Without ``min_bars`` the cache keeps its no-window-matching behavior: a
-    # short fresh frame is served as-is (the image wall etc. don't require a
-    # bar count).
+def test_get_many_serves_short_fresh_frame(cache):
+    # Sufficiency is the caller's concern, not the cache's: a fresh entry is
+    # served as-is regardless of bar count. A fixed floor would trap a
+    # short-history code (weekly/monthly, recent listings) in a miss→refetch→
+    # write-back-same-short→miss loop, so a 5-bar fresh frame is a hit, not a miss.
     k = _key(code="A")
     cache.get(k, lambda: make_df(n=5))
     out = cache.get_many([k], lambda m: pytest.fail("short frame should be a hit"))

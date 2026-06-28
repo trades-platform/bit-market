@@ -169,7 +169,7 @@ class MarketDataProvider:
         if self._cache is None:
             data = self._fetch_from_backend(codes, freq, start, markets)
         else:
-            data = self._fetch_cached(codes, freq, start, markets, min_bars)
+            data = self._fetch_cached(codes, freq, start, markets)
 
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]
@@ -181,7 +181,6 @@ class MarketDataProvider:
         freq: str,
         start: datetime,
         markets: Mapping[str, str],
-        min_bars: int = 0,
     ) -> dict[str, pd.DataFrame]:
         """Serve fresh frames from the disk cache, fetching only the misses.
 
@@ -213,9 +212,7 @@ class MarketDataProvider:
             fetched = self._fetch_from_backend(miss_codes, freq, start, miss_markets)
             return {keys[code]: df for code, df in fetched.items()}
 
-        cached = self._cache.get_many(
-            list(keys.values()), fetch_missing, min_bars=min_bars or None
-        )
+        cached = self._cache.get_many(list(keys.values()), fetch_missing)
         return {code_by_key[key]: df for key, df in cached.items()}
 
     def _fetch_from_backend(
