@@ -17,7 +17,7 @@ const navItems: NavItem[] = [
   { label: "股票", icon: "stock", path: "/stock" },
   { label: "板块", icon: "grid", path: "/sectors" },
   { label: "期货", icon: "trending", path: "/futures" },
-  { label: "筛选", icon: "filter", path: "/trend" },
+  { label: "筛选", icon: "filter", path: "/screening" },
   { label: "AI 分析", icon: "sparkles", path: "/ai-chat" },
   { label: "系统管理", icon: "settings", path: "/admin", meta: { requiresAdmin: true } },
 ]

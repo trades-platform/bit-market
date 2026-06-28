@@ -57,10 +57,15 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "期货" },
   },
   {
+    path: "/screening",
+    name: "screening",
+    component: () => import("../views/ScreeningView.vue"),
+    meta: { title: "筛选" },
+  },
+  {
+    // Backward-compatible redirect from the former trend-only screening route.
     path: "/trend",
-    name: "trend",
-    component: () => import("../views/TrendView.vue"),
-    meta: { title: "趋势筛选" },
+    redirect: { name: "screening", query: { strategy: "trend" } },
   },
   {
     path: "/ai-chat",

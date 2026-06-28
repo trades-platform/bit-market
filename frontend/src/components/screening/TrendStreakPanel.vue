@@ -5,18 +5,18 @@ import {
   type TrendStateItem,
   type TrendTimeframe,
   listTrendStates,
-} from "../api/trendStates"
-import type { InstrumentType } from "../api/instruments"
+} from "../../api/trendStates"
+import type { InstrumentType } from "../../api/instruments"
 import {
   batchAddInstrumentsToGroup,
   createGroup,
   listGroups,
   type Group,
   type GroupBatchAssignResponse,
-} from "../api/groups"
-import KlineModal from "../components/chart/KlineModal.vue"
-import KlineGridModal from "../components/chart/KlineGridModal.vue"
-import { futuresMarket } from "../utils/futures"
+} from "../../api/groups"
+import KlineModal from "../../components/chart/KlineModal.vue"
+import KlineGridModal from "../../components/chart/KlineGridModal.vue"
+import { futuresMarket } from "../../utils/futures"
 
 /**
  * Resolve the K-line routing domain for a row. Futures must be pinned to their
@@ -462,17 +462,9 @@ onBeforeUnmount(() => {
 
 <template>
   <div>
-    <header class="mb-4">
-      <div class="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 class="text-lg font-semibold text-gray-900">趋势筛选</h2>
-        <span v-if="formattedAsOf" class="text-xs text-gray-400">数据截至 {{ formattedAsOf }}</span>
-      </div>
-      <p class="mt-1 text-sm text-gray-500">
-        基于 trend_streak_scan 任务计算的多周期趋势连续天数。正值表示连续位于均线上方（涨），负值表示连续位于下方（跌）。
-      </p>
-    </header>
-
     <p v-if="error" class="mb-4 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
+
+    <div v-if="formattedAsOf" class="mb-2 text-xs text-gray-400">数据截至 {{ formattedAsOf }}</div>
 
     <!-- Filters -->
     <section class="mb-4 flex flex-wrap items-end gap-3">
@@ -481,7 +473,6 @@ onBeforeUnmount(() => {
         <select
           v-model="type"
           class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option v-for="o in TYPE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
