@@ -558,6 +558,17 @@ function openConstituents(name: string) {
   constituentBoard.value = { code: name, name }
 }
 
+// 成分股 button inside the K-line modal. ConstituentDialog renders at z-40
+// (beneath this z-50 KlineModal), so close the chart first, then open the
+// constituent browser — from which individual constituent K-lines can be
+// reopened on top (cover-return).
+function openConstituentsFromKline() {
+  if (!batchCurrent.value) return
+  const name = batchCurrent.value.name
+  batch.value = null
+  openConstituents(name)
+}
+
 // 图片墙 (batch K-line grid): shows the screened boards when a 筛选 has run,
 // otherwise the whole category — usable without screening first.
 const showGrid = ref(false)
@@ -1095,9 +1106,11 @@ watch(category, (cat) => loadBoards(cat))
       :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
       :has-prev="batch.index > 0"
       :has-next="batch.index < batch.list.length - 1"
+      :show-constituents="true"
       @close="batch = null"
       @prev="batchPrev"
       @next="batchNext"
+      @constituents="openConstituentsFromKline"
     />
 
     <!-- 图片墙: batch K-line grid — screened boards if a 筛选 ran, else the whole category -->

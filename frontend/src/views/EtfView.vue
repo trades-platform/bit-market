@@ -295,6 +295,23 @@ function openKline(code: string, name: string): void {
   }
   batch.value = { list, index }
 }
+
+// 成分股 button inside the K-line modal: ConstituentDialog (z-40) sits beneath
+// the z-50 KlineModal, so close the chart first, then open the ETF's holdings.
+// Works for both the batch chart and the standalone single chart.
+function openConstituentsFromKline() {
+  const cur = batchCurrent.value
+  if (cur) {
+    batch.value = null
+    openConstituents(cur.code, cur.name)
+  } else if (showKlineModal.value) {
+    const code = klineSymbol.value
+    const name = klineName.value
+    showKlineModal.value = false
+    openConstituents(code, name)
+  }
+}
+
 // Leaf-column keys whose request is still in flight (per-column loading state).
 const loadingKeys = ref<string[]>([])
 // Leaf column to sort by and direction; defaults to the first column, desc.
@@ -1362,15 +1379,19 @@ function formatMomentum(v: number | null): string {
     :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
     :has-prev="batch.index > 0"
     :has-next="batch.index < batch.list.length - 1"
+    :show-constituents="true"
     @close="batch = null"
     @prev="batchPrev"
     @next="batchNext"
+    @constituents="openConstituentsFromKline"
   />
   <KlineModal
     v-else-if="showKlineModal"
     :symbol="klineSymbol"
     :name="klineName"
+    :show-constituents="true"
     @close="showKlineModal = false"
+    @constituents="openConstituentsFromKline"
   />
 
   <!-- Batch image wall -->

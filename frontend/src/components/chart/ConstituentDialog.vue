@@ -449,10 +449,21 @@ const batchItems = computed(() =>
 )
 
 // --- Child charts (cover-return) ---
-const kline = ref<{ code: string; name: string } | null>(null)
+// kline is a batch over the in-scope constituents (batchItems) so the modal's
+// ←/→ keys (and prev/next buttons) step through the list, not just one chart.
+const kline = ref<{ list: { code: string; name: string }[]; index: number } | null>(null)
+const klineCurrent = computed(() => (kline.value ? kline.value.list[kline.value.index] : null))
 const showGrid = ref(false)
-function openKline(code: string, name: string) {
-  kline.value = { code, name }
+function openKline(code: string) {
+  const list = batchItems.value
+  const index = list.findIndex((m) => m.code === code)
+  kline.value = { list, index: Math.max(index, 0) }
+}
+function klinePrev() {
+  if (kline.value && kline.value.index > 0) kline.value.index--
+}
+function klineNext() {
+  if (kline.value && kline.value.index < kline.value.list.length - 1) kline.value.index++
 }
 
 // ESC: filter panel open → close it; child chart open → it handles its own ESC;
@@ -542,7 +553,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
               <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100 hover:bg-gray-50">
                 <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">{{ row.code }}</td>
                 <td class="px-4 py-2">
-                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+                  <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code)">{{ row.name }}</button>
                 </td>
                 <td v-for="l in leafColumns" :key="l.key" class="px-4 py-2 text-gray-900" :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''">
                   <span v-if="row.scores[l.key] !== undefined" :class="scoreColor(row.scores[l.key])" class="font-medium">{{ formatScore(row.scores[l.key]) }}</span>
@@ -583,7 +594,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
               <p class="mb-2 text-xs text-gray-400">{{ g.hint }}</p>
               <ul class="space-y-0.5">
                 <li v-for="r in g.rows" :key="r.code">
-                  <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openKline(r.code, r.name)">
+                  <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-sm hover:bg-gray-50" @click="openKline(r.code)">
                     <span class="min-w-0 flex-1 truncate text-gray-900">{{ r.name }}</span>
                     <span class="shrink-0 text-xs tabular-nums text-gray-400">{{ r.short_score.toFixed(1) }} / {{ r.long_score.toFixed(1) }}</span>
                   </button>
@@ -615,7 +626,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
                 <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 hover:bg-gray-50">
                   <td class="px-4 py-2 font-mono text-gray-700">{{ r.code }}</td>
                   <td class="px-4 py-2">
-                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(r.code, r.name)">{{ r.name }}</button>
+                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(r.code)">{{ r.name }}</button>
                   </td>
                   <td class="px-3 py-2 text-right tabular-nums" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
                   <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_20d?.toFixed(1) ?? "—" }}</td>
@@ -635,7 +646,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
       <!-- No filter: holdings list (code/name) -->
       <ul v-else class="divide-y divide-gray-100">
         <li v-for="(m, i) in members" :key="m.code">
-          <button type="button" class="flex w-full items-center gap-3 px-5 py-2.5 text-left text-sm transition hover:bg-gray-50" :title="`查看 ${m.name} K线`" @click="openKline(m.code, m.name)">
+          <button type="button" class="flex w-full items-center gap-3 px-5 py-2.5 text-left text-sm transition hover:bg-gray-50" :title="`查看 ${m.name} K线`" @click="openKline(m.code)">
             <span class="w-6 shrink-0 text-right text-xs tabular-nums text-gray-300">{{ i + 1 }}</span>
             <span class="w-28 shrink-0 font-mono text-gray-700">{{ m.code }}</span>
             <span class="min-w-0 flex-1 truncate text-gray-900">{{ m.name }}</span>
@@ -705,7 +716,19 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
     </div>
 
     <!-- Child chart dialogs stack on top (z-50); we stay open underneath. -->
-    <KlineModal v-if="kline" :symbol="kline.code" :name="kline.name" :market="constituentMarket" @close="kline = null" />
+    <KlineModal
+      v-if="klineCurrent && kline"
+      :key="klineCurrent.code"
+      :symbol="klineCurrent.code"
+      :name="klineCurrent.name"
+      :market="constituentMarket"
+      :position="kline.list.length > 1 ? `${kline.index + 1} / ${kline.list.length}` : ''"
+      :has-prev="kline.index > 0"
+      :has-next="kline.index < kline.list.length - 1"
+      @close="kline = null"
+      @prev="klinePrev"
+      @next="klineNext"
+    />
     <KlineGridModal v-if="showGrid" :title="`${name || code} 成分`" :items="batchItems.map((m) => ({ code: m.code, name: m.name, market: constituentMarket }))" @close="showGrid = false" />
   </div>
 </template>
