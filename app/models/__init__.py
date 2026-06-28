@@ -7,6 +7,7 @@ from app.models.instrument import (
     InstrumentType,
 )
 from app.models.llm_provider import LlmProvider
+from app.models.ma_proximity_state import MaProximityState
 from app.models.pat import PersonalAccessToken
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.models.screen_preset import ScreenPreset
@@ -26,6 +27,7 @@ __all__ = [
     "JobRun",
     "Alert",
     "TrendState",
+    "MaProximityState",
     "PersonalAccessToken",
     "ScreenPreset",
 ]

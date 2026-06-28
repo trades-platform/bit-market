@@ -10,6 +10,7 @@ from app.api.hk_connect import router as hk_connect_router
 from app.api.holding import router as holding_router
 from app.api.instrument import router as instrument_router
 from app.api.llm_provider import router as llm_provider_router
+from app.api.ma_proximity_state import router as ma_proximity_router
 from app.api.market import router as market_router
 from app.api.pat import router as pat_router
 from app.api.scheduled_job import router as scheduled_job_router
@@ -26,6 +27,7 @@ api_router.include_router(group_router)
 api_router.include_router(holding_router)
 api_router.include_router(screening_router)
 api_router.include_router(trend_state_router)
+api_router.include_router(ma_proximity_router)
 api_router.include_router(analysis_router)
 api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)
