@@ -404,6 +404,7 @@ async function run() {
 
 // --- 分析 (trend quadrant + momentum), mirrors FuturesView ---
 const analysisTab = ref<"quadrant" | "momentum">("quadrant")
+const showAnalysisPicker = ref(false)
 const analyzing = ref(false)
 const analysisError = ref("")
 const analysisRows = ref<AnalysisResult[]>([])
@@ -431,6 +432,7 @@ interface MomentumRow {
   momentum_40d: number | null
   momentum_60d: number | null
   momentum_126d: number | null
+  return_126d: number | null
 }
 const momentumRows = ref<MomentumRow[]>([])
 const momentumSkipped = ref<string[]>([])
@@ -459,6 +461,19 @@ const sortedMomentumRows = computed(() => {
 })
 function dirColor(d: string): string {
   return d === "多" ? "text-red-600" : "text-green-600"
+}
+
+function tierColor(tier: number): string {
+  if (tier >= 8) return "text-red-600 font-bold"
+  if (tier >= 5) return "text-red-500"
+  if (tier >= 3) return "text-yellow-600"
+  if (tier >= 1) return "text-green-500"
+  return "text-green-600 font-bold"
+}
+
+function formatMomentum(v: number | null): string {
+  if (v == null) return "—"
+  return v.toFixed(1)
 }
 
 let analysisReqId = 0
@@ -506,6 +521,7 @@ async function analyze(tab: "quadrant" | "momentum") {
         momentum_40d: (r.snapshot.momentum_40d as number | null) ?? null,
         momentum_60d: (r.snapshot.momentum_60d as number | null) ?? null,
         momentum_126d: (r.snapshot.momentum_126d as number | null) ?? null,
+        return_126d: (r.snapshot.return_126d as number | null) ?? null,
       }))
       momentumSkipped.value = res.skipped
     } catch (e: unknown) {
@@ -517,6 +533,11 @@ async function analyze(tab: "quadrant" | "momentum") {
     }
   }
   if (reqId === analysisReqId) analyzing.value = false
+}
+
+function pickAnalysis(tab: "quadrant" | "momentum") {
+  showAnalysisPicker.value = false
+  analyze(tab)
 }
 
 function clearResults() {
@@ -601,14 +622,56 @@ watch(category, (cat) => loadBoards(cat))
         </svg>
         筛选
       </button>
-      <button
-        type="button"
-        :disabled="!boardCodes.length"
-        @click="analyze('quadrant')"
-        class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        分析
-      </button>
+      <div class="relative">
+        <button
+          type="button"
+          :disabled="!boardCodes.length || analyzing"
+          @click="showAnalysisPicker = !showAnalysisPicker"
+          class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-blue-600 bg-white px-3 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:border-gray-300 disabled:text-gray-400"
+        >
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 7-8" />
+          </svg>
+          {{ analyzing ? "分析中..." : "分析" }}
+          <svg class="h-3.5 w-3.5 transition-transform" :class="showAnalysisPicker ? 'rotate-180' : ''" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        <!-- Strategy picker dropdown -->
+        <div
+          v-if="showAnalysisPicker"
+          class="absolute left-0 top-full z-20 mt-1 w-48 rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
+        >
+          <button
+            type="button"
+            @click="pickAnalysis('quadrant')"
+            class="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-gray-700 transition hover:bg-blue-50"
+          >
+            <svg class="h-4 w-4 shrink-0 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" />
+            </svg>
+            <div>
+              <div class="font-medium">趋势象限</div>
+              <div class="text-xs text-gray-400">短期/长期趋势四象限</div>
+            </div>
+          </button>
+          <button
+            type="button"
+            @click="pickAnalysis('momentum')"
+            class="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-gray-700 transition hover:bg-blue-50"
+          >
+            <svg class="h-4 w-4 shrink-0 text-orange-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
+            </svg>
+            <div>
+              <div class="font-medium">动量排名</div>
+              <div class="text-xs text-gray-400">多周期动量强弱排序</div>
+            </div>
+          </button>
+        </div>
+        <!-- Click outside to close -->
+        <div v-if="showAnalysisPicker" class="fixed inset-0 z-10" @click="showAnalysisPicker = false" />
+      </div>
       <button
         type="button"
         :disabled="!boardCodes.length"
@@ -781,31 +844,77 @@ watch(category, (cat) => loadBoards(cat))
       <template v-else>
         <p v-if="momentumError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ momentumError }}</p>
         <p v-else-if="momentumSkipped.length" class="mb-3 text-xs text-gray-400">未解析板块：{{ momentumSkipped.join("、") }}</p>
-        <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+        <div class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
           <table class="w-full text-left text-sm">
             <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
               <tr>
                 <th class="px-4 py-2.5 font-medium">板块</th>
-                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('score')">综合</th>
-                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_20d')">20d</th>
-                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_40d')">40d</th>
-                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_60d')">60d</th>
-                <th class="cursor-pointer px-3 py-2.5 text-right font-medium" @click="toggleMomentumSort('momentum_126d')">126d</th>
+                <th class="px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('score')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    排名分
+                    <span v-if="momentumSortKey === 'score'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('tier')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    档位
+                    <span v-if="momentumSortKey === 'tier'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="px-4 py-2.5 font-medium text-center">信号</th>
+                <th class="border-l border-gray-200 px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('momentum_20d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    20日
+                    <span v-if="momentumSortKey === 'momentum_20d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('momentum_40d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    40日
+                    <span v-if="momentumSortKey === 'momentum_40d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('momentum_60d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    60日
+                    <span v-if="momentumSortKey === 'momentum_60d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('momentum_126d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    126日
+                    <span v-if="momentumSortKey === 'momentum_126d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th class="border-l border-gray-200 px-4 py-2.5 font-medium">
+                  <button type="button" @click="toggleMomentumSort('return_126d')" class="inline-flex items-center gap-1 hover:text-gray-700">
+                    半年涨幅
+                    <span v-if="momentumSortKey === 'return_126d'" class="text-gray-400">{{ momentumSortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 hover:bg-gray-50">
+              <tr v-for="r in sortedMomentumRows" :key="r.code" class="border-b border-gray-100 last:border-0">
                 <td class="px-4 py-2">
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openMomentumKline(r.code)">{{ r.name }}</button>
                 </td>
-                <td class="px-3 py-2 text-right tabular-nums" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
-                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_20d?.toFixed(1) ?? "—" }}</td>
-                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_40d?.toFixed(1) ?? "—" }}</td>
-                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_60d?.toFixed(1) ?? "—" }}</td>
-                <td class="px-3 py-2 text-right tabular-nums text-gray-600">{{ r.momentum_126d?.toFixed(1) ?? "—" }}</td>
+                <td class="px-4 py-2 font-medium" :class="scoreColor(r.score)">{{ r.score.toFixed(2) }}</td>
+                <td class="px-4 py-2" :class="tierColor(r.tier)">{{ r.tier }}</td>
+                <td class="px-4 py-2 text-center">
+                  <span v-if="r.signal === 'strong'" class="inline-block rounded-full bg-red-50 px-2 py-0.5 text-xs font-medium text-red-600">强势</span>
+                  <span v-else-if="r.signal === 'bullish'" class="inline-block rounded-full bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-600">偏多</span>
+                  <span v-else-if="r.signal === 'bearish'" class="inline-block rounded-full bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-600">偏空</span>
+                  <span v-else class="inline-block rounded-full bg-green-50 px-2 py-0.5 text-xs font-medium text-green-600">弱势</span>
+                </td>
+                <td class="border-l border-gray-200 px-4 py-2 font-medium" :class="r.momentum_20d != null ? scoreColor(r.momentum_20d) : ''">{{ formatMomentum(r.momentum_20d) }}</td>
+                <td class="px-4 py-2 font-medium" :class="r.momentum_40d != null ? scoreColor(r.momentum_40d) : ''">{{ formatMomentum(r.momentum_40d) }}</td>
+                <td class="px-4 py-2 font-medium" :class="r.momentum_60d != null ? scoreColor(r.momentum_60d) : ''">{{ formatMomentum(r.momentum_60d) }}</td>
+                <td class="px-4 py-2 font-medium" :class="r.momentum_126d != null ? scoreColor(r.momentum_126d) : ''">{{ formatMomentum(r.momentum_126d) }}</td>
+                <td class="border-l border-gray-200 px-4 py-2 font-medium" :class="r.return_126d != null ? scoreColor(r.return_126d) : ''">{{ r.return_126d != null ? r.return_126d.toFixed(2) + "%" : "—" }}</td>
               </tr>
               <tr v-if="!momentumRows.length">
-                <td colspan="6" class="px-4 py-10 text-center text-sm text-gray-400">{{ analyzing ? "分析中…" : "暂无数据。" }}</td>
+                <td colspan="9" class="px-4 py-10 text-center text-sm text-gray-400">{{ analyzing ? "分析中…" : "暂无数据。" }}</td>
               </tr>
             </tbody>
           </table>
