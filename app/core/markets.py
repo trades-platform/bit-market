@@ -19,3 +19,10 @@ SECTOR_DOMAINS: frozenset[str] = frozenset(
         "cn_sw_l3",
     }
 )
+
+#: Equity domains. ``cn_stock`` uses the default backend; HK/US route through
+#: the free-backend chain. ETF constituent screens hint these per market.
+EQUITY_DOMAINS: frozenset[str] = frozenset({"cn_stock", "hk_stock", "us_stock"})
+
+#: Markets accepted as a ``market`` routing hint for ad-hoc screen codes.
+SCREEN_MARKETS: frozenset[str] = SECTOR_DOMAINS | EQUITY_DOMAINS

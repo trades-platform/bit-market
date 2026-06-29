@@ -9,7 +9,7 @@ from app.core.database import get_db
 from app.crud import screen_preset as preset_crud
 from app.crud.exceptions import ConflictError
 from app.models.screen_preset import ScreenPreset
-from app.core.markets import SECTOR_DOMAINS
+from app.core.markets import SCREEN_MARKETS
 from app.models.user import User
 from app.models.instrument import InstrumentType
 from app.services.screening import ScreeningService
@@ -50,19 +50,19 @@ class ScreenRequest(BaseModel):
     # Ad-hoc code list to screen directly (e.g. ETF constituents, sector boards),
     # bypassing group/type resolution. Names default to the code; the caller enriches.
     codes: list[str] = Field(default_factory=list)
-    # Routing domain for ``codes`` — currently the A-share 板块 domains, which
-    # are TDX-only and not in the default routing chain. Lets a board name (e.g.
-    # 半导体) or numeric board code (881319) resolve instead of being skipped.
+    # Routing domain for ``codes`` — A-share 板块 domains (TDX-only) or equity
+    # markets (cn_stock/hk_stock/us_stock). Lets a board name (e.g. 半导体) or
+    # HK/US ETF constituent resolve instead of being skipped or routed wrong.
     market: str | None = None
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenRequest":
         if self.instrument_type is None and not self.group_ids and not self.codes:
             raise ValueError("Provide group_ids, instrument_type, or codes")
-        if self.market is not None and self.market not in SECTOR_DOMAINS:
+        if self.market is not None and self.market not in SCREEN_MARKETS:
             raise ValueError(
                 f"unsupported market '{self.market}'; expected one of "
-                f"{sorted(SECTOR_DOMAINS)}"
+                f"{sorted(SCREEN_MARKETS)}"
             )
         return self
 

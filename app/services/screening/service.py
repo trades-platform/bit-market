@@ -515,7 +515,7 @@ class ScreeningService:
             # Route every ad-hoc code through the caller-supplied domain
             # (e.g. cn_industry for sector boards) so board names/codes hit
             # the right backend instead of the default chain (which skips
-            # them). ``market`` is validated upstream against the sector set.
+            # them). ``market`` is validated upstream against SCREEN_MARKETS.
             if market:
                 markets = {c: market for c in codes}
             return name_by_code, markets, list(name_by_code)

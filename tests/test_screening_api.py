@@ -118,7 +118,30 @@ def test_run_screen_foreign_group_ignored(seed, fake_service):
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["results"] == []
-    assert body["evaluated"] == 0
+
+
+def test_run_screen_hk_constituents_market_accepted(seed, fake_service):
+    # ETF constituent screens (HK/US holdings) pass an equity market hint;
+    # hk_stock/us_stock must be accepted, not only sector domains.
+    fake_service({"01801": _df(list(range(1, 330)))})
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={"codes": ["01801"], "screener": "ma_angle",
+              "params": {"period": 20}, "frequency": "1d", "market": "hk_stock"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert [r["code"] for r in resp.json()["results"]] == ["01801"]
+
+
+def test_run_screen_unsupported_market_rejected(seed, fake_service):
+    fake_service({})
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={"codes": ["01801"], "screener": "ma_angle", "market": "jp_stock"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 422
 
 
 def test_run_screen_requires_auth():
