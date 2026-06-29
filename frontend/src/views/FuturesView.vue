@@ -16,7 +16,8 @@ import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useScreenPresets } from "../composables/useScreenPresets"
-import ScreenPresetBar from "../components/screening/ScreenPresetBar.vue"
+import { useScreenPresetActions } from "../composables/useScreenPresetActions"
+import ScreenConditionDialog from "../components/screening/ScreenConditionDialog.vue"
 
 // --- Catalog list (existing) ---------------------------------------------
 const instruments = ref<Instrument[]>([])
@@ -82,6 +83,8 @@ const {
   conditions,
   nextId,
   screenerParams,
+  isMultiFreq,
+  multiFreqLabel,
   addCondition,
   removeCondition,
   changeScreener,
@@ -90,45 +93,16 @@ const {
 } = useConditionBuilder(screeners, frequencies)
 
 // Quick-select presets for this page (server-backed).
+const presetsApi = useScreenPresets("futures", screeners, frequencies, nextId)
+const { presets, loadError: presetLoadError, load: loadPresets } = presetsApi
 const {
-  presets,
-  loadError: presetLoadError,
-  load: loadPresets,
-  saveCurrent,
-  overwriteByName,
-  apply: applyPresetById,
-  remove: removePresetById,
-} = useScreenPresets("futures", screeners, frequencies, nextId)
-const presetWarnings = ref<string[]>([])
-const presetFullyInvalid = ref(false)
-
-function onApplyPreset(id: number) {
-  const r = applyPresetById(id)
-  conditions.value = r.conditions
-  presetWarnings.value = r.warnings
-  presetFullyInvalid.value = r.fullyInvalid
-}
-async function onSavePreset() {
-  if (!canRun.value) return
-  const name = window.prompt("快捷选择名称")?.trim()
-  if (!name) return
-  const res = await saveCurrent(name, conditions.value)
-  if (res.ok) return
-  if (res.reason === "conflict") {
-    if (window.confirm(`已存在名为「${name}」的快捷选择，是否覆盖？`)) {
-      await overwriteByName(name, conditions.value)
-    }
-  } else {
-    window.alert("保存失败，请稍后重试。")
-  }
-}
-async function onRemovePreset(id: number) {
-  if (window.confirm("删除该快捷选择？")) await removePresetById(id)
-}
-function dismissPresetBanner() {
-  presetWarnings.value = []
-  presetFullyInvalid.value = false
-}
+  presetWarnings,
+  presetFullyInvalid,
+  onApplyPreset,
+  onSavePreset,
+  onRemovePreset,
+  dismissPresetBanner,
+} = useScreenPresetActions(presetsApi, conditions, computed(() => canRun.value))
 
 const showDialog = ref(false)
 const screening = ref(false)
@@ -1110,157 +1084,63 @@ function scoreColor(v: number): string {
         </header>
 
         <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
-          <!-- Futures groups + category -->
-          <div class="grid gap-4 sm:grid-cols-2">
-            <div>
-              <h3 class="text-sm font-semibold text-gray-700">期货分组</h3>
-              <p v-if="groups.length === 0" class="mt-2 text-sm text-gray-400">
-                暂无期货分组，可在「全部分组」范围内筛选。
-              </p>
-              <select
-                v-else
-                v-model="groupSelection"
-                class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-              >
-                <option v-if="holdingGroup" :value="String(holdingGroup.id)">
-                  {{ holdingGroup.name }}
-                </option>
-                <option value="all">全部分组</option>
-                <option v-for="g in otherGroups" :key="g.id" :value="String(g.id)">
-                  {{ g.name }}
-                </option>
-              </select>
-            </div>
-            <div>
-              <h3 class="text-sm font-semibold text-gray-700">合约类型</h3>
-              <select
-                v-model="futuresCategory"
-                class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-              >
-                <option value="">全部类型</option>
-                <option value="index">期货指数</option>
-                <option value="continuous">主力连续</option>
-                <option value="main">主力合约</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Quick-select presets -->
-          <ScreenPresetBar
+          <ScreenConditionDialog
+            :conditions="conditions"
+            :screeners="screeners"
+            :frequencies="frequencies"
             :presets="presets"
-            :load-error="presetLoadError"
-            :can-save="canRun"
-            :warnings="presetWarnings"
-            :fully-invalid="presetFullyInvalid"
+            :preset-load-error="presetLoadError"
+            :can-run="canRun"
+            :preset-warnings="presetWarnings"
+            :preset-fully-invalid="presetFullyInvalid"
+            :screener-params="screenerParams"
+            :is-multi-freq="isMultiFreq"
+            :multi-freq-label="multiFreqLabel"
+            :add-condition="addCondition"
+            :remove-condition="removeCondition"
+            :change-screener="changeScreener"
+            :add-period="addPeriod"
+            :remove-period="removePeriod"
             @apply="onApplyPreset"
             @save="onSavePreset"
             @remove="onRemovePreset"
             @dismiss="dismissPresetBanner"
-          />
-
-          <!-- Conditions -->
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <h3 class="text-sm font-semibold text-gray-700">筛选条件</h3>
-              <button
-                type="button"
-                @click="addCondition"
-                class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
-              >
-                + 指标
-              </button>
-            </div>
-
-            <div class="mt-3 space-y-3">
-              <div v-for="(c, ci) in conditions" :key="c.id">
-                <div class="flex items-center gap-2 px-1 py-1.5">
-                  <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
-                  <select
-                    :value="c.screener"
-                    @change="changeScreener(c, ($event.target as HTMLSelectElement).value)"
-                    class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                  >
-                    <option v-for="s in screeners" :key="s.name" :value="s.name">
-                      {{ s.label }}
-                    </option>
-                  </select>
-                  <button
-                    type="button"
-                    @click="removeCondition(c.id)"
-                    :disabled="conditions.length === 1"
-                    class="rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
-                    title="删除指标"
-                  >
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
-                    </svg>
-                  </button>
-                </div>
-
-                <div class="space-y-1.5 pl-5">
-                  <div
-                    v-for="p in c.periods"
-                    :key="p.id"
-                    class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap"
-                  >
-                    <select
-                      v-model="p.freq"
-                      class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                    >
-                      <option v-for="f in frequencies" :key="f.value" :value="f.value">
-                        {{ f.label }}
-                      </option>
-                    </select>
-
-                    <template v-for="param in screenerParams(c.screener)" :key="param.name">
-                      <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
-                        <span class="whitespace-nowrap">{{ param.label }}</span>
-                        <select
-                          v-if="param.type === 'enum'"
-                          v-model="p.params[param.name]"
-                          class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                        >
-                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">
-                            {{ opt.label }}
-                          </option>
-                        </select>
-                        <input
-                          v-else
-                          v-model.number="p.params[param.name]"
-                          type="number"
-                          placeholder="不限"
-                          :min="param.min ?? undefined"
-                          :max="param.max ?? undefined"
-                          :step="param.type === 'float' ? 'any' : 1"
-                          class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                        />
-                      </label>
-                    </template>
-
-                    <button
-                      type="button"
-                      @click="removePeriod(c, p.id)"
-                      :disabled="c.periods.length === 1"
-                      class="ml-auto rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
-                      title="删除周期"
-                    >
-                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" />
-                      </svg>
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    @click="addPeriod(c)"
-                    class="text-xs font-medium text-blue-600 transition hover:text-blue-700"
-                  >
-                    + 周期
-                  </button>
-                </div>
+          >
+            <!-- Futures groups + category -->
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div>
+                <h3 class="text-sm font-semibold text-gray-700">期货分组</h3>
+                <p v-if="groups.length === 0" class="mt-2 text-sm text-gray-400">
+                  暂无期货分组，可在「全部分组」范围内筛选。
+                </p>
+                <select
+                  v-else
+                  v-model="groupSelection"
+                  class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                >
+                  <option v-if="holdingGroup" :value="String(holdingGroup.id)">
+                    {{ holdingGroup.name }}
+                  </option>
+                  <option value="all">全部分组</option>
+                  <option v-for="g in otherGroups" :key="g.id" :value="String(g.id)">
+                    {{ g.name }}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <h3 class="text-sm font-semibold text-gray-700">合约类型</h3>
+                <select
+                  v-model="futuresCategory"
+                  class="mt-2 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                >
+                  <option value="">全部类型</option>
+                  <option value="index">期货指数</option>
+                  <option value="continuous">主力连续</option>
+                  <option value="main">主力合约</option>
+                </select>
               </div>
             </div>
-          </div>
+          </ScreenConditionDialog>
         </div>
 
         <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">

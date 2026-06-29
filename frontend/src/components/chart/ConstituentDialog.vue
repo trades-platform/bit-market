@@ -5,13 +5,16 @@ import {
   getScreeners,
   runScreen,
   type ScreenerDescriptor,
-  type ScreenerParamSpec,
   type FrequencyOption,
 } from "../../api/screening"
 import { runAnalysis, type AnalysisResult } from "../../api/analysis"
 import KlineModal from "./KlineModal.vue"
 import KlineGridModal from "./KlineGridModal.vue"
 import { useResponsiveTable } from "../../composables/useResponsiveTable"
+import { useConditionBuilder } from "../../composables/useConditionBuilder"
+import { useScreenPresets } from "../../composables/useScreenPresets"
+import { useScreenPresetActions } from "../../composables/useScreenPresetActions"
+import ScreenConditionDialog from "../screening/ScreenConditionDialog.vue"
 
 // A full-screen, stackable (the user calls it "non-modal") dialog over an ETF's
 // holdings. The indicator filter mirrors EtfView's screening flow — multiple
@@ -72,69 +75,35 @@ const frequencies = ref<FrequencyOption[]>([])
 
 // --- Condition builder: each condition is one indicator with its own periods;
 // every period carries its own frequency + params. The result is the AND
-// intersection across every indicator x period leaf. (Mirrors EtfView.) ---
-interface PeriodCond {
-  id: number
-  freq: string
-  params: Record<string, unknown>
-}
-interface Condition {
-  id: number
-  screener: string
-  periods: PeriodCond[]
-}
-const conditions = ref<Condition[]>([])
-let condUid = 0
+// intersection across every indicator x period leaf. (Shared with the screening
+// pages via useConditionBuilder; no presets here.) ---
+const {
+  conditions,
+  nextId,
+  screenerParams,
+  isMultiFreq,
+  multiFreqLabel,
+  makeCondition,
+  addCondition,
+  removeCondition,
+  changeScreener,
+  addPeriod,
+  removePeriod,
+} = useConditionBuilder(screeners, frequencies)
 
-function screenerParams(name: string): ScreenerParamSpec[] {
-  return screeners.value.find((s) => s.name === name)?.params ?? []
-}
-function defaultParams(name: string): Record<string, unknown> {
-  const row: Record<string, unknown> = {}
-  for (const p of screenerParams(name)) row[p.name] = p.default
-  return row
-}
-function defaultFreq(): string {
-  return frequencies.value.some((f) => f.value === "1d")
-    ? "1d"
-    : (frequencies.value[0]?.value ?? "1d")
-}
-// A multi-frequency screener (e.g. 趋势象限) fetches its own fixed frequencies and
-// ignores the per-period freq, so the UI locks the selector for it.
-function isMultiFreq(name: string): boolean {
-  return (screeners.value.find((s) => s.name === name)?.frequencies.length ?? 0) > 0
-}
-function multiFreqLabel(name: string): string {
-  const d = screeners.value.find((s) => s.name === name)
-  if (!d?.frequencies.length) return ""
-  return d.frequencies.map((v) => frequencies.value.find((f) => f.value === v)?.label ?? v).join("+")
-}
-function makePeriod(screener: string): PeriodCond {
-  return { id: ++condUid, freq: defaultFreq(), params: defaultParams(screener) }
-}
-function makeCondition(screener: string): Condition {
-  return { id: ++condUid, screener, periods: [makePeriod(screener)] }
-}
-function addCondition() {
-  const first = screeners.value[0]?.name
-  if (!first) return
-  conditions.value.push(makeCondition(first))
-}
-function removeCondition(id: number) {
-  if (conditions.value.length <= 1) return
-  conditions.value = conditions.value.filter((c) => c.id !== id)
-}
-function changeScreener(cond: Condition, name: string) {
-  cond.screener = name
-  for (const p of cond.periods) p.params = defaultParams(name)
-}
-function addPeriod(cond: Condition) {
-  cond.periods.push(makePeriod(cond.screener))
-}
-function removePeriod(cond: Condition, id: number) {
-  if (cond.periods.length <= 1) return
-  cond.periods = cond.periods.filter((p) => p.id !== id)
-}
+// Constituents are individual stocks, so they share the 个股 quick-select
+// presets — saving a 指标 combo here is reusable on the A股 page and vice versa.
+const canRun = computed(() => conditions.value.every((c) => c.periods.length > 0))
+const presetsApi = useScreenPresets("stock", screeners, frequencies, nextId)
+const { presets, loadError: presetLoadError, load: loadPresets } = presetsApi
+const {
+  presetWarnings,
+  presetFullyInvalid,
+  onApplyPreset,
+  onSavePreset,
+  onRemovePreset,
+  dismissPresetBanner,
+} = useScreenPresetActions(presetsApi, conditions, canRun)
 
 function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -488,6 +457,7 @@ onMounted(async () => {
     screeners.value = cat.screeners
     frequencies.value = cat.frequencies
     if (cat.screeners.length) conditions.value = [makeCondition(cat.screeners[0].name)]
+    void loadPresets()
   } catch {
     error.value = "加载失败"
   } finally {
@@ -664,48 +634,32 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
         </header>
 
         <div class="max-h-[70vh] space-y-6 overflow-y-auto px-5 py-4">
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <h4 class="text-sm font-semibold text-gray-700">筛选条件</h4>
-              <button type="button" class="inline-flex items-center gap-1 rounded-md border border-blue-600 px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50" @click="addCondition">+ 指标</button>
-            </div>
-            <p class="mt-2 text-xs text-gray-400">对当前 {{ members.length }} 只成分股运行；列表只显示同时满足所有条件的。</p>
-
-            <div class="mt-3 space-y-3">
-              <div v-for="(c, ci) in conditions" :key="c.id">
-                <div class="flex items-center gap-2 px-1 py-1.5">
-                  <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
-                  <select :value="c.screener" class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none" @change="changeScreener(c, ($event.target as HTMLSelectElement).value)">
-                    <option v-for="s in screeners" :key="s.name" :value="s.name">{{ s.label }}</option>
-                  </select>
-                  <button type="button" :disabled="conditions.length === 1" class="rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除指标" @click="removeCondition(c.id)">
-                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
-                  </button>
-                </div>
-                <div class="space-y-1.5 pl-5">
-                  <div v-for="p in c.periods" :key="p.id" class="flex flex-wrap items-center gap-x-3 gap-y-2 px-1 py-1.5 sm:flex-nowrap">
-                    <select v-if="!isMultiFreq(c.screener)" v-model="p.freq" class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none">
-                      <option v-for="f in frequencies" :key="f.value" :value="f.value">{{ f.label }}</option>
-                    </select>
-                    <span v-else class="shrink-0 rounded-md bg-gray-100 px-2 py-1 text-sm text-gray-500" title="该指标使用固定的多周期组合，无需选择周期">{{ multiFreqLabel(c.screener) }}</span>
-                    <template v-for="param in screenerParams(c.screener)" :key="param.name">
-                      <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
-                        <span class="whitespace-nowrap">{{ param.label }}</span>
-                        <select v-if="param.type === 'enum'" v-model="p.params[param.name]" class="rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none">
-                          <option v-for="opt in param.options || []" :key="String(opt.value)" :value="opt.value">{{ opt.label }}</option>
-                        </select>
-                        <input v-else v-model.number="p.params[param.name]" type="number" placeholder="不限" :min="param.min ?? undefined" :max="param.max ?? undefined" :step="param.type === 'float' ? 'any' : 1" class="w-20 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:outline-none" />
-                      </label>
-                    </template>
-                    <button type="button" :disabled="c.periods.length === 1" class="ml-auto rounded-md p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40" title="删除周期" @click="removePeriod(c, p.id)">
-                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M6 18L18 6" /></svg>
-                    </button>
-                  </div>
-                  <button type="button" class="text-xs font-medium text-blue-600 transition hover:text-blue-700" @click="addPeriod(c)">+ 周期</button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ScreenConditionDialog
+            :conditions="conditions"
+            :screeners="screeners"
+            :frequencies="frequencies"
+            :presets="presets"
+            :preset-load-error="presetLoadError"
+            :can-run="canRun"
+            :preset-warnings="presetWarnings"
+            :preset-fully-invalid="presetFullyInvalid"
+            :screener-params="screenerParams"
+            :is-multi-freq="isMultiFreq"
+            :multi-freq-label="multiFreqLabel"
+            :add-condition="addCondition"
+            :remove-condition="removeCondition"
+            :change-screener="changeScreener"
+            :add-period="addPeriod"
+            :remove-period="removePeriod"
+            @apply="onApplyPreset"
+            @save="onSavePreset"
+            @remove="onRemovePreset"
+            @dismiss="dismissPresetBanner"
+          >
+            <template #hint>
+              <p class="mt-2 text-xs text-gray-400">对当前 {{ members.length }} 只成分股运行；列表只显示同时满足所有条件的。</p>
+            </template>
+          </ScreenConditionDialog>
         </div>
 
         <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">
