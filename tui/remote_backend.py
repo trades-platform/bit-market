@@ -3,8 +3,8 @@
 The portfolio TUI serves market data local-first: a locally configured tickflow
 backend is preferred. When no local backend can serve a symbol, core-data falls
 through the routing chain to this ``remote`` backend, which proxies the request
-to the bit-market cloud API (``GET /market/quote`` and ``GET /market/kline``)
-using the user's personal access token.
+to the bit-market cloud API (``GET /market/quote`` and
+``POST /market/kline/payloads``) using the user's personal access token.
 
 This lets a TUI host install *only* tickflow (or nothing at all) and still get
 quotes/klines via the cloud, without bundling every free backend locally.
@@ -111,12 +111,21 @@ class RemoteBackend:
         *,
         domain: str | None = None,
     ) -> pd.DataFrame:
-        params: dict[str, str] = {"interval": freq, "start": start.date().isoformat()}
+        # A single-symbol fetch is just a one-element batch against /payloads.
+        symbol: dict[str, str] = {"code": str(code)}
         if domain:
-            params["market"] = domain
-        resp = self._client.get(f"{self._root}/market/kline/{code}", params=params)
+            symbol["market"] = domain
+        body = {
+            "symbols": [symbol],
+            "interval": freq,
+            "start": start.date().isoformat(),
+        }
+        resp = self._client.post(f"{self._root}/market/kline/payloads", json=body)
         resp.raise_for_status()
-        payload = resp.json()
+        payloads = resp.json().get("payloads", [])
+        payload = payloads[0].get("payload") if payloads else None
+        if not payload:
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
         return self._frame_from_payload(payload, start, end)
 
     @staticmethod
@@ -143,12 +152,13 @@ class RemoteBackend:
     def batch_klines(
         self, codes: list, freq: str, start: datetime, end: datetime, adjust: str
     ) -> dict[str, pd.DataFrame]:
-        """Fetch K-lines for many codes in one request via ``POST /market/klines``.
+        """Fetch K-lines for many codes in one request via ``POST /market/kline/payloads``.
 
         Collapses what would be N single-code round-trips into one batched call,
         building one ``[start, end]``-windowed frame per code the server resolved
-        (codes the server can't serve are simply absent). On a transport error
-        the cloud path degrades to the per-code loop rather than failing.
+        (codes the server can't serve come back with a ``null`` payload and are
+        skipped). On a transport error the cloud path degrades to the per-code
+        loop rather than failing.
         """
         code_list = [str(c) for c in codes]
         body = {
@@ -157,16 +167,19 @@ class RemoteBackend:
             "start": start.date().isoformat(),
         }
         try:
-            resp = self._client.post(f"{self._root}/market/klines", json=body)
+            resp = self._client.post(f"{self._root}/market/kline/payloads", json=body)
             resp.raise_for_status()
-            klines = resp.json().get("klines", [])
+            payloads = resp.json().get("payloads", [])
         except httpx.HTTPError:
             return self._batch_klines_per_code(code_list, freq, start, end, adjust)
-        return {
-            entry["code"]: self._frame_from_payload(entry, start, end)
-            for entry in klines
-            if entry.get("code")
-        }
+        out: dict[str, pd.DataFrame] = {}
+        for entry in payloads:
+            code = entry.get("code")
+            payload = entry.get("payload")
+            if not code or not payload:
+                continue
+            out[code] = self._frame_from_payload(payload, start, end)
+        return out
 
     def _batch_klines_per_code(
         self, codes: list, freq: str, start: datetime, end: datetime, adjust: str

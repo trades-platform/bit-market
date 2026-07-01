@@ -1,4 +1,4 @@
-"""Tests for the raw multi-code K-line batch endpoint (``POST /market/klines``)."""
+"""Tests for the batched engine-neutral K-line endpoint (``POST /market/kline/payloads``)."""
 
 from __future__ import annotations
 
@@ -28,14 +28,14 @@ def _frame(closes: list[float], *, intraday: bool = False) -> pd.DataFrame:
     )
 
 
-def test_batch_klines_returns_ohlcv_per_code(monkeypatch):
+def test_payloads_returns_ohlcv_per_code(monkeypatch):
     def fake_batch(codes, interval, start, market):
         return {code: _frame([10.0, 11.0, 12.0]) for code in codes}
 
     monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
 
     res = client.post(
-        "/api/v1/market/klines",
+        "/api/v1/market/kline/payloads",
         json={
             "symbols": [{"code": "600519"}, {"code": "000001"}],
             "interval": "1m",
@@ -43,16 +43,38 @@ def test_batch_klines_returns_ohlcv_per_code(monkeypatch):
         },
     )
     assert res.status_code == 200
-    klines = res.json()["klines"]
-    assert {k["code"] for k in klines} == {"600519", "000001"}
-    for k in klines:
-        n = len(k["dates"])
+    entries = res.json()["payloads"]
+    # Request order is preserved, one entry per requested code.
+    assert [e["code"] for e in entries] == ["600519", "000001"]
+    for e in entries:
+        data = e["payload"]
+        assert data is not None
+        n = len(data["dates"])
         assert n == 3
         for key in ("open", "high", "low", "close", "volume"):
-            assert len(k[key]) == n
+            assert len(data[key]) == n
 
 
-def test_batch_klines_omits_unresolvable_codes(monkeypatch):
+def test_payloads_default_config_has_no_indicators(monkeypatch):
+    def fake_batch(codes, interval, start, market):
+        return {code: _frame([10.0, 11.0, 12.0]) for code in codes}
+
+    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+
+    res = client.post(
+        "/api/v1/market/kline/payloads",
+        json={"symbols": [{"code": "600519"}]},
+    )
+    assert res.status_code == 200
+    data = res.json()["payloads"][0]["payload"]
+    # No indicator config -> no computed series, only the volume sub-panel.
+    assert data["indicators"] == {}
+    assert data["indicator_map"] == {}
+    assert data["indicator_styles"] == {}
+    assert data["sub_panels"] == ["volume"]
+
+
+def test_payloads_unresolvable_code_yields_null_payload(monkeypatch):
     def fake_batch(codes, interval, start, market):
         # Backend only serves one of the requested codes.
         return {"600519": _frame([10.0, 11.0])}
@@ -60,15 +82,17 @@ def test_batch_klines_omits_unresolvable_codes(monkeypatch):
     monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
 
     res = client.post(
-        "/api/v1/market/klines",
+        "/api/v1/market/kline/payloads",
         json={"symbols": [{"code": "600519"}, {"code": "999999"}]},
     )
     assert res.status_code == 200
-    codes = {k["code"] for k in res.json()["klines"]}
-    assert codes == {"600519"}
+    entries = {e["code"]: e["payload"] for e in res.json()["payloads"]}
+    # Unresolved codes stay in request order with a null payload (not omitted).
+    assert entries["600519"] is not None
+    assert entries["999999"] is None
 
 
-def test_batch_klines_rejects_unsupported_market(monkeypatch):
+def test_payloads_rejects_unsupported_market(monkeypatch):
     called = False
 
     def fake_batch(codes, interval, start, market):
@@ -79,14 +103,14 @@ def test_batch_klines_rejects_unsupported_market(monkeypatch):
     monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
 
     res = client.post(
-        "/api/v1/market/klines",
+        "/api/v1/market/kline/payloads",
         json={"symbols": [{"code": "600519", "market": "not_a_market"}]},
     )
     assert res.status_code == 422
     assert called is False
 
 
-def test_batch_klines_groups_by_market(monkeypatch):
+def test_payloads_groups_by_market(monkeypatch):
     calls: list[tuple[str | None, tuple[str, ...]]] = []
 
     def fake_batch(codes, interval, start, market):
@@ -96,7 +120,7 @@ def test_batch_klines_groups_by_market(monkeypatch):
     monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
 
     res = client.post(
-        "/api/v1/market/klines",
+        "/api/v1/market/kline/payloads",
         json={
             "symbols": [
                 {"code": "600519", "market": "cn_stock"},

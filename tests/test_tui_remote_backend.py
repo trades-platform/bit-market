@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import httpx
@@ -38,17 +39,25 @@ def test_remote_get_quote_builds_standard_fields():
 
 def test_remote_get_kline_builds_ohlc_frame():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert "/market/kline/600519" in request.url.path
+        assert request.method == "POST"
+        assert request.url.path.endswith("/market/kline/payloads")
         return httpx.Response(
             200,
             json={
-                "symbol": "600519",
-                "dates": ["2024-01-02", "2024-01-03"],
-                "open": [10.0, 11.0],
-                "high": [10.5, 11.5],
-                "low": [9.8, 10.9],
-                "close": [10.2, 11.2],
-                "volume": [100, 200],
+                "payloads": [
+                    {
+                        "code": "600519",
+                        "payload": {
+                            "symbol": "600519",
+                            "dates": ["2024-01-02", "2024-01-03"],
+                            "open": [10.0, 11.0],
+                            "high": [10.5, 11.5],
+                            "low": [9.8, 10.9],
+                            "close": [10.2, 11.2],
+                            "volume": [100, 200],
+                        },
+                    }
+                ]
             },
         )
 
@@ -68,32 +77,36 @@ def test_remote_get_members_unsupported():
 
 
 def test_remote_batch_klines_hits_batch_endpoint():
-    """One POST to /market/klines returns one frame per resolved code."""
+    """One POST to /market/kline/payloads returns one frame per resolved code."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
-        assert request.url.path.endswith("/market/klines")
+        assert request.url.path.endswith("/market/kline/payloads")
         return httpx.Response(
             200,
             json={
-                "klines": [
+                "payloads": [
                     {
                         "code": "600519",
-                        "dates": ["2024-01-02", "2024-01-03"],
-                        "open": [10.0, 11.0],
-                        "high": [10.5, 11.5],
-                        "low": [9.8, 10.9],
-                        "close": [10.2, 11.2],
-                        "volume": [100, 200],
+                        "payload": {
+                            "dates": ["2024-01-02", "2024-01-03"],
+                            "open": [10.0, 11.0],
+                            "high": [10.5, 11.5],
+                            "low": [9.8, 10.9],
+                            "close": [10.2, 11.2],
+                            "volume": [100, 200],
+                        },
                     },
                     {
                         "code": "000001",
-                        "dates": ["2024-01-02"],
-                        "open": [5.0],
-                        "high": [5.2],
-                        "low": [4.9],
-                        "close": [5.1],
-                        "volume": [50],
+                        "payload": {
+                            "dates": ["2024-01-02"],
+                            "open": [5.0],
+                            "high": [5.2],
+                            "low": [4.9],
+                            "close": [5.1],
+                            "volume": [50],
+                        },
                     },
                 ]
             },
@@ -108,22 +121,62 @@ def test_remote_batch_klines_hits_batch_endpoint():
     assert list(out["600519"].columns) == ["open", "high", "low", "close", "volume"]
 
 
-def test_remote_batch_klines_falls_back_to_per_code_on_error():
-    """A transport error on the batch POST degrades to per-code GETs."""
+def test_remote_batch_klines_skips_null_payload():
+    """Codes returned with a null payload (unresolved) are skipped, not errored."""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST":
-            raise httpx.ConnectError("boom")
-        # Per-code fallback fetches each code individually.
         return httpx.Response(
             200,
             json={
-                "dates": ["2024-01-02"],
-                "open": [1.0],
-                "high": [1.1],
-                "low": [0.9],
-                "close": [1.0],
-                "volume": [10],
+                "payloads": [
+                    {
+                        "code": "600519",
+                        "payload": {
+                            "dates": ["2024-01-02"],
+                            "open": [10.0],
+                            "high": [10.5],
+                            "low": [9.8],
+                            "close": [10.2],
+                            "volume": [100],
+                        },
+                    },
+                    {"code": "999999", "payload": None},
+                ]
+            },
+        )
+
+    backend = _backend(handler)
+    out = backend.batch_klines(
+        ["600519", "999999"], "1d", datetime(2024, 1, 1), datetime(2024, 1, 31), "none"
+    )
+    assert set(out) == {"600519"}
+
+
+def test_remote_batch_klines_falls_back_to_per_code_on_error():
+    """A transport error on the multi-symbol batch degrades to per-code calls."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        # The multi-symbol batch call fails; single-symbol per-code retries succeed.
+        if len(body["symbols"]) > 1:
+            raise httpx.ConnectError("boom")
+        code = body["symbols"][0]["code"]
+        return httpx.Response(
+            200,
+            json={
+                "payloads": [
+                    {
+                        "code": code,
+                        "payload": {
+                            "dates": ["2024-01-02"],
+                            "open": [1.0],
+                            "high": [1.1],
+                            "low": [0.9],
+                            "close": [1.0],
+                            "volume": [10],
+                        },
+                    }
+                ]
             },
         )
 

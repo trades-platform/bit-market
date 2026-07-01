@@ -7,10 +7,17 @@ client = TestClient(app)
 SYMBOL = "600519"
 
 
-def test_kline_payload_default():
-    res = client.get(f"/api/v1/market/kline/{SYMBOL}")
+def test_kline_payloads_default():
+    res = client.post(
+        "/api/v1/market/kline/payloads",
+        json={"symbols": [{"code": SYMBOL}]},
+    )
     assert res.status_code == 200
-    data = res.json()
+    entries = res.json()["payloads"]
+    assert len(entries) == 1
+    assert entries[0]["code"] == SYMBOL
+    data = entries[0]["payload"]
+    assert data is not None
     assert data["symbol"] == SYMBOL
     n = len(data["dates"])
     assert n > 0
@@ -61,7 +68,7 @@ def test_kline_indicators_only():
 
 
 def test_kline_analysis():
-    payload = client.get(f"/api/v1/market/kline/{SYMBOL}").json()
+    payload = client.post(f"/api/v1/market/kline/{SYMBOL}/payload", json={}).json()
     start, end = payload["dates"][10], payload["dates"][40]
     res = client.post(
         f"/api/v1/market/kline/{SYMBOL}/analysis",
