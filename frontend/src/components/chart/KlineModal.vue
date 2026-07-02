@@ -25,14 +25,49 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: []; prev: []; next: []; constituents: [] }>()
 
-function onEsc(e: KeyboardEvent) {
+// Form inputs that don't take text and don't use the arrow keys — navigation
+// stays active while they're focused (e.g. the MA enable checkbox or color
+// swatch in 指标设置). Text/number/search inputs, textarea, select and
+// contenteditable capture the keys, so navigation is suppressed for those.
+const NON_TEXT_INPUTS = new Set([
+  "button",
+  "submit",
+  "reset",
+  "image",
+  "checkbox",
+  "radio",
+  "color",
+  "file",
+])
+
+function onKeydown(e: KeyboardEvent) {
   if (props.overlayOpen) return
-  if (e.key === "Escape") emit("close")
-  else if (e.key === "ArrowLeft" && props.hasPrev) emit("prev")
-  else if (e.key === "ArrowRight" && props.hasNext) emit("next")
+  // Ignore OS key-repeat: holding a key steps once, not ~30×/s.
+  if (e.repeat) return
+  if (e.key === "Escape") {
+    emit("close")
+    return
+  }
+  // Skip while a text-entry field has focus (e.g. an MA-period input) so the
+  // key reaches the input, not the chart.
+  const el = e.target as HTMLElement | null
+  if (
+    el &&
+    (el.tagName === "TEXTAREA" ||
+      el.tagName === "SELECT" ||
+      el.isContentEditable ||
+      (el.tagName === "INPUT" && !NON_TEXT_INPUTS.has((el as HTMLInputElement).type)))
+  )
+    return
+  // ←/→ (and A/D) step through the batch. e.code = physical key, so it's
+  // case- and CapsLock-independent and matches the WASD convention.
+  const prev = e.code === "ArrowLeft" || e.code === "KeyA"
+  const next = e.code === "ArrowRight" || e.code === "KeyD"
+  if (prev && props.hasPrev) emit("prev")
+  else if (next && props.hasNext) emit("next")
 }
-onMounted(() => window.addEventListener("keydown", onEsc))
-onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
+onMounted(() => window.addEventListener("keydown", onKeydown))
+onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown))
 
 // Persisted view preferences (intervals, indicator config, render engine) are
 // the single source of truth. The store is seeded from localStorage on first
@@ -165,7 +200,7 @@ watch(() => props.symbol, () => {
         <button
           type="button"
           class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
-          title="上一个 (←)"
+          title="上一个 (← / A)"
           :disabled="!hasPrev"
           @click="emit('prev')"
         >‹</button>
@@ -173,7 +208,7 @@ watch(() => props.symbol, () => {
         <button
           type="button"
           class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
-          title="下一个 (→)"
+          title="下一个 (→ / D)"
           :disabled="!hasNext"
           @click="emit('next')"
         >›</button>
