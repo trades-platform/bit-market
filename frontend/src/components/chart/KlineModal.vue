@@ -16,11 +16,17 @@ const props = defineProps<{
   hasNext?: boolean
   position?: string
   showConstituents?: boolean
+  // A higher overlay (the constituents browser opened via the 成分股 button) is
+  // currently on top and handles its own keys. Suppress our key handling so a
+  // single Escape peels off only that overlay and returns here, instead of both
+  // layers closing at once.
+  overlayOpen?: boolean
 }>()
 
 const emit = defineEmits<{ close: []; prev: []; next: []; constituents: [] }>()
 
 function onEsc(e: KeyboardEvent) {
+  if (props.overlayOpen) return
   if (e.key === "Escape") emit("close")
   else if (e.key === "ArrowLeft" && props.hasPrev) emit("prev")
   else if (e.key === "ArrowRight" && props.hasNext) emit("next")
@@ -98,10 +104,21 @@ async function loadAll() {
   await Promise.all(selectedIntervals.value.map(loadInterval))
 }
 
+// `config`/`selected` come from the shared chartPrefs store, so an edit made in
+// ANOTHER mounted KlineModal (e.g. a constituent's child chart opened on top of
+// us via the 成分股 button) mutates the same objects these watchers observe.
+// While such an overlay is open we're hidden, so defer the (network) reload:
+// just mark ourselves stale and catch up once, when the overlay closes.
+const staleWhileHidden = ref(false)
+
 // Watch selected changes → load any interval that has no payload yet.
 // Note: `selected` is mutated in place (push/splice), so a deep watcher gives
 // the same reference for cur/prev. Diff against loaded payloads instead.
 watch(selected, () => {
+  if (props.overlayOpen) {
+    staleWhileHidden.value = true
+    return
+  }
   selectedIntervals.value.forEach((iv) => {
     if (payloads.value[iv.value] == null && !loadingKeys.value.includes(iv.value)) {
       loadInterval(iv)
@@ -110,7 +127,22 @@ watch(selected, () => {
 }, { deep: true })
 
 // Watch config changes → reload all
-watch(config, () => loadAll(), { deep: true })
+watch(config, () => {
+  if (props.overlayOpen) {
+    staleWhileHidden.value = true
+    return
+  }
+  loadAll()
+}, { deep: true })
+
+// Overlay closed → if the shared store changed while we were hidden, refresh now
+// so the chart reflects the current config/interval set on return.
+watch(() => props.overlayOpen, (overlay) => {
+  if (!overlay && staleWhileHidden.value) {
+    staleWhileHidden.value = false
+    loadAll()
+  }
+})
 
 // Initial load
 watch(() => props.symbol, () => {

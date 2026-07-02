@@ -19,8 +19,12 @@ import ScreenConditionDialog from "../screening/ScreenConditionDialog.vue"
 // A full-screen, stackable (the user calls it "non-modal") dialog over an ETF's
 // holdings. The indicator filter mirrors EtfView's screening flow — multiple
 // indicators, each with its own periods, AND-combined — but scoped to the ETF's
-// constituent codes instead of groups/type. Child chart dialogs render at z-50
-// on top of this z-40 dialog; opening one does NOT close us (cover-return).
+// constituent codes instead of groups/type. Renders at z-60 so it can cover an
+// open z-50 KlineModal (the 成分股 button hands off to us while the chart stays
+// mounted underneath — cover-return on Esc). Because the root is fixed + z-index
+// it establishes its own stacking context, so this dialog's own child chart
+// dialogs (z-50) and filter (z-50) still stack correctly *within* it, on top of
+// the base content, while the whole dialog paints above the underlying chart.
 const props = defineProps<{ code: string; name?: string; market?: string }>()
 const emit = defineEmits<{ close: [] }>()
 
@@ -468,7 +472,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
 </script>
 
 <template>
-  <div class="fixed inset-0 z-40 flex flex-col bg-white">
+  <div class="fixed inset-0 z-60 flex flex-col bg-white">
     <!-- Header -->
     <header class="flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3">
       <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">

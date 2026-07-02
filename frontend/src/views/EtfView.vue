@@ -268,19 +268,16 @@ function openKline(code: string, name: string): void {
   batch.value = { list, index }
 }
 
-// 成分股 button inside the K-line modal: ConstituentDialog (z-40) sits beneath
-// the z-50 KlineModal, so close the chart first, then open the ETF's holdings.
-// Works for both the batch chart and the standalone single chart.
+// 成分股 button inside the K-line modal: ConstituentDialog (z-60) sits above
+// the z-50 KlineModal, so leave the chart mounted underneath and just open the
+// ETF's holdings on top — Esc peels off constituents and returns to the chart
+// (cover-return). Works for both the batch chart and the standalone single chart.
 function openConstituentsFromKline() {
   const cur = batchCurrent.value
   if (cur) {
-    batch.value = null
     openConstituents(cur.code, cur.name)
   } else if (showKlineModal.value) {
-    const code = klineSymbol.value
-    const name = klineName.value
-    showKlineModal.value = false
-    openConstituents(code, name)
+    openConstituents(klineSymbol.value, klineName.value)
   }
 }
 
@@ -1249,6 +1246,7 @@ function formatMomentum(v: number | null): string {
     :has-prev="batch.index > 0"
     :has-next="batch.index < batch.list.length - 1"
     :show-constituents="true"
+    :overlay-open="showConstituents"
     @close="batch = null"
     @prev="batchPrev"
     @next="batchNext"
@@ -1259,6 +1257,7 @@ function formatMomentum(v: number | null): string {
     :symbol="klineSymbol"
     :name="klineName"
     :show-constituents="true"
+    :overlay-open="showConstituents"
     @close="showKlineModal = false"
     @constituents="openConstituentsFromKline"
   />

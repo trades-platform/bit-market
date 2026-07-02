@@ -530,15 +530,13 @@ function openConstituents(name: string) {
   constituentBoard.value = { code: name, name }
 }
 
-// 成分股 button inside the K-line modal. ConstituentDialog renders at z-40
-// (beneath this z-50 KlineModal), so close the chart first, then open the
-// constituent browser — from which individual constituent K-lines can be
-// reopened on top (cover-return).
+// 成分股 button inside the K-line modal. ConstituentDialog renders at z-60
+// (above this z-50 KlineModal), so leave the chart mounted underneath and just
+// open the constituent browser on top — Esc peels off constituents and returns
+// to the chart (cover-return), the same way constituents' own child charts do.
 function openConstituentsFromKline() {
   if (!batchCurrent.value) return
-  const name = batchCurrent.value.name
-  batch.value = null
-  openConstituents(name)
+  openConstituents(batchCurrent.value.name)
 }
 
 // 图片墙 (batch K-line grid): shows the screened boards when a 筛选 has run,
@@ -981,6 +979,7 @@ watch(category, (cat) => loadBoards(cat))
       :has-prev="batch.index > 0"
       :has-next="batch.index < batch.list.length - 1"
       :show-constituents="true"
+      :overlay-open="!!constituentBoard"
       @close="batch = null"
       @prev="batchPrev"
       @next="batchNext"
