@@ -64,25 +64,29 @@ def app(monkeypatch):
 # --- factor-series bridge (module-level, real core_ti, no network) ----------
 
 def test_compute_momentum_rising_series_is_strong():
-    res = appmod._compute_momentum(_rising_bars(120), strip_bars=30, n=3)
+    res = appmod._compute_momentum(_rising_bars(120), strip_bars=30, n=3, ema_period=5)
     assert res is not None
-    window, badge, votes = res
+    window, badge, votes, run_len = res
     assert len(window) == 30
     assert all(s > 0 for s in window)  # fully aligned uptrend
     assert badge == appmod.mom.STRONG
     assert set(votes) == {"pos", "cross", "a20", "a60"}
     assert all(v == 1 for v in votes["pos"][-30:])  # close above MA60 throughout
+    assert run_len > 0  # sustained positive run
 
 
 def test_compute_momentum_falling_series_is_weak():
-    res = appmod._compute_momentum(_falling_bars(120), strip_bars=30, n=3)
+    res = appmod._compute_momentum(_falling_bars(120), strip_bars=30, n=3, ema_period=5)
     assert res is not None
-    _, badge, _ = res
+    _, badge, _, _ = res
     assert badge == appmod.mom.WEAK
 
 
 def test_compute_momentum_too_short_returns_none():
-    assert appmod._compute_momentum(_rising_bars(10), strip_bars=30, n=3) is None
+    assert (
+        appmod._compute_momentum(_rising_bars(10), strip_bars=30, n=3, ema_period=5)
+        is None
+    )
 
 
 # --- tick -> bar aggregation (minute rollover) -----------------------------
@@ -126,10 +130,12 @@ async def test_drain_momentum_populates_cell(app):
         app._bars_dirty.add("a")
         await app._drain_momentum()
         assert "a" in app._momentum
-        window, badge = app._momentum["a"]
+        window, badge, run_len = app._momentum["a"]
         assert len(window) == 30
+        assert run_len > 0
         assert app._cells["a"]["mom"] != "[dim]-[/dim]"
-        assert app._last_mom["a"][0] == 0 or app._last_mom["a"][0] in (1, 2)
+        assert app._last_mom["a"] == window[-1]  # sort key = latest composite score
+        assert app._last_mom["a"] > 0  # rising series -> positive momentum
 
 
 async def test_drain_noop_without_dirty(app):

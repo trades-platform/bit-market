@@ -75,31 +75,6 @@ def sort_items_by_value(
     return [it for it, _ in present] + missing
 
 
-def sort_items_by_momentum(
-    items: list[WatchItem],
-    keys: dict[str, tuple[int, float]],
-    desc: bool,
-) -> list[WatchItem]:
-    """Stable-order ``items`` by a per-code momentum sort key.
-
-    Each key is ``(action_rank, neg_abs_score)``: action_rank 0 = 转多, 1 = 走弱,
-    2 = other (持续*/震荡). Sorting ascending by this key surfaces actionable
-    badges (转多/走弱) first, then by |composite| within a rank. ``desc`` flips the
-    whole order (the useful, actionable-first order is the first/descending
-    click). Codes without a key yet sink to the bottom regardless of direction.
-    """
-    present: list[tuple[WatchItem, tuple[int, float]]] = []
-    missing: list[WatchItem] = []
-    for it in items:
-        key = keys.get(it.code)
-        if key is None:
-            missing.append(it)
-        else:
-            present.append((it, key))
-    present.sort(key=lambda iv: iv[1], reverse=not desc)
-    return [it for it, _ in present] + missing
-
-
 def real_code(web_code: str, market: str | None = None) -> str:
     """Resolve a display (web) code to the real code used for subscription."""
     real, _domain = symbol_resolver.resolve(web_code, market)

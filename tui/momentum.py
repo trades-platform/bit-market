@@ -51,10 +51,6 @@ STRONG = "持续强"
 WEAK = "持续弱"
 FLAT = "震荡"
 
-#: Eight-step block ramp for the strip, low→high magnitude.
-_BLOCKS = "▁▂▃▄▅▆▇█"
-_MAX_ABS = WEIGHT_POS + WEIGHT_CROSS + WEIGHT_A60 + WEIGHT_A20  # 5.0
-
 #: Muted up/down hues (One Dark palette) — softer than ANSI red/green so the
 #: dense 1min动量 strip reads clearly without looking garish on a dark theme
 #: (e.g. viewing at work). Retune these two constants to taste; promote to a
@@ -193,34 +189,6 @@ def badge(scores: Sequence[float], n: int) -> str:
     return FLAT
 
 
-def render_strip(scores: Sequence[float], width: int = 30) -> str:
-    """Compact Rich-markup strip of the last ``width`` composite bars.
-
-    One block glyph per bar (``▁▂▃▄▅▆▇█`` by |score|, clamped to the ±5 range),
-    colored by the A-share convention (red for score > 0 = 多/强, green for < 0 =
-    空/弱, white at exactly 0). A ``│`` marks the most recent zero-cross so the
-    turn is visually located. The string is ready to drop into a DataTable cell.
-    """
-    if width < 1:
-        return ""
-    window = list(scores[-width:])
-    if not window:
-        return ""
-    cross_at: int | None = None
-    for i in range(1, len(window)):
-        if (window[i - 1] > 0) != (window[i] > 0):
-            cross_at = i  # keep the most recent crossing
-    parts: list[str] = []
-    for i, sc in enumerate(window):
-        if i == cross_at:
-            parts.append("[white]│[/white]")
-        mag = min(7, int(round(abs(sc) / _MAX_ABS * 7))) if sc else 0
-        mag = max(0, mag)
-        col = UP_COLOR if sc > 0 else (DOWN_COLOR if sc < 0 else "white")
-        parts.append(f"[{col}]{_BLOCKS[mag]}[/{col}]")
-    return "".join(parts)
-
-
 def stage(votes: dict[str, list[int]]) -> tuple[int, int]:
     """Latest-bar bullish-factor count over four, e.g. ``(2, 4)``.
 
@@ -254,3 +222,74 @@ def render_vote_strip(votes: Sequence[int], width: int = 30) -> str:
         else:
             parts.append("[dim]▁[/dim]")
     return "".join(parts)
+
+
+def ema(scores: Sequence[float], period: int) -> list[float]:
+    """Exponential moving average of ``scores`` (display-only smoothing, D2).
+
+    Seeded from the first value; ``period <= 1`` returns the input unchanged so
+    a user can opt out of smoothing. ``None``/NaN entries are carried as the
+    running average (no vote), keeping the output the same length as the input.
+    """
+    out: list[float] = []
+    if not scores:
+        return out
+    if period <= 1:
+        return [(_to_float(s) or 0.0) for s in scores]
+    alpha = 2.0 / (period + 1)
+    prev: float | None = None
+    for s in scores:
+        v = _to_float(s)
+        if v is None:
+            out.append(prev if prev is not None else 0.0)
+            continue
+        prev = v if prev is None else prev + alpha * (v - prev)
+        out.append(prev)
+    return out
+
+
+def run_length(scores: Sequence[float]) -> int:
+    """Count of trailing same-sign bars in ``scores`` (0 for empty/all-neutral).
+
+    The sign of the last non-neutral bar sets the run; ``0``/``None``/NaN bars
+    break it. Computed over whatever series the caller passes — the app feeds the
+    full buffer so a mature trend isn't clipped to the visible strip window.
+    """
+    n = 0
+    sign = 0
+    for s in reversed(list(scores)):
+        v = _sign(s)
+        if v == 0:
+            break
+        if sign == 0:
+            sign = v
+        if v != sign:
+            break
+        n += 1
+    return n
+
+
+def format_run(n: int, cap: int = 99) -> str:
+    """Format a run length as ``×n``, or ``×cap+`` once it exceeds ``cap``."""
+    if n > cap:
+        return f"×{cap}+"
+    return f"×{n}"
+
+
+ARROW_UP = "▲"
+ARROW_DOWN = "▼"
+ARROW_FLAT = "▬"
+
+
+def direction_arrow(score: float | None) -> str:
+    """Rich markup for a colored up/down/flat arrow keyed off a composite score.
+
+    Positive → red up-triangle, negative → green down-triangle, zero/None/NaN →
+    a dim flat bar. Colors mirror ``UP_COLOR``/``DOWN_COLOR`` used by the strips.
+    """
+    v = _sign(score)
+    if v > 0:
+        return f"[{UP_COLOR}]{ARROW_UP}[/{UP_COLOR}]"
+    if v < 0:
+        return f"[{DOWN_COLOR}]{ARROW_DOWN}[/{DOWN_COLOR}]"
+    return f"[dim]{ARROW_FLAT}[/dim]"

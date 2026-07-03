@@ -68,6 +68,8 @@ def test_momentum_defaults_when_section_absent(tmp_path):
     config = load_config(_cfg_with(tmp_path), env={})
     assert config.momentum.strip_bars == 30
     assert config.momentum.turn_confirm_n == 3
+    assert config.momentum.ema_period == 5
+    assert config.momentum.run_cap == 99
 
 
 def test_momentum_file_values_override_defaults(tmp_path):
@@ -77,6 +79,21 @@ def test_momentum_file_values_override_defaults(tmp_path):
     assert config.momentum.turn_confirm_n == 5
 
 
+def test_momentum_display_knobs_from_file(tmp_path):
+    cfg = _cfg_with(
+        tmp_path, "[tui.momentum]\nema_period = 8\nrun_cap = 50\n"
+    )
+    config = load_config(cfg, env={})
+    assert config.momentum.ema_period == 8
+    assert config.momentum.run_cap == 50
+
+
+def test_momentum_ema_period_one_disables_smoothing(tmp_path):
+    cfg = _cfg_with(tmp_path, "[tui.momentum]\nema_period = 1\n")
+    config = load_config(cfg, env={})
+    assert config.momentum.ema_period == 1
+
+
 def test_momentum_env_overrides_file(tmp_path):
     cfg = _cfg_with(tmp_path, "[tui.momentum]\nturn_confirm_n = 3\n")
     config = load_config(
@@ -84,6 +101,19 @@ def test_momentum_env_overrides_file(tmp_path):
         env={"BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N": "5"},
     )
     assert config.momentum.turn_confirm_n == 5
+
+
+def test_momentum_display_env_overrides_file(tmp_path):
+    cfg = _cfg_with(tmp_path, "[tui.momentum]\nema_period = 5\n")
+    config = load_config(
+        cfg,
+        env={
+            "BITMARKET_TUI_MOMENTUM_EMA_PERIOD": "9",
+            "BITMARKET_TUI_MOMENTUM_RUN_CAP": "42",
+        },
+    )
+    assert config.momentum.ema_period == 9
+    assert config.momentum.run_cap == 42
 
 
 def test_momentum_invalid_values_raise(tmp_path):

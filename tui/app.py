@@ -57,7 +57,6 @@ from tui.realtime import RealtimeFeed
 from tui.selection import (
     WatchItem,
     holdings_of_type,
-    sort_items_by_momentum,
     sort_items_by_value,
     supported_group_types,
     tickflow_symbol,
@@ -708,15 +707,15 @@ _MOM_BADGE_STYLE = {
     mom.FLAT: "",
 }
 
-#: Sort-action rank per badge (0 = 转多, 1 = 走弱, 2 = other).
-_MOM_ACTION_RANK = {mom.TURN_UP: 0, mom.TURN_DOWN: 1}
 
+def _momentum_sort_key(window: list[float]) -> float:
+    """Sort value for the ``1min动量`` column: the latest composite score.
 
-def _momentum_sort_key(badge_text: str, window: list[float]) -> tuple[int, float]:
-    """Sort key for the ``1min动量`` column: actionable badges first, then |score|."""
-    rank = _MOM_ACTION_RANK.get(badge_text, 2)
-    last = window[-1] if window else 0.0
-    return (rank, -abs(last))
+    Sorting descending surfaces the strongest up-momentum (largest positive
+    score) first and the strongest down-momentum last; the sign carries the
+    direction so 多/强 float to the top and 空/弱 sink to the bottom.
+    """
+    return window[-1] if window else 0.0
 
 
 def _factor_series(
@@ -751,13 +750,19 @@ def _factor_series(
 
 
 def _compute_momentum(
-    bars: list[tuple[float, float, float]], strip_bars: int, n: int
-) -> tuple[list[float], str, dict[str, list[int]]] | None:
-    """Combine the four factors into a composite window + badge + per-factor votes.
+    bars: list[tuple[float, float, float]], strip_bars: int, n: int, ema_period: int
+) -> tuple[list[float], str, dict[str, list[int]], int] | None:
+    """Combine the four factors into a composite window + badge + votes + run.
 
-    Returns ``(window_scores, badge, votes_window)`` over the last ``strip_bars``
-    bars, or ``None`` if the series is too short to compute. ``votes_window`` is
-    the per-factor ±1/0 series (also last ``strip_bars``) for the drill-in panel.
+    Returns ``(window_scores, badge, votes_window, run_len)`` over the last
+    ``strip_bars`` bars, or ``None`` if the series is too short to compute.
+
+    ``window_scores`` is EMA-smoothed (display-only, design D2) so the divergence
+    strip reads cleanly, while ``badge`` is classified from the *raw* window so
+    its semantics are unchanged. ``run_len`` is the trailing same-sign run over
+    the smoothed *full* series (design D3) — not clipped to ``strip_bars`` — so a
+    mature trend reports its true length. ``votes_window`` is the per-factor ±1/0
+    series (last ``strip_bars``, raw) for the drill-in panel.
     """
     factors = _factor_series(bars)
     if factors is None:
@@ -767,9 +772,12 @@ def _compute_momentum(
     scores = mom.composite_scores(close, ma60, cross, a20, a60, atr)
     if not scores:
         return None
-    window = scores[-strip_bars:]
+    badge = mom.badge(scores[-strip_bars:], n)
+    smoothed = mom.ema(scores, ema_period)
+    window = smoothed[-strip_bars:]
+    run_len = mom.run_length(smoothed)
     votes_window = {key: vals[-strip_bars:] for key, vals in votes.items()}
-    return window, mom.badge(window, n), votes_window
+    return window, badge, votes_window, run_len
 
 
 def _bars_from_frame(df) -> list[tuple[float, float, float]]:
@@ -880,16 +888,20 @@ def _percent_b_from_closes(
 
 
 #: One code's computed indicators: an optional momentum part (window, badge,
-#: votes) — ``None`` when the MA composite can't warm yet — plus the Bollinger
-#: %B / bandwidth / squeeze-state read and the 涨跌幅 run-up / draw-down read
-#: (each independently warmed).
-_MomResult = tuple[list[float], str, dict[str, list[int]]]
+#: votes, run-length) — ``None`` when the MA composite can't warm yet — plus the
+#: Bollinger %B / bandwidth / squeeze-state read and the 涨跌幅 run-up / draw-down
+#: read (each independently warmed).
+_MomResult = tuple[list[float], str, dict[str, list[int]], int]
 _SwingResult = tuple[float | None, float | None]
 _CodeResult = tuple[_MomResult | None, float | None, float | None, str, _SwingResult]
 
 
 def _compute_code(
-    bars: list[tuple[float, float, float]], strip_bars: int, n: int, swing_n: int
+    bars: list[tuple[float, float, float]],
+    strip_bars: int,
+    n: int,
+    swing_n: int,
+    ema_period: int,
 ) -> _CodeResult | None:
     """Momentum + Bollinger + 涨跌幅 for one code's bars (runs off the UI thread).
 
@@ -898,9 +910,10 @@ def _compute_code(
     composite can't warm (needs ~MA60 bars); %B / bandwidth / state and the
     run-up / draw-down are computed independently and shown as soon as their
     (shorter) windows warm, so a code with little history still gets a reading.
-    ``swing_n`` is the user-set 涨跌幅 lookback (bars).
+    ``swing_n`` is the user-set 涨跌幅 lookback (bars); ``ema_period`` smooths the
+    momentum strip.
     """
-    mom_res = _compute_momentum(bars, strip_bars, n)
+    mom_res = _compute_momentum(bars, strip_bars, n, ema_period)
     bands = _bb_series(bars)
     pct_b: float | None = None
     bw: float | None = None
@@ -1151,6 +1164,10 @@ class PortfolioApp(App):
         mcfg = config.momentum
         self._strip_bars: int = mcfg.strip_bars
         self._turn_n: int = mcfg.turn_confirm_n
+        #: Display-only momentum knobs: EMA smoothing period for the composite
+        #: (feeds the direction arrow / run-length) and the run-length suffix cap.
+        self._mom_ema: int = mcfg.ema_period
+        self._mom_run_cap: int = mcfg.run_cap
         #: Active momentum timeframe (one of ``_MOM_PERIODS``); seeded from config
         #: and overridden by the persisted choice on startup. Drives both the data
         #: source (``1m`` aggregates ticks; slower periods are kline-only) and the
@@ -1168,9 +1185,9 @@ class PortfolioApp(App):
         self._bar_buf: dict[str, list[tuple[float, float, float]]] = {}
         self._bar_minute: dict[str, int] = {}
         self._bar_forming: dict[str, tuple[float, float, float] | None] = {}
-        self._momentum: dict[str, tuple[list[float], str]] = {}
+        self._momentum: dict[str, tuple[list[float], str, int]] = {}
         self._mom_votes: dict[str, dict[str, list[int]]] = {}
-        self._last_mom: dict[str, tuple[int, float]] = {}
+        self._last_mom: dict[str, float] = {}
         self._boll: dict[str, tuple[float | None, float | None]] = {}
         #: Latest band squeeze/expansion read per code (收缩/扩张/平稳; "" = unknown).
         self._band_state: dict[str, str] = {}
@@ -1623,7 +1640,7 @@ class PortfolioApp(App):
                     self._items_base, values, self._sort_desc
                 )
             else:
-                self._items = sort_items_by_momentum(
+                self._items = sort_items_by_value(
                     self._items_base, self._last_mom, self._sort_desc
                 )
         else:
@@ -1893,10 +1910,10 @@ class PortfolioApp(App):
         results = await asyncio.to_thread(self._compute_batch, snapshots)
         for code, (mom_res, pct_b, bw, state, sw) in results.items():
             if mom_res is not None:
-                window, badge_text, votes = mom_res
-                self._momentum[code] = (window, badge_text)
+                window, badge_text, votes, run_len = mom_res
+                self._momentum[code] = (window, badge_text, run_len)
                 self._mom_votes[code] = votes
-                self._last_mom[code] = _momentum_sort_key(badge_text, window)
+                self._last_mom[code] = _momentum_sort_key(window)
             self._boll[code] = (pct_b, bw)
             self._band_state[code] = state
             self._swing[code] = sw
@@ -1918,7 +1935,9 @@ class PortfolioApp(App):
     ) -> dict[str, _CodeResult]:
         out: dict[str, _CodeResult] = {}
         for code, bars in snapshots.items():
-            res = _compute_code(bars, self._strip_bars, self._turn_n, self._swing_n)
+            res = _compute_code(
+                bars, self._strip_bars, self._turn_n, self._swing_n, self._mom_ema
+            )
             if res is not None:
                 out[code] = res
         return out
@@ -2057,22 +2076,23 @@ class PortfolioApp(App):
         self._render_boll_cell(web_code)
 
     def _render_momentum_cell(self, web_code: str) -> None:
-        """Paint the momentum cell from the latest composite strip + badge."""
+        """Paint the momentum cell: direction arrow + badge verdict + run-length."""
         res = self._momentum.get(web_code)
         if res is None:
             self._set_cell(web_code, "mom", "[dim]-[/dim]")
             return
-        window, badge_text = res
-        strip = mom.render_strip(window, self._strip_bars)
+        window, badge_text, run_len = res
+        arrow = mom.direction_arrow(window[-1] if window else None)
         style = _MOM_BADGE_STYLE.get(badge_text, "")
         badge_md = f"[{style}]{badge_text}[/]" if style else badge_text
-        self._set_cell(web_code, "mom", f"{strip} {badge_md}")
+        run_md = mom.format_run(run_len, self._mom_run_cap)
+        self._set_cell(web_code, "mom", f"{arrow} {badge_md} {run_md}")
 
     def _render_momentum_panel(self, web_code: str) -> RenderGroup:
         """Momentum decomposition for the detail screen (composite + 4 factors)."""
         res = self._momentum.get(web_code)
         votes = self._mom_votes.get(web_code)
-        window, badge_text = res if res is not None else ([], mom.FLAT)
+        window, badge_text, _run_len = res if res is not None else ([], mom.FLAT, 0)
         style = _MOM_BADGE_STYLE.get(badge_text, "")
         badge_md = f"[{style}]{badge_text}[/]" if style else badge_text
         total = window[-1] if window else 0.0

@@ -168,40 +168,6 @@ def test_badge_oscillating_is_flat():
     assert M.badge(scores, 3) == M.FLAT
 
 
-# --- render_strip -----------------------------------------------------------
-
-def test_strip_width_matches_last_n_scores():
-    scores = [1.0] * 10
-    rendered = _plain(M.render_strip(scores, width=6))
-    assert len(rendered) == 6
-
-
-def test_strip_marks_most_recent_zero_cross():
-    # Crosses down at the 4th bar (index 3); the │ sits there, after the three
-    # positive bars and before the two negative bars (6 chars total).
-    scores = [3.0, 3.0, 3.0, -3.0, -3.0]
-    rendered = _plain(M.render_strip(scores, width=5))
-    assert rendered.index("│") == 3
-    assert len(rendered) == 6
-    assert rendered[-1] != "│"
-
-
-def test_strip_no_cross_when_one_sided():
-    scores = [3.0, 3.0, 3.0]
-    assert "│" not in _plain(M.render_strip(scores, width=3))
-
-
-def test_strip_empty_when_no_scores():
-    assert M.render_strip([], width=5) == ""
-
-
-def test_strip_colors_emit_rich_markup():
-    # Positive -> muted up hue, negative -> muted down hue (A-share convention).
-    up = M.render_strip([3.0], width=1)
-    down = M.render_strip([-3.0], width=1)
-    assert M.UP_COLOR in up and M.DOWN_COLOR in down
-
-
 # --- render_vote_strip (drill-in factor strips) -----------------------------
 
 def test_vote_strip_colors_by_sign():
@@ -219,3 +185,72 @@ def test_stage_counts_bullish_factors():
     votes = {"pos": [-1, 1], "cross": [1, 1], "a20": [-1, 1], "a60": [-1, -1]}
     # latest bar: pos +1, cross +1, a20 +1, a60 -1 -> 3 of 4 bullish
     assert M.stage(votes) == (3, 4)
+
+
+# --- ema (display-only smoothing) -------------------------------------------
+
+def test_ema_period_one_returns_input_unchanged():
+    scores = [1.0, -2.0, 3.0, -4.0]
+    assert M.ema(scores, 1) == scores
+
+
+def test_ema_empty_returns_empty():
+    assert M.ema([], 5) == []
+
+
+def test_ema_smooths_alternating_signs():
+    # Raw alternates sign every bar; a period-5 EMA damps the swings so the
+    # smoothed series does not flip sign on every step.
+    raw = [5.0, -5.0, 5.0, -5.0, 5.0, -5.0]
+    smoothed = M.ema(raw, 5)
+    flips = sum(
+        1 for a, b in zip(smoothed, smoothed[1:]) if (a > 0) != (b > 0)
+    )
+    raw_flips = sum(1 for a, b in zip(raw, raw[1:]) if (a > 0) != (b > 0))
+    assert flips < raw_flips
+
+
+def test_ema_carries_nan_as_running_average():
+    # A NaN in the middle must not poison the output length or emit NaN.
+    out = M.ema([2.0, float("nan"), 2.0], 3)
+    assert len(out) == 3
+    assert all(v == v for v in out)  # no NaN
+
+
+# --- run_length + format_run ------------------------------------------------
+
+def test_run_length_counts_trailing_same_sign():
+    assert M.run_length([-1.0, -2.0, 3.0, 4.0, 5.0]) == 3
+
+
+def test_run_length_breaks_on_neutral():
+    # A zero bar breaks the run even though the sign before it matches.
+    assert M.run_length([3.0, 0.0, 4.0, 5.0]) == 2
+
+
+def test_run_length_empty_is_zero():
+    assert M.run_length([]) == 0
+
+
+def test_run_length_full_series_exceeds_window():
+    # Measured over the whole series, not a trailing window.
+    assert M.run_length([2.0] * 50) == 50
+
+
+def test_format_run_plain_and_capped():
+    assert M.format_run(4, cap=99) == "×4"
+    assert M.format_run(99, cap=99) == "×99"
+    assert M.format_run(100, cap=99) == "×99+"
+
+
+def test_direction_arrow_by_sign():
+    assert _plain(M.direction_arrow(1.5)) == M.ARROW_UP
+    assert _plain(M.direction_arrow(-1.5)) == M.ARROW_DOWN
+    assert _plain(M.direction_arrow(0.0)) == M.ARROW_FLAT
+    assert _plain(M.direction_arrow(None)) == M.ARROW_FLAT
+
+
+def test_direction_arrow_colors():
+    assert M.UP_COLOR in M.direction_arrow(2.0)
+    assert M.DOWN_COLOR in M.direction_arrow(-2.0)
+    assert "dim" in M.direction_arrow(0.0)

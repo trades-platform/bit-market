@@ -24,6 +24,8 @@ ENV_TICKFLOW_URL = "TICKFLOW_BASE_URL"
 ENV_MOMENTUM_STRIP_BARS = "BITMARKET_TUI_MOMENTUM_STRIP_BARS"
 ENV_MOMENTUM_TURN_CONFIRM_N = "BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N"
 ENV_MOMENTUM_PERIOD = "BITMARKET_TUI_MOMENTUM_PERIOD"
+ENV_MOMENTUM_EMA_PERIOD = "BITMARKET_TUI_MOMENTUM_EMA_PERIOD"
+ENV_MOMENTUM_RUN_CAP = "BITMARKET_TUI_MOMENTUM_RUN_CAP"
 
 #: Timeframes the momentum column may be computed on (design D1). The watch
 #: screen lets the user pick one of these; ``app.py`` maps each to a display
@@ -45,12 +47,18 @@ class MomentumConfig:
     ``turn_confirm_n``: bars of sustained move required to confirm a 转多/走弱
     badge. ``period``: the default timeframe the momentum column starts on (one
     of :data:`SUPPORTED_MOMENTUM_PERIODS`); the user can switch it at runtime.
+    ``ema_period``: display-only EMA smoothing applied to the composite before
+    the direction arrow / run-length are derived (``1`` disables smoothing); the
+    badge and factor votes still read the raw composite. ``run_cap``: the badge
+    run-length suffix caps at ``×run_cap+``.
     Structural weights are fixed (not configurable) for v1.
     """
 
     strip_bars: int = 30
     turn_confirm_n: int = 3
     period: str = DEFAULT_MOMENTUM_PERIOD
+    ema_period: int = 5
+    run_cap: int = 99
 
 
 @dataclass(frozen=True)
@@ -146,6 +154,8 @@ def _momentum_config(
         strip_bars=resolve(ENV_MOMENTUM_STRIP_BARS, "strip_bars", 30),
         turn_confirm_n=resolve(ENV_MOMENTUM_TURN_CONFIRM_N, "turn_confirm_n", 3),
         period=resolve_period(),
+        ema_period=resolve(ENV_MOMENTUM_EMA_PERIOD, "ema_period", 5),
+        run_cap=resolve(ENV_MOMENTUM_RUN_CAP, "run_cap", 99),
     )
 
 
