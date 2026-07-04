@@ -15,12 +15,20 @@ import { useChartPrefsStore } from "../../stores/chartPrefs"
 // matplotlib cost; clicking a cell opens the full interactive single-symbol
 // modal. Indicator settings are the shared global chartPrefs, so the wall and
 // the interactive chart stay visually identical.
+type WallItem = { code: string; name: string; market?: string }
 const props = defineProps<{
   title: string
-  items: { code: string; name: string; market?: string }[]
+  items: WallItem[]
+  // Opt-in: ETF / 板块 walls set this so each detail chart shows the 成分股
+  // button (individual stocks/futures have no constituents, so it stays off).
+  showConstituents?: boolean
+  // The parent's ConstituentDialog (opened via that button) is a higher overlay
+  // that owns its own keys; suppress our Escape/detail handling while it's open
+  // so one Escape peels only the dialog and returns to the chart.
+  overlayOpen?: boolean
 }>()
 
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; constituents: [WallItem] }>()
 
 const prefs = useChartPrefsStore()
 const { config } = storeToRefs(prefs)
@@ -175,11 +183,31 @@ function resetLoader() {
 watch(version, resetLoader)
 
 // Detail view: clicking a cell opens the existing interactive modal on top.
-const detail = ref<{ code: string; name: string; market?: string } | null>(null)
+// The wall's ordered `items` is the navigation context, so the detail is an
+// index (not a lone symbol) — A/D and ←/→ step to the neighbouring instrument.
+// KlineModal already owns the keyboard handling and position indicator; we just
+// feed it has-prev/has-next/position and step the index on its prev/next emits.
+const detailIndex = ref<number | null>(null)
+const detailItem = computed(() =>
+  detailIndex.value !== null ? props.items[detailIndex.value] ?? null : null,
+)
+function detailPrev() {
+  if (detailIndex.value !== null && detailIndex.value > 0) detailIndex.value--
+}
+function detailNext() {
+  if (detailIndex.value !== null && detailIndex.value < props.items.length - 1)
+    detailIndex.value++
+}
+function openConstituents() {
+  if (detailItem.value) emit("constituents", detailItem.value)
+}
 
 function onEsc(e: KeyboardEvent) {
   if (e.key !== "Escape") return
-  if (detail.value) detail.value = null
+  // While the parent's constituents overlay is open, let it handle Escape.
+  if (props.overlayOpen) return
+  // Peel one layer per press: first close the detail, then the wall.
+  if (detailIndex.value !== null) detailIndex.value = null
   else emit("close")
 }
 onMounted(() => {
@@ -330,7 +358,7 @@ onBeforeUnmount(() => {
         :style="{ gridTemplateColumns: gridColumns }"
       >
         <KlineChartCell
-          v-for="it in items"
+          v-for="(it, i) in items"
           :key="it.code"
           :code="it.code"
           :name="it.name"
@@ -338,7 +366,7 @@ onBeforeUnmount(() => {
           :failed="!!failed[it.code]"
           :version="version"
           @visible="onVisible"
-          @open="detail = { code: it.code, name: it.name, market: it.market }"
+          @open="detailIndex = i"
         />
       </div>
     </div>
@@ -363,13 +391,24 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Detail: interactive single-symbol modal on top -->
+    <!-- Detail: interactive single-symbol modal on top. Navigating (A/D, ←/→)
+         steps detailIndex through the wall's items; :key remounts on symbol
+         change so per-interval payload state re-initialises cleanly. -->
     <KlineModal
-      v-if="detail"
-      :symbol="detail.code"
-      :name="detail.name"
-      :market="detail.market"
-      @close="detail = null"
+      v-if="detailItem && detailIndex !== null"
+      :key="detailItem.code"
+      :symbol="detailItem.code"
+      :name="detailItem.name"
+      :market="detailItem.market"
+      :position="items.length > 1 ? `${detailIndex + 1} / ${items.length}` : ''"
+      :has-prev="detailIndex > 0"
+      :has-next="detailIndex < items.length - 1"
+      :show-constituents="showConstituents"
+      :overlay-open="overlayOpen"
+      @close="detailIndex = null"
+      @prev="detailPrev"
+      @next="detailNext"
+      @constituents="openConstituents"
     />
   </div>
 </template>

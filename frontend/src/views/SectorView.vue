@@ -991,7 +991,10 @@ watch(category, (cat) => loadBoards(cat))
       v-if="showGrid"
       :title="gridTitle"
       :items="gridItems"
+      :show-constituents="true"
+      :overlay-open="!!constituentBoard"
       @close="showGrid = false"
+      @constituents="(it) => openConstituents(it.name)"
     />
   </div>
 </template>

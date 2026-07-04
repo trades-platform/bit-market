@@ -1267,7 +1267,10 @@ function formatMomentum(v: number | null): string {
     v-if="showGridModal"
     title="ETF 筛选结果"
     :items="wallItems"
+    :show-constituents="true"
+    :overlay-open="showConstituents"
     @close="showGridModal = false"
+    @constituents="(it) => openConstituents(it.code, it.name)"
   />
 
   <!-- Constituent dialog (stackable; opened from the 代码 column) -->
