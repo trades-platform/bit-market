@@ -55,6 +55,10 @@ _MIN_LOOKBACK_DAYS = 30
 _FUTURES_SOURCE = "nanhua"
 #: Backend serving A-share 板块 (sector) domains (cn_industry … cn_sw_l3).
 _SECTOR_SOURCE = "tdx"
+#: Backup backend for CN equity (ETF / A-share / fund) codes the primary backend
+#: cannot serve. Some instruments (e.g. certain LOF funds) have no tickflow data
+#: but are carried by tdx.
+_CN_EQUITY_FALLBACK_SOURCE = "tdx"
 #: Codes per concurrent sub-batch. The tickflow batch endpoint processes a
 #: request's codes server-side serially (~310ms/code), so one giant batch loses
 #: all parallelism. Splitting into small sub-batches fetched concurrently cuts
@@ -137,6 +141,20 @@ class MarketDataProvider:
         if market in ("hk_stock", "us_stock"):
             return None
         return self._source
+
+    def _fallback_source_for_market(self, market: str | None) -> str | None:
+        """Backup backend to retry when the primary returns no data, or ``None``.
+
+        Only the CN ETF / A-share / fund bucket (the domains routed to the
+        instance default source) falls back — to ``tdx``, which carries
+        instruments (e.g. some LOF funds) that the tickflow backend cannot serve.
+        Futures, sector boards, and auto-routed HK/US domains have no fallback.
+        """
+        if self._source_for_market(market) != self._source:
+            return None
+        if _CN_EQUITY_FALLBACK_SOURCE == self._source:
+            return None
+        return _CN_EQUITY_FALLBACK_SOURCE
 
     def fetch(
         self,
@@ -254,22 +272,53 @@ class MarketDataProvider:
                 market=market,
             )
 
+        def _run_tasks(task_list: list[tuple[str | None, str, list[str]]]) -> dict[str, pd.DataFrame]:
+            out: dict[str, pd.DataFrame] = {}
+            if not task_list:
+                return out
+            if len(task_list) == 1:
+                out.update(_fetch_chunk(task_list[0]))
+            else:
+                # Per-call pool: scoped to this fetch() so a stuck request
+                # only ties up this call's workers, never another concurrent
+                # caller's. Torn down on exit; thread-spawn cost is negligible
+                # next to the network latency it parallelizes.
+                workers = min(self._max_workers, len(task_list))
+                with ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="mdp-fetch"
+                ) as pool:
+                    for part in pool.map(_fetch_chunk, task_list):
+                        out.update(part)
+            return out
+
+        def _fallback_tasks(missing: list[str]) -> list[tuple[str | None, str, list[str]]]:
+            fb_groups: dict[tuple[str | None, str], list[str]] = {}
+            for code in missing:
+                market = markets.get(code)
+                fb_source = self._fallback_source_for_market(market)
+                if fb_source is None:
+                    continue
+                fb_groups.setdefault((market, fb_source), []).append(code)
+            fb_tasks: list[tuple[str | None, str, list[str]]] = []
+            for (market, source), group_codes in fb_groups.items():
+                for i in range(0, len(group_codes), self._chunk_size):
+                    fb_tasks.append((market, source, group_codes[i : i + self._chunk_size]))
+            return fb_tasks
+
         data: dict[str, pd.DataFrame] = {}
         with warnings.catch_warnings():
             # core-data warns-and-skips failed codes; we surface them as skipped.
             warnings.simplefilter("ignore")
             with log_timing("core_data.fetch", threshold_ms=0, codes=len(codes), freq=freq):
-                if len(tasks) == 1:
-                    data.update(_fetch_chunk(tasks[0]))
-                else:
-                    # Per-call pool: scoped to this fetch() so a stuck request
-                    # only ties up this call's workers, never another concurrent
-                    # caller's. Torn down on exit; thread-spawn cost is negligible
-                    # next to the network latency it parallelizes.
-                    workers = min(self._max_workers, len(tasks))
-                    with ThreadPoolExecutor(
-                        max_workers=workers, thread_name_prefix="mdp-fetch"
-                    ) as pool:
-                        for part in pool.map(_fetch_chunk, tasks):
-                            data.update(part)
+                data.update(_run_tasks(tasks))
+                # Retry codes the primary backend could not serve against their
+                # backup backend (CN equity -> tdx). Recovered series merge in
+                # under the same result/cache key as the primary route. Empty /
+                # missing frames count as "not served" (same as fetch()).
+                misses = [
+                    code
+                    for code in codes
+                    if (df := data.get(code)) is None or df.empty
+                ]
+                data.update(_run_tasks(_fallback_tasks(misses)))
         return data

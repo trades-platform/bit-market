@@ -513,6 +513,33 @@ def test_screening_provider_serves_cached_without_backend(cache):
     assert calls["n"] == first
 
 
+def test_screening_provider_caches_tdx_fallback(cache):
+    # A CN-equity code that only tdx can serve is recovered via the fallback and
+    # cached under the primary key, so a second fetch serves it from cache
+    # without re-invoking the fallback.
+    calls: list[str | None] = []
+
+    def fake_fetch(codes, *, freq, start, adjust, source, market):
+        calls.append(source)
+        if source == "tickflow":
+            return {c: make_df(base=10) for c in codes if c != "161725"}
+        if source == "tdx":
+            return {c: make_df(base=10) for c in codes}
+        return {}
+
+    provider = MarketDataProvider(fetch=fake_fetch, cache=cache)
+    data, skipped = provider.fetch(["588000", "161725"], min_bars=5)
+    assert set(data) == {"588000", "161725"}
+    assert skipped == []
+    assert "tdx" in calls
+    first = list(calls)
+
+    # Second fetch: both codes served from cache; no new backend calls.
+    data2, _ = provider.fetch(["588000", "161725"], min_bars=5)
+    assert set(data2) == {"588000", "161725"}
+    assert calls == first
+
+
 # --------------------------------------------------------------------------- #
 # Session-aware, frequency-tiered TTL
 # --------------------------------------------------------------------------- #

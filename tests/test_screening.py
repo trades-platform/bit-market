@@ -23,9 +23,9 @@ def _df(closes: list[float]) -> pd.DataFrame:
 
 def test_provider_reports_skipped_codes():
     def fake_fetch(codes, *, freq, start, adjust, source, market=None):
-        assert source == "tickflow" and freq == "1d" and adjust == "forward"
+        assert source in ("tickflow", "tdx") and freq == "1d" and adjust == "forward"
         assert market is None  # equities carry no futures domain
-        return {"588000": _df([1, 2, 3])}  # "510300" missing
+        return {"588000": _df([1, 2, 3])}  # "510300" missing from every backend
 
     provider = MarketDataProvider(fetch=fake_fetch)
     data, skipped = provider.fetch(["588000", "510300"], min_bars=2)
@@ -60,6 +60,59 @@ def test_provider_splits_by_market_and_merges():
     assert by_source["tickflow"] == (("588000",), None)
     # ...futures are routed to nanhua with their domain.
     assert by_source["nanhua"] == (("AU8888",), "cn_future_index")
+
+
+def test_provider_falls_back_to_tdx_for_cn_equity_misses():
+    # tickflow has no data for the LOF code (161725); tdx does. The provider
+    # retries just that miss against tdx and includes the recovered series.
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
+        calls.append((tuple(codes), source))
+        if source == "tickflow":
+            return {c: _df([1, 2, 3]) for c in codes if c != "161725"}
+        if source == "tdx":
+            return {c: _df([1, 2, 3]) for c in codes}
+        return {}
+
+    provider = MarketDataProvider(fetch=fake_fetch)
+    data, skipped = provider.fetch(["588000", "161725"], min_bars=2)
+    assert set(data) == {"588000", "161725"}
+    assert skipped == []
+    # Only the tickflow miss was retried on tdx; the served code was not.
+    tdx_calls = [codes for codes, source in calls if source == "tdx"]
+    assert tdx_calls == [("161725",)]
+
+
+def test_provider_skips_when_fallback_also_misses():
+    # A code neither tickflow nor tdx can serve stays in `skipped`.
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
+        return {c: _df([1, 2, 3]) for c in codes if c != "161725"}
+
+    provider = MarketDataProvider(fetch=fake_fetch)
+    data, skipped = provider.fetch(["588000", "161725"], min_bars=2)
+    assert set(data) == {"588000"}
+    assert skipped == ["161725"]
+
+
+def test_provider_no_tdx_fallback_for_non_cn_equity_domains():
+    # A futures miss (nanhua) and an HK miss (auto-routed) must NOT be retried on
+    # tdx — only the CN-equity bucket falls back.
+    sources_seen: list[str | None] = []
+
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
+        sources_seen.append(source)
+        return {}  # everything misses
+
+    provider = MarketDataProvider(fetch=fake_fetch)
+    data, skipped = provider.fetch(
+        ["AU8888", "00700"],
+        min_bars=2,
+        markets={"AU8888": "cn_future_index", "00700": "hk_stock"},
+    )
+    assert data == {}
+    assert set(skipped) == {"AU8888", "00700"}
+    assert "tdx" not in sources_seen
 
 
 # --- Registry (task 3.3) -------------------------------------------------
