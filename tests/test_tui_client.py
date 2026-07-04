@@ -235,7 +235,8 @@ def test_unsupported_types_omitted():
             _inst(5, "futures", "IF2406"),
         ]
     )
-    assert [it.code for it in items] == ["510300", "600519"]
+    # ETF / A股 / 期货 are supported; HK/US equities are still omitted.
+    assert [it.code for it in items] == ["510300", "600519", "IF2406"]
 
 
 def test_holdings_of_type_filters():
@@ -254,9 +255,11 @@ def test_supported_group_types_filters():
     groups = [
         Group(id=1, type="etf", name="ETF组"),
         Group(id=2, type="futures", name="期货组"),
+        Group(id=3, type="hk_stock", name="港股组"),
     ]
     kept = supported_group_types(groups)
-    assert [g.id for g in kept] == [1]
+    # ETF and 期货 are supported; the HK-stock group is filtered out.
+    assert [g.id for g in kept] == [1, 2]
 
 
 def test_web_code_display_vs_real_code_subscription():

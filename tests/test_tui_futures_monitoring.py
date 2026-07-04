@@ -1,0 +1,244 @@
+"""Headless tests for TUI futures monitoring (nanhua feed + routing + columns).
+
+These exercise the futures-specific seams without a TTY or a live gateway:
+
+* :func:`tui.realtime_nanhua._normalize` maps a raw push onto the common quote
+  shape, always preferring ``rt.last`` over the unreliable top-level ``close``
+  and never surfacing ``preClose`` (futures change references the previous
+  settlement).
+* :meth:`NanhuaRealtimeFeed.set_symbols` reconciles the subscription set with a
+  minimal subscribe/unsubscribe diff.
+* Selection resolves futures with their identity code.
+* The app routes futures to the nanhua backend and equities to tickflow, and
+  swaps the feed when the asset class changes.
+* Futures selections drop the equity-only 成交均价 / Dev% columns while keeping
+  the momentum column.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from textual.widgets import DataTable
+
+import tui.app as appmod
+from tui.app import PortfolioApp
+from tui.config import TuiConfig
+from tui.realtime import RealtimeFeed
+from tui.realtime_nanhua import NanhuaRealtimeFeed, _normalize
+from tui.selection import WatchItem, realtime_code, supported_items
+from tui.models import Instrument
+
+
+# --------------------------------------------------------------------------- #
+# _normalize
+# --------------------------------------------------------------------------- #
+def _push(code="au2608", *, last=4749.158, updown=26.458, rate=0.56, close=0.0):
+    """A raw nanhua push mirroring the live gateway shape."""
+    rt = SimpleNamespace(last=last, updown=updown, updownRate=rate)
+    return {"code": code, "close": close, "preClose": 4716.695, "rt": rt}
+
+
+def test_normalize_uses_rt_last_not_close():
+    quote = _normalize(_push())
+    assert quote == {
+        "symbol": "au2608",
+        "last_price": 4749.158,
+        "change": 26.458,
+        "change_pct": 0.56,
+    }
+    # The unreliable top-level close (0.0 off-hours) is never the last price.
+    assert quote["last_price"] != 0.0
+
+
+def test_normalize_omits_prev_close():
+    # Futures change references the previous settlement, so preClose must not be
+    # surfaced (the app would otherwise recompute the wrong percent from it).
+    quote = _normalize(_push())
+    assert "prev_close" not in quote
+
+
+def test_normalize_missing_code_returns_none():
+    assert _normalize({"close": 1.0, "rt": SimpleNamespace(last=1.0)}) is None
+    assert _normalize({"code": "", "rt": None}) is None
+
+
+def test_normalize_missing_fields_blank():
+    # A push with no rt payload yields blanks rather than crashing the stream.
+    quote = _normalize({"code": "IF8888", "rt": None})
+    assert quote == {
+        "symbol": "IF8888",
+        "last_price": None,
+        "change": None,
+        "change_pct": None,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# set_symbols reconciliation
+# --------------------------------------------------------------------------- #
+class _FakeNanhuaClient:
+    def __init__(self):
+        self.subscribed: list[str] = []
+        self.unsubscribed: list[str] = []
+
+    def subscribe(self, codes, freq, cb):  # noqa: ARG002 - signature parity
+        self.subscribed.append(list(codes))
+
+    def unsubscribe(self, codes):
+        self.unsubscribed.append(list(codes))
+
+
+@pytest.mark.asyncio
+async def test_set_symbols_reconciles_with_diff():
+    feed = NanhuaRealtimeFeed(on_quote=lambda q: None)
+    client = _FakeNanhuaClient()
+    feed._client = client
+    feed._freq = 0
+
+    await feed.set_symbols(["au2608", "IF8888"])
+    assert client.subscribed == [["IF8888", "au2608"]]  # sorted add
+    assert client.unsubscribed == []
+
+    # Drop one, add one: exactly one unsubscribe and one subscribe.
+    await feed.set_symbols(["au2608", "rb2610"])
+    assert client.unsubscribed == [["IF8888"]]
+    assert client.subscribed[-1] == ["rb2610"]
+
+
+@pytest.mark.asyncio
+async def test_set_symbols_requires_start():
+    feed = NanhuaRealtimeFeed(on_quote=lambda q: None)
+    with pytest.raises(RuntimeError):
+        await feed.set_symbols(["au2608"])
+
+
+# --------------------------------------------------------------------------- #
+# Selection / identity codes
+# --------------------------------------------------------------------------- #
+def test_supported_items_accepts_futures():
+    items = supported_items(
+        [Instrument(id=1, type="futures", code="au2608", name="沪金2608")]
+    )
+    assert [it.type for it in items] == ["futures"]
+
+
+def test_realtime_code_is_identity_for_futures():
+    fut = WatchItem(code="au2608", name="沪金", type="futures")
+    etf = WatchItem(code="510300", name="沪深300", type="etf")
+    assert realtime_code(fut) == "au2608"  # no exchange suffix
+    assert realtime_code(etf) == "510300.SH"  # tickflow suffix
+
+
+# --------------------------------------------------------------------------- #
+# Feed routing
+# --------------------------------------------------------------------------- #
+class _StubClient:
+    async def list_groups(self):
+        return []
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _make_app(monkeypatch, *, tickflow_key: str | None = "k"):
+    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
+    cfg = TuiConfig(api_url="http://x", token="t", tickflow_api_key=tickflow_key)
+    return PortfolioApp(_StubClient(), cfg)
+
+
+def test_make_feed_routes_by_kind(monkeypatch):
+    app = _make_app(monkeypatch)
+    assert isinstance(app._make_feed("nanhua"), NanhuaRealtimeFeed)
+    assert isinstance(app._make_feed("tickflow"), RealtimeFeed)
+
+
+def test_make_feed_tickflow_needs_key(monkeypatch):
+    app = _make_app(monkeypatch, tickflow_key=None)
+    # No tickflow credential -> snapshot only (None), but nanhua is keyless.
+    assert app._make_feed("tickflow") is None
+    assert isinstance(app._make_feed("nanhua"), NanhuaRealtimeFeed)
+
+
+class _FakeFeed:
+    def __init__(self, kind):
+        self.kind = kind
+        self.started = False
+        self.stopped = False
+        self.symbols: list[str] | None = None
+
+    async def start(self):
+        self.started = True
+
+    async def set_symbols(self, codes):
+        self.symbols = list(codes)
+
+    async def stop(self):
+        self.stopped = True
+
+
+@pytest.mark.asyncio
+async def test_resubscribe_swaps_feed_on_mode_change(monkeypatch):
+    app = _make_app(monkeypatch)
+    made: list[_FakeFeed] = []
+
+    def fake_make(kind):
+        feed = _FakeFeed(kind)
+        made.append(feed)
+        return feed
+
+    monkeypatch.setattr(app, "_make_feed", fake_make)
+
+    # Equity selection -> tickflow feed.
+    app._futures_mode = False
+    app._real_by_web = {"510300": "510300.SH"}
+    await app._resubscribe()
+    tickflow_feed = app._feed
+    assert isinstance(tickflow_feed, _FakeFeed)
+    assert tickflow_feed.kind == "tickflow"
+    assert tickflow_feed.started and tickflow_feed.symbols == ["510300.SH"]
+
+    # Switch to futures -> the tickflow feed is torn down, nanhua feed started.
+    app._futures_mode = True
+    app._real_by_web = {"au2608": "au2608"}
+    await app._resubscribe()
+    assert tickflow_feed.stopped
+    assert app._feed is not tickflow_feed
+    assert app._feed.kind == "nanhua"
+    assert app._feed.symbols == ["au2608"]
+
+
+# --------------------------------------------------------------------------- #
+# Column visibility
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_futures_hide_vwap_dev_keep_momentum(monkeypatch):
+    app = _make_app(monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._indicators = ["mom"]
+
+        # Equity mode keeps 成交均价 (vwap) and Dev% columns.
+        app._futures_mode = False
+        app._items = app._items_base = [
+            WatchItem(code="510300", name="沪深300", type="etf")
+        ]
+        app._sync_base_columns()
+        app._render_table()
+        table = app.query_one("#quotes", DataTable)
+        keys = [k.value for k in table.columns.keys()]
+        assert keys == ["code", "name", "price", "chg", "vwap", "dev", "mom"]
+
+        # Futures mode drops vwap/dev but keeps the momentum column.
+        app._futures_mode = True
+        app._items = app._items_base = [
+            WatchItem(code="au2608", name="沪金2608", type="futures")
+        ]
+        app._sync_base_columns()
+        app._render_table()
+        keys = [k.value for k in table.columns.keys()]
+        assert keys == ["code", "name", "price", "chg", "mom"]
+        assert table.row_count == 1

@@ -1,13 +1,14 @@
 """Watch-list selection logic.
 
-The user interactively chooses *what* to monitor: either their holdings of a
-given supported type (ETF or A-share stock) or one of their groups. Selection
-resolution always filters to :data:`tui.models.SUPPORTED_TYPES`; unsupported
-instruments (HK/US stocks, futures) are dropped rather than displayed.
+The user interactively chooses *what* to monitor: their holdings/universe of a
+given supported type (ETF, A-share stock, or futures) or one of their groups.
+Selection resolution always filters to :data:`tui.models.SUPPORTED_TYPES`;
+unsupported instruments (HK/US stocks) are dropped rather than displayed.
 
 Web codes (e.g. ``510300``) are used everywhere for display. The real code used
-for tickflow realtime subscription is derived only at subscription time via
-:func:`real_code`.
+for realtime subscription is derived only at subscription time via
+:func:`realtime_code`: equities are exchange-suffixed for tickflow, while futures
+subscribe by their identity code on the nanhua gateway.
 """
 
 from __future__ import annotations
@@ -111,3 +112,15 @@ def tickflow_symbol(web_code: str) -> str:
 def supported_group_types(groups: list[Group]) -> list[Group]:
     """Filter groups to those whose type the TUI can monitor."""
     return [g for g in groups if g.type in SUPPORTED_TYPES]
+
+
+def realtime_code(item: WatchItem) -> str:
+    """Code used to subscribe ``item`` on its realtime feed.
+
+    Futures subscribe by their identity code on the nanhua gateway (no exchange
+    suffix); equities are exchange-suffixed for tickflow via
+    :func:`tickflow_symbol`.
+    """
+    if item.type == "futures":
+        return item.code
+    return tickflow_symbol(item.code)

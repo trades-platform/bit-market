@@ -54,12 +54,13 @@ from tui.config import (
 )
 from tui.models import Group
 from tui.realtime import RealtimeFeed
+from tui.realtime_nanhua import NanhuaRealtimeFeed
 from tui.selection import (
     WatchItem,
     holdings_of_type,
+    realtime_code,
     sort_items_by_value,
     supported_group_types,
-    tickflow_symbol,
 )
 
 # Canonical command names offered by autocompletion (aliases still work).
@@ -72,6 +73,22 @@ _COLUMNS = (
     ("AvgPx", "vwap"),
     ("Dev%", "dev"),
 )
+
+#: nanhua kline domain used when fetching futures bars/stats. Any of the
+#: ``cn_future_*`` domains returns the same contract series (the backend keys on
+#: the raw contract code); ``main`` is the canonical choice. Equity fetches pass
+#: ``market=None`` and let the resolver pick the domain.
+_FUTURES_KLINE_MARKET = "cn_future_main"
+
+
+def _market_kw(market: str | None) -> dict[str, str]:
+    """``{"market": market}`` when pinned, else ``{}``.
+
+    Lets callers forward an optional domain pin to ``core_data`` without passing
+    ``market=None`` explicitly, so equity fetches keep the bare call signature
+    the resolver (and existing stubs) expect.
+    """
+    return {} if market is None else {"market": market}
 
 #: Optional watch-table indicator columns. No indicator is shown by default —
 #: the user opts in via the 指标 picker, which is a multi-select toggle, so any
@@ -595,7 +612,9 @@ def _pct_b_part(value: float | None) -> str:
 _MaSignals = tuple[int | None, int | None, float | None, float | None, float | None]
 
 
-def _ma_signals(web_code: str, freq: str, start: str) -> _MaSignals:
+def _ma_signals(
+    web_code: str, freq: str, start: str, market: str | None = None
+) -> _MaSignals:
     """Fetch one kline series and derive every MA signal from it.
 
     Returns ``(ma60_streak, cross_streak, ma20_angle, ma60_angle, pct_b)``: the
@@ -604,7 +623,7 @@ def _ma_signals(web_code: str, freq: str, start: str) -> _MaSignals:
     fetched once and reused across all signals.
     """
     try:
-        df = get_kline(web_code, freq, start=start)
+        df = get_kline(web_code, freq, start=start, **_market_kw(market))
     except Exception:
         return None, None, None, None, None
     if df is None or df.empty or "close" not in df.columns:
@@ -643,7 +662,9 @@ def _ma_signals(web_code: str, freq: str, start: str) -> _MaSignals:
     return ma60, cross, angle20, angle60, pct_b
 
 
-def _compute_ma_streaks(web_code: str) -> dict[str, _MaSignals]:
+def _compute_ma_streaks(
+    web_code: str, market: str | None = None
+) -> dict[str, _MaSignals]:
     """Per-timeframe MA signals keyed by display label.
 
     The eight kline fetches are blocking network IO, so run them concurrently in
@@ -652,7 +673,7 @@ def _compute_ma_streaks(web_code: str) -> dict[str, _MaSignals]:
     """
     with ThreadPoolExecutor(max_workers=len(_MA60_STREAK_FREQS)) as pool:
         futures = {
-            label: pool.submit(_ma_signals, web_code, freq, start)
+            label: pool.submit(_ma_signals, web_code, freq, start, market)
             for label, freq, start in _MA60_STREAK_FREQS
         }
     return {label: fut.result() for label, fut in futures.items()}
@@ -814,21 +835,22 @@ def _fetch_period_bars(
 
 
 def _fetch_period_bars_batch(
-    codes: list[str], period: str
+    codes: list[str], period: str, market: str | None = None
 ) -> dict[str, list[tuple[float, float, float]]]:
     """Batched ``(high, low, close)`` bars at ``period`` for many codes.
 
     One ``core_data.batch_klines`` call collapses the per-code seed loop into a
     single native batch (tickflow) / chunked-concurrent fetch, routed to
-    whichever backend core-data has registered (direct tickflow or the cloud
-    ``remote`` backend). Codes the backend can't return are simply absent from
-    the result dict, so the caller leaves their buffer unseeded.
+    whichever backend core-data has registered (direct tickflow, the nanhua
+    futures gateway, or the cloud ``remote`` backend). Codes the backend can't
+    return are simply absent from the result dict, so the caller leaves their
+    buffer unseeded.
     """
     if not codes:
         return {}
     _label, start = _MOM_PERIODS.get(period, _MOM_PERIODS["1m"])
     try:
-        frames = batch_klines(codes, period, start=start)
+        frames = batch_klines(codes, period, start=start, **_market_kw(market))
     except Exception:
         return {}
     out: dict[str, list[tuple[float, float, float]]] = {}
@@ -1010,12 +1032,18 @@ class DetailScreen(ModalScreen[None]):
 
     @work(exclusive=True)
     async def _load_stats(self) -> None:
-        self._stats = await asyncio.to_thread(_compute_detail_stats, self._item.code)
+        market = _FUTURES_KLINE_MARKET if self._item.type == "futures" else None
+        self._stats = await asyncio.to_thread(
+            _compute_detail_stats, self._item.code, market
+        )
         self._refresh_view()
 
     @work(exclusive=True, group="streaks")
     async def _load_streaks(self) -> None:
-        self._streaks = await asyncio.to_thread(_compute_ma_streaks, self._item.code)
+        market = _FUTURES_KLINE_MARKET if self._item.type == "futures" else None
+        self._streaks = await asyncio.to_thread(
+            _compute_ma_streaks, self._item.code, market
+        )
         self._refresh_view()
 
     def _refresh_view(self) -> None:
@@ -1031,10 +1059,19 @@ class DetailScreen(ModalScreen[None]):
         prev = _to_float(raw.get("prev_close"))
         if prev is None:
             prev = s.get("prev_close")
-        chg_amt = (price - prev) if (price is not None and prev) else None
-        chg_pct = _change_pct(price, prev)
-        if chg_pct is None:
-            chg_pct = _to_float(cells.get("chg"))
+        if self._item.type == "futures":
+            # Futures change references the previous settlement, so use the
+            # feed's own 涨跌额/涨跌幅 (matches the table) rather than recomputing
+            # from the prior daily close.
+            chg_amt = _to_float(raw.get("change"))
+            chg_pct = _to_float(raw.get("change_pct"))
+            if chg_pct is None:
+                chg_pct = _to_float(cells.get("chg"))
+        else:
+            chg_amt = (price - prev) if (price is not None and prev) else None
+            chg_pct = _change_pct(price, prev)
+            if chg_pct is None:
+                chg_pct = _to_float(cells.get("chg"))
 
         col = _color(chg_pct)
         price_txt = "-" if price is None else f"{price:.3f}"
@@ -1082,11 +1119,13 @@ class DetailScreen(ModalScreen[None]):
 
 
 
-def _compute_detail_stats(web_code: str) -> dict[str, float | None]:
+def _compute_detail_stats(
+    web_code: str, market: str | None = None
+) -> dict[str, float | None]:
     """Compute the latest OHLC/volume and prev close from daily klines."""
     keys = ("open", "high", "low", "prev_close", "volume")
     try:
-        df = get_kline(web_code, "1d", start="-1y")
+        df = get_kline(web_code, "1d", start="-1y", **_market_kw(market))
     except Exception:
         return {k: None for k in keys}
     if df is None or df.empty or "close" not in df.columns:
@@ -1133,7 +1172,13 @@ class PortfolioApp(App):
         # web code -> real code, and reverse, for the current selection
         self._real_by_web: dict[str, str] = {}
         self._web_by_real: dict[str, str] = {}
-        self._feed: RealtimeFeed | None = None
+        self._feed: RealtimeFeed | NanhuaRealtimeFeed | None = None
+        # which realtime backend the active feed is ("tickflow" / "nanhua"), so a
+        # selection that switches asset class can tear down and swap feeds.
+        self._feed_kind: str | None = None
+        # True while the active selection is futures: routes to the nanhua feed
+        # and hides the equity-only 成交均价 / Dev% columns.
+        self._futures_mode: bool = False
         # latest rendered cell values per web code, so re-rendering the table
         # keeps live price/percent/MA values for every row
         self._cells: dict[str, dict[str, str]] = {}
@@ -1306,7 +1351,11 @@ class PortfolioApp(App):
 
     def _source_options(self) -> list[tuple[str, str]]:
         """Return (label, selection-value) pairs for label/selection lookup."""
-        options = [("ETF", "type:etf"), ("A股", "type:cn_stock")]
+        options = [
+            ("ETF", "type:etf"),
+            ("A股", "type:cn_stock"),
+            ("期货", "type:futures"),
+        ]
         for g in self._groups:
             options.append((_clean_name(g.name), f"group:{g.id}"))
         return options
@@ -1314,7 +1363,11 @@ class PortfolioApp(App):
     #: (section title, instrument type, "all holdings" selection value or None)
     #: per supported category, in display order. ``None`` omits the "全部" entry --
     #: the A股 universe is far too large to watch as a whole.
-    _PICKER_TYPES = (("ETF", "etf", "type:etf"), ("A股", "cn_stock", None))
+    _PICKER_TYPES = (
+        ("ETF", "etf", "type:etf"),
+        ("A股", "cn_stock", None),
+        ("期货", "futures", "type:futures"),
+    )
 
     #: Group-name keywords pinned to the top of a category's list, in priority
     #: order — 持仓, then 精选, then any 观察* group (e.g. 观察-半导体, 观察1);
@@ -1477,6 +1530,35 @@ class PortfolioApp(App):
         for ind in _INDICATORS:
             if self._has_indicator_column(table, ind):
                 table.remove_column(ind)
+        for ind in self._indicators:
+            table.add_column(Text(f"{self._indicator_column_label(ind)} ↕"), key=ind)
+        table.refresh(layout=True)
+
+    def _base_columns(self) -> tuple[tuple[str, str], ...]:
+        """Base (non-indicator) columns for the active selection.
+
+        Futures quote against the previous settlement and carry no intraday VWAP,
+        so the 成交均价 (``vwap``) and Dev% (``dev``) columns are dropped for them.
+        """
+        if self._futures_mode:
+            return tuple(
+                (label, key) for label, key in _COLUMNS if key not in ("vwap", "dev")
+            )
+        return _COLUMNS
+
+    def _sync_base_columns(self) -> None:
+        """Recreate every table column to match the active selection.
+
+        Called on each selection change so the base column set — and thus whether
+        成交均价 / Dev% appear — tracks futures-vs-equity mode. Indicator columns are
+        re-added afterwards so their left-to-right order stays canonical.
+        """
+        table = self.query_one("#quotes", DataTable)
+        table.clear(columns=True)
+        for label, key in self._base_columns():
+            if key in _SORT_LABELS:
+                label = f"{label} ↕"
+            table.add_column(label, key=key)
         for ind in self._indicators:
             table.add_column(Text(f"{self._indicator_column_label(ind)} ↕"), key=ind)
         table.refresh(layout=True)
@@ -1670,13 +1752,20 @@ class PortfolioApp(App):
 
         self._items = items
         self._items_base = list(items)
-        self._real_by_web = {it.code: tickflow_symbol(it.code) for it in items}
-        # Map both the suffixed tickflow symbol and the bare code back to the web
-        # code, so realtime lookups tolerate either form the server echoes.
+        self._futures_mode = bool(items) and all(it.type == "futures" for it in items)
+        # Dev% has no column in futures mode; drop a stale sort so the status line
+        # and sort state stay consistent with the visible columns.
+        if self._futures_mode and self._sort_col == "dev":
+            self._sort_col = None
+        self._real_by_web = {it.code: realtime_code(it) for it in items}
+        # Map both the suffixed/real symbol and the bare code back to the web
+        # code, uppercased so realtime lookups tolerate whatever case the feed
+        # echoes (tickflow suffixes are upper; futures codes may be mixed case).
         self._web_by_real = {}
         for web, real in self._real_by_web.items():
-            self._web_by_real[real] = web
-            self._web_by_real[real.split(".", 1)[0]] = web
+            ru = real.upper()
+            self._web_by_real[ru] = web
+            self._web_by_real[ru.split(".", 1)[0]] = web
 
         # Reset cached cell values for the new selection and (re)draw the table.
         self._cells = {}
@@ -1686,10 +1775,11 @@ class PortfolioApp(App):
         self._last_dev = {}
         # Reset the indicator scanner buffers for the new selection.
         self._reset_bar_state()
+        self._sync_base_columns()
         self._render_table()
 
         if not items:
-            self._set_status("该选择下没有可监控的标的（仅支持 A股/ETF）")
+            self._set_status("该选择下没有可监控的标的（仅支持 A股/ETF/期货）")
             return
         self._selection = value
         self._update_picker_label()
@@ -1697,7 +1787,9 @@ class PortfolioApp(App):
         self._set_status(f"监控 {len(items)} 个标的")
         self._refresh_quotes()
         await self._resubscribe()
-        self._refresh_vwap()
+        # Futures have no 成交均价 / Dev% columns, so skip the VWAP seed for them.
+        if not self._futures_mode:
+            self._refresh_vwap()
         await self._seed_bars()
 
     async def _resolve_items(self, value: str) -> list[WatchItem]:
@@ -1719,6 +1811,12 @@ class PortfolioApp(App):
     @work(exclusive=True, group="quotes")
     async def _refresh_quotes(self) -> None:
         """Pull a one-shot snapshot from the cloud for the current items."""
+        # Futures aren't served by the cloud snapshot API and quote against the
+        # previous settlement (not prior close), so a snapshot would only paint
+        # a wrong chg% until the first nanhua tick. The realtime feed is their
+        # sole source — skip the snapshot entirely.
+        if self._futures_mode:
+            return
         codes = [it.code for it in self._items]
         try:
             snaps = await self._client.quotes(codes)
@@ -1767,33 +1865,64 @@ class PortfolioApp(App):
         last = df.iloc[-1]
         return _avg_price(last.get("amount"), last.get("volume"))
 
-    async def _resubscribe(self) -> None:
-        """Subscribe the realtime feed to the current real codes."""
-        if not self._config.tickflow_api_key:
-            return
-        if self._feed is None:
-            self._feed = RealtimeFeed(
-                self._config.tickflow_api_key,
-                base_url=self._config.tickflow_base_url,
+    def _make_feed(self, kind: str) -> RealtimeFeed | NanhuaRealtimeFeed | None:
+        """Construct the realtime feed for the given backend (or ``None``).
+
+        ``"nanhua"`` drives the futures gateway (public, no key). ``"tickflow"``
+        drives the equity stream and needs an API key — without one we fall back
+        to snapshot-only by returning ``None``.
+        """
+        if kind == "nanhua":
+            return NanhuaRealtimeFeed(
                 on_quote=self._on_realtime,
                 on_error=lambda msg: self._set_status(
                     f"实时流中断，使用快照：{msg}"
                 ),
             )
+        if not self._config.tickflow_api_key:
+            return None
+        return RealtimeFeed(
+            self._config.tickflow_api_key,
+            base_url=self._config.tickflow_base_url,
+            on_quote=self._on_realtime,
+            on_error=lambda msg: self._set_status(f"实时流中断，使用快照：{msg}"),
+        )
+
+    async def _resubscribe(self) -> None:
+        """(Re)point the realtime feed at the current real codes.
+
+        Futures and equities use different backends (nanhua vs tickflow), so a
+        selection that switches asset class tears down the old feed and starts the
+        matching one before subscribing.
+        """
+        kind = "nanhua" if self._futures_mode else "tickflow"
+        if self._feed is not None and self._feed_kind != kind:
             try:
-                await self._feed.start()
+                await self._feed.stop()
+            except Exception:
+                pass
+            self._feed = None
+            self._feed_kind = None
+        if self._feed is None:
+            feed = self._make_feed(kind)
+            if feed is None:
+                return
+            try:
+                await feed.start()
             except Exception as exc:  # stream unavailable -> snapshot only
                 self._set_status(f"实时流不可用，使用快照：{exc}")
-                self._feed = None
                 return
+            self._feed = feed
+            self._feed_kind = kind
         try:
             await self._feed.set_symbols(list(self._real_by_web.values()))
         except Exception as exc:
             self._set_status(f"订阅失败，使用快照：{exc}")
 
     def _on_realtime(self, quotes: list[dict[str, Any]]) -> None:
-        # The stream runs as a task on the app's event loop, so the quote
-        # callback already fires on the UI thread; update widgets directly.
+        # Both feeds deliver on the app's event loop: tickflow runs as an asyncio
+        # task on it, and the nanhua feed marshals its background-thread pushes
+        # onto it. So the callback is always on the UI thread — update directly.
         self._apply_realtime(quotes)
 
     def _apply_realtime(self, quotes: list[dict[str, Any]]) -> None:
@@ -1953,8 +2082,9 @@ class PortfolioApp(App):
         codes = [it.code for it in list(self._items)]
         if not codes or not self._indicators:
             return
+        market = _FUTURES_KLINE_MARKET if self._futures_mode else None
         bars_by_code = await asyncio.to_thread(
-            _fetch_period_bars_batch, codes, self._period
+            _fetch_period_bars_batch, codes, self._period, **_market_kw(market)
         )
         now_minute = int(time.time() // 60)
         for code in codes:
@@ -2169,9 +2299,11 @@ class PortfolioApp(App):
                 _clean_name(it.name),
                 cached.get("price", "-"),
                 cached.get("chg", "-"),
-                cached.get("vwap", "-"),
-                cached.get("dev", "-"),
             ]
+            # 成交均价 / Dev% only exist for equities (see _base_columns).
+            if not self._futures_mode:
+                row.append(cached.get("vwap", "-"))
+                row.append(cached.get("dev", "-"))
             for ind in self._indicators:
                 row.append(cached.get(ind, "[dim]-[/dim]"))
             table.add_row(*row, key=it.code)

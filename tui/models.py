@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-#: Instrument types the v1 TUI can monitor. Everything else (hk/us stocks,
-#: futures) is omitted from watch tables.
-SUPPORTED_TYPES = frozenset({"etf", "cn_stock"})
+#: Instrument types the TUI can monitor. Equities (``etf`` / ``cn_stock``) stream
+#: via tickflow; ``futures`` streams via the nanhua gateway. HK/US stocks are
+#: still omitted from watch tables.
+SUPPORTED_TYPES = frozenset({"etf", "cn_stock", "futures"})
 
 
 @dataclass(frozen=True)

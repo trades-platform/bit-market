@@ -18,6 +18,15 @@ from tui.remote_backend import register_remote_backend
 #: CN domains the client serves local-first then via the cloud remote backend.
 _CLIENT_DOMAINS = ("cn_stock", "cn_etf", "cn_fund", "cn_index")
 
+#: Futures domains served by the local nanhua gateway (public, no credential),
+#: mirroring the realtime feed. Kline/quote fetches for futures route here.
+_FUTURES_DOMAINS = (
+    "cn_future",
+    "cn_future_main",
+    "cn_future_index",
+    "cn_future_continuous",
+)
+
 #: Default moving averages shown alongside quotes in the watch table.
 DEFAULT_MA_PERIODS = (5, 20)
 
@@ -28,6 +37,7 @@ def configure_client_market_data(config: TuiConfig) -> None:
     - If a local tickflow key is present, inject it so tickflow is usable.
     - Register the cloud ``remote`` backend and route every client domain
       through ``["tickflow", "remote"]`` (local-first, cloud fallback).
+    - Route futures domains to the local nanhua backend.
     """
     if config.tickflow_api_key:
         opts: dict[str, str] = {"api_key": config.tickflow_api_key}
@@ -41,6 +51,11 @@ def configure_client_market_data(config: TuiConfig) -> None:
         domains=_CLIENT_DOMAINS,
         local_chain=("tickflow",),
     )
+
+    # Futures klines/quotes are served by the local nanhua gateway only (the same
+    # public gateway the realtime feed uses); no cloud fallback.
+    for domain in _FUTURES_DOMAINS:
+        core_data_config.set_route(domain, ["nanhua"])
 
 
 def compute_moving_averages(

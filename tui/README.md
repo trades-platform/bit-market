@@ -11,11 +11,17 @@ cloud `remote` backend as the fallback).
   `/groups` to list your groups, `/refresh`, or `/quit`. No header chrome and no
   mouse-driven dropdown.
 - A live table of **price**, **change %**, and locally computed **MA5 / MA20**.
-- Only `cn_stock` and `etf` instruments are shown; HK/US stocks and futures are
+- `cn_stock`, `etf`, and `futures` instruments are shown; HK/US stocks are
   omitted. There is **no P&L** and **no trading-signal** column in this version.
+- **Futures** stream from the local **nanhua** gateway (public, no credential)
+  instead of tickflow. A futures selection quotes change against the previous
+  settlement (taken straight from the feed), so its rows drop the equity-only
+  **成交均价 / Dev%** columns; the momentum/indicator columns still apply. Watch
+  lists are homogeneous — a selection is either all equities or all futures.
 
 Symbols are displayed with their web codes (e.g. `510300`); realtime
-subscription uses the resolved real code internally.
+subscription uses the resolved real code internally (futures subscribe by their
+identity code, e.g. `au2608`).
 
 ## Install
 
@@ -29,6 +35,11 @@ On the **TUI host you only need a local market-data backend (tickflow)** for
 realtime quotes — you do not need to install every free backend. Without a local
 backend the client still works: it falls back to the cloud `remote` backend for
 quotes and klines (no live streaming in that mode).
+
+For **futures** realtime streaming the host needs the `nanhua` SDK reachable
+(it connects to the public nanhua gateway; no API key). If nanhua is
+unavailable, futures selections degrade to snapshot-only quotes just like the
+equity fallback.
 
 ## Configure
 
