@@ -12,11 +12,11 @@ const isUp = (value: number | null) => (value ?? 0) >= 0
 </script>
 
 <template>
-  <div class="rounded-lg border border-gray-200 bg-white p-4">
+  <div class="rounded-lg border border-gray-200 bg-white p-3 md:p-4">
     <p class="text-sm text-gray-500">{{ snapshot?.name || label }}</p>
-    <p v-if="loading" class="mt-1 text-2xl font-semibold text-gray-300">—</p>
+    <p v-if="loading" class="mt-1 text-xl font-semibold text-gray-300 md:text-2xl">—</p>
     <template v-else-if="snapshot && snapshot.price != null">
-      <p class="mt-1 text-2xl font-semibold text-gray-900">{{ fmt(snapshot.price) }}</p>
+      <p class="mt-1 text-xl font-semibold text-gray-900 md:text-2xl">{{ fmt(snapshot.price) }}</p>
       <p
         :class="[
           'mt-1 text-sm font-medium',

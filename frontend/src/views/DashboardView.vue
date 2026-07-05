@@ -38,10 +38,11 @@ onMounted(async () => {
   <div class="space-y-6">
     <section>
       <h2 class="mb-3 text-sm font-semibold text-gray-700">指数概览</h2>
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+      <div class="grid grid-cols-2 gap-3 md:grid-cols-3 md:gap-4 lg:grid-cols-5">
         <IndexSummaryCard
           v-for="idx in INDEX_CARDS"
           :key="idx.code"
+          class="last:col-span-2 md:last:col-span-1"
           :label="idx.label"
           :snapshot="quotes[idx.code] ?? null"
           :loading="indicesLoading"
