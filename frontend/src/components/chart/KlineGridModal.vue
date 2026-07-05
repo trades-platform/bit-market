@@ -7,6 +7,7 @@ import IndicatorControls from "./IndicatorControls.vue"
 import { ALL_INTERVALS } from "./intervals"
 import { klinePayloadsBatch, type BatchImageItem } from "../../api/kline"
 import type { ChartPayload } from "./types"
+import { type InstrumentType } from "../../api/instruments"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 
 // A batch "image wall" of candlestick charts, one per screened instrument. The
@@ -19,6 +20,9 @@ type WallItem = { code: string; name: string; market?: string }
 const props = defineProps<{
   title: string
   items: WallItem[]
+  // Instrument type of the wall's symbols; forwarded to the detail chart so its
+  // 加入分组 control appears for groupable types.
+  type?: InstrumentType
   // Opt-in: ETF / 板块 walls set this so each detail chart shows the 成分股
   // button (individual stocks/futures have no constituents, so it stays off).
   showConstituents?: boolean
@@ -400,6 +404,7 @@ onBeforeUnmount(() => {
       :symbol="detailItem.code"
       :name="detailItem.name"
       :market="detailItem.market"
+      :type="type"
       :position="items.length > 1 ? `${detailIndex + 1} / ${items.length}` : ''"
       :has-prev="detailIndex > 0"
       :has-next="detailIndex < items.length - 1"

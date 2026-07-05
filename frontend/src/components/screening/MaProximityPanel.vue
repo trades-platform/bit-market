@@ -620,6 +620,7 @@ onBeforeUnmount(() => {
       :symbol="current.code"
       :name="current.name"
       :market="marketFor(current)"
+      :type="current.type"
       :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
       :has-prev="batch.index > 0"
       :has-next="batch.index < batch.list.length - 1"
@@ -633,6 +634,7 @@ onBeforeUnmount(() => {
       v-if="showWall"
       title="MA 靠近图片墙"
       :items="wallItems"
+      :type="type"
       @close="showWall = false"
     />
 

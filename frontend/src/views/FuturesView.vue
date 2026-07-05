@@ -1171,6 +1171,7 @@ function scoreColor(v: number): string {
     :symbol="batchCurrent.code"
     :name="batchCurrent.name"
     :market="futuresMarket(batchCurrent.code)"
+    :type="'futures'"
     :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
     :has-prev="batch.index > 0"
     :has-next="batch.index < batch.list.length - 1"
@@ -1183,6 +1184,7 @@ function scoreColor(v: number): string {
     :symbol="klineSymbol"
     :name="klineName"
     :market="klineMarket"
+    :type="'futures'"
     @close="showKlineModal = false"
   />
 
@@ -1191,6 +1193,7 @@ function scoreColor(v: number): string {
     v-if="showGridModal"
     title="期货筛选结果"
     :items="wallItems"
+    :type="'futures'"
     @close="showGridModal = false"
   />
 </template>

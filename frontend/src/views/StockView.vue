@@ -1239,6 +1239,7 @@ function formatMomentum(v: number | null): string {
     :key="batchCurrent.code"
     :symbol="batchCurrent.code"
     :name="batchCurrent.name"
+    :type="market"
     :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
     :has-prev="batch.index > 0"
     :has-next="batch.index < batch.list.length - 1"
@@ -1250,6 +1251,7 @@ function formatMomentum(v: number | null): string {
     v-else-if="showKlineModal"
     :symbol="klineSymbol"
     :name="klineName"
+    :type="market"
     @close="showKlineModal = false"
   />
 
@@ -1258,6 +1260,7 @@ function formatMomentum(v: number | null): string {
     v-if="showGridModal"
     :title="`${marketLabel}筛选结果`"
     :items="wallItems"
+    :type="market"
     @close="showGridModal = false"
   />
 </template>

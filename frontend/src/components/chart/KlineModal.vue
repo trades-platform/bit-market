@@ -8,10 +8,16 @@ import { type ChartEngine, type ChartPayload } from "./types"
 import { ALL_INTERVALS, type IntervalDef } from "./intervals"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 import { useViewportTier } from "../../composables/useViewportTier"
+import GroupAssignMenu from "./GroupAssignMenu.vue"
+import { type InstrumentType } from "../../api/instruments"
 const props = defineProps<{
   symbol: string
   name?: string
   market?: string
+  // Instrument type of the charted symbol. Enables the in-chart 加入分组 control
+  // for groupable types; omit (or pass a non-groupable type like "sector") to
+  // hide it.
+  type?: InstrumentType
   hasPrev?: boolean
   hasNext?: boolean
   position?: string
@@ -24,6 +30,22 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ close: []; prev: []; next: []; constituents: [] }>()
+
+// Types that support user groups (sector boards are excluded — they have no
+// group backing). The 加入分组 control only renders for these.
+const GROUPABLE_TYPES = new Set<InstrumentType>([
+  "etf",
+  "cn_stock",
+  "hk_stock",
+  "us_stock",
+  "futures",
+])
+const canAssignGroup = computed(
+  () => props.type != null && GROUPABLE_TYPES.has(props.type),
+)
+// Whether the group-assign popover is open, so Escape / navigation keys treat
+// it as a nested layer (see onKeydown).
+const groupMenuOpen = ref(false)
 
 // Form inputs that don't take text and don't use the arrow keys — navigation
 // stays active while they're focused (e.g. the MA enable checkbox or color
@@ -45,9 +67,18 @@ function onKeydown(e: KeyboardEvent) {
   // Ignore OS key-repeat: holding a key steps once, not ~30×/s.
   if (e.repeat) return
   if (e.key === "Escape") {
+    // Our own group popover is a nested layer: one Escape closes it and returns
+    // here, rather than dismissing the whole chart in a single press.
+    if (groupMenuOpen.value) {
+      groupMenuOpen.value = false
+      return
+    }
     emit("close")
     return
   }
+  // While the group popover is open, swallow navigation keys so A/D/arrows
+  // don't switch symbols out from under it.
+  if (groupMenuOpen.value) return
   // Skip while a text-entry field has focus (e.g. an MA-period input) so the
   // key reaches the input, not the chart.
   const el = e.target as HTMLElement | null
@@ -229,6 +260,15 @@ watch(() => props.symbol, () => {
       </div>
 
       <div class="ml-auto flex items-center gap-1.5 md:gap-2">
+        <!-- 加入分组 (only for groupable instrument types) -->
+        <GroupAssignMenu
+          v-if="canAssignGroup && props.type"
+          v-model:open="groupMenuOpen"
+          :type="props.type"
+          :code="symbol"
+          :name="name"
+        />
+
         <!-- 成分股 (opt-in; parent opens the constituent browser) -->
         <button
           v-if="showConstituents"
