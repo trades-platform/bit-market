@@ -58,6 +58,10 @@ class ChartPayload(BaseModel):
     """Engine-neutral OHLCV + indicator payload for a symbol."""
 
     symbol: str
+    # Backend that actually served this data, as recorded by core_data on the
+    # fetched DataFrame (``df.attrs["source"]`` — the post-fallback winner, e.g.
+    # "nanhua"/"tdx"/"tencent"/"baidu"). ``None`` when the producer set none.
+    source: str | None = None
     dates: list[str]
     open: list[float]
     high: list[float]

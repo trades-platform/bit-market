@@ -50,6 +50,10 @@ def to_payload(
     keys to those names so the frontend never hardcodes them.
     """
     config = config or IndicatorConfig()
+    # core_data records the serving backend on every kline DataFrame as
+    # ``df.attrs["source"]``; capture it from the *original* frame before any
+    # transformation, since the validate/scrub steps below drop ``attrs``.
+    source = df.attrs.get("source")
     data = validate_ohlcv(df)
     # Upstream feeds (notably nanhua intraday futures) occasionally emit a bar
     # with a duplicate timestamp. Both chart renderers require strictly
@@ -91,6 +95,7 @@ def to_payload(
 
     return ChartPayload(
         symbol=symbol,
+        source=source,
         dates=idx.strftime(date_fmt).tolist(),
         open=_floats(data["open"], _PRICE_DECIMALS),
         high=_floats(data["high"], _PRICE_DECIMALS),

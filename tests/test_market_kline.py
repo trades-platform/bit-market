@@ -169,3 +169,32 @@ def test_payload_collapses_duplicate_timestamps():
     # keep="last": the second 07:00 bar (close 88) wins over the first (11.5).
     assert payload.close[1] == 88.0
 
+
+def test_payload_carries_backend_source():
+    """core_data records the serving backend as ``df.attrs["source"]``; the
+    payload must surface it so the frontend knows which backend supplied a
+    symbol's data. The validate/scrub steps inside ``to_payload`` drop attrs,
+    so this also guards that the source is captured off the *original* frame."""
+    import pandas as pd
+
+    from app.services.kline.payload import to_payload
+
+    idx = pd.date_range("2026-01-01", periods=3, freq="D")
+    df = pd.DataFrame(
+        {
+            "open": [10, 11, 12],
+            "high": [11, 12, 13],
+            "low": [9, 10, 11],
+            "close": [10.5, 11.5, 12.5],
+            "volume": [100, 110, 120],
+        },
+        index=idx,
+    )
+
+    # No source recorded -> None (default), never a KeyError or empty string.
+    assert to_payload(SYMBOL, df).source is None
+
+    # A recorded backend name is threaded through verbatim.
+    df.attrs["source"] = "nanhua"
+    assert to_payload(SYMBOL, df).source == "nanhua"
+
