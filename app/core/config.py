@@ -72,6 +72,21 @@ class Settings(BaseSettings):
     # time out, leaving some periods' cells empty (same shape as the nanhua
     # saturation above). ``0``/``1`` both mean "one at a time".
     tdx_max_concurrent_fetches: int = 2
+    # starshine-db-server (CN options via AmazingData/TGW). The worker's first
+    # call after (re)start takes ~15s while AmazingData logs in lazily, so the
+    # default timeout absorbs it. The service defaults to :7777 (NOT core-data's
+    # 8000 default), so base_url must point at the actual port.
+    starshine_base_url: str = "http://127.0.0.1:7777"
+    starshine_timeout: float = 60.0
+    # Max concurrent starshine (CN option) K-line fetches per worker process.
+    # starshine-db-server serializes ALL AmazingData calls through one worker
+    # (``ThreadPoolExecutor(max_workers=1)`` + ``_lock``) with a ~30s per-call
+    # timeout, so any concurrency > 1 here only queues at that lock and pushes
+    # the waiting calls past 30s -> BackendError/500. Pin to 1 so the K-line
+    # modal's parallel multi-interval fan-out serializes at THIS semaphore (no
+    # timeout) instead of starshine's worker lock, and each fetch finishes in its
+    # own time (cold 1d ~20s, intraday ~10-15s). ``0`` also means "one at a time".
+    starshine_max_concurrent_fetches: int = 1
     # Persistent disk cache for backend K-line DataFrames (non-realtime paths:
     # screening + batch payloads). Disable to fetch directly from the backend.
     kline_cache_enabled: bool = True

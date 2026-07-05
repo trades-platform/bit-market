@@ -12,6 +12,7 @@ from app.api.instrument import router as instrument_router
 from app.api.llm_provider import router as llm_provider_router
 from app.api.ma_proximity_state import router as ma_proximity_router
 from app.api.market import router as market_router
+from app.api.options import router as options_router
 from app.api.pat import router as pat_router
 from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
@@ -22,6 +23,7 @@ api_router = APIRouter()
 api_router.include_router(health_router)
 api_router.include_router(auth_router)
 api_router.include_router(market_router)
+api_router.include_router(options_router)
 api_router.include_router(instrument_router)
 api_router.include_router(group_router)
 api_router.include_router(holding_router)

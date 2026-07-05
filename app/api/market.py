@@ -64,6 +64,20 @@ def _tdx_fetch_gate() -> threading.Semaphore:
     limit = max(1, get_settings().tdx_max_concurrent_fetches)
     return threading.Semaphore(limit)
 
+
+@lru_cache(maxsize=1)
+def _starshine_fetch_gate() -> threading.Semaphore:
+    """Per-process cap on concurrent starshine (CN option) K-line fetches.
+
+    starshine-db-server serializes every AmazingData call through a single
+    worker (``ThreadPoolExecutor(max_workers=1)`` under a ``_lock``), so
+    concurrent option K-lines queue at the worker and can stack timeouts — the
+    same single-connection shape as nanhua's WebSocket. Same threadpool/gate
+    rationale.
+    """
+    limit = max(1, get_settings().starshine_max_concurrent_fetches)
+    return threading.Semaphore(limit)
+
 # Market domains core-data is configured to route (see ``configure_market_data``
 # in ``app.main``). A caller-supplied ``market`` must be one of these.
 _VALID_MARKETS = frozenset(
@@ -78,8 +92,18 @@ _VALID_MARKETS = frozenset(
         "cn_future_index",
         "cn_future_continuous",
         "cn_future_main",
+        # CN options -> starshine (umbrella + 3 sub-domains).
+        "cn_option",
+        "cn_etf_option",
+        "cn_index_option",
+        "cn_cf_option",
     }
 )
+
+# CN option domains (umbrella + 3 sub-domains), all routed to starshine. Kept as
+# a named set so the gate predicates below are explicit (an ``endswith("option")``
+# would be clever but fragile).
+_OPTION_DOMAINS = frozenset({"cn_option", "cn_etf_option", "cn_index_option", "cn_cf_option"})
 
 # Per-domain backend routing lives in ``configure_market_data`` (app.main):
 # sector boards (``_SECTOR_DOMAINS``) -> tdx, futures -> nanhua, CN/HK/US ->
@@ -120,6 +144,12 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
             # cn_future -> nanhua, so no explicit source is needed.
             with _nanhua_fetch_gate():
                 return fetch_kline(symbol, interval, market=market, start=start)
+        if market in _OPTION_DOMAINS:
+            # starshine serializes all AmazingData calls through one worker; cap
+            # the fan-out like nanhua (cn_future) above. Routing resolves the
+            # cn_option* domain -> starshine.
+            with _starshine_fetch_gate():
+                return fetch_kline(symbol, interval, market=market, start=start)
         # Sector boards (-> tdx) and CN/HK/US equities route via the route table.
         return fetch_kline(symbol, interval, market=market, start=start)
     return fetch_kline(symbol, interval, start=start)
@@ -141,10 +171,15 @@ def _load_ohlc_batch(
         return fetch_klines_batch(codes, interval, start=start)
     # Sector boards route to tdx; gate the batch fetch so the chart wall's
     # concurrent fan-out doesn't saturate the small tdx connection pool (see
-    # _tdx_fetch_gate). Futures (-> nanhua) and CN/HK/US equities route via the
-    # route table, ungated here.
+    # _tdx_fetch_gate). Options (-> starshine) gate the same way so a future
+    # option chart wall doesn't stack starshine's single-worker timeouts.
+    # Futures (-> nanhua) and CN/HK/US equities route via the route table,
+    # ungated here.
     if market in _SECTOR_DOMAINS:
         with _tdx_fetch_gate():
+            return fetch_klines_batch(codes, interval, market=market, start=start)
+    if market in _OPTION_DOMAINS:
+        with _starshine_fetch_gate():
             return fetch_klines_batch(codes, interval, market=market, start=start)
     return fetch_klines_batch(codes, interval, market=market, start=start)
 

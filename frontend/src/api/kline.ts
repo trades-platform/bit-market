@@ -18,7 +18,14 @@ export async function getKlinePayload(
   const { data } = await client.post<ChartPayload>(
     `/market/kline/${symbol}/payload`,
     config,
-    { params: { interval, start, ...(market ? { market } : {}) } },
+    {
+      // starshine option K-lines can take 10-20s (cold worker login, heavy
+      // intraday) and the cn_option gate serializes them; allow well beyond the
+      // client's 10s default so the browser doesn't abort a fetch the backend
+      // completes with 200.
+      timeout: 60000,
+      params: { interval, start, ...(market ? { market } : {}) },
+    },
   )
   return data
 }
@@ -33,7 +40,10 @@ export async function getKlineIndicators(
   const { data } = await client.post<IndicatorResponse>(
     `/market/kline/${symbol}/indicators`,
     config,
-    { params: { interval, start, ...(market ? { market } : {}) } },
+    {
+      timeout: 60000,
+      params: { interval, start, ...(market ? { market } : {}) },
+    },
   )
   return data
 }

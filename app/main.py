@@ -44,6 +44,20 @@ def configure_market_data(settings: Settings) -> None:
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
         core_data_config.set_route(domain, ["nanhua"])
 
+    # CN options are served only by the starshine backend (starshine-db-server,
+    # AmazingData/TGW). With the current AmazingData account only ETF options
+    # carry real data (cn_index_option mirrors the ETF set; cn_cf_option is
+    # empty), but all option domains route to starshine so kline/members resolve
+    # as data becomes available. The service defaults to :7777 (NOT core-data's
+    # 8000 default); the worker's first call after (re)start takes ~15s while
+    # AmazingData logs in lazily, absorbed by the timeout below.
+    for domain in ("cn_option", "cn_etf_option", "cn_index_option", "cn_cf_option"):
+        core_data_config.set_route(domain, ["starshine"])
+    core_data_config.set_backend_options(
+        "starshine",
+        {"base_url": settings.starshine_base_url, "timeout": settings.starshine_timeout},
+    )
+
     if not settings.tickflow_api_key:
         return
 
