@@ -13,11 +13,16 @@ cloud `remote` backend as the fallback).
 - A live table of **price**, **change %**, and locally computed **MA5 / MA20**.
 - `cn_stock`, `etf`, and `futures` instruments are shown; HK/US stocks are
   omitted. There is **no P&L** and **no trading-signal** column in this version.
+- Analytic columns are **opt-in indicators** toggled from the 指标 picker (any
+  subset of 均价 / 动量 / 布林%B / 涨跌幅). **均价** surfaces the intraday
+  **成交均价 (AvgPx)** and its **Dev%** as one indicator — nothing is shown until
+  you enable it, and the choice persists across launches.
 - **Futures** stream from the local **nanhua** gateway (public, no credential)
   instead of tickflow. A futures selection quotes change against the previous
-  settlement (taken straight from the feed), so its rows drop the equity-only
-  **成交均价 / Dev%** columns; the momentum/indicator columns still apply. Watch
-  lists are homogeneous — a selection is either all equities or all futures.
+  settlement (taken straight from the feed), so the **均价** indicator has no
+  reading for them (its 成交均价 / Dev% cells blank out); the other indicator
+  columns still apply. Watch lists are homogeneous — a selection is either all
+  equities or all futures.
 
 Symbols are displayed with their web codes (e.g. `510300`); realtime
 subscription uses the resolved real code internally (futures subscribe by their
@@ -74,9 +79,9 @@ The watch table has **optional indicator columns** that are **off by default**.
 Press `i` (or click the **指标** button) to open a **multi-select toggle**: each
 indicator is a checkbox row — press <kbd>Enter</kbd> (or click) to toggle it on
 or off, and <kbd>Esc</kbd> to close. **Any combination** can be active at once,
-and each one gets its **own column** (laid out in the fixed order 动量 · 布林%B ·
-涨跌幅). With nothing selected the rolling-bar scanner stays idle, so nothing
-extra is fetched.
+and each one gets its **own column** (laid out in the fixed order 均价 · 动量 ·
+布林%B · 涨跌幅). With nothing selected the rolling-bar scanner stays idle, so
+nothing extra is fetched.
 
 - **动量** — the momentum strip + 转多/走弱 badge (see below).
 - **布林%B** — the latest Bollinger %B (the price's position in the band) as a

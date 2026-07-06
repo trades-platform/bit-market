@@ -70,8 +70,6 @@ _COLUMNS = (
     ("Name", "name"),
     ("Price", "price"),
     ("Chg%", "chg"),
-    ("AvgPx", "vwap"),
-    ("Dev%", "dev"),
 )
 
 #: nanhua kline domain used when fetching futures bars/stats. Any of the
@@ -92,17 +90,36 @@ def _market_kw(market: str | None) -> dict[str, str]:
 
 #: Optional watch-table indicator columns. No indicator is shown by default —
 #: the user opts in via the 指标 picker, which is a multi-select toggle, so any
-#: subset of (动量 / 布林%B / 涨跌幅) can be active at once. Each active indicator
-#: gets its own table column, keyed by its id (``"mom"`` / ``"boll"`` /
-#: ``"swing"``) and laid out in the canonical insertion order below. All
-#: indicators share the same rolling HLC-bar pipeline (``_compute_code`` derives
-#: them all at once); only the rendered cell, header label and sort key differ.
-#: The dict insertion order is the canonical column / persistence order.
+#: subset of (动量 / 布林%B / 涨跌幅 / 均价) can be active at once. Each active
+#: indicator contributes one or more table columns (see :data:`_INDICATOR_COLUMNS`),
+#: laid out in the canonical insertion order below. The bar-derived indicators
+#: (动量 / 布林%B / 涨跌幅) share the same rolling HLC-bar pipeline
+#: (``_compute_code`` derives them all at once); ``均价`` (``vwap``) instead reads
+#: live turnover/volume, so it needs no bars. The dict insertion order is the
+#: canonical column / persistence order.
 _INDICATORS: dict[str, str] = {
+    "vwap": "均价",
     "mom": "动量",
     "boll": "布林%B",
     "swing": "涨跌幅",
 }
+
+#: Column layout per indicator id: the ordered ``(header, column key)`` pairs an
+#: indicator contributes. Most indicators own a single column keyed by their id;
+#: ``vwap`` is the one multi-column indicator, emitting 成交均价 (``vwap``) then
+#: Dev% (``dev``). Headers here are placeholders — the live header text (动量
+#: period, 涨跌幅 span, …) comes from ``_column_header``.
+_INDICATOR_COLUMNS: dict[str, tuple[str, ...]] = {
+    "vwap": ("vwap", "dev"),
+    "mom": ("mom",),
+    "boll": ("boll",),
+    "swing": ("swing",),
+}
+
+#: Indicators derived from the rolling HLC-bar pipeline. ``vwap`` (均价) is the
+#: exception — it reads live turnover/volume, not bars — so enabling only it
+#: keeps the bar scanner idle.
+_BAR_INDICATORS = frozenset({"mom", "boll", "swing"})
 
 #: Minimum bars before the 涨跌幅 indicator shows a reading. The window length
 #: itself (N) is user-adjustable (see ``self._swing_n`` / the N input) and at
@@ -112,10 +129,16 @@ _SWING_MIN = 2
 #: Display label for each sortable column, shown as a status-bar suffix and
 #: used to tell which headers are click-to-sort. Keys map to the cached float
 #: dicts on ``PortfolioApp`` (``chg`` -> ``_last_chg``, ``dev`` -> ``_last_dev``).
-#: The active indicator columns (keyed by indicator id) are sortable too while
-#: that indicator is active; they're handled separately since their labels are
-#: dynamic.
+#: ``dev`` is a column of the opt-in ``vwap`` indicator, so it only exists (and
+#: only sorts) while that indicator is active. The bar-indicator columns are
+#: sortable too while active (see :data:`_SORTABLE_INDICATOR_COLUMNS`); they're
+#: handled separately since their labels are dynamic.
 _SORT_LABELS = {"chg": "Chg%", "dev": "Dev%"}
+
+#: Indicator columns that are click-to-sort while their indicator is active. The
+#: ``vwap`` indicator's 成交均价 column is intentionally excluded — only its Dev%
+#: sibling (keyed ``dev``, handled via :data:`_SORT_LABELS`) sorts.
+_SORTABLE_INDICATOR_COLUMNS = frozenset({"mom", "boll", "swing"})
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
@@ -1177,7 +1200,8 @@ class PortfolioApp(App):
         # selection that switches asset class can tear down and swap feeds.
         self._feed_kind: str | None = None
         # True while the active selection is futures: routes to the nanhua feed
-        # and hides the equity-only 成交均价 / Dev% columns.
+        # and suppresses 成交均价 / Dev% readings (the 均价 indicator has no VWAP
+        # for futures, which quote against the previous settlement).
         self._futures_mode: bool = False
         # latest rendered cell values per web code, so re-rendering the table
         # keeps live price/percent/MA values for every row
@@ -1255,14 +1279,40 @@ class PortfolioApp(App):
             return self._momentum_title()
         return _INDICATORS[indicator]
 
-    def _indicator_column_label(self, indicator: str) -> str:
-        """Full column header for one indicator (动量 period-aware; 涨跌幅 +span)."""
-        title = self._indicator_label(indicator)
-        if indicator == "swing":
+    def _has_bar_indicator(self) -> bool:
+        """Whether any bar-pipeline indicator (动量 / 布林%B / 涨跌幅) is active.
+
+        The rolling HLC-bar scanner only runs while one of these is on; ``均价``
+        (``vwap``) reads live turnover/volume instead, so a vwap-only selection
+        keeps the bar pipeline idle.
+        """
+        return any(ind in _BAR_INDICATORS for ind in self._indicators)
+
+    def _column_header(self, key: str) -> str:
+        """Live header text for an indicator column key.
+
+        动量 is period-aware and 涨跌幅 carries an ≈N-span suffix; ``均价``'s two
+        columns render as ``AvgPx`` / ``Dev%``.
+        """
+        if key == "mom":
+            return self._momentum_title()
+        if key == "swing":
             span = self._swing_span_label()
-            if span:
-                title = f"{title}·{span}"
-        return title
+            return f"涨跌幅·{span}" if span else "涨跌幅"
+        if key == "boll":
+            return "布林%B"
+        if key == "vwap":
+            return "AvgPx"
+        if key == "dev":
+            return "Dev%"
+        return key
+
+    def _indicator_header_text(self, key: str) -> Text:
+        """Rich header for an indicator column, marking sortable ones with ↕."""
+        label = self._column_header(key)
+        if key in _SORT_LABELS or key in _SORTABLE_INDICATOR_COLUMNS:
+            label = f"{label} ↕"
+        return Text(label)
 
     def _max_bars_for(self, swing_n: int) -> int:
         """Rolling-buffer depth: enough for the MA composite *and* the 涨跌幅 window."""
@@ -1445,7 +1495,7 @@ class PortfolioApp(App):
         restores the original input order).
         """
         col = event.column_key.value
-        sortable = col in _SORT_LABELS or col in self._indicators
+        sortable = col in _SORT_LABELS or col in _SORTABLE_INDICATOR_COLUMNS
         if not sortable:
             return
         if col != self._sort_col:
@@ -1497,13 +1547,14 @@ class PortfolioApp(App):
         self.query_one("#indicator", Button).label = f"指标：{names} ▾"
 
     def _sync_period_button(self) -> None:
-        """Show the 周期 button whenever at least one indicator is active.
+        """Show the 周期 button whenever a bar-pipeline indicator is active.
 
-        Every indicator reads the same rolling bars seeded at ``self._period``,
-        so the timeframe applies to all of them — only the empty (无) state hides
-        the button.
+        The bar-derived indicators (动量 / 布林%B / 涨跌幅) all read the same rolling
+        bars seeded at ``self._period``, so the timeframe applies to all of them.
+        ``均价`` (``vwap``) is period-independent, so a vwap-only selection hides
+        the button just like the empty state.
         """
-        self.query_one("#period", Button).display = bool(self._indicators)
+        self.query_one("#period", Button).display = self._has_bar_indicator()
 
     def _sync_swing_n_button(self) -> None:
         """Show/label the N button only while 涨跌幅 is among the active indicators."""
@@ -1523,35 +1574,34 @@ class PortfolioApp(App):
         """Recreate the indicator columns to match the active set (canonical order).
 
         Indicator columns are removed and re-added so their left-to-right order
-        always follows :data:`_INDICATORS`. Callers re-render the table afterwards
-        to repopulate cells from the cached state.
+        always follows :data:`_INDICATORS` / :data:`_INDICATOR_COLUMNS`. An
+        indicator may own more than one column (``均价`` emits AvgPx then Dev%).
+        Callers re-render the table afterwards to repopulate cells from the cache.
         """
         table = self.query_one("#quotes", DataTable)
-        for ind in _INDICATORS:
-            if self._has_indicator_column(table, ind):
-                table.remove_column(ind)
+        for keys in _INDICATOR_COLUMNS.values():
+            for key in keys:
+                if self._has_indicator_column(table, key):
+                    table.remove_column(key)
         for ind in self._indicators:
-            table.add_column(Text(f"{self._indicator_column_label(ind)} ↕"), key=ind)
+            for key in _INDICATOR_COLUMNS[ind]:
+                table.add_column(self._indicator_header_text(key), key=key)
         table.refresh(layout=True)
 
     def _base_columns(self) -> tuple[tuple[str, str], ...]:
-        """Base (non-indicator) columns for the active selection.
+        """Base (non-indicator) columns. Same for every selection.
 
-        Futures quote against the previous settlement and carry no intraday VWAP,
-        so the 成交均价 (``vwap``) and Dev% (``dev``) columns are dropped for them.
+        成交均价 (AvgPx) and Dev% are no longer always-on base columns — they are
+        the opt-in ``均价`` (``vwap``) indicator (see :data:`_INDICATOR_COLUMNS`).
         """
-        if self._futures_mode:
-            return tuple(
-                (label, key) for label, key in _COLUMNS if key not in ("vwap", "dev")
-            )
         return _COLUMNS
 
     def _sync_base_columns(self) -> None:
         """Recreate every table column to match the active selection.
 
-        Called on each selection change so the base column set — and thus whether
-        成交均价 / Dev% appear — tracks futures-vs-equity mode. Indicator columns are
-        re-added afterwards so their left-to-right order stays canonical.
+        Rebuilds the base columns followed by each active indicator's column(s)
+        in canonical order (``均价`` emits AvgPx then Dev%), so their left-to-right
+        order stays canonical.
         """
         table = self.query_one("#quotes", DataTable)
         table.clear(columns=True)
@@ -1560,15 +1610,17 @@ class PortfolioApp(App):
                 label = f"{label} ↕"
             table.add_column(label, key=key)
         for ind in self._indicators:
-            table.add_column(Text(f"{self._indicator_column_label(ind)} ↕"), key=ind)
+            for key in _INDICATOR_COLUMNS[ind]:
+                table.add_column(self._indicator_header_text(key), key=key)
         table.refresh(layout=True)
 
     def _relabel_indicator_columns(self) -> None:
         """Refresh the active indicator column headers (period / 涨跌幅-span change)."""
         table = self.query_one("#quotes", DataTable)
         for ind in self._indicators:
-            if self._has_indicator_column(table, ind):
-                table.columns[ind].label = Text(f"{self._indicator_column_label(ind)} ↕")
+            for key in _INDICATOR_COLUMNS[ind]:
+                if self._has_indicator_column(table, key):
+                    table.columns[key].label = self._indicator_header_text(key)
         table.refresh(layout=True)
 
     def action_period(self) -> None:
@@ -1605,11 +1657,17 @@ class PortfolioApp(App):
         # A dropped indicator can't stay the active sort column.
         if self._sort_col in _INDICATORS and self._sort_col not in self._indicators:
             self._sort_col = None
+        # Dev% belongs to the 均价 indicator; drop its sort when that turns off.
+        if self._sort_col == "dev" and "vwap" not in self._indicators:
+            self._sort_col = None
         # Drop any prior buffers/composite so nothing stale lingers.
         self._reset_bar_state()
         self._render_table()
         self._render_status()
-        if not self._indicators or not self._items:
+        # 均价 has its own (bar-less) pipeline: seed it whenever it (re)activates.
+        if "vwap" in self._indicators and self._items and not self._futures_mode:
+            self._refresh_vwap()
+        if not self._has_bar_indicator() or not self._items:
             return
         self._set_status("计算指标…")
         # Hold the correction guard so the periodic resync can't double-seed the
@@ -1682,8 +1740,9 @@ class PortfolioApp(App):
         self._reset_bar_state()
         for it in self._items:
             for ind in self._indicators:
-                self._set_cell(it.code, ind, "[dim]-[/dim]")
-        if not self._items or not self._indicators:
+                if ind in _BAR_INDICATORS:
+                    self._set_cell(it.code, ind, "[dim]-[/dim]")
+        if not self._items or not self._has_bar_indicator():
             return
         self._set_status("重新计算指标…")
         # Hold the correction guard so the periodic resync can't double-seed the
@@ -1787,8 +1846,9 @@ class PortfolioApp(App):
         self._set_status(f"监控 {len(items)} 个标的")
         self._refresh_quotes()
         await self._resubscribe()
-        # Futures have no 成交均价 / Dev% columns, so skip the VWAP seed for them.
-        if not self._futures_mode:
+        # Seed 成交均价 only while the 均价 indicator is active on equities
+        # (futures quote against the previous settlement and carry no VWAP).
+        if "vwap" in self._indicators and not self._futures_mode:
             self._refresh_vwap()
         await self._seed_bars()
 
@@ -1846,8 +1906,11 @@ class PortfolioApp(App):
         """Seed each row's 成交均价 from the latest daily bar (local-first data).
 
         This is the last completed session's average; live realtime ticks then
-        override it with the running intraday VWAP.
+        override it with the running intraday VWAP. Only runs while the ``均价``
+        indicator is active on equities (futures have no intraday VWAP).
         """
+        if "vwap" not in self._indicators or self._futures_mode:
+            return
         for it in list(self._items):
             vwap = await asyncio.to_thread(self._fetch_vwap, it.code)
             self._set_cell(it.code, "vwap", _fmt(vwap, 3))
@@ -1942,11 +2005,13 @@ class PortfolioApp(App):
             self._quote_raw[web] = q
             # Fold the tick into the rolling 1min bar buffer (design D5).
             self._ingest_tick(web, price)
-            # Running intraday VWAP (成交均价) from today's turnover/volume.
-            vwap = _avg_price(q.get("amount"), q.get("volume"))
-            if vwap is not None:
-                self._set_cell(web, "vwap", _fmt(vwap, 3))
-                self._last_vwap[web] = vwap
+            # Running intraday VWAP (成交均价) from today's turnover/volume, only
+            # while the 均价 indicator is active on equities (futures carry none).
+            if "vwap" in self._indicators and not self._futures_mode:
+                vwap = _avg_price(q.get("amount"), q.get("volume"))
+                if vwap is not None:
+                    self._set_cell(web, "vwap", _fmt(vwap, 3))
+                    self._last_vwap[web] = vwap
             # Always express change vs the previous close (previous trading day);
             # fall back to the provider's reported change_pct only if prev_close
             # is unavailable on this tick.
@@ -1972,7 +2037,9 @@ class PortfolioApp(App):
             self._set_cell(web_code, "chg", _fmt(c))
 
     def _update_deviation(self, web_code: str) -> None:
-        """Latest price's deviation from 成交均价 in percent."""
+        """Latest price's deviation from 成交均价 in percent (while ``均价`` is on)."""
+        if "vwap" not in self._indicators:
+            return
         price = self._last_price.get(web_code)
         vwap = self._last_vwap.get(web_code)
         if price is None or not vwap:
@@ -1992,8 +2059,9 @@ class PortfolioApp(App):
         high/low/close. HLC (not close alone) because ``ma_angle`` is
         ATR-normalized and ATR needs high/low.
         """
-        # With no indicator selected the scanner is idle, so skip aggregation.
-        if not self._indicators:
+        # With no bar-based indicator active the scanner is idle (均价 needs no
+        # bars), so skip aggregation.
+        if not self._has_bar_indicator():
             return
         # Only the 1m column is built live from ticks; slower periods are
         # kline-only for momentum and refresh on the correction cadence
@@ -2030,7 +2098,7 @@ class PortfolioApp(App):
 
     async def _drain_momentum(self) -> None:
         """Recompute the active indicators for codes whose bar closed (off the UI thread)."""
-        if not self._indicators or not self._bars_dirty:
+        if not self._has_bar_indicator() or not self._bars_dirty:
             self._bars_dirty.clear()
             return
         dirty = sorted(self._bars_dirty)
@@ -2080,7 +2148,7 @@ class PortfolioApp(App):
         omits leave their buffer unseeded (the momentum cell stays ``-``).
         """
         codes = [it.code for it in list(self._items)]
-        if not codes or not self._indicators:
+        if not codes or not self._has_bar_indicator():
             return
         market = _FUTURES_KLINE_MARKET if self._futures_mode else None
         bars_by_code = await asyncio.to_thread(
@@ -2101,7 +2169,7 @@ class PortfolioApp(App):
 
     async def _correct_bars(self) -> None:
         """Periodically resync rolling buffers from the authoritative kline source."""
-        if self._correcting or not self._items or not self._indicators:
+        if self._correcting or not self._items or not self._has_bar_indicator():
             return
         self._correcting = True
         try:
@@ -2116,8 +2184,20 @@ class PortfolioApp(App):
                 self._render_boll_cell(web_code)
             elif ind == "swing":
                 self._render_swing_cell(web_code)
+            elif ind == "vwap":
+                self._render_vwap_cells(web_code)
             else:
                 self._render_momentum_cell(web_code)
+
+    def _render_vwap_cells(self, web_code: str) -> None:
+        """Paint the 成交均价 (AvgPx) and Dev% cells from cached state.
+
+        Both blank out (``-``) when there is no reading — e.g. futures, which
+        quote against the previous settlement and carry no intraday VWAP.
+        """
+        self._set_cell(web_code, "vwap", _fmt(self._last_vwap.get(web_code), 3))
+        dev = self._last_dev.get(web_code)
+        self._set_cell(web_code, "dev", "-" if dev is None else f"{dev:+.2f}")
 
     def _render_swing_cell(self, web_code: str) -> None:
         """Paint the 涨跌幅 cell: run-up (red) / draw-down (green) of the live tick.
@@ -2300,12 +2380,11 @@ class PortfolioApp(App):
                 cached.get("price", "-"),
                 cached.get("chg", "-"),
             ]
-            # 成交均价 / Dev% only exist for equities (see _base_columns).
-            if not self._futures_mode:
-                row.append(cached.get("vwap", "-"))
-                row.append(cached.get("dev", "-"))
+            # Each active indicator contributes its column(s) in canonical order
+            # (均价 emits AvgPx then Dev%); missing cells blank out.
             for ind in self._indicators:
-                row.append(cached.get(ind, "[dim]-[/dim]"))
+                for key in _INDICATOR_COLUMNS[ind]:
+                    row.append(cached.get(key, "[dim]-[/dim]"))
             table.add_row(*row, key=it.code)
 
 

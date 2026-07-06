@@ -11,8 +11,8 @@ These exercise the futures-specific seams without a TTY or a live gateway:
 * Selection resolves futures with their identity code.
 * The app routes futures to the nanhua backend and equities to tickflow, and
   swaps the feed when the asset class changes.
-* Futures selections drop the equity-only 成交均价 / Dev% columns while keeping
-  the momentum column.
+* The 均价 (成交均价 / Dev%) indicator has no reading for futures while its columns
+  stay in the layout; the momentum column is unaffected.
 """
 
 from __future__ import annotations
@@ -215,13 +215,14 @@ async def test_resubscribe_swaps_feed_on_mode_change(monkeypatch):
 # Column visibility
 # --------------------------------------------------------------------------- #
 @pytest.mark.asyncio
-async def test_futures_hide_vwap_dev_keep_momentum(monkeypatch):
+async def test_futures_vwap_indicator_blank_keep_momentum(monkeypatch):
     app = _make_app(monkeypatch)
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._indicators = ["mom"]
+        # 均价 (vwap) + 动量 (mom) both active; vwap owns two columns (AvgPx, Dev%).
+        app._indicators = ["mom", "vwap"]
 
-        # Equity mode keeps 成交均价 (vwap) and Dev% columns.
+        # Equity mode: base columns then mom, then the vwap pair (AvgPx, Dev%).
         app._futures_mode = False
         app._items = app._items_base = [
             WatchItem(code="510300", name="沪深300", type="etf")
@@ -230,15 +231,36 @@ async def test_futures_hide_vwap_dev_keep_momentum(monkeypatch):
         app._render_table()
         table = app.query_one("#quotes", DataTable)
         keys = [k.value for k in table.columns.keys()]
-        assert keys == ["code", "name", "price", "chg", "vwap", "dev", "mom"]
+        assert keys == ["code", "name", "price", "chg", "mom", "vwap", "dev"]
 
-        # Futures mode drops vwap/dev but keeps the momentum column.
+        # Futures mode: the same columns exist (layout unchanged), but the vwap
+        # indicator has no reading — its cells blank out.
         app._futures_mode = True
         app._items = app._items_base = [
             WatchItem(code="au2608", name="沪金2608", type="futures")
         ]
-        app._sync_base_columns()
+        app._render_indicator_cells("au2608")
         app._render_table()
         keys = [k.value for k in table.columns.keys()]
-        assert keys == ["code", "name", "price", "chg", "mom"]
+        assert keys == ["code", "name", "price", "chg", "mom", "vwap", "dev"]
         assert table.row_count == 1
+        assert table.get_cell("au2608", "vwap") == "-"
+        assert table.get_cell("au2608", "dev") == "-"
+
+
+@pytest.mark.asyncio
+async def test_momentum_only_has_no_vwap_columns(monkeypatch):
+    app = _make_app(monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # Without the 均价 indicator, AvgPx/Dev% never appear (equity or futures).
+        app._indicators = ["mom"]
+        app._futures_mode = False
+        app._items = app._items_base = [
+            WatchItem(code="510300", name="沪深300", type="etf")
+        ]
+        app._sync_base_columns()
+        app._render_table()
+        table = app.query_one("#quotes", DataTable)
+        keys = [k.value for k in table.columns.keys()]
+        assert keys == ["code", "name", "price", "chg", "mom"]

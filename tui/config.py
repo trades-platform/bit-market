@@ -266,7 +266,8 @@ def save_last_momentum_period(period: str | None, path: Path | None = None) -> N
 
 
 #: Watch-table indicators the user can opt into (``None`` = no indicator column).
-SUPPORTED_INDICATORS: tuple[str, ...] = ("mom", "boll", "swing")
+#: ``vwap`` surfaces the 成交均价 (AvgPx) + Dev% pair as one opt-in indicator.
+SUPPORTED_INDICATORS: tuple[str, ...] = ("vwap", "mom", "boll", "swing")
 
 
 def load_last_indicators(path: Path | None = None) -> list[str]:

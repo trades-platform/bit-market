@@ -1,11 +1,11 @@
 """Headless tests for the opt-in watch-table indicator columns.
 
 No indicator is shown by default: the user opts in via the 指标 picker, which is
-a multi-select toggle, so any subset of (动量 / 布林%B / 涨跌幅) can be active at
-once — each active indicator gets its own table column. These tests cover the
-default-hidden state, the multi-select picker, adding/removing columns, the
-pipeline gating (idle while no indicator is active), and config persistence —
-all without a TTY or network.
+a multi-select toggle, so any subset of (均价 / 动量 / 布林%B / 涨跌幅) can be active
+at once — each active indicator contributes its own table column(s). These tests
+cover the default-hidden state, the multi-select picker, adding/removing columns,
+the pipeline gating (idle while no bar indicator is active), and config
+persistence — all without a TTY or network.
 """
 
 from __future__ import annotations
@@ -101,15 +101,16 @@ async def test_indicator_picker_lists_all_options_with_marks(app):
         await app.push_screen(picker)
         await pilot.pause()
         olist = picker.query_one("#indicator-list", OptionList)
-        # 动量 + 布林%B + 涨跌幅, in canonical order (no 无 entry).
-        assert olist.option_count == 3
-        assert [olist.get_option_at_index(i).id for i in range(3)] == [
+        # 均价 + 动量 + 布林%B + 涨跌幅, in canonical order (no 无 entry).
+        assert olist.option_count == 4
+        assert [olist.get_option_at_index(i).id for i in range(4)] == [
+            "vwap",
             "mom",
             "boll",
             "swing",
         ]
         # The active indicator shows the checked glyph; the others the empty one.
-        assert IndicatorPicker._CHECKED in str(olist.get_option_at_index(1).prompt)
+        assert IndicatorPicker._CHECKED in str(olist.get_option_at_index(2).prompt)
         assert IndicatorPicker._UNCHECKED in str(olist.get_option_at_index(0).prompt)
 
 
