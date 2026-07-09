@@ -14,6 +14,7 @@ import os
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 
 #: Environment overrides take precedence over the config file.
@@ -403,6 +404,59 @@ def save_last_signal_knobs(
                 "ma60_min_angle": ma60_min_angle,
             }
         },
+        path,
+    )
+
+
+#: Default session-start cut-off for the intraday new-high/new-low signal. Bars
+#: (and ticks) before this local time are excluded so the 09:30–10:00 opening
+#: range does not define the day's extreme.
+INTRADAY_HL_SESSION_START_DEFAULT = time(10, 0)
+
+
+def load_last_intraday_hl_enabled(path: Path | None = None) -> bool:
+    """Return whether the intraday high/low panel was enabled on the last run.
+
+    Defaults to ``False`` (opt-in) when unset or malformed.
+    """
+    path = default_state_path() if path is None else path
+    raw = _load_state(path).get("intraday_hl_enabled")
+    return raw is True
+
+
+def save_last_intraday_hl_enabled(enabled: bool, path: Path | None = None) -> None:
+    """Persist the intraday high/low panel enabled flag (best-effort)."""
+    path = default_state_path() if path is None else path
+    _save_state({"intraday_hl_enabled": bool(enabled)}, path)
+
+
+def load_last_intraday_hl_session_start(path: Path | None = None) -> time:
+    """Return the persisted intraday session-start time (``HH:MM``), clamped.
+
+    Falls back to :data:`INTRADAY_HL_SESSION_START_DEFAULT` when unset or the
+    stored value is not a valid ``HH:MM`` 24-hour string.
+    """
+    path = default_state_path() if path is None else path
+    raw = _load_state(path).get("intraday_hl_session_start")
+    if isinstance(raw, str):
+        parts = raw.split(":")
+        if len(parts) == 2:
+            try:
+                hh, mm = int(parts[0]), int(parts[1])
+            except ValueError:
+                return INTRADAY_HL_SESSION_START_DEFAULT
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return time(hh, mm)
+    return INTRADAY_HL_SESSION_START_DEFAULT
+
+
+def save_last_intraday_hl_session_start(
+    session_start: time, path: Path | None = None
+) -> None:
+    """Persist the intraday session-start time as an ``HH:MM`` string."""
+    path = default_state_path() if path is None else path
+    _save_state(
+        {"intraday_hl_session_start": f"{session_start.hour:02d}:{session_start.minute:02d}"},
         path,
     )
 

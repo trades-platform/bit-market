@@ -302,6 +302,65 @@ def test_signal_periods_and_knobs_persist_independently(tmp_path):
     assert load_last_signal_knobs(state) == (0.5, 20.0, 0.1, 4.0)
 
 
+def test_intraday_hl_enabled_persist_roundtrip(tmp_path):
+    from tui.config import (
+        load_last_intraday_hl_enabled,
+        save_last_intraday_hl_enabled,
+    )
+
+    state = tmp_path / "tui_state.json"
+    # Defaults to False (opt-in) when unset.
+    assert load_last_intraday_hl_enabled(state) is False
+    save_last_intraday_hl_enabled(True, state)
+    assert load_last_intraday_hl_enabled(state) is True
+    save_last_intraday_hl_enabled(False, state)
+    assert load_last_intraday_hl_enabled(state) is False
+
+
+def test_intraday_hl_session_start_roundtrip_and_fallback(tmp_path):
+    import json as _json
+    from datetime import time
+
+    from tui.config import (
+        INTRADAY_HL_SESSION_START_DEFAULT,
+        load_last_intraday_hl_session_start,
+        save_last_intraday_hl_session_start,
+    )
+
+    state = tmp_path / "tui_state.json"
+    # Unset → the 10:00 default.
+    assert load_last_intraday_hl_session_start(state) == INTRADAY_HL_SESSION_START_DEFAULT
+    save_last_intraday_hl_session_start(time(9, 30), state)
+    assert load_last_intraday_hl_session_start(state) == time(9, 30)
+    # Malformed / out-of-range strings fall back to the default.
+    state.write_text(_json.dumps({"intraday_hl_session_start": "nope"}))
+    assert load_last_intraday_hl_session_start(state) == INTRADAY_HL_SESSION_START_DEFAULT
+    state.write_text(_json.dumps({"intraday_hl_session_start": "25:00"}))
+    assert load_last_intraday_hl_session_start(state) == INTRADAY_HL_SESSION_START_DEFAULT
+
+
+def test_intraday_hl_state_independent_of_other_state(tmp_path):
+    from datetime import time
+
+    from tui.config import (
+        load_last_intraday_hl_enabled,
+        load_last_intraday_hl_session_start,
+        load_last_swing_n,
+        save_last_intraday_hl_enabled,
+        save_last_intraday_hl_session_start,
+        save_last_swing_n,
+    )
+
+    state = tmp_path / "tui_state.json"
+    save_last_swing_n(120, state)
+    save_last_intraday_hl_enabled(True, state)
+    save_last_intraday_hl_session_start(time(10, 30), state)
+    # None of the three clobber each other.
+    assert load_last_swing_n(state) == 120
+    assert load_last_intraday_hl_enabled(state) is True
+    assert load_last_intraday_hl_session_start(state) == time(10, 30)
+
+
 # --------------------------------------------------------------------------- #
 # Selection filtering
 # --------------------------------------------------------------------------- #

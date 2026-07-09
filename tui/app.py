@@ -16,6 +16,7 @@ import asyncio
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import time as dt_time
 from typing import Any
 
 import pandas as pd
@@ -39,6 +40,10 @@ from app.services.analysis.ma_confluence import (
     MaConfluence,
     compute_ma_confluence,
 )
+from app.services.analysis.intraday_extreme import (
+    IntradayExtreme,
+    SessionExtreme,
+)
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
 from core_data import batch_klines, get_kline
@@ -52,12 +57,16 @@ from tui.config import (
     SWING_N_MIN,
     TuiConfig,
     load_last_indicators,
+    load_last_intraday_hl_enabled,
+    load_last_intraday_hl_session_start,
     load_last_momentum_period,
     load_last_selection,
     load_last_signal_knobs,
     load_last_signal_periods,
     load_last_swing_n,
     save_last_indicators,
+    save_last_intraday_hl_enabled,
+    save_last_intraday_hl_session_start,
     save_last_momentum_period,
     save_last_selection,
     save_last_signal_knobs,
@@ -100,6 +109,49 @@ _SIGNAL_COLUMNS = (
 #: the raw contract code); ``main`` is the canonical choice. Equity fetches pass
 #: ``market=None`` and let the resolver pick the domain.
 _FUTURES_KLINE_MARKET = "cn_future_main"
+
+#: (header, column key) pairs for the 日内新高新低 (current-day breakout) panel.
+_INTRADAY_HL_COLUMNS = (
+    ("代码", "code"),
+    ("名称", "name"),
+    ("方向", "side"),
+    ("现价", "price"),
+    ("日高", "high"),
+    ("日低", "low"),
+)
+#: Human labels + colours for the two breakout sides. A-share convention: a new
+#: high is bullish (red), a new low bearish (green).
+_INTRADAY_HL_SIDE_LABEL = {"new_high": "新高", "new_low": "新低"}
+_INTRADAY_HL_SIDE_STYLE = {"new_high": "red", "new_low": "green"}
+#: Re-fetch window for the one-shot baseline seed. Deliberately spans a couple
+#: of days so a session-start restart still catches today's bars; the frame is
+#: sliced back to the current calendar day before it seeds the baseline.
+_INTRADAY_HL_SEED_START = "-2d"
+#: Same-direction cooldown (seconds). A code printing successive new highs (or
+#: lows) re-toasts at most once per this window; the opposite side is always a
+#: fresh edge and toasts immediately.
+_INTRADAY_HL_COOLDOWN_SECONDS = 60.0
+
+
+def _seed_intraday_extremes(
+    codes: list[str], market: str | None
+) -> dict[str, pd.DataFrame]:
+    """Fetch today's ``1m`` bars for ``codes`` to seed the breakout baseline.
+
+    One batched ``core_data.batch_klines`` call (routed to whichever backend
+    core-data has registered) returns the recent ``1m`` frames; the caller slices
+    each to the current day and feeds :meth:`SessionExtreme.seed`. Runs off the
+    UI thread; on any backend error returns an empty mapping so seeding degrades
+    to a tick-only baseline rather than raising.
+    """
+    if not codes:
+        return {}
+    try:
+        return batch_klines(
+            codes, "1m", start=_INTRADAY_HL_SEED_START, **_market_kw(market)
+        )
+    except Exception:
+        return {}
 
 
 def _market_kw(market: str | None) -> dict[str, str]:
@@ -180,6 +232,21 @@ def _to_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _parse_hhmm(raw: str) -> dt_time | None:
+    """Parse an ``HH:MM`` string into a :class:`datetime.time`, else ``None``.
+
+    Tolerates surrounding whitespace and single-digit hours; rejects anything
+    out of the 0–23 hour / 0–59 minute range or otherwise malformed.
+    """
+    match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", raw or "")
+    if match is None:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return dt_time(hour, minute)
 
 
 def _change_pct(price: Any, prev_close: Any) -> float | None:
@@ -1249,6 +1316,63 @@ def _compute_detail_stats(
     }
 
 
+#: Look-back windows (calendar days) for the breakout detail's amplitude table.
+_IHL_SWING_WINDOWS = (7, 15, 30, 90)
+
+
+def _extreme_swing_stats(
+    web_code: str, market: str | None = None
+) -> dict[int, tuple[float, float] | None]:
+    """Max run-up / draw-down within each recent window (chronological excursion).
+
+    For each look-back in :data:`_IHL_SWING_WINDOWS` (calendar days) this scans
+    the window's bars in time order and returns the largest favourable and
+    adverse swings — the biggest ``%`` gain from a low to any *later* high (the
+    max run-up, always ``≥ 0``) and the biggest ``%`` drop from a high to any
+    later low (the max draw-down, always ``≤ 0``). Both are true intra-window
+    extremes, so they never depend on an arbitrary reference bar. Returns
+    ``None`` for a window with no bars. Runs off the UI thread; on any backend
+    error returns an empty mapping so the detail popup simply omits the table.
+    """
+    try:
+        df = get_kline(web_code, "1d", start="-1y", **_market_kw(market))
+    except Exception:
+        return {}
+    if df is None or df.empty or "high" not in df.columns or "low" not in df.columns:
+        return {}
+    try:
+        idx = pd.DatetimeIndex(df.index)
+    except Exception:
+        return {}
+    now = pd.Timestamp.now().normalize()
+    out: dict[int, tuple[float, float] | None] = {}
+    for days in _IHL_SWING_WINDOWS:
+        cutoff = now - pd.Timedelta(days=days)
+        mask = idx >= cutoff
+        if not mask.any():
+            out[days] = None
+            continue
+        pos = int(mask.argmax())  # first bar inside the window
+        window = df.iloc[pos:]
+        highs = window["high"].to_numpy(dtype=float)
+        lows = window["low"].to_numpy(dtype=float)
+        run_up = 0.0  # best gain buying an earlier low, selling a later high
+        draw_down = 0.0  # worst drop from an earlier high to a later low
+        min_low = lows[0]
+        max_high = highs[0]
+        for hi, lo in zip(highs, lows):
+            min_low = min(min_low, lo)
+            max_high = max(max_high, hi)
+            if min_low > 0:
+                run_up = max(run_up, (hi - min_low) / min_low)
+            if max_high > 0:
+                draw_down = min(draw_down, (lo - max_high) / max_high)
+        out[days] = (run_up * 100.0, draw_down * 100.0)
+    return out
+
+
+
+
 class ConfluenceDetailScreen(ModalScreen[None]):
     """Popup breaking down one MA-confluence setup.
 
@@ -1348,6 +1472,229 @@ class ConfluenceDetailScreen(ModalScreen[None]):
             self.dismiss(None)
 
     def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class IntradayExtremeDetailScreen(ModalScreen[None]):
+    """Popup breaking down one current-day new-high / new-low breakout.
+
+    Shows the breaking side, the live breaking price, the running session
+    high/low that frame the day's range, and the session-start cut-off the
+    baseline was seeded from (bars before it are excluded).
+    """
+
+    CSS = """
+    IntradayExtremeDetailScreen {
+        align: center middle;
+    }
+    #ihl-dialog {
+        width: 60;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #ihl-title {
+        height: 1;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #ihl-body {
+        height: auto;
+    }
+    #ihl-close {
+        margin-top: 1;
+        width: 100%;
+    }
+    """
+    BINDINGS = [Binding("escape", "close", "返回")]
+
+    def __init__(
+        self,
+        code: str,
+        name: str,
+        side: str | None,
+        price: float | None,
+        high: float | None,
+        low: float | None,
+        session_start: dt_time,
+        market: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._code = code
+        self._name = name
+        self._side = side
+        self._price = price
+        self._high = high
+        self._low = low
+        self._session_start = session_start
+        self._market = market
+        #: Max run-up / draw-down per look-back window, filled in off-thread.
+        #: ``None`` means "still loading"; ``{}`` means "loaded, unavailable".
+        self._swings: dict[int, tuple[float, float] | None] | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ihl-dialog"):
+            yield Static(id="ihl-title")
+            yield Static(id="ihl-body")
+            yield Button("关闭", id="ihl-close")
+
+    def on_mount(self) -> None:
+        side_label = _INTRADAY_HL_SIDE_LABEL.get(self._side or "", "盘中")
+        side_style = _INTRADAY_HL_SIDE_STYLE.get(self._side or "", "white")
+        title = (
+            f"{self._code}  {_clean_name(self._name)}  "
+            f"[{side_style}]{side_label}[/{side_style}]"
+        )
+        self.query_one("#ihl-title", Static).update(Text.from_markup(title))
+        self._render_body()
+        self._load_swings()
+
+    @work(exclusive=True, group="ihl-swings")
+    async def _load_swings(self) -> None:
+        self._swings = await asyncio.to_thread(
+            _extreme_swing_stats, self._code, self._market
+        )
+        self._render_body()
+
+    def _swing_table(self) -> Table:
+        """区间最大涨跌幅 table (max run-up / draw-down within each window)."""
+        table = Table(
+            box=SIMPLE_HEAD,
+            padding=(0, 1),
+            expand=False,
+            title="区间最大涨跌幅",
+            title_style="bold",
+            title_justify="left",
+        )
+        table.add_column("周期", justify="left")
+        table.add_column("最大涨幅", justify="right")
+        table.add_column("最大跌幅", justify="right")
+        if self._swings is None:
+            table.add_row("[dim]计算中…[/dim]", "", "")
+            return table
+        for days in _IHL_SWING_WINDOWS:
+            stats = self._swings.get(days)
+            if stats is None:
+                table.add_row(f"{days}天", "[dim]-[/dim]", "[dim]-[/dim]")
+                continue
+            up, down = stats
+            table.add_row(
+                f"{days}天",
+                f"[red]{up:+.2f}%[/red]",
+                f"[green]{down:+.2f}%[/green]",
+            )
+        return table
+
+    def _render_body(self) -> None:
+        side_label = _INTRADAY_HL_SIDE_LABEL.get(self._side or "", "盘中")
+        side_style = _INTRADAY_HL_SIDE_STYLE.get(self._side or "", "white")
+
+        table = Table(
+            box=SIMPLE_HEAD,
+            padding=(0, 1),
+            expand=False,
+            title="日内区间",
+            title_style="bold",
+            title_justify="left",
+        )
+        table.add_column("", justify="left")
+        table.add_column("值", justify="right")
+        table.add_row("现价", _fmt(self._price, 3))
+        table.add_row("日内高", _fmt(self._high, 3))
+        table.add_row("日内低", _fmt(self._low, 3))
+
+        header = Text.from_markup(
+            f"方向 [{side_style}]{side_label}[/{side_style}]  "
+            f"现价 {_fmt(self._price, 3)}"
+        )
+        params = Text.from_markup(
+            f"[dim]起点 {self._session_start:%H:%M} 之前的开盘区间不计入基准[/dim]"
+        )
+        body = RenderGroup(header, table, self._swing_table(), params)
+        self.query_one("#ihl-body", Static).update(body)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ihl-close":
+            self.dismiss(None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+
+class IntradayStartScreen(ModalScreen[dt_time | None]):
+    """Prompt for the 日内新高新低 session-start cut-off (``HH:MM``).
+
+    A single ``HH:MM`` input; Enter (or 确定) commits a valid time, Esc cancels.
+    Bars strictly before this local time are excluded from the seeded baseline,
+    so the opening range does not define the day's extreme.
+    """
+
+    CSS = """
+    IntradayStartScreen {
+        align: center middle;
+    }
+    #ihl-start-dialog {
+        width: 44;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #ihl-start-title {
+        height: 1;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #ihl-start-input {
+        margin-bottom: 1;
+    }
+    #ihl-start-buttons Button {
+        width: 1fr;
+        margin: 0 1 0 0;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    def __init__(self, session_start: dt_time) -> None:
+        super().__init__()
+        self._session_start = session_start
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ihl-start-dialog"):
+            yield Static("日内新高新低 · 统计起点 (HH:MM)", id="ihl-start-title")
+            yield Input(
+                value=f"{self._session_start:%H:%M}",
+                placeholder="10:00",
+                id="ihl-start-input",
+            )
+            with Horizontal(id="ihl-start-buttons"):
+                yield Button("确定", id="ihl-start-ok", variant="primary")
+                yield Button("取消", id="ihl-start-cancel")
+
+    def _commit(self) -> None:
+        raw = self.query_one("#ihl-start-input", Input).value.strip()
+        parsed = _parse_hhmm(raw)
+        if parsed is None:
+            self.query_one("#ihl-start-title", Static).update(
+                Text.from_markup("[red]请输入有效时间 HH:MM[/red]")
+            )
+            return
+        self.dismiss(parsed)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._commit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ihl-start-ok":
+            self._commit()
+        elif event.button.id == "ihl-start-cancel":
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
         self.dismiss(None)
 
 
@@ -1517,6 +1864,10 @@ class PortfolioApp(App):
     #signals-panel.on { display: block; }
     #signals-title { height: 1; color: $text-muted; }
     #signals { height: 1fr; }
+    #intraday-hl-panel { dock: bottom; height: 12; display: none; }
+    #intraday-hl-panel.on { display: block; }
+    #intraday-hl-title { height: 1; color: $text-muted; }
+    #intraday-hl { height: 1fr; }
     """
     BINDINGS = [
         Binding("r", "refresh", "刷新"),
@@ -1525,8 +1876,12 @@ class PortfolioApp(App):
         Binding("n", "swing_n", "N"),
         Binding("s", "signals", "信号"),
         Binding("g", "signal_settings", "信号设置"),
+        Binding("h", "intraday_hl", "高低"),
+        Binding("t", "intraday_hl_start", "高低起点", show=False),
         # Row-level ops shared by every signal panel — kept as keys but hidden
         # from the footer so each new signal doesn't add more bottom-bar buttons.
+        # ``x`` / ``c`` dispatch to whichever panel is focused/active (see
+        # ``_active_signal_target``), keeping the two panels' state independent.
         Binding("x", "signal_delete", "删除信号", show=False),
         Binding("c", "signal_clear", "清空信号", show=False),
         Binding("q", "quit", "退出"),
@@ -1659,6 +2014,23 @@ class PortfolioApp(App):
                 DEFAULT_MA60_MIN_ANGLE,
             )
         )
+        #: 日内新高新低 (current-day breakout) panel state. Off by default (opt-in
+        #: via ``h``). Fully independent of the confluence panel above so both
+        #: toggle and de-bounce separately. ``_ihl_extremes`` holds a running
+        #: :class:`SessionExtreme` per web code (seeded from today's 1m bars, then
+        #: tick-driven); ``_ihl_side`` / ``_ihl_last_toast`` drive the per-side
+        #: rising-edge + cooldown de-bounce and also gate the panel — a code only
+        #: gets a row once it has actually printed a new high/low; ``_ihl_last_price``
+        #: caches the latest print; ``_ihl_dismissed`` hides rows until a fresh
+        #: extreme re-arms them.
+        self._ihl_on: bool = load_last_intraday_hl_enabled()
+        self._ihl_session_start: dt_time = load_last_intraday_hl_session_start()
+        self._ihl_extremes: dict[str, SessionExtreme] = {}
+        self._ihl_side: dict[str, str | None] = {}
+        self._ihl_last_toast: dict[str, pd.Timestamp] = {}
+        self._ihl_last_price: dict[str, float] = {}
+        self._ihl_dismissed: set[str] = set()
+        self._ihl_seeding: bool = False
 
     def _period_label(self) -> str:
         """Display label for the active period (e.g. ``1m`` -> ``1min``)."""
@@ -1755,6 +2127,14 @@ class PortfolioApp(App):
             for label, key in _SIGNAL_COLUMNS:
                 signals.add_column(label, key=key)
             yield signals
+        with Vertical(id="intraday-hl-panel"):
+            yield Static("日内新高新低", id="intraday-hl-title")
+            intraday = DataTable(
+                id="intraday-hl", zebra_stripes=True, cursor_type="row"
+            )
+            for label, key in _INTRADAY_HL_COLUMNS:
+                intraday.add_column(label, key=key)
+            yield intraday
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -1767,6 +2147,11 @@ class PortfolioApp(App):
         self.set_interval(_MOM_CORRECT_INTERVAL, self._correct_bars)
         # MA-confluence signal scan (opt-in; the worker no-ops while off).
         self.set_interval(_SIGNAL_SCAN_INTERVAL, self._scan_signals)
+        # Restore the 日内新高新低 panel if it was left on last run; the baseline
+        # seed runs off-thread once a selection is loaded.
+        if self._ihl_on:
+            self.query_one("#intraday-hl-panel", Vertical).set_class(True, "on")
+            self._render_intraday_hl_title()
 
     async def on_unmount(self) -> None:
         if self._feed is not None:
@@ -1900,6 +2285,23 @@ class PortfolioApp(App):
                 self.push_screen(
                     ConfluenceDetailScreen(sig_code, name, label, sig)
                 )
+            return
+        if event.data_table.id == "intraday-hl":
+            se = self._ihl_extremes.get(code)
+            item = next((it for it in self._items if it.code == code), None)
+            name = item.name if item is not None else code
+            self.push_screen(
+                IntradayExtremeDetailScreen(
+                    code,
+                    name,
+                    self._ihl_side.get(code),
+                    self._ihl_last_price.get(code),
+                    se.high if se is not None else None,
+                    se.low if se is not None else None,
+                    self._ihl_session_start,
+                    _FUTURES_KLINE_MARKET if self._futures_mode else None,
+                )
+            )
             return
         item = next((it for it in self._items if it.code == code), None)
         if item is not None:
@@ -2269,6 +2671,9 @@ class PortfolioApp(App):
         if "vwap" in self._indicators and not self._futures_mode:
             self._refresh_vwap()
         await self._seed_bars()
+        # (Re)seed the current-day breakout baseline for the new watchlist.
+        if self._ihl_on:
+            self.run_worker(self._ihl_seed())
 
     async def _resolve_items(self, value: str) -> list[WatchItem]:
         from tui.selection import supported_items
@@ -2423,6 +2828,11 @@ class PortfolioApp(App):
             self._quote_raw[web] = q
             # Fold the tick into the rolling 1min bar buffer (design D5).
             self._ingest_tick(web, price)
+            # Fold the tick into the current-day breakout detector (opt-in; only
+            # for feed-backed codes, so the panel is naturally scoped to the live
+            # instruments).
+            if self._ihl_on:
+                self._ihl_ingest(web, price)
             # Running intraday VWAP (成交均价) from today's turnover/volume, only
             # while the 均价 indicator is active on equities (futures carry none).
             if "vwap" in self._indicators and not self._futures_mode:
@@ -2727,10 +3137,42 @@ class PortfolioApp(App):
         self._debounce_and_toast(visible)
         self._render_signals_panel()
 
+    def _active_signal_target(self) -> str | None:
+        """Which signal panel the shared ``x`` / ``c`` row-ops act on.
+
+        Prefers the panel that currently has keyboard focus; otherwise falls back
+        to whichever is open (confluence first, then breakout). ``None`` when
+        neither panel is on.
+        """
+        focused = getattr(self.focused, "id", None)
+        if focused == "intraday-hl" and self._ihl_on:
+            return "intraday-hl"
+        if focused == "signals" and self._signals_on:
+            return "signals"
+        if self._signals_on:
+            return "signals"
+        if self._ihl_on:
+            return "intraday-hl"
+        return None
+
     def action_signal_delete(self) -> None:
-        """Dismiss the highlighted signal row until its setup re-forms."""
-        if not self._signals_on:
-            return
+        """Dismiss the highlighted signal row (routed to the active panel)."""
+        target = self._active_signal_target()
+        if target == "intraday-hl":
+            self._intraday_hl_delete_current()
+        elif target == "signals":
+            self._signal_delete_current()
+
+    def action_signal_clear(self) -> None:
+        """Dismiss every currently-shown signal (routed to the active panel)."""
+        target = self._active_signal_target()
+        if target == "intraday-hl":
+            self._intraday_hl_clear()
+        elif target == "signals":
+            self._signal_clear_all()
+
+    def _signal_delete_current(self) -> None:
+        """Dismiss the highlighted confluence row until its setup re-forms."""
         table = self.query_one("#signals", DataTable)
         if table.row_count == 0:
             return
@@ -2746,9 +3188,9 @@ class PortfolioApp(App):
         self._signals.pop((period, code), None)
         self._render_signals_panel()
 
-    def action_signal_clear(self) -> None:
-        """Dismiss every currently-shown signal (they re-arm once they clear)."""
-        if not self._signals_on or not self._signals:
+    def _signal_clear_all(self) -> None:
+        """Dismiss every currently-shown confluence signal (they re-arm on clear)."""
+        if not self._signals:
             return
         self._sig_dismissed |= set(self._signals)
         self._signals = {}
@@ -2820,6 +3262,244 @@ class PortfolioApp(App):
                 _fmt(sig.dist60) if sig.dist60 is not None else "-",
                 key=f"{period}:{code}",
             )
+
+    # -- 日内新高新低 (current-day breakout) panel ---------------------------
+
+    def action_intraday_hl(self) -> None:
+        """Toggle the current-day new-high / new-low panel (opt-in)."""
+        self._ihl_on = not self._ihl_on
+        save_last_intraday_hl_enabled(self._ihl_on)
+        panel = self.query_one("#intraday-hl-panel", Vertical)
+        panel.set_class(self._ihl_on, "on")
+        if self._ihl_on:
+            self._render_intraday_hl_title()
+            self.run_worker(self._ihl_seed())
+        else:
+            # Drop de-bounce/dismissals so re-opening re-arms fresh breakouts.
+            self._ihl_side.clear()
+            self._ihl_last_toast.clear()
+            self._ihl_dismissed.clear()
+
+    def action_intraday_hl_start(self) -> None:
+        """Adjust the session-start cut-off feeding the breakout baseline."""
+        self.push_screen(
+            IntradayStartScreen(self._ihl_session_start),
+            self._on_intraday_hl_start_dismissed,
+        )
+
+    def _on_intraday_hl_start_dismissed(self, value: dt_time | None) -> None:
+        """Persist a changed session-start and re-seed the baseline."""
+        if value is None or value == self._ihl_session_start:
+            return
+        self._ihl_session_start = value
+        save_last_intraday_hl_session_start(value)
+        # A new cut-off invalidates every seeded baseline and its de-bounce.
+        self._ihl_side.clear()
+        self._ihl_last_toast.clear()
+        self._ihl_dismissed.clear()
+        self._render_intraday_hl_title()
+        if self._ihl_on:
+            self.run_worker(self._ihl_seed())
+
+    async def _ihl_seed(self) -> None:
+        """(Re)seed the running session high/low from today's 1m bars (off-thread)."""
+        if not self._ihl_on or self._ihl_seeding:
+            return
+        self._render_intraday_hl_title()
+        codes = [it.code for it in list(self._items)]
+        if not codes:
+            self._ihl_extremes = {}
+            self._render_intraday_hl_panel()
+            return
+        self._ihl_seeding = True
+        try:
+            market = _FUTURES_KLINE_MARKET if self._futures_mode else None
+            frames = await asyncio.to_thread(_seed_intraday_extremes, codes, market)
+        finally:
+            self._ihl_seeding = False
+        # A late-arriving selection change may have swapped the watchlist while we
+        # were off-thread; only keep results for still-watched codes.
+        watched = {it.code for it in self._items}
+        today = pd.Timestamp.now().normalize()
+        extremes: dict[str, SessionExtreme] = {}
+        for code in codes:
+            if code not in watched:
+                continue
+            se = SessionExtreme(session_start=self._ihl_session_start)
+            frame = frames.get(code)
+            if frame is not None and not frame.empty:
+                # Restrict to the current calendar day so yesterday's ≥ start-time
+                # bars never contaminate today's baseline.
+                try:
+                    frame = frame[pd.DatetimeIndex(frame.index) >= today]
+                except Exception:
+                    frame = None
+            se.seed(frame)
+            extremes[code] = se
+        self._ihl_extremes = extremes
+        # Prune per-code de-bounce/display state for codes no longer watched.
+        self._ihl_side = {k: v for k, v in self._ihl_side.items() if k in watched}
+        self._ihl_last_toast = {
+            k: v for k, v in self._ihl_last_toast.items() if k in watched
+        }
+        self._ihl_last_price = {
+            k: v for k, v in self._ihl_last_price.items() if k in watched
+        }
+        self._ihl_dismissed &= watched
+        self._render_intraday_hl_panel()
+
+    def _ihl_ingest(self, web_code: str, price: Any) -> None:
+        """Fold one live tick into this code's running session extreme.
+
+        Only codes with a seeded (or tick-initialised) :class:`SessionExtreme`
+        participate; a verdict raises a de-bounced toast and re-arms a dismissed
+        row. Plain in-range ticks just refresh the live-price cell.
+        """
+        se = self._ihl_extremes.get(web_code)
+        if se is None:
+            return
+        p = _to_float(price)
+        if p is None:
+            return
+        verdict = se.update(p, pd.Timestamp.now())
+        self._ihl_last_price[web_code] = p
+        if verdict is not None:
+            # A fresh extreme re-arms a previously dismissed row; rebuild the
+            # table so the new (or re-armed) firing row appears.
+            self._ihl_dismissed.discard(web_code)
+            self._ihl_debounce_and_toast(web_code, verdict)
+            self._render_intraday_hl_panel()
+        elif self._ihl_side.get(web_code) in _INTRADAY_HL_SIDE_LABEL:
+            # Already firing → just refresh the live-price cell in place. Codes
+            # that have not broken an extreme yet stay off the panel entirely.
+            self._ihl_update_row(web_code)
+
+    def _ihl_debounce_and_toast(
+        self, code: str, verdict: IntradayExtreme
+    ) -> None:
+        """Toast once per rising edge; same-side repeats obey the cooldown.
+
+        The opposite side is always a fresh edge (immediate toast). A run of
+        same-side new extremes re-toasts at most once per
+        :data:`_INTRADAY_HL_COOLDOWN_SECONDS`.
+        """
+        prev = self._ihl_side.get(code)
+        self._ihl_side[code] = verdict.side
+        last = self._ihl_last_toast.get(code)
+        fresh_edge = prev != verdict.side
+        if not fresh_edge and last is not None:
+            try:
+                if (verdict.as_of - last).total_seconds() < _INTRADAY_HL_COOLDOWN_SECONDS:
+                    return
+            except (TypeError, ValueError):
+                pass
+        self._ihl_last_toast[code] = verdict.as_of
+        self._toast_intraday_hl(code, verdict)
+
+    def _toast_intraday_hl(self, code: str, verdict: IntradayExtreme) -> None:
+        """Raise a single toast for a freshly-formed breakout."""
+        item = next((it for it in self._items if it.code == code), None)
+        name = _clean_name(item.name) if item is not None else code
+        label = _INTRADAY_HL_SIDE_LABEL.get(verdict.side, "")
+        try:
+            when = pd.Timestamp(verdict.as_of).strftime("%H:%M:%S")
+        except (ValueError, TypeError):
+            when = str(verdict.as_of)
+        self.notify(
+            f"{code} {name} {label} {_fmt(verdict.price, 3)} @ {when}",
+            title=f"日内{label}",
+            severity="information" if verdict.side == "new_high" else "warning",
+        )
+
+    def _render_intraday_hl_title(self) -> None:
+        """Update the breakout panel header with the session-start cut-off."""
+        if not self._items:
+            text = "[dim]日内新高新低 · 未选择监控（按 h 开启）[/dim]"
+        else:
+            text = (
+                f"日内新高新低 · 起点 {self._ihl_session_start:%H:%M}"
+                f"　[dim]t改起点 · x删除 · c清空[/dim]"
+            )
+        self.query_one("#intraday-hl-title", Static).update(Text.from_markup(text))
+
+    def _ihl_side_cell(self, code: str) -> Text:
+        """The 方向 cell: coloured 新高/新低 (rows only exist once one has fired)."""
+        side = self._ihl_side.get(code)
+        if side in _INTRADAY_HL_SIDE_LABEL:
+            return Text(
+                _INTRADAY_HL_SIDE_LABEL[side], style=_INTRADAY_HL_SIDE_STYLE[side]
+            )
+        return Text("-")
+
+    def _render_intraday_hl_panel(self) -> None:
+        """Rebuild the breakout table, showing only codes that have fired.
+
+        A row appears once a code prints a new intraday high or low; seeded-only
+        instruments (no breakout yet) stay off the panel so a fresh signal is
+        easy to spot instead of being buried in a row-per-code baseline.
+        """
+        table = self.query_one("#intraday-hl", DataTable)
+        table.clear()
+        for it in self._items:
+            code = it.code
+            if code in self._ihl_dismissed:
+                continue
+            if self._ihl_side.get(code) not in _INTRADAY_HL_SIDE_LABEL:
+                continue
+            se = self._ihl_extremes.get(code)
+            if se is None or not se.seeded:
+                continue
+            table.add_row(
+                code,
+                _clean_name(it.name),
+                self._ihl_side_cell(code),
+                _fmt(self._ihl_last_price.get(code), 3),
+                _fmt(se.high, 3),
+                _fmt(se.low, 3),
+                key=code,
+            )
+
+    def _ihl_update_row(self, code: str) -> None:
+        """Patch one breakout row's live cells; full re-render if it's missing."""
+        se = self._ihl_extremes.get(code)
+        if se is None or not se.seeded or code in self._ihl_dismissed:
+            return
+        table = self.query_one("#intraday-hl", DataTable)
+        try:
+            table.update_cell(code, "price", _fmt(self._ihl_last_price.get(code), 3))
+            table.update_cell(code, "high", _fmt(se.high, 3))
+            table.update_cell(code, "low", _fmt(se.low, 3))
+            table.update_cell(code, "side", self._ihl_side_cell(code))
+        except Exception:
+            self._render_intraday_hl_panel()
+
+    def _intraday_hl_delete_current(self) -> None:
+        """Dismiss the highlighted breakout row until a fresh extreme re-arms it."""
+        table = self.query_one("#intraday-hl", DataTable)
+        if table.row_count == 0:
+            return
+        try:
+            row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
+        except Exception:
+            return
+        code = row_key.value
+        if not code:
+            return
+        self._ihl_dismissed.add(code)
+        self._render_intraday_hl_panel()
+
+    def _intraday_hl_clear(self) -> None:
+        """Dismiss every currently-shown breakout row (they re-arm on new extremes)."""
+        dismissed = False
+        for it in self._items:
+            if (
+                self._ihl_side.get(it.code) in _INTRADAY_HL_SIDE_LABEL
+                and it.code not in self._ihl_dismissed
+            ):
+                self._ihl_dismissed.add(it.code)
+                dismissed = True
+        if dismissed:
+            self._render_intraday_hl_panel()
 
     def _render_indicator_cells(self, web_code: str) -> None:
         """Paint every active indicator's cell for this code from cached state."""

@@ -152,6 +152,36 @@ turn_confirm_n = 3      # bars of sustained move to confirm a 转多/走弱 badg
 Each knob also has an environment-variable override (see the table above), e.g.
 `BITMARKET_TUI_MOMENTUM_STRIP_BARS=40` wins over the config file for one run.
 
+### 日内新高新低 panel (高低)
+
+Press `h` (opt-in) to toggle a bottom-docked **current-day new-high / new-low**
+breakout panel. It tracks, per watched instrument, whether the **live price**
+prints a fresh **intraday high** (`新高`, 红) or **low** (`新低`, 绿) versus the
+day's running range.
+
+- **Baseline seed.** On enable (and whenever the watch selection changes) the
+  panel seeds each instrument's session high/low from **today's `1m` bars**,
+  counting only bars **at or after `10:00`**. The opening auction and first
+  half-hour (`09:30–10:00`) are deliberately excluded so an opening gap/spike
+  doesn't define the day's extreme. Press `t` to change this session-start
+  cut-off (`HH:MM`); the choice is **remembered across runs** and re-seeds
+  immediately.
+- **Live updates.** Each realtime tick past the running high/low both moves that
+  extreme and raises a toast. A run of same-side new extremes re-toasts at most
+  once per cooldown (60s); switching sides is always a fresh toast.
+- **Rows.** A row appears **only once an instrument actually prints a new high or
+  low** — seeded-but-quiet instruments stay off the panel so a fresh signal is
+  easy to spot instead of being buried in a row-per-code baseline. Each firing
+  row shows its 方向 (新高/新低), 现价, 日高 and 日低.
+- **Row ops.** With the panel focused, `x` dismisses the highlighted row (it
+  reappears on the next fresh extreme) and `c` clears all rows. Click a row for
+  a detail popup (side, breaking price, session high/low, session-start). The
+  panel is fully independent of the 均线合流信号 panel (`s`) — both toggle and
+  de-bounce on their own.
+
+The enabled state persists across runs (stored in
+`~/.config/bit-market/tui_state.json`).
+
 ### Personal access token (PAT)
 
 The client authenticates with a PAT (a `read` scope is sufficient — it only
