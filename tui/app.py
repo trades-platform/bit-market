@@ -33,6 +33,7 @@ from textual.widgets.option_list import Option
 
 from app.services.analysis.ma_confluence import (
     DEFAULT_BAND,
+    DEFAULT_MA60_MIN_ANGLE,
     DEFAULT_THETA,
     DEFAULT_TOUCH_TOL,
     MaConfluence,
@@ -793,9 +794,6 @@ _SIGNAL_PERIOD_META: dict[str, tuple[str, str]] = {
 }
 #: Periods offered in the signal-period picker, in canonical order.
 _SIGNAL_SUPPORTED_PERIODS = tuple(_SIGNAL_PERIOD_META)
-#: Bars a code must dwell/clear before the same setup may re-toast — mirrors the
-#: backtest de-bounce so a code hugging its MA does not spam notifications.
-_SIGNAL_COOLDOWN_BARS = 4
 #: Human labels for the two sides, used in the panel and toasts.
 _SIGNAL_SIDE_LABEL = {"buy": "买入", "sell": "卖出"}
 _SIGNAL_SIDE_STYLE = {"buy": "red", "sell": "green"}
@@ -808,6 +806,7 @@ def _scan_confluence(
     band: float,
     theta: float,
     touch_tol: float,
+    ma60_min_angle: float,
 ) -> dict[str, MaConfluence]:
     """Fetch klines for ``codes`` at ``period`` and compute the confluence signal.
 
@@ -825,7 +824,13 @@ def _scan_confluence(
         return {}
     out: dict[str, MaConfluence] = {}
     for code, df in frames.items():
-        sig = compute_ma_confluence(df, band=band, theta=theta, touch_tol=touch_tol)
+        sig = compute_ma_confluence(
+            df,
+            band=band,
+            theta=theta,
+            touch_tol=touch_tol,
+            ma60_min_angle=ma60_min_angle,
+        )
         if sig is not None:
             out[code] = sig
     return out
@@ -1346,139 +1351,120 @@ class ConfluenceDetailScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class SignalKnobsPrompt(ModalScreen[tuple[float, float, float] | None]):
-    """Centered popup to adjust the confluence band (%), angle threshold (°) and
-    touch tolerance (%).
+class SignalSettingsScreen(
+    ModalScreen[tuple[set[str], tuple[float, float, float, float]] | None]
+):
+    """Combined confluence settings: monitored timeframes + band/θ/touch/MA60 knobs.
 
-    Pre-fills the current values; ``Enter`` on any field submits all three,
-    clamped to sane ranges; ``Esc`` cancels. Non-numeric input keeps the field
-    open.
-    """
-
-    CSS = """
-    SignalKnobsPrompt {
-        align: center middle;
-    }
-    #knobs-dialog {
-        width: 44;
-        height: auto;
-        padding: 1 2;
-        border: round $accent;
-        background: $panel;
-    }
-    #knobs-title {
-        height: auto;
-        text-align: center;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-    #knobs-dialog Input { margin-bottom: 1; }
-    """
-    BINDINGS = [Binding("escape", "cancel", "取消")]
-
-    def __init__(self, band: float, theta: float, touch_tol: float) -> None:
-        super().__init__()
-        self._band = band
-        self._theta = theta
-        self._touch_tol = touch_tol
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="knobs-dialog"):
-            yield Static("均线合流参数", id="knobs-title")
-            yield Input(
-                value=f"{self._band:g}",
-                placeholder="band %",
-                type="number",
-                id="knobs-band",
-            )
-            yield Input(
-                value=f"{self._theta:g}",
-                placeholder="angle °",
-                type="number",
-                id="knobs-theta",
-            )
-            yield Input(
-                value=f"{self._touch_tol:g}",
-                placeholder="touch %",
-                type="number",
-                id="knobs-touch",
-            )
-
-    def on_mount(self) -> None:
-        self.query_one("#knobs-band", Input).focus()
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self._submit()
-
-    def _submit(self) -> None:
-        try:
-            band = float(self.query_one("#knobs-band", Input).value.strip())
-            theta = float(self.query_one("#knobs-theta", Input).value.strip())
-            touch_tol = float(self.query_one("#knobs-touch", Input).value.strip())
-        except (TypeError, ValueError):
-            return  # keep the fields open on bad input
-        band = max(0.05, min(5.0, band))
-        theta = max(0.0, min(89.0, theta))
-        touch_tol = max(0.0, min(5.0, touch_tol))
-        self.dismiss((band, theta, touch_tol))
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class SignalPeriodPicker(ModalScreen[set[str] | None]):
-    """Centered multi-select popup for the timeframes the signal scan monitors.
-
-    Every supported period is a checkbox row; selecting a row (Enter / click)
-    toggles it without closing, so several timeframes can be watched at once.
-    ``Esc`` (or 完成) commits the chosen set — an empty set monitors nothing.
-    Mirrors ``IndicatorPicker`` so the interaction feels the same.
+    Period rows toggle on Enter/click without closing; the four number inputs
+    tune band (%), MA20 angle threshold (°), touch tolerance (%) and the MA60
+    touch's own minimum slope (°). ``Esc`` (完成) commits both the chosen period
+    set and the clamped knob values in one go — a non-numeric knob field keeps
+    its current value. Merges what used to be two separate popups so the footer
+    needs only a single 信号设置 entry.
     """
 
     _CHECKED = "●"
     _UNCHECKED = "○"
 
     CSS = """
-    SignalPeriodPicker {
+    SignalSettingsScreen {
         align: center middle;
     }
-    #sig-period-dialog {
-        width: 32;
+    #sig-set-dialog {
+        width: 56;
         height: auto;
-        max-height: 80%;
+        max-height: 90%;
         padding: 1 2;
         border: round $accent;
         background: $panel;
     }
-    #sig-period-title {
+    #sig-set-title {
         height: auto;
         text-align: center;
         text-style: bold;
         margin-bottom: 1;
     }
-    #sig-period-list {
+    #sig-set-list {
         height: auto;
-        max-height: 20;
+        max-height: 12;
+        margin-bottom: 1;
+    }
+    #sig-set-dialog Input { margin-bottom: 1; }
+    .sig-set-label {
+        height: auto;
+        color: $text-muted;
     }
     """
     BINDINGS = [Binding("escape", "done", "完成")]
 
-    def __init__(self, current: set[str]) -> None:
+    def __init__(
+        self,
+        periods: set[str],
+        band: float,
+        theta: float,
+        touch_tol: float,
+        ma60_min_angle: float,
+    ) -> None:
         super().__init__()
-        self._selected: set[str] = set(current)
+        self._selected: set[str] = set(periods)
+        self._band = band
+        self._theta = theta
+        self._touch_tol = touch_tol
+        self._ma60_min_angle = ma60_min_angle
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="sig-period-dialog"):
-            yield Static("监控周期（回车切换 · Esc 完成）", id="sig-period-title")
-            yield OptionList(id="sig-period-list")
+        with Vertical(id="sig-set-dialog"):
+            yield Static("信号设置（回车切换周期 · Esc 完成）", id="sig-set-title")
+            yield OptionList(id="sig-set-list")
+            yield Static(
+                "band 均线带宽 %：收盘价偏离均线在此范围内才算贴近（外层门槛）",
+                classes="sig-set-label",
+            )
+            yield Input(
+                value=f"{self._band:g}",
+                placeholder="band %",
+                type="number",
+                id="sig-set-band",
+            )
+            yield Static(
+                "θ 角度阈值 °：至少一条均线斜率陡于此角度才触发",
+                classes="sig-set-label",
+            )
+            yield Input(
+                value=f"{self._theta:g}",
+                placeholder="angle °",
+                type="number",
+                id="sig-set-theta",
+            )
+            yield Static(
+                "touch 触及容差 %：价格影线距均线在此范围内算触及",
+                classes="sig-set-label",
+            )
+            yield Input(
+                value=f"{self._touch_tol:g}",
+                placeholder="touch %",
+                type="number",
+                id="sig-set-touch",
+            )
+            yield Static(
+                "MA60 最小斜率 °：MA60 触碰（仅买入）所需的最小正斜率，与 MA20 的 θ 分开",
+                classes="sig-set-label",
+            )
+            yield Input(
+                value=f"{self._ma60_min_angle:g}",
+                placeholder="MA60 angle °",
+                type="number",
+                id="sig-set-ma60",
+            )
 
     def on_mount(self) -> None:
         self._populate(highlighted=0)
-        self.query_one("#sig-period-list", OptionList).focus()
+        self.query_one("#sig-set-list", OptionList).focus()
 
     def _populate(self, highlighted: int | None = None) -> None:
         """(Re)build the checkbox rows, preserving the highlighted position."""
-        option_list = self.query_one("#sig-period-list", OptionList)
+        option_list = self.query_one("#sig-set-list", OptionList)
         if highlighted is None:
             highlighted = option_list.highlighted or 0
         option_list.clear_options()
@@ -1496,11 +1482,27 @@ class SignalPeriodPicker(ModalScreen[set[str] | None]):
             self._selected.discard(freq)
         else:
             self._selected.add(freq)
-        option_list = self.query_one("#sig-period-list", OptionList)
+        option_list = self.query_one("#sig-set-list", OptionList)
         self._populate(highlighted=option_list.highlighted)
 
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.action_done()
+
+    def _knob(self, widget_id: str, current: float, lo: float, hi: float) -> float:
+        """Parse a knob field, clamping to [lo, hi]; keep ``current`` if invalid."""
+        try:
+            value = float(self.query_one(widget_id, Input).value.strip())
+        except (TypeError, ValueError):
+            return current
+        return max(lo, min(hi, value))
+
     def action_done(self) -> None:
-        self.dismiss({p for p in _SIGNAL_SUPPORTED_PERIODS if p in self._selected})
+        periods = {p for p in _SIGNAL_SUPPORTED_PERIODS if p in self._selected}
+        band = self._knob("#sig-set-band", self._band, 0.05, 5.0)
+        theta = self._knob("#sig-set-theta", self._theta, 0.0, 89.0)
+        touch_tol = self._knob("#sig-set-touch", self._touch_tol, 0.0, 5.0)
+        ma60_min_angle = self._knob("#sig-set-ma60", self._ma60_min_angle, 0.0, 89.0)
+        self.dismiss((periods, (band, theta, touch_tol, ma60_min_angle)))
 
 
 class PortfolioApp(App):
@@ -1522,10 +1524,11 @@ class PortfolioApp(App):
         Binding("p", "period", "周期"),
         Binding("n", "swing_n", "N"),
         Binding("s", "signals", "信号"),
-        Binding("d", "signal_periods", "信号周期"),
-        Binding("g", "signal_knobs", "信号参数"),
-        Binding("x", "signal_delete", "删除信号"),
-        Binding("c", "signal_clear", "清空信号"),
+        Binding("g", "signal_settings", "信号设置"),
+        # Row-level ops shared by every signal panel — kept as keys but hidden
+        # from the footer so each new signal doesn't add more bottom-bar buttons.
+        Binding("x", "signal_delete", "删除信号", show=False),
+        Binding("c", "signal_clear", "清空信号", show=False),
         Binding("q", "quit", "退出"),
         Binding("ctrl+q", "quit", "退出", show=False),
     ]
@@ -1641,10 +1644,20 @@ class PortfolioApp(App):
         #: Tunable confluence knobs, restored from the last run when saved, else
         #: the backtest defaults. Adjustable at runtime.
         _saved_knobs = load_last_signal_knobs()
-        self._sig_band, self._sig_theta, self._sig_touch_tol = (
+        (
+            self._sig_band,
+            self._sig_theta,
+            self._sig_touch_tol,
+            self._sig_ma60_angle,
+        ) = (
             _saved_knobs
             if _saved_knobs is not None
-            else (DEFAULT_BAND, DEFAULT_THETA, DEFAULT_TOUCH_TOL)
+            else (
+                DEFAULT_BAND,
+                DEFAULT_THETA,
+                DEFAULT_TOUCH_TOL,
+                DEFAULT_MA60_MIN_ANGLE,
+            )
         )
 
     def _period_label(self) -> str:
@@ -2598,53 +2611,47 @@ class PortfolioApp(App):
             self._sig_last_toast.clear()
             self._sig_dismissed.clear()
 
-    def action_signal_knobs(self) -> None:
-        """Open the confluence band/θ/touch knobs prompt (a no-op unless useful)."""
+    def action_signal_settings(self) -> None:
+        """Open the combined confluence settings (periods + band/θ/touch/MA60)."""
         self.push_screen(
-            SignalKnobsPrompt(self._sig_band, self._sig_theta, self._sig_touch_tol),
-            self._on_signal_knobs_dismissed,
+            SignalSettingsScreen(
+                self._sig_periods,
+                self._sig_band,
+                self._sig_theta,
+                self._sig_touch_tol,
+                self._sig_ma60_angle,
+            ),
+            self._on_signal_settings_dismissed,
         )
 
-    def _on_signal_knobs_dismissed(
-        self, value: tuple[float, float, float] | None
+    def _on_signal_settings_dismissed(
+        self, value: tuple[set[str], tuple[float, float, float, float]] | None
     ) -> None:
-        """Apply new band/θ/touch knobs (rescans if the panel is open)."""
+        """Apply new periods + knobs together (rescans if the panel is open)."""
         if value is None:
             return
-        band, theta, touch_tol = value
-        if (
-            band == self._sig_band
-            and theta == self._sig_theta
-            and touch_tol == self._sig_touch_tol
-        ):
-            return
-        self._sig_band = band
-        self._sig_theta = theta
-        self._sig_touch_tol = touch_tol
-        save_last_signal_knobs(band, theta, touch_tol)
-        # New knobs invalidate the current de-bounce; re-arm all codes.
-        self._sig_side.clear()
-        self._sig_dismissed.clear()
-        if self._signals_on:
-            # The worker renders the title as it starts; no need to repaint here.
-            self.run_worker(self._scan_signals())
-
-    def action_signal_periods(self) -> None:
-        """Open the multi-select picker for the timeframes the scan monitors."""
-        self.push_screen(
-            SignalPeriodPicker(self._sig_periods),
-            self._on_signal_periods_dismissed,
+        periods, (band, theta, touch_tol, ma60_min_angle) = value
+        periods_changed = periods != self._sig_periods
+        knobs_changed = (
+            band != self._sig_band
+            or theta != self._sig_theta
+            or touch_tol != self._sig_touch_tol
+            or ma60_min_angle != self._sig_ma60_angle
         )
-
-    def _on_signal_periods_dismissed(self, value: set[str] | None) -> None:
-        """Adopt the new monitored-period set (rescans if the panel is open)."""
-        if value is None or value == self._sig_periods:
+        if not periods_changed and not knobs_changed:
             return
-        self._sig_periods = value
-        save_last_signal_periods(
-            [p for p in _SIGNAL_SUPPORTED_PERIODS if p in value]
-        )
-        # Changing the watched timeframes invalidates the de-bounce; re-arm.
+        if periods_changed:
+            self._sig_periods = periods
+            save_last_signal_periods(
+                [p for p in _SIGNAL_SUPPORTED_PERIODS if p in periods]
+            )
+        if knobs_changed:
+            self._sig_band = band
+            self._sig_theta = theta
+            self._sig_touch_tol = touch_tol
+            self._sig_ma60_angle = ma60_min_angle
+            save_last_signal_knobs(band, theta, touch_tol, ma60_min_angle)
+        # Any change invalidates the current de-bounce; re-arm all codes.
         self._sig_side.clear()
         self._sig_last_toast.clear()
         self._sig_dismissed.clear()
@@ -2660,13 +2667,14 @@ class PortfolioApp(App):
         """Update the panel header with the monitored periods and knobs."""
         periods = self._active_signal_periods()
         if not periods:
-            text = "[dim]均线合流信号 · 未选择周期（按 d 选择监控周期）[/dim]"
+            text = "[dim]均线合流信号 · 未选择周期（按 g 打开设置）[/dim]"
         else:
             labels = "、".join(_SIGNAL_PERIOD_META[p][0] for p in periods)
             text = (
                 f"均线合流信号 · {labels} · "
                 f"band ±{self._sig_band:g}% · θ {self._sig_theta:g}° · "
-                f"touch {self._sig_touch_tol:g}%"
+                f"touch {self._sig_touch_tol:g}% · MA60 {self._sig_ma60_angle:g}°"
+                f"　[dim]x删除 · c清空[/dim]"
             )
         self.query_one("#signals-title", Static).update(Text.from_markup(text))
 
@@ -2694,6 +2702,7 @@ class PortfolioApp(App):
                     self._sig_band,
                     self._sig_theta,
                     self._sig_touch_tol,
+                    self._sig_ma60_angle,
                 )
                 for code, sig in found.items():
                     if sig.side is not None:
@@ -2748,25 +2757,24 @@ class PortfolioApp(App):
     def _debounce_and_toast(
         self, firing: dict[tuple[str, str], MaConfluence]
     ) -> None:
-        """Toast fresh entries once (rising edge + per-period bar cooldown)."""
+        """Toast once per newly-formed signal bar while the setup persists.
+
+        A code sitting in the same-direction setup re-notifies on **every new
+        bar** (keyed by ``sig.as_of``), but the same bar re-scanned every few
+        seconds is toasted only once. When no bar clock is available we fall
+        back to a single toast per side change.
+        """
         for (period, code), sig in firing.items():
-            cooldown = _SIGNAL_COOLDOWN_BARS * _PERIOD_BAR_DAYS.get(period, 0.0)
-            cooldown_delta = pd.Timedelta(days=cooldown) if cooldown > 0 else None
             key = (period, code)
             prev = self._sig_side.get(key)
             self._sig_side[key] = sig.side
-            if prev == sig.side:
-                continue  # still in the same setup zone — no repeat toast
             last = self._sig_last_toast.get(key)
-            if (
-                cooldown_delta is not None
-                and last is not None
-                and isinstance(sig.as_of, pd.Timestamp)
-                and sig.as_of - last < cooldown_delta
-            ):
-                continue  # within the re-arm cooldown
             if isinstance(sig.as_of, pd.Timestamp):
+                if last is not None and sig.as_of <= last:
+                    continue  # this bar was already toasted
                 self._sig_last_toast[key] = sig.as_of
+            elif prev == sig.side:
+                continue  # no bar clock — one toast per side change
             self._toast_signal(code, period, sig)
 
     def _toast_signal(self, code: str, period: str, sig: MaConfluence) -> None:
@@ -2776,8 +2784,12 @@ class PortfolioApp(App):
         side_label = _SIGNAL_SIDE_LABEL.get(sig.side or "", "")
         touched = {"ma20": "MA20", "ma60": "MA60"}.get(sig.touched or "", "均线")
         label = _SIGNAL_PERIOD_META.get(period, (period,))[0]
+        try:
+            bar_time = pd.Timestamp(sig.as_of).strftime("%m-%d %H:%M")
+        except (ValueError, TypeError):
+            bar_time = str(sig.as_of)
         self.notify(
-            f"{code} {name} 回抽{touched}",
+            f"{code} {name} 回抽{touched} @ {bar_time}",
             title=f"{side_label}信号 · {label}",
             severity="warning" if sig.side == "sell" else "information",
         )

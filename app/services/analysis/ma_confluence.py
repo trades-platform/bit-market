@@ -3,14 +3,19 @@
 A pure, IO-free detector that reads the latest closed bar of one OHLC frame and
 decides whether a *trend-continuation pullback* setup is present:
 
-* **Sell** — death cross (MA20 < MA60) with both MAs sloping **down** (angle < 0)
-  and at least one steeply down (angle ≤ ``-theta``) while price bounces back
-  **up** to touch MA20 or MA60 — the bar's **high** reaching within ``touch_tol`` %
-  of the MA, its close within ``band`` %, distance closing toward the MA. A bounce
-  to a falling MA is a resistance test — a good short.
-* **Buy** — the mirror: golden cross (MA20 > MA60), both angles > 0, at least one
-  steeply up (angle ≥ ``+theta``), price pulls back **down** so the bar's **low**
-  reaches within ``touch_tol`` % of MA20 or MA60.
+* **Sell** — death cross (MA20 < MA60) with price bouncing back **up** to touch
+  **MA20** — the bar's **high** reaching within ``touch_tol`` % of the MA, its
+  close within ``band`` %, distance closing toward the MA. A bounce to a falling
+  MA is a resistance test — a good short. The MA20 touch needs *both* MAs sloping
+  down (angle < 0) with at least one steeply down (angle ≤ ``-theta``). A **MA60**
+  sell is **not** emitted: it backtests as a negative-expectancy fade, so the
+  short side is MA20-only.
+* **Buy** — golden cross (MA20 > MA60), price pulls back **down** so the bar's
+  **low** reaches within ``touch_tol`` % of MA20 or MA60. A **MA20** touch needs
+  both angles > 0 with at least one steeply up (angle ≥ ``+theta``); a **MA60**
+  touch only requires MA60 itself to slope up by at least ``ma60_min_angle``
+  degrees (tuned separately from ``theta``), regardless of MA20's direction or
+  how steep MA20 is.
 
 The trend gates (cross + angle checks) act as a regime filter that auto-selects
 the side that pays; a backtest over 18 ETFs confirmed the cost-adjusted edge and
@@ -51,6 +56,12 @@ DEFAULT_THETA = 8.0
 #: the wick-precision gate that keeps price floating a few ticks off a steep MA
 #: from registering a spurious touch.
 DEFAULT_TOUCH_TOL = 0.15
+#: Minimum ``angle60`` (degrees) a **MA60** buy touch requires. Separate from
+#: ``theta`` (the MA20 gate) so the long-MA pullback can be tuned on its own; a
+#: small positive floor filters out near-flat MA60 grazes that backtest as
+#: noise. Basket-tuned default 3° lifted the MA60 buy win rate without gutting
+#: the signal count.
+DEFAULT_MA60_MIN_ANGLE = 3.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +87,7 @@ class MaConfluence:
     band: float
     theta: float
     touch_tol: float = DEFAULT_TOUCH_TOL
+    ma60_min_angle: float = DEFAULT_MA60_MIN_ANGLE
     insufficient_history: bool = False
 
 
@@ -90,6 +102,7 @@ def compute_ma_confluence(
     band: float = DEFAULT_BAND,
     theta: float = DEFAULT_THETA,
     touch_tol: float = DEFAULT_TOUCH_TOL,
+    ma60_min_angle: float = DEFAULT_MA60_MIN_ANGLE,
 ) -> MaConfluence | None:
     """Detect a MA20/MA60 trend-continuation pullback on the latest closed bar.
 
@@ -122,6 +135,7 @@ def compute_ma_confluence(
             band=band,
             theta=theta,
             touch_tol=touch_tol,
+            ma60_min_angle=ma60_min_angle,
             insufficient_history=True,
         )
 
@@ -163,6 +177,7 @@ def compute_ma_confluence(
             band=band,
             theta=theta,
             touch_tol=touch_tol,
+            ma60_min_angle=ma60_min_angle,
             insufficient_history=True,
         )
 
@@ -191,39 +206,48 @@ def compute_ma_confluence(
         # Low reached down to within tol of (or below) the MA → buy-side touch.
         reach_dn20 = low_last <= ma20 * (1.0 + tol)
         reach_dn60 = low_last <= ma60 * (1.0 + tol)
-        # High reached up to within tol of (or above) the MA → sell-side touch.
+        # High reached up to within tol of (or above) MA20 → sell-side touch
+        # (MA60 sells are not emitted, so only the MA20 high wick is needed).
         reach_up20 = high_last >= ma20 * (1.0 - tol)
-        reach_up60 = high_last >= ma60 * (1.0 - tol)
     else:
         reach_dn20 = reach_up20 = near20
-        reach_dn60 = reach_up60 = near60
+        reach_dn60 = near60
     # "Rising" = distance increasing toward a MA above the price (bounce up);
     # "falling" = distance decreasing toward a MA below the price (pullback down).
     up20 = near20 and reach_up20 and dist20 > dist20_prev
-    up60 = near60 and reach_up60 and dist60 > dist60_prev
     dn20 = near20 and reach_dn20 and dist20 < dist20_prev
     dn60 = near60 and reach_dn60 and dist60 < dist60_prev
 
     side: str | None = None
     touched: str | None = None
-    if (
-        ma20 < ma60
+    # MA20-touch setups keep the strict gate: a pullback/bounce to the *short* MA
+    # is a continuation signal only when **both** MAs slope the trend way, with
+    # at least one steep. The **MA60** touch is buy-only (a MA60 *sell* backtests
+    # as a negative-expectancy fade and is deliberately not emitted): a pullback
+    # to the *long* MA drops the MA20-direction requirement and only asks that
+    # MA60 itself slopes up by at least ``ma60_min_angle`` degrees — MA20 may
+    # already point down (a deeper flush after the short MA rolled over).
+    sell_ma20 = (
+        up20
+        and ma20 < ma60
         and angle20 < 0
         and angle60 < 0
         and (angle20 <= -theta or angle60 <= -theta)
-        and (up20 or up60)
-    ):
-        side = "sell"
-        touched = "ma20" if up20 else "ma60"
-    elif (
-        ma20 > ma60
+    )
+    buy_ma20 = (
+        dn20
+        and ma20 > ma60
         and angle20 > 0
         and angle60 > 0
         and (angle20 >= theta or angle60 >= theta)
-        and (dn20 or dn60)
-    ):
+    )
+    buy_ma60 = dn60 and ma20 > ma60 and angle60 > 0 and angle60 >= ma60_min_angle
+    if sell_ma20:
+        side = "sell"
+        touched = "ma20"
+    elif buy_ma20 or buy_ma60:
         side = "buy"
-        touched = "ma20" if dn20 else "ma60"
+        touched = "ma20" if buy_ma20 else "ma60"
 
     return MaConfluence(
         as_of=as_of,
@@ -239,5 +263,6 @@ def compute_ma_confluence(
         band=band,
         theta=theta,
         touch_tol=touch_tol,
+        ma60_min_angle=ma60_min_angle,
         insufficient_history=False,
     )

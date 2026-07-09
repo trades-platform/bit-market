@@ -323,10 +323,11 @@ def save_last_swing_n(n: int, path: Path | None = None) -> None:
     _save_state({"swing_n": n}, path)
 
 
-#: Bounds for the signal-scan knobs (mirror ``SignalKnobsPrompt`` clamps).
+#: Bounds for the signal-scan knobs (mirror ``SignalSettingsScreen`` clamps).
 SIGNAL_BAND_MIN, SIGNAL_BAND_MAX = 0.05, 5.0
 SIGNAL_THETA_MIN, SIGNAL_THETA_MAX = 0.0, 89.0
 SIGNAL_TOUCH_MIN, SIGNAL_TOUCH_MAX = 0.0, 5.0
+SIGNAL_MA60_MIN, SIGNAL_MA60_MAX = 0.0, 89.0
 
 
 def load_last_signal_periods(path: Path | None = None) -> list[str]:
@@ -358,11 +359,13 @@ def save_last_signal_periods(
 
 def load_last_signal_knobs(
     path: Path | None = None,
-) -> tuple[float, float, float] | None:
-    """Return ``(band, theta, touch_tol)`` saved last run, clamped to bounds.
+) -> tuple[float, float, float, float] | None:
+    """Return ``(band, theta, touch_tol, ma60_min_angle)`` saved last run, clamped.
 
     Returns ``None`` when unset or malformed so the caller can fall back to the
-    backtest defaults.
+    backtest defaults. ``ma60_min_angle`` is optional in the stored payload for
+    backward compatibility with state files written before it existed; a missing
+    key defaults to ``SIGNAL_MA60_MIN``.
     """
     path = default_state_path() if path is None else path
     raw = _load_state(path).get("signal_knobs")
@@ -372,21 +375,34 @@ def load_last_signal_knobs(
         band = float(raw["band"])
         theta = float(raw["theta"])
         touch_tol = float(raw["touch_tol"])
+        ma60_min_angle = float(raw.get("ma60_min_angle", SIGNAL_MA60_MIN))
     except (KeyError, TypeError, ValueError):
         return None
     band = max(SIGNAL_BAND_MIN, min(SIGNAL_BAND_MAX, band))
     theta = max(SIGNAL_THETA_MIN, min(SIGNAL_THETA_MAX, theta))
     touch_tol = max(SIGNAL_TOUCH_MIN, min(SIGNAL_TOUCH_MAX, touch_tol))
-    return band, theta, touch_tol
+    ma60_min_angle = max(SIGNAL_MA60_MIN, min(SIGNAL_MA60_MAX, ma60_min_angle))
+    return band, theta, touch_tol, ma60_min_angle
 
 
 def save_last_signal_knobs(
-    band: float, theta: float, touch_tol: float, path: Path | None = None
+    band: float,
+    theta: float,
+    touch_tol: float,
+    ma60_min_angle: float,
+    path: Path | None = None,
 ) -> None:
     """Persist the signal-scan knobs (best-effort; failures are ignored)."""
     path = default_state_path() if path is None else path
     _save_state(
-        {"signal_knobs": {"band": band, "theta": theta, "touch_tol": touch_tol}},
+        {
+            "signal_knobs": {
+                "band": band,
+                "theta": theta,
+                "touch_tol": touch_tol,
+                "ma60_min_angle": ma60_min_angle,
+            }
+        },
         path,
     )
 

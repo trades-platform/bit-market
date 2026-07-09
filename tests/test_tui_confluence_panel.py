@@ -1,8 +1,8 @@
 """Headless (Textual ``run_test``) tests for the MA-confluence signals panel.
 
 These mount the real app and drive ``action_signals`` / ``_scan_signals`` with a
-stubbed detector so the panel toggle, row rendering, rising-edge + cooldown
-toast de-bounce, and the unsupported-period guard are all exercised end-to-end
+stubbed detector so the panel toggle, row rendering, per-new-bar toast
+de-bounce, and the unsupported-period guard are all exercised end-to-end
 without network or a real TTY.
 """
 
@@ -111,16 +111,47 @@ async def test_toast_debounce_and_rearm(app, monkeypatch):
 
         await app._scan_signals()
         await app._scan_signals()
-        assert len(toasts) == 1  # still in the same zone → one toast
+        assert len(toasts) == 1  # same bar re-scanned → one toast
 
         firing.clear()  # setup cleared
         await app._scan_signals()
         assert app._signals == {}
 
-        # Re-enters on a later bar (past the cooldown) → a fresh toast.
+        # Re-enters on a later bar → a fresh toast.
         firing["a"] = _sig("sell", as_of="2020-02-01")
         await app._scan_signals()
         assert len(toasts) == 2
+
+
+async def test_toast_repeats_on_each_new_bar(app, monkeypatch):
+    """A persisting same-direction setup re-toasts once per newly-formed bar."""
+    firing: dict[str, MaConfluence] = {"a": _sig("sell", as_of="2020-01-01")}
+    monkeypatch.setattr(appmod, "_scan_confluence", lambda *a, **k: dict(firing))
+    toasts: list[tuple] = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        _set_items(app, ["a"])
+        app._sig_periods = {"30m"}
+        app._signals_on = True
+        app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
+
+        await app._scan_signals()
+        assert len(toasts) == 1  # first bar
+
+        # Same direction, but a new bar formed → re-toast.
+        firing["a"] = _sig("sell", as_of="2020-01-02")
+        await app._scan_signals()
+        assert len(toasts) == 2
+
+        # Re-scan of that same bar → no extra toast.
+        await app._scan_signals()
+        assert len(toasts) == 2
+
+        # Another new bar → toast again.
+        firing["a"] = _sig("sell", as_of="2020-01-03")
+        await app._scan_signals()
+        assert len(toasts) == 3
+
 
 
 async def test_unsupported_period_skips_scan(app, monkeypatch):
@@ -191,7 +222,7 @@ async def test_clear_dismisses_all_shown(app, monkeypatch):
 
 
 async def test_period_picker_lists_every_supported_timeframe(app):
-    """The ``d`` picker mounts and labels all supported signal periods.
+    """The 信号设置 screen mounts and labels all supported signal periods.
 
     Guards against the picker reading a stale label map: it must render one
     checkbox row per supported period (incl. the 120min/2h option) without a
@@ -202,15 +233,15 @@ async def test_period_picker_lists_every_supported_timeframe(app):
     from tui.app import (
         _SIGNAL_PERIOD_META,
         _SIGNAL_SUPPORTED_PERIODS,
-        SignalPeriodPicker,
+        SignalSettingsScreen,
     )
 
     async with app.run_test() as pilot:
         await pilot.pause()
-        picker = SignalPeriodPicker({"2h"})
+        picker = SignalSettingsScreen({"2h"}, 0.7, 8.0, 0.15, 3.0)
         await app.push_screen(picker)
         await pilot.pause()
-        option_list = picker.query_one("#sig-period-list", OptionList)
+        option_list = picker.query_one("#sig-set-list", OptionList)
         ids = [opt.id for opt in option_list._options]
         assert ids == list(_SIGNAL_SUPPORTED_PERIODS)
         labels = [str(opt.prompt) for opt in option_list._options]

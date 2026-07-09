@@ -17,7 +17,7 @@ from app.services.analysis.ma_confluence import (
     DEFAULT_TOUCH_TOL,
     compute_ma_confluence,
 )
-from app.services.analysis.scoring import MA_SHORT
+from app.services.analysis.scoring import MA_LONG, MA_SHORT
 
 # --- helpers ---------------------------------------------------------------
 
@@ -136,6 +136,71 @@ def test_touch_counts_when_wick_nears_ma_without_piercing():
     assert sig.side == "buy"
     assert sig.touched == "ma20"
     assert 0.0 < sig.dist20 <= DEFAULT_TOUCH_TOL  # above the MA, within tolerance
+
+
+def _buy_ma60_touch() -> pd.DataFrame:
+    """Long uptrend (MA60 steeply up, golden cross) with a short, sharp end flush
+    that turns MA20 **down** and drops the final bar's low onto MA60 — a deep
+    pullback that tests the *long* MA while the short MA has already rolled over.
+    """
+    closes = np.append(np.linspace(40.0, 100.0, 150), np.linspace(100.0, 88.0, 6)[1:])
+    m60 = float(closes[-MA_LONG:].mean())  # SMA60 == rolling mean of last 60
+    frame = _frame(closes)
+    last = frame.index[-1]
+    frame.at[last, "low"] = m60 * 1.001  # low grazes MA60 (inside touch_tol)
+    frame.at[last, "close"] = m60 * 1.003  # close inside band, above MA60
+    frame.at[last, "high"] = float(frame.at[last, "close"]) + 0.2
+    return frame
+
+
+def test_buy_ma60_touch_ignores_ma20_direction():
+    # A pullback that grazes MA60 while MA20 has already turned down still fires a
+    # buy: the MA60-touch gate only asks MA60 itself to slope steeply up.
+    sig = compute_ma_confluence(_buy_ma60_touch())
+    assert sig is not None
+    assert sig.side == "buy"
+    assert sig.touched == "ma60"
+    assert sig.angle20 < 0  # short MA points the *other* way — no longer required
+    assert sig.angle60 > 0  # long MA need only slope up (no theta gate)
+    assert sig.ma20 > sig.ma60  # golden-cross regime
+
+
+def test_buy_ma60_touch_needs_only_positive_angle():
+    # The MA60 touch does not gate on ``theta`` (the MA20 steepness knob) — a
+    # MA60 slope above its own ``ma60_min_angle`` floor is enough, even when
+    # theta is set absurdly high (which would kill a MA20 touch).
+    sig = compute_ma_confluence(_buy_ma60_touch(), theta=100.0)
+    assert sig is not None
+    assert sig.side == "buy"
+    assert sig.touched == "ma60"
+    assert 0 < sig.angle60 < 100.0  # shallow-vs-theta, yet still fires
+
+
+def test_buy_ma60_touch_respects_min_angle_gate():
+    # The separate ``ma60_min_angle`` floor suppresses a MA60 touch whose slope,
+    # while positive, is shallower than the configured minimum.
+    sig = compute_ma_confluence(_buy_ma60_touch(), ma60_min_angle=100.0)
+    assert sig is not None
+    assert sig.side is None
+    assert sig.touched is None
+    assert sig.ma60_min_angle == 100.0  # the knob is echoed back on the snapshot
+
+
+def test_no_ma60_sell_emitted():
+    # MA60 is buy-only: a bounce that grazes a *falling* MA60 must not fire a
+    # sell (the short side is MA20-only). Mirror of ``_buy_ma60_touch``.
+    closes = np.append(
+        np.linspace(100.0, 40.0, 150), np.linspace(40.0, 52.0, 6)[1:]
+    )
+    m60 = float(closes[-MA_LONG:].mean())
+    frame = _frame(closes)
+    last = frame.index[-1]
+    frame.at[last, "high"] = m60 * 0.999  # high grazes MA60 from below
+    frame.at[last, "close"] = m60 * 0.997  # close inside band, below MA60
+    frame.at[last, "low"] = float(frame.at[last, "close"]) - 0.2
+    sig = compute_ma_confluence(frame)
+    assert sig is not None
+    assert not (sig.side == "sell" and sig.touched == "ma60")
 
 
 def test_none_frame_returns_none():

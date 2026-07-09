@@ -243,8 +243,22 @@ def test_signal_knobs_persist_roundtrip(tmp_path):
 
     state = tmp_path / "tui_state.json"
     assert load_last_signal_knobs(state) is None
-    save_last_signal_knobs(0.8, 12.5, 0.2, state)
-    assert load_last_signal_knobs(state) == (0.8, 12.5, 0.2)
+    save_last_signal_knobs(0.8, 12.5, 0.2, 3.0, state)
+    assert load_last_signal_knobs(state) == (0.8, 12.5, 0.2, 3.0)
+
+
+def test_signal_knobs_ma60_defaults_when_missing(tmp_path):
+    import json as _json
+
+    from tui.config import load_last_signal_knobs
+
+    state = tmp_path / "tui_state.json"
+    # A pre-MA60 state file (no ``ma60_min_angle`` key) still loads, defaulting
+    # the missing knob to the lower bound.
+    state.write_text(
+        _json.dumps({"signal_knobs": {"band": 0.7, "theta": 8.0, "touch_tol": 0.15}})
+    )
+    assert load_last_signal_knobs(state) == (0.7, 8.0, 0.15, 0.0)
 
 
 def test_signal_knobs_clamped_and_malformed_ignored(tmp_path):
@@ -255,9 +269,18 @@ def test_signal_knobs_clamped_and_malformed_ignored(tmp_path):
     state = tmp_path / "tui_state.json"
     # Out-of-range values are clamped to the knob bounds on load.
     state.write_text(
-        _json.dumps({"signal_knobs": {"band": 99.0, "theta": -5.0, "touch_tol": 99.0}})
+        _json.dumps(
+            {
+                "signal_knobs": {
+                    "band": 99.0,
+                    "theta": -5.0,
+                    "touch_tol": 99.0,
+                    "ma60_min_angle": 200.0,
+                }
+            }
+        )
     )
-    assert load_last_signal_knobs(state) == (5.0, 0.0, 5.0)
+    assert load_last_signal_knobs(state) == (5.0, 0.0, 5.0, 89.0)
     # A malformed record falls back to ``None`` (caller uses defaults).
     state.write_text(_json.dumps({"signal_knobs": {"band": "oops"}}))
     assert load_last_signal_knobs(state) is None
@@ -273,10 +296,10 @@ def test_signal_periods_and_knobs_persist_independently(tmp_path):
 
     state = tmp_path / "tui_state.json"
     save_last_signal_periods(["15m", "60m"], state)
-    save_last_signal_knobs(0.5, 20.0, 0.1, state)
+    save_last_signal_knobs(0.5, 20.0, 0.1, 4.0, state)
     # Persisting one must not clobber the other.
     assert load_last_signal_periods(state) == ["15m", "60m"]
-    assert load_last_signal_knobs(state) == (0.5, 20.0, 0.1)
+    assert load_last_signal_knobs(state) == (0.5, 20.0, 0.1, 4.0)
 
 
 # --------------------------------------------------------------------------- #
