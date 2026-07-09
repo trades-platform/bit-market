@@ -31,6 +31,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from app.services.analysis.ma_confluence import (
+    DEFAULT_BAND,
+    DEFAULT_THETA,
+    DEFAULT_TOUCH_TOL,
+    MaConfluence,
+    compute_ma_confluence,
+)
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
 from core_data import batch_klines, get_kline
@@ -46,10 +53,14 @@ from tui.config import (
     load_last_indicators,
     load_last_momentum_period,
     load_last_selection,
+    load_last_signal_knobs,
+    load_last_signal_periods,
     load_last_swing_n,
     save_last_indicators,
     save_last_momentum_period,
     save_last_selection,
+    save_last_signal_knobs,
+    save_last_signal_periods,
     save_last_swing_n,
 )
 from tui.models import Group
@@ -70,6 +81,17 @@ _COLUMNS = (
     ("Name", "name"),
     ("Price", "price"),
     ("Chg%", "chg"),
+)
+
+#: (header, column key) pairs for the MA-confluence signals panel.
+_SIGNAL_COLUMNS = (
+    ("代码", "code"),
+    ("名称", "name"),
+    ("周期", "period"),
+    ("方向", "side"),
+    ("触及", "touched"),
+    ("距MA20", "dist20"),
+    ("距MA60", "dist60"),
 )
 
 #: nanhua kline domain used when fetching futures bars/stats. Any of the
@@ -738,6 +760,7 @@ _PERIOD_BAR_DAYS: dict[str, float] = {
     "15m": 15 / _TRADING_MINUTES_PER_DAY,
     "30m": 30 / _TRADING_MINUTES_PER_DAY,
     "60m": 60 / _TRADING_MINUTES_PER_DAY,
+    "2h": 120 / _TRADING_MINUTES_PER_DAY,
     "1d": 1.0,
 }
 
@@ -750,6 +773,62 @@ _MOM_BADGE_STYLE = {
     mom.WEAK: "dim",
     mom.FLAT: "",
 }
+
+
+#: MA-confluence signal panel cadence and gates. The scan re-fetches klines and
+#: recomputes the per-bar confluence on its own timer, independent of the
+#: rolling-bar indicator pipeline.
+_SIGNAL_SCAN_INTERVAL = 5.0
+#: Timeframes offered in the signal-period picker (``d``): core-data freq ->
+#: (display label, seed/fetch window). Deliberately independent of the momentum
+#: periods — signals drop the daily line but add 1min and 120min (the ``2h``
+#: freq). Each window comfortably warms MA60 (≥ 61 bars) at that interval.
+_SIGNAL_PERIOD_META: dict[str, tuple[str, str]] = {
+    "1m": ("1min", _MOM_SEED_START),
+    "5m": ("5min", "-10d"),
+    "15m": ("15min", "-20d"),
+    "30m": ("30min", "-40d"),
+    "60m": ("60min", "-90d"),
+    "2h": ("120min", "-180d"),
+}
+#: Periods offered in the signal-period picker, in canonical order.
+_SIGNAL_SUPPORTED_PERIODS = tuple(_SIGNAL_PERIOD_META)
+#: Bars a code must dwell/clear before the same setup may re-toast — mirrors the
+#: backtest de-bounce so a code hugging its MA does not spam notifications.
+_SIGNAL_COOLDOWN_BARS = 4
+#: Human labels for the two sides, used in the panel and toasts.
+_SIGNAL_SIDE_LABEL = {"buy": "买入", "sell": "卖出"}
+_SIGNAL_SIDE_STYLE = {"buy": "red", "sell": "green"}
+
+
+def _scan_confluence(
+    codes: list[str],
+    period: str,
+    market: str | None,
+    band: float,
+    theta: float,
+    touch_tol: float,
+) -> dict[str, MaConfluence]:
+    """Fetch klines for ``codes`` at ``period`` and compute the confluence signal.
+
+    One batched ``core_data.batch_klines`` call (routed to whichever backend
+    core-data has registered) feeds :func:`compute_ma_confluence` per code. Codes
+    the backend omits, or whose frame is too short/degenerate, are simply absent
+    from the result. Runs off the UI thread.
+    """
+    if not codes:
+        return {}
+    _label, start = _SIGNAL_PERIOD_META.get(period, _SIGNAL_PERIOD_META["1m"])
+    try:
+        frames = batch_klines(codes, period, start=start, **_market_kw(market))
+    except Exception:
+        return {}
+    out: dict[str, MaConfluence] = {}
+    for code, df in frames.items():
+        sig = compute_ma_confluence(df, band=band, theta=theta, touch_tol=touch_tol)
+        if sig is not None:
+            out[code] = sig
+    return out
 
 
 def _momentum_sort_key(window: list[float]) -> float:
@@ -1165,6 +1244,265 @@ def _compute_detail_stats(
     }
 
 
+class ConfluenceDetailScreen(ModalScreen[None]):
+    """Popup breaking down one MA-confluence setup.
+
+    Shows the side, which MA line price is touching, the MA20/MA60 values and
+    slopes, and price's distance to each — the confluence that armed the signal.
+    This is a swing-hold setup (the backtested edge grows over the holding
+    horizon), not a scalp; the copy frames it that way.
+    """
+
+    CSS = """
+    ConfluenceDetailScreen {
+        align: center middle;
+    }
+    #conf-dialog {
+        width: 72;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #conf-title {
+        height: 1;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #conf-body {
+        height: auto;
+    }
+    #conf-close {
+        margin-top: 1;
+        width: 100%;
+    }
+    """
+    BINDINGS = [Binding("escape", "close", "返回")]
+
+    def __init__(
+        self, code: str, name: str, period_label: str, sig: MaConfluence
+    ) -> None:
+        super().__init__()
+        self._code = code
+        self._name = name
+        self._period_label = period_label
+        self._sig = sig
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="conf-dialog"):
+            yield Static(id="conf-title")
+            yield Static(id="conf-body")
+            yield Button("关闭", id="conf-close")
+
+    def on_mount(self) -> None:
+        side = self._sig.side
+        side_label = _SIGNAL_SIDE_LABEL.get(side or "", "-")
+        side_style = _SIGNAL_SIDE_STYLE.get(side or "", "white")
+        title = (
+            f"{self._code}  {_clean_name(self._name)}  "
+            f"[{side_style}]{side_label}信号[/{side_style}]"
+        )
+        self.query_one("#conf-title", Static).update(Text.from_markup(title))
+
+        s = self._sig
+        touched = {"ma20": "MA20", "ma60": "MA60"}.get(s.touched or "", "-")
+        table = Table(
+            box=SIMPLE_HEAD,
+            padding=(0, 1),
+            expand=False,
+            title="均线合流",
+            title_style="bold",
+            title_justify="left",
+        )
+        table.add_column("", justify="left")
+        table.add_column("MA20", justify="right")
+        table.add_column("MA60", justify="right")
+        table.add_row("均值", _fmt(s.ma20, 3), _fmt(s.ma60, 3))
+        table.add_row("角度", _angle_part(s.angle20), _angle_part(s.angle60))
+        table.add_row(
+            "距离%",
+            _fmt(s.dist20) if s.dist20 is not None else "-",
+            _fmt(s.dist60) if s.dist60 is not None else "-",
+        )
+
+        header = Text.from_markup(
+            f"[bold]{self._period_label}[/bold]  现价 {_fmt(s.close, 3)}  "
+            f"触及 [{side_style}]{touched}[/{side_style}]  "
+            f"时间 {s.as_of}"
+        )
+        params = Text.from_markup(
+            f"[dim]参数 · band ±{s.band:g}% · θ {s.theta:g}° · "
+            f"touch {s.touch_tol:g}%[/dim]"
+        )
+        body = RenderGroup(header, table, params)
+        self.query_one("#conf-body", Static).update(body)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "conf-close":
+            self.dismiss(None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class SignalKnobsPrompt(ModalScreen[tuple[float, float, float] | None]):
+    """Centered popup to adjust the confluence band (%), angle threshold (°) and
+    touch tolerance (%).
+
+    Pre-fills the current values; ``Enter`` on any field submits all three,
+    clamped to sane ranges; ``Esc`` cancels. Non-numeric input keeps the field
+    open.
+    """
+
+    CSS = """
+    SignalKnobsPrompt {
+        align: center middle;
+    }
+    #knobs-dialog {
+        width: 44;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #knobs-title {
+        height: auto;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #knobs-dialog Input { margin-bottom: 1; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    def __init__(self, band: float, theta: float, touch_tol: float) -> None:
+        super().__init__()
+        self._band = band
+        self._theta = theta
+        self._touch_tol = touch_tol
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="knobs-dialog"):
+            yield Static("均线合流参数", id="knobs-title")
+            yield Input(
+                value=f"{self._band:g}",
+                placeholder="band %",
+                type="number",
+                id="knobs-band",
+            )
+            yield Input(
+                value=f"{self._theta:g}",
+                placeholder="angle °",
+                type="number",
+                id="knobs-theta",
+            )
+            yield Input(
+                value=f"{self._touch_tol:g}",
+                placeholder="touch %",
+                type="number",
+                id="knobs-touch",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#knobs-band", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._submit()
+
+    def _submit(self) -> None:
+        try:
+            band = float(self.query_one("#knobs-band", Input).value.strip())
+            theta = float(self.query_one("#knobs-theta", Input).value.strip())
+            touch_tol = float(self.query_one("#knobs-touch", Input).value.strip())
+        except (TypeError, ValueError):
+            return  # keep the fields open on bad input
+        band = max(0.05, min(5.0, band))
+        theta = max(0.0, min(89.0, theta))
+        touch_tol = max(0.0, min(5.0, touch_tol))
+        self.dismiss((band, theta, touch_tol))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SignalPeriodPicker(ModalScreen[set[str] | None]):
+    """Centered multi-select popup for the timeframes the signal scan monitors.
+
+    Every supported period is a checkbox row; selecting a row (Enter / click)
+    toggles it without closing, so several timeframes can be watched at once.
+    ``Esc`` (or 完成) commits the chosen set — an empty set monitors nothing.
+    Mirrors ``IndicatorPicker`` so the interaction feels the same.
+    """
+
+    _CHECKED = "●"
+    _UNCHECKED = "○"
+
+    CSS = """
+    SignalPeriodPicker {
+        align: center middle;
+    }
+    #sig-period-dialog {
+        width: 32;
+        height: auto;
+        max-height: 80%;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #sig-period-title {
+        height: auto;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #sig-period-list {
+        height: auto;
+        max-height: 20;
+    }
+    """
+    BINDINGS = [Binding("escape", "done", "完成")]
+
+    def __init__(self, current: set[str]) -> None:
+        super().__init__()
+        self._selected: set[str] = set(current)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sig-period-dialog"):
+            yield Static("监控周期（回车切换 · Esc 完成）", id="sig-period-title")
+            yield OptionList(id="sig-period-list")
+
+    def on_mount(self) -> None:
+        self._populate(highlighted=0)
+        self.query_one("#sig-period-list", OptionList).focus()
+
+    def _populate(self, highlighted: int | None = None) -> None:
+        """(Re)build the checkbox rows, preserving the highlighted position."""
+        option_list = self.query_one("#sig-period-list", OptionList)
+        if highlighted is None:
+            highlighted = option_list.highlighted or 0
+        option_list.clear_options()
+        for freq in _SIGNAL_SUPPORTED_PERIODS:
+            mark = self._CHECKED if freq in self._selected else self._UNCHECKED
+            label = _SIGNAL_PERIOD_META[freq][0]
+            option_list.add_option(Option(f"  {mark} {label}", id=freq))
+        option_list.highlighted = highlighted
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        freq = event.option.id
+        if freq in self._selected:
+            self._selected.discard(freq)
+        else:
+            self._selected.add(freq)
+        option_list = self.query_one("#sig-period-list", OptionList)
+        self._populate(highlighted=option_list.highlighted)
+
+    def action_done(self) -> None:
+        self.dismiss({p for p in _SIGNAL_SUPPORTED_PERIODS if p in self._selected})
+
+
 class PortfolioApp(App):
     """Live watch table for a selectable slice of the user's portfolio."""
 
@@ -1173,12 +1511,21 @@ class PortfolioApp(App):
     #topbar Button { height: 3; margin: 0 1 0 0; }
     #status { height: 1; color: $text-muted; }
     DataTable { height: 1fr; }
+    #signals-panel { dock: bottom; height: 12; display: none; }
+    #signals-panel.on { display: block; }
+    #signals-title { height: 1; color: $text-muted; }
+    #signals { height: 1fr; }
     """
     BINDINGS = [
         Binding("r", "refresh", "刷新"),
         Binding("i", "indicator", "指标"),
         Binding("p", "period", "周期"),
         Binding("n", "swing_n", "N"),
+        Binding("s", "signals", "信号"),
+        Binding("d", "signal_periods", "信号周期"),
+        Binding("g", "signal_knobs", "信号参数"),
+        Binding("x", "signal_delete", "删除信号"),
+        Binding("c", "signal_clear", "清空信号"),
         Binding("q", "quit", "退出"),
         Binding("ctrl+q", "quit", "退出", show=False),
     ]
@@ -1264,6 +1611,41 @@ class PortfolioApp(App):
         self._swing: dict[str, tuple[float | None, float | None]] = {}
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
+        #: MA-confluence signal panel state. Off by default (opt-in via ``s``).
+        #: The panel monitors any number of user-picked timeframes at once, so
+        #: every signal map is keyed by ``(period, code)``. ``_signals`` holds the
+        #: latest firing setup; ``_sig_side`` / ``_sig_last_toast`` drive the
+        #: rising-edge + cooldown de-bounce so a code hugging its MA toasts once,
+        #: not every scan.
+        self._signals_on: bool = False
+        self._signals: dict[tuple[str, str], MaConfluence] = {}
+        self._sig_side: dict[tuple[str, str], str | None] = {}
+        self._sig_last_toast: dict[tuple[str, str], pd.Timestamp] = {}
+        #: ``(period, code)`` pairs the user dismissed/cleared from the panel.
+        #: A dismissed entry is hidden and won't re-toast until its setup clears
+        #: (drops out of a scan), at which point it re-arms and can reappear.
+        self._sig_dismissed: set[tuple[str, str]] = set()
+        self._sig_scanning: bool = False
+        #: Timeframes the signal scan monitors (user-selectable via ``d``); each
+        #: is scanned independently. Restored from the last run when the saved
+        #: timeframes are still servable, else defaults to the active period (or
+        #: the shortest supported one).
+        _saved_periods = [
+            p for p in load_last_signal_periods() if p in _SIGNAL_SUPPORTED_PERIODS
+        ]
+        self._sig_periods: set[str] = set(_saved_periods) or {
+            self._period
+            if self._period in _SIGNAL_SUPPORTED_PERIODS
+            else _SIGNAL_SUPPORTED_PERIODS[0]
+        }
+        #: Tunable confluence knobs, restored from the last run when saved, else
+        #: the backtest defaults. Adjustable at runtime.
+        _saved_knobs = load_last_signal_knobs()
+        self._sig_band, self._sig_theta, self._sig_touch_tol = (
+            _saved_knobs
+            if _saved_knobs is not None
+            else (DEFAULT_BAND, DEFAULT_THETA, DEFAULT_TOUCH_TOL)
+        )
 
     def _period_label(self) -> str:
         """Display label for the active period (e.g. ``1m`` -> ``1min``)."""
@@ -1354,6 +1736,12 @@ class PortfolioApp(App):
                 label = f"{label} ↕"
             table.add_column(label, key=key)
         yield table
+        with Vertical(id="signals-panel"):
+            yield Static("均线合流信号", id="signals-title")
+            signals = DataTable(id="signals", zebra_stripes=True, cursor_type="row")
+            for label, key in _SIGNAL_COLUMNS:
+                signals.add_column(label, key=key)
+            yield signals
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -1364,6 +1752,8 @@ class PortfolioApp(App):
         # the rolling buffers from the authoritative kline source (design D5).
         self.set_interval(_MOM_RECOMPUTE_INTERVAL, self._drain_momentum)
         self.set_interval(_MOM_CORRECT_INTERVAL, self._correct_bars)
+        # MA-confluence signal scan (opt-in; the worker no-ops while off).
+        self.set_interval(_SIGNAL_SCAN_INTERVAL, self._scan_signals)
 
     async def on_unmount(self) -> None:
         if self._feed is not None:
@@ -1481,8 +1871,23 @@ class PortfolioApp(App):
             self.action_refresh()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        """Open the per-instrument detail screen for the clicked row."""
+        """Open the per-instrument detail screen for the clicked row.
+
+        Routes by table: the signals panel opens the confluence breakdown, the
+        main watch table opens the full instrument detail.
+        """
         code = event.row_key.value
+        if event.data_table.id == "signals":
+            period, _, sig_code = code.partition(":")
+            sig = self._signals.get((period, sig_code))
+            item = next((it for it in self._items if it.code == sig_code), None)
+            if sig is not None and sig.side is not None:
+                name = item.name if item is not None else sig_code
+                label = _SIGNAL_PERIOD_META.get(period, (period,))[0]
+                self.push_screen(
+                    ConfluenceDetailScreen(sig_code, name, label, sig)
+                )
+            return
         item = next((it for it in self._items if it.code == code), None)
         if item is not None:
             self.push_screen(DetailScreen(item))
@@ -2176,6 +2581,233 @@ class PortfolioApp(App):
             await self._seed_bars()
         finally:
             self._correcting = False
+
+    # -- MA-confluence signal panel -----------------------------------------
+
+    def action_signals(self) -> None:
+        """Toggle the MA-confluence signals panel (opt-in)."""
+        self._signals_on = not self._signals_on
+        panel = self.query_one("#signals-panel", Vertical)
+        panel.set_class(self._signals_on, "on")
+        if self._signals_on:
+            # The worker renders the title as it starts; no need to repaint here.
+            self.run_worker(self._scan_signals())
+        else:
+            # Clear de-bounce/dismissals so re-opening re-toasts fresh entries.
+            self._sig_side.clear()
+            self._sig_last_toast.clear()
+            self._sig_dismissed.clear()
+
+    def action_signal_knobs(self) -> None:
+        """Open the confluence band/θ/touch knobs prompt (a no-op unless useful)."""
+        self.push_screen(
+            SignalKnobsPrompt(self._sig_band, self._sig_theta, self._sig_touch_tol),
+            self._on_signal_knobs_dismissed,
+        )
+
+    def _on_signal_knobs_dismissed(
+        self, value: tuple[float, float, float] | None
+    ) -> None:
+        """Apply new band/θ/touch knobs (rescans if the panel is open)."""
+        if value is None:
+            return
+        band, theta, touch_tol = value
+        if (
+            band == self._sig_band
+            and theta == self._sig_theta
+            and touch_tol == self._sig_touch_tol
+        ):
+            return
+        self._sig_band = band
+        self._sig_theta = theta
+        self._sig_touch_tol = touch_tol
+        save_last_signal_knobs(band, theta, touch_tol)
+        # New knobs invalidate the current de-bounce; re-arm all codes.
+        self._sig_side.clear()
+        self._sig_dismissed.clear()
+        if self._signals_on:
+            # The worker renders the title as it starts; no need to repaint here.
+            self.run_worker(self._scan_signals())
+
+    def action_signal_periods(self) -> None:
+        """Open the multi-select picker for the timeframes the scan monitors."""
+        self.push_screen(
+            SignalPeriodPicker(self._sig_periods),
+            self._on_signal_periods_dismissed,
+        )
+
+    def _on_signal_periods_dismissed(self, value: set[str] | None) -> None:
+        """Adopt the new monitored-period set (rescans if the panel is open)."""
+        if value is None or value == self._sig_periods:
+            return
+        self._sig_periods = value
+        save_last_signal_periods(
+            [p for p in _SIGNAL_SUPPORTED_PERIODS if p in value]
+        )
+        # Changing the watched timeframes invalidates the de-bounce; re-arm.
+        self._sig_side.clear()
+        self._sig_last_toast.clear()
+        self._sig_dismissed.clear()
+        if self._signals_on:
+            # The worker renders the title as it starts; no need to repaint here.
+            self.run_worker(self._scan_signals())
+
+    def _active_signal_periods(self) -> list[str]:
+        """Selected, servable timeframes in canonical order."""
+        return [p for p in _SIGNAL_SUPPORTED_PERIODS if p in self._sig_periods]
+
+    def _render_signals_title(self) -> None:
+        """Update the panel header with the monitored periods and knobs."""
+        periods = self._active_signal_periods()
+        if not periods:
+            text = "[dim]均线合流信号 · 未选择周期（按 d 选择监控周期）[/dim]"
+        else:
+            labels = "、".join(_SIGNAL_PERIOD_META[p][0] for p in periods)
+            text = (
+                f"均线合流信号 · {labels} · "
+                f"band ±{self._sig_band:g}% · θ {self._sig_theta:g}° · "
+                f"touch {self._sig_touch_tol:g}%"
+            )
+        self.query_one("#signals-title", Static).update(Text.from_markup(text))
+
+    async def _scan_signals(self) -> None:
+        """Rescan the watchlist across every monitored timeframe (off-thread)."""
+        if not self._signals_on or self._sig_scanning:
+            return
+        self._render_signals_title()
+        periods = self._active_signal_periods()
+        if not periods or not self._items:
+            self._signals.clear()
+            self._render_signals_panel()
+            return
+        self._sig_scanning = True
+        try:
+            codes = [it.code for it in list(self._items)]
+            market = _FUTURES_KLINE_MARKET if self._futures_mode else None
+            firing: dict[tuple[str, str], MaConfluence] = {}
+            for period in periods:
+                found = await asyncio.to_thread(
+                    _scan_confluence,
+                    codes,
+                    period,
+                    market,
+                    self._sig_band,
+                    self._sig_theta,
+                    self._sig_touch_tol,
+                )
+                for code, sig in found.items():
+                    if sig.side is not None:
+                        firing[(period, code)] = sig
+        finally:
+            self._sig_scanning = False
+        # Drop de-bounce state for (period, code) pairs no longer watched so both
+        # maps stay bounded; re-arm still-watched pairs that cleared.
+        watched = {(p, c) for p in periods for c in codes}
+        self._sig_side = {k: v for k, v in self._sig_side.items() if k in watched}
+        self._sig_last_toast = {
+            k: v for k, v in self._sig_last_toast.items() if k in watched
+        }
+        for key in list(self._sig_side):
+            if key not in firing:
+                self._sig_side[key] = None
+        # A dismissed setup that has since cleared re-arms (drops out of the
+        # dismissed set) so it can reappear the next time it forms.
+        self._sig_dismissed &= set(firing)
+        visible = {k: v for k, v in firing.items() if k not in self._sig_dismissed}
+        self._signals = visible
+        self._debounce_and_toast(visible)
+        self._render_signals_panel()
+
+    def action_signal_delete(self) -> None:
+        """Dismiss the highlighted signal row until its setup re-forms."""
+        if not self._signals_on:
+            return
+        table = self.query_one("#signals", DataTable)
+        if table.row_count == 0:
+            return
+        try:
+            row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
+        except Exception:
+            return
+        raw = row_key.value
+        if not raw:
+            return
+        period, _, code = raw.partition(":")
+        self._sig_dismissed.add((period, code))
+        self._signals.pop((period, code), None)
+        self._render_signals_panel()
+
+    def action_signal_clear(self) -> None:
+        """Dismiss every currently-shown signal (they re-arm once they clear)."""
+        if not self._signals_on or not self._signals:
+            return
+        self._sig_dismissed |= set(self._signals)
+        self._signals = {}
+        self._render_signals_panel()
+
+    def _debounce_and_toast(
+        self, firing: dict[tuple[str, str], MaConfluence]
+    ) -> None:
+        """Toast fresh entries once (rising edge + per-period bar cooldown)."""
+        for (period, code), sig in firing.items():
+            cooldown = _SIGNAL_COOLDOWN_BARS * _PERIOD_BAR_DAYS.get(period, 0.0)
+            cooldown_delta = pd.Timedelta(days=cooldown) if cooldown > 0 else None
+            key = (period, code)
+            prev = self._sig_side.get(key)
+            self._sig_side[key] = sig.side
+            if prev == sig.side:
+                continue  # still in the same setup zone — no repeat toast
+            last = self._sig_last_toast.get(key)
+            if (
+                cooldown_delta is not None
+                and last is not None
+                and isinstance(sig.as_of, pd.Timestamp)
+                and sig.as_of - last < cooldown_delta
+            ):
+                continue  # within the re-arm cooldown
+            if isinstance(sig.as_of, pd.Timestamp):
+                self._sig_last_toast[key] = sig.as_of
+            self._toast_signal(code, period, sig)
+
+    def _toast_signal(self, code: str, period: str, sig: MaConfluence) -> None:
+        """Raise a single toast for a freshly-formed setup."""
+        item = next((it for it in self._items if it.code == code), None)
+        name = _clean_name(item.name) if item is not None else code
+        side_label = _SIGNAL_SIDE_LABEL.get(sig.side or "", "")
+        touched = {"ma20": "MA20", "ma60": "MA60"}.get(sig.touched or "", "均线")
+        label = _SIGNAL_PERIOD_META.get(period, (period,))[0]
+        self.notify(
+            f"{code} {name} 回抽{touched}",
+            title=f"{side_label}信号 · {label}",
+            severity="warning" if sig.side == "sell" else "information",
+        )
+
+    def _render_signals_panel(self) -> None:
+        """Rebuild the signals table from the latest firing setups."""
+        table = self.query_one("#signals", DataTable)
+        table.clear()
+        by_code = {it.code: it for it in self._items}
+        order = {p: i for i, p in enumerate(_SIGNAL_SUPPORTED_PERIODS)}
+        rows = sorted(
+            (kv for kv in self._signals.items() if kv[1].side is not None),
+            key=lambda kv: (order.get(kv[0][0], 99), kv[0][1]),
+        )
+        for (period, code), sig in rows:
+            item = by_code.get(code)
+            name = _clean_name(item.name) if item is not None else code
+            style = _SIGNAL_SIDE_STYLE.get(sig.side or "", "white")
+            side_txt = Text(_SIGNAL_SIDE_LABEL.get(sig.side or "", "-"), style=style)
+            touched = {"ma20": "MA20", "ma60": "MA60"}.get(sig.touched or "", "-")
+            table.add_row(
+                code,
+                name,
+                _SIGNAL_PERIOD_META.get(period, (period,))[0],
+                side_txt,
+                touched,
+                _fmt(sig.dist20) if sig.dist20 is not None else "-",
+                _fmt(sig.dist60) if sig.dist60 is not None else "-",
+                key=f"{period}:{code}",
+            )
 
     def _render_indicator_cells(self, web_code: str) -> None:
         """Paint every active indicator's cell for this code from cached state."""

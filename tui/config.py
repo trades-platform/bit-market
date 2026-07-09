@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -320,5 +321,73 @@ def save_last_swing_n(n: int, path: Path | None = None) -> None:
     """Persist the 涨跌幅 lookback N (best-effort; failures are ignored)."""
     path = default_state_path() if path is None else path
     _save_state({"swing_n": n}, path)
+
+
+#: Bounds for the signal-scan knobs (mirror ``SignalKnobsPrompt`` clamps).
+SIGNAL_BAND_MIN, SIGNAL_BAND_MAX = 0.05, 5.0
+SIGNAL_THETA_MIN, SIGNAL_THETA_MAX = 0.0, 89.0
+SIGNAL_TOUCH_MIN, SIGNAL_TOUCH_MAX = 0.0, 5.0
+
+
+def load_last_signal_periods(path: Path | None = None) -> list[str]:
+    """Return the monitored signal timeframes saved on the previous run.
+
+    The list is returned raw (order preserved, deduplicated) so the caller can
+    filter it against the currently-supported signal periods — a stored period
+    that has since been removed is simply dropped. Returns ``[]`` when unset.
+    """
+    path = default_state_path() if path is None else path
+    raw = _load_state(path).get("signal_periods")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item not in out:
+            out.append(item)
+    return out
+
+
+def save_last_signal_periods(
+    periods: Iterable[str], path: Path | None = None
+) -> None:
+    """Persist the monitored signal timeframes (best-effort; failures ignored)."""
+    path = default_state_path() if path is None else path
+    ordered = [p for p in periods if isinstance(p, str)]
+    _save_state({"signal_periods": ordered}, path)
+
+
+def load_last_signal_knobs(
+    path: Path | None = None,
+) -> tuple[float, float, float] | None:
+    """Return ``(band, theta, touch_tol)`` saved last run, clamped to bounds.
+
+    Returns ``None`` when unset or malformed so the caller can fall back to the
+    backtest defaults.
+    """
+    path = default_state_path() if path is None else path
+    raw = _load_state(path).get("signal_knobs")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        band = float(raw["band"])
+        theta = float(raw["theta"])
+        touch_tol = float(raw["touch_tol"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    band = max(SIGNAL_BAND_MIN, min(SIGNAL_BAND_MAX, band))
+    theta = max(SIGNAL_THETA_MIN, min(SIGNAL_THETA_MAX, theta))
+    touch_tol = max(SIGNAL_TOUCH_MIN, min(SIGNAL_TOUCH_MAX, touch_tol))
+    return band, theta, touch_tol
+
+
+def save_last_signal_knobs(
+    band: float, theta: float, touch_tol: float, path: Path | None = None
+) -> None:
+    """Persist the signal-scan knobs (best-effort; failures are ignored)."""
+    path = default_state_path() if path is None else path
+    _save_state(
+        {"signal_knobs": {"band": band, "theta": theta, "touch_tol": touch_tol}},
+        path,
+    )
 
 
