@@ -153,6 +153,54 @@ async def test_toast_repeats_on_each_new_bar(app, monkeypatch):
         assert len(toasts) == 3
 
 
+def test_drop_forming_bar_trims_unclosed_tail():
+    # Last bar starts "now", so its 1-minute interval has not elapsed → forming.
+    # "now" is Beijing wall-clock, matching the pinned UTC+8 comparison so the
+    # test is independent of the host's local timezone.
+    now = pd.Timestamp.now(tz=appmod._CN_TZ).tz_localize(None)
+    idx = pd.DatetimeIndex([now - pd.Timedelta(minutes=m) for m in (4, 3, 2, 1, 0)])
+    df = pd.DataFrame({"close": range(5)}, index=idx)
+    trimmed = appmod._drop_forming_bar(df)
+    assert len(trimmed) == 4
+    assert trimmed.index[-1] == idx[-2]
+
+
+def test_drop_forming_bar_keeps_closed_tail():
+    # Last bar closed 5 minutes ago → its interval has elapsed, so it stays.
+    now = pd.Timestamp.now(tz=appmod._CN_TZ).tz_localize(None)
+    idx = pd.DatetimeIndex([now - pd.Timedelta(minutes=m) for m in (9, 8, 7, 6, 5)])
+    df = pd.DataFrame({"close": range(5)}, index=idx)
+    kept = appmod._drop_forming_bar(df)
+    assert len(kept) == 5
+
+
+def test_drop_forming_bar_pins_beijing_time(monkeypatch):
+    # Naive Beijing timestamps must be judged against a Beijing clock, not the
+    # host's. Simulate a UTC host (8h behind) and confirm a bar that already
+    # closed in Beijing is still kept (not mis-trimmed as "forming").
+    beijing_now = pd.Timestamp.now(tz=appmod._CN_TZ).tz_localize(None)
+    idx = pd.DatetimeIndex(
+        [beijing_now - pd.Timedelta(minutes=m) for m in (9, 8, 7, 6, 5)]
+    )
+    df = pd.DataFrame({"close": range(5)}, index=idx)
+
+    real_now = pd.Timestamp.now
+
+    def fake_now(tz=None):
+        if tz is appmod._CN_TZ:
+            return real_now(tz=appmod._CN_TZ)
+        # A UTC host clock: 8h behind Beijing wall-clock.
+        return real_now() - pd.Timedelta(hours=8)
+
+    monkeypatch.setattr(pd.Timestamp, "now", staticmethod(fake_now))
+    kept = appmod._drop_forming_bar(df)
+    assert len(kept) == 5
+
+
+def test_drop_forming_bar_ignores_non_datetime_index():
+    df = pd.DataFrame({"close": range(3)})  # RangeIndex → left untouched
+    assert appmod._drop_forming_bar(df) is df
+
 
 async def test_unsupported_period_skips_scan(app, monkeypatch):
     calls: list[tuple] = []

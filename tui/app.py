@@ -17,6 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time as dt_time
+from datetime import timedelta, timezone
 from typing import Any
 
 import pandas as pd
@@ -865,6 +866,53 @@ _SIGNAL_SUPPORTED_PERIODS = tuple(_SIGNAL_PERIOD_META)
 _SIGNAL_SIDE_LABEL = {"buy": "买入", "sell": "卖出"}
 _SIGNAL_SIDE_STYLE = {"buy": "red", "sell": "green"}
 
+#: China Standard Time (UTC+8, no DST). Kline timestamps are Beijing wall-clock;
+#: pinning the "now" comparison to this offset keeps the forming-bar check
+#: correct even when the host process runs in another timezone (e.g. a UTC box).
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _drop_forming_bar(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Trim a still-forming trailing bar so signals evaluate a *closed* bar.
+
+    Some backends append the current, not-yet-closed period as the last row and
+    keep advancing its timestamp. Left in, that lets a persisting setup re-toast
+    on every scan — including long after the session closes, when the synthetic
+    bar's timestamp drifts toward ``now`` while nothing has actually traded (the
+    de-bounce keys on the bar timestamp, so a drifting one reads as an endless
+    stream of "new bars"). A bar counts as forming when the wall clock has not
+    yet reached the end of its interval (``now < bar_start + interval``); the
+    interval is the frame's smallest positive spacing (the true bar width, so
+    lunch/overnight gaps don't inflate it). Bars are assumed open-labelled (the
+    index marks each bar's start).
+
+    The "now" clock is pinned to **Beijing time (UTC+8)** rather than the host's
+    local timezone: kline timestamps are Beijing wall-clock, so a UTC (or other)
+    host must not compare them against its own clock — that would skew the
+    forming/closed judgement by the offset. A naive index is treated as Beijing
+    wall-clock; a tz-aware index is compared in its own zone.
+    """
+    if df is None or len(df) < 2:
+        return df
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return df
+    idx = df.index
+    gaps = idx[1:] - idx[:-1]
+    positive = gaps[gaps > pd.Timedelta(0)]
+    if len(positive) == 0:
+        return df
+    interval = positive.min()
+    if idx.tz is None:
+        # Naive timestamps are Beijing wall-clock; compare against the same wall
+        # clock (strip tz after pinning to UTC+8) so a non-CST host doesn't skew
+        # the judgement.
+        now = pd.Timestamp.now(tz=_CN_TZ).tz_localize(None)
+    else:
+        now = pd.Timestamp.now(tz=idx.tz)
+    if now < idx[-1] + interval:
+        return df.iloc[:-1]
+    return df
+
 
 def _scan_confluence(
     codes: list[str],
@@ -878,9 +926,11 @@ def _scan_confluence(
     """Fetch klines for ``codes`` at ``period`` and compute the confluence signal.
 
     One batched ``core_data.batch_klines`` call (routed to whichever backend
-    core-data has registered) feeds :func:`compute_ma_confluence` per code. Codes
-    the backend omits, or whose frame is too short/degenerate, are simply absent
-    from the result. Runs off the UI thread.
+    core-data has registered) feeds :func:`compute_ma_confluence` per code, after
+    a still-forming trailing bar is trimmed (see :func:`_drop_forming_bar`) so
+    the signal reflects the latest *closed* bar and stops re-toasting once the
+    session closes. Codes the backend omits, or whose frame is too
+    short/degenerate, are simply absent from the result. Runs off the UI thread.
     """
     if not codes:
         return {}
@@ -892,7 +942,7 @@ def _scan_confluence(
     out: dict[str, MaConfluence] = {}
     for code, df in frames.items():
         sig = compute_ma_confluence(
-            df,
+            _drop_forming_bar(df),
             band=band,
             theta=theta,
             touch_tol=touch_tol,
