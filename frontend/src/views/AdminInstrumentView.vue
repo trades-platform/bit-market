@@ -210,9 +210,12 @@ watch([newCode, activeType], () => {
 })
 
 // Groups are type-scoped, so a pending selection becomes invalid when the active
-// type changes; clear it so we never assign to a group of the wrong type.
+// type changes; clear it so we never assign to a group of the wrong type. The
+// code/name draft is type-specific too, so reset the whole add form.
 watch(activeType, () => {
   newGroupId.value = ""
+  newCode.value = ""
+  newName.value = ""
 })
 
 const editingId = ref<number | null>(null)
@@ -466,7 +469,8 @@ async function handleCreate() {
     const groupId = Number(newGroupId.value)
     newCode.value = ""
     newName.value = ""
-    newGroupId.value = ""
+    // Keep the selected group so consecutive adds default to the same group
+    // (it only resets when the active type changes; see the watcher above).
     // The instrument already exists; surface a group-assignment failure without
     // discarding the successful create, and always refresh the list afterwards.
     if (groupId) {
@@ -489,7 +493,6 @@ async function handleCreate() {
           await addInstrumentToGroup(groupId, existing.id)
           newCode.value = ""
           newName.value = ""
-          newGroupId.value = ""
           await loadAll()
           return
         } catch (groupErr) {
