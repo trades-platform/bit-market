@@ -690,6 +690,12 @@ function cellColor(leaf: LeafColumn, v: number): string {
           </svg>
           图片墙
         </button>
+        <BatchGroupAssignBar
+          v-if="view === 'screen' && hasRun && rows.length && showBatch"
+          :type="'futures'"
+          :selected="selectedItems"
+          @assigned="clearSelection"
+        />
       </div>
       <span v-if="view === 'screen' && hasRun" class="text-sm text-gray-500">
         命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
@@ -718,11 +724,6 @@ function cellColor(leaf: LeafColumn, v: number): string {
     <p v-else-if="view === 'screen' && screenError && hasRun" class="mt-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">
       {{ screenError }}
     </p>
-
-    <!-- Batch add-to-group action bar (desktop/tablet only) -->
-    <div v-if="view === 'screen' && hasRun && rows.length && showBatch" class="mt-3 flex flex-wrap items-center gap-3">
-      <BatchGroupAssignBar :type="'futures'" :selected="selectedItems" @assigned="clearSelection" />
-    </div>
 
     <!-- Catalog list -->
     <section v-if="view === 'catalog'" class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">

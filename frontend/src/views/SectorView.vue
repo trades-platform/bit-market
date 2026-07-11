@@ -674,6 +674,12 @@ watch(category, (cat) => loadBoards(cat))
         </svg>
         图片墙
       </button>
+      <BatchGroupAssignBar
+        v-if="view === 'screen' && hasRun && rows.length && showBatch"
+        :type="'sector'"
+        :selected="selectedItems"
+        @assigned="clearSelection"
+      />
       <input
         v-model="filter"
         type="search"
@@ -748,9 +754,6 @@ watch(category, (cat) => loadBoards(cat))
       </div>
       <p v-if="error" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
       <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-        <div v-if="hasRun && rows.length && showBatch" class="flex flex-wrap items-center gap-3 border-b border-gray-100 px-3 py-2">
-          <BatchGroupAssignBar :type="'sector'" :selected="selectedItems" @assigned="clearSelection" />
-        </div>
         <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
           <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
             <tr>

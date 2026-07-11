@@ -747,6 +747,12 @@ function formatMomentum(v: number | null): string {
           </svg>
           图片墙
         </button>
+        <BatchGroupAssignBar
+          v-if="view === 'screen' && hasRun && filteredRows.length && showBatch"
+          :type="'etf'"
+          :selected="selectedItems"
+          @assigned="clearSelection"
+        />
         <div v-if="view === 'screen' && hasRun && rows.length" class="relative">
           <svg
             class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"
@@ -793,9 +799,6 @@ function formatMomentum(v: number | null): string {
 
     <!-- Results table -->
     <section v-if="view === 'screen'" class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-      <div v-if="hasRun && filteredRows.length && showBatch" class="flex flex-wrap items-center gap-3 border-b border-gray-100 px-3 py-2">
-        <BatchGroupAssignBar :type="'etf'" :selected="selectedItems" @assigned="clearSelection" />
-      </div>
       <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
