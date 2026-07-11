@@ -375,13 +375,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Settings: right rail on desktop, bottom sheet on mobile. -->
-    <div v-if="showSettings" class="fixed inset-0 z-40 md:inset-auto">
-      <!-- Mobile backdrop closes the sheet on tap. -->
-      <div class="absolute inset-0 bg-black/30 md:hidden" @click="showSettings = false" />
+    <!-- Settings: right rail on desktop, bottom sheet on mobile. Both panels are
+         positioned `fixed` to the viewport (the modal root has no transform, so
+         fixed resolves against the viewport). The previous `md:inset-auto`
+         wrapper collapsed to zero size on desktop, leaving the rail invisible —
+         hence "clicking the settings button did nothing". -->
+    <template v-if="showSettings">
+      <!-- Mobile backdrop closes the sheet on tap (desktop rail has none). -->
+      <div class="fixed inset-0 z-40 bg-black/30 md:hidden" @click="showSettings = false" />
 
       <div
-        class="absolute bottom-0 left-0 right-0 max-h-[70vh] overflow-y-auto rounded-t-xl border-t border-gray-200 bg-white p-4 shadow-lg md:bottom-0 md:left-auto md:right-0 md:top-0 md:max-h-none md:w-72 md:rounded-none md:border-l md:border-t-0 md:shadow-xl"
+        class="fixed bottom-0 left-0 right-0 z-40 max-h-[70vh] overflow-y-auto rounded-t-xl border-t border-gray-200 bg-white p-4 shadow-lg md:bottom-0 md:left-auto md:right-0 md:top-0 md:max-h-none md:w-72 md:rounded-none md:border-l md:border-t-0 md:shadow-xl"
       >
         <div class="mb-3 flex items-center justify-between">
           <p class="text-sm font-semibold text-gray-700">指标设置</p>
@@ -393,7 +397,7 @@ onBeforeUnmount(() => {
         </div>
         <IndicatorControls :config="config" />
       </div>
-    </div>
+    </template>
 
     <!-- Detail: interactive single-symbol modal on top. Navigating (A/D, ←/→)
          steps detailIndex through the wall's items; :key remounts on symbol
