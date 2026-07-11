@@ -23,8 +23,11 @@ import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
+import BatchGroupAssignBar from "../components/screening/BatchGroupAssignBar.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { useViewportTier } from "../composables/useViewportTier"
+import { useRowSelection } from "../composables/useRowSelection"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
 import ScreenConditionDialog from "../components/screening/ScreenConditionDialog.vue"
@@ -218,6 +221,12 @@ function toggleSort(key: string) {
     sortDir.value = "desc"
   }
 }
+
+// Batch add-to-group over the screening results (desktop/tablet only).
+const tier = useViewportTier()
+const showBatch = computed(() => tier.value !== "phone")
+const { isSelected, toggle, allSelected, toggleAll, clear: clearSelection, selectedItems } =
+  useRowSelection(sortedRows)
 function formatScore(v: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
@@ -739,9 +748,15 @@ watch(category, (cat) => loadBoards(cat))
       </div>
       <p v-if="error" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
       <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+        <div v-if="hasRun && rows.length && showBatch" class="flex flex-wrap items-center gap-3 border-b border-gray-100 px-3 py-2">
+          <BatchGroupAssignBar :type="'sector'" :selected="selectedItems" @assigned="clearSelection" />
+        </div>
         <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
           <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
             <tr>
+              <th v-if="showBatch" rowspan="2" class="w-10 px-3 py-3 text-center align-bottom">
+                <input type="checkbox" class="cursor-pointer" :checked="allSelected" title="全选 / 取消全选" @change="toggleAll" />
+              </th>
               <th rowspan="2" class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
               <th v-for="g in columnGroups" :key="g.screener" :colspan="g.leaves.length" class="border-l px-2 py-2 text-center font-medium sm:px-4" :class="groupStartKeys.has(g.leaves[0]?.key) ? 'border-l-gray-200' : ''">
                 {{ g.label }}
@@ -761,6 +776,9 @@ watch(category, (cat) => loadBoards(cat))
           </thead>
           <tbody>
             <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100 hover:bg-gray-50">
+              <td v-if="showBatch" class="w-10 px-3 py-2 text-center">
+                <input type="checkbox" class="cursor-pointer" :checked="isSelected(row.code)" @change="toggle(row.code)" />
+              </td>
               <td class="px-2 py-2 sm:px-4" :class="firstColCellClass">
                 <div class="flex items-center gap-2">
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(row.code)">{{ row.name }}</button>
@@ -774,7 +792,7 @@ watch(category, (cat) => loadBoards(cat))
               </td>
             </tr>
             <tr v-if="!rows.length">
-              <td :colspan="leafColumns.length + 1" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有命中的板块。" }}</td>
+              <td :colspan="leafColumns.length + (showBatch ? 2 : 1)" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有命中的板块。" }}</td>
             </tr>
           </tbody>
         </table>

@@ -12,8 +12,11 @@ import { runScreen as runScreenApi, type ScreenResult as ScreenResultRaw } from 
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
+import BatchGroupAssignBar from "../components/screening/BatchGroupAssignBar.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { useViewportTier } from "../composables/useViewportTier"
+import { useRowSelection } from "../composables/useRowSelection"
 import { percentBColorClass } from "../utils/percentB"
 import { listInstruments } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
@@ -332,6 +335,12 @@ function toggleSort(key: string) {
     sortDir.value = "desc"
   }
 }
+
+// Batch add-to-group over the screening results (desktop/tablet only).
+const tier = useViewportTier()
+const showBatch = computed(() => tier.value !== "phone")
+const { isSelected, toggle, allSelected, toggleAll, clear: clearSelection, selectedItems } =
+  useRowSelection(filteredRows)
 
 const canRun = computed(
   () =>
@@ -784,9 +793,15 @@ function formatMomentum(v: number | null): string {
 
     <!-- Results table -->
     <section v-if="view === 'screen'" class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+      <div v-if="hasRun && filteredRows.length && showBatch" class="flex flex-wrap items-center gap-3 border-b border-gray-100 px-3 py-2">
+        <BatchGroupAssignBar :type="'etf'" :selected="selectedItems" @assigned="clearSelection" />
+      </div>
       <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
+            <th v-if="showBatch" rowspan="2" class="w-10 px-3 py-3 text-center align-bottom">
+              <input type="checkbox" class="cursor-pointer" :checked="allSelected" title="全选 / 取消全选" @change="toggleAll" />
+            </th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
             <template v-if="quoteMode">
@@ -835,6 +850,9 @@ function formatMomentum(v: number | null): string {
         </thead>
         <tbody>
           <tr v-for="row in filteredRows" :key="row.code" class="border-b border-gray-100">
+            <td v-if="showBatch" class="w-10 px-3 py-2 text-center">
+              <input type="checkbox" class="cursor-pointer" :checked="isSelected(row.code)" @change="toggle(row.code)" />
+            </td>
             <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" title="查看成分股" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
             </td>

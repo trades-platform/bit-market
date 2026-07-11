@@ -13,8 +13,11 @@ import { runAnalysis, type AnalysisResult } from "../api/analysis"
 import { classifyFutures, classifyLabel, classifyColor, futuresMarket } from "../utils/futures"
 import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
+import BatchGroupAssignBar from "../components/screening/BatchGroupAssignBar.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { useViewportTier } from "../composables/useViewportTier"
+import { useRowSelection } from "../composables/useRowSelection"
 import { percentBColorClass } from "../utils/percentB"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
@@ -196,6 +199,13 @@ function toggleSort(key: string) {
     sortDir.value = "desc"
   }
 }
+
+// Batch add-to-group over the screening results (desktop/tablet only; the
+// checkbox column and action bar are hidden on phones).
+const tier = useViewportTier()
+const showBatch = computed(() => tier.value !== "phone")
+const { isSelected, toggle, allSelected, toggleAll, clear: clearSelection, selectedItems } =
+  useRowSelection(sortedRows)
 
 const canRun = computed(
   () =>
@@ -709,6 +719,11 @@ function cellColor(leaf: LeafColumn, v: number): string {
       {{ screenError }}
     </p>
 
+    <!-- Batch add-to-group action bar (desktop/tablet only) -->
+    <div v-if="view === 'screen' && hasRun && rows.length && showBatch" class="mt-3 flex flex-wrap items-center gap-3">
+      <BatchGroupAssignBar :type="'futures'" :selected="selectedItems" @assigned="clearSelection" />
+    </div>
+
     <!-- Catalog list -->
     <section v-if="view === 'catalog'" class="mt-4 overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
       <table v-if="catalogList.length" class="w-full text-left text-sm">
@@ -749,6 +764,9 @@ function cellColor(leaf: LeafColumn, v: number): string {
       <table v-if="hasRun" class="w-full text-left text-sm" :class="[tableClass, cellPadClass]">
         <thead class="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
           <tr>
+            <th v-if="showBatch" rowspan="2" class="w-10 px-3 py-3 text-center align-bottom">
+              <input type="checkbox" class="cursor-pointer" :checked="allSelected" title="全选 / 取消全选" @change="toggleAll" />
+            </th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
             <th
@@ -783,6 +801,9 @@ function cellColor(leaf: LeafColumn, v: number): string {
         </thead>
         <tbody>
           <tr v-for="row in sortedRows" :key="row.code" class="border-b border-gray-100">
+            <td v-if="showBatch" class="w-10 px-3 py-2 text-center">
+              <input type="checkbox" class="cursor-pointer" :checked="isSelected(row.code)" @change="toggle(row.code)" />
+            </td>
             <td class="px-4 py-2 font-mono text-gray-900" :class="firstColCellClass">{{ row.code }}</td>
             <td class="px-4 py-2">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
