@@ -159,12 +159,14 @@ async function createAndAdd(): Promise<void> {
       class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm font-medium text-gray-600 hover:bg-gray-50"
       :class="open ? 'bg-gray-100' : ''"
       title="加入分组"
+      aria-label="加入分组"
       @click="toggle"
     >
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
+        <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v4M10 13h4" />
       </svg>
-      分组
+      <span class="hidden md:inline">分组</span>
     </button>
 
     <!-- Click-away backdrop + popover -->

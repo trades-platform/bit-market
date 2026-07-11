@@ -275,12 +275,13 @@ watch(() => props.symbol, () => {
           type="button"
           class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm font-medium text-gray-600 hover:bg-gray-50"
           title="查看成分股"
+          aria-label="查看成分股"
           @click="emit('constituents')"
         >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
           </svg>
-          成分股
+          <span class="hidden md:inline">成分股</span>
         </button>
 
         <!-- Settings toggle (desktop; mobile opens it from the toolbar row) -->
