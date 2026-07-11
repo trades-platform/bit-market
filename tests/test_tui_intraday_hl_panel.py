@@ -38,12 +38,14 @@ def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
     monkeypatch.setattr(appmod, "load_last_signal_periods", lambda *a, **k: [])
     monkeypatch.setattr(appmod, "load_last_signal_knobs", lambda *a, **k: None)
-    monkeypatch.setattr(appmod, "load_last_intraday_hl_enabled", lambda *a, **k: False)
+    monkeypatch.setattr(appmod, "load_last_signal_mode", lambda *a, **k: "off")
+    monkeypatch.setattr(appmod, "save_last_signal_mode", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_intraday_hl_mode", lambda *a, **k: "off")
     monkeypatch.setattr(
         appmod, "load_last_intraday_hl_session_start", lambda *a, **k: dt_time(10, 0)
     )
     monkeypatch.setattr(
-        appmod, "save_last_intraday_hl_enabled", lambda *a, **k: None
+        appmod, "save_last_intraday_hl_mode", lambda *a, **k: None
     )
     monkeypatch.setattr(
         appmod, "save_last_intraday_hl_session_start", lambda *a, **k: None
@@ -68,20 +70,68 @@ def _seeded(high: float, low: float) -> SessionExtreme:
 async def test_toggle_is_independent_of_confluence_panel(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app._ihl_on is False
-        # Turning the confluence panel on leaves the breakout panel off.
-        app.action_signals()
-        assert app._signals_on is True
-        assert app._ihl_on is False
+        assert app._ihl_mode == "off"
+        # Cycling the confluence panel leaves the breakout panel untouched.
+        app.action_signals()  # off → monitor
+        assert app._signals_mode == "monitor"
+        assert app._ihl_mode == "off"
         assert not app.query_one("#intraday-hl-panel").has_class("on")
-        # Turning the breakout panel on leaves the confluence panel untouched.
+        # Breakout cycle: off → monitor (hidden) → panel (visible) → off.
         app.action_intraday_hl()
-        assert app._ihl_on is True
-        assert app._signals_on is True
+        assert app._ihl_mode == "monitor"
+        assert app._signals_mode == "monitor"
+        assert not app.query_one("#intraday-hl-panel").has_class("on")
+        app.action_intraday_hl()
+        assert app._ihl_mode == "panel"
         assert app.query_one("#intraday-hl-panel").has_class("on")
         app.action_intraday_hl()
-        assert app._ihl_on is False
+        assert app._ihl_mode == "off"
         assert not app.query_one("#intraday-hl-panel").has_class("on")
+
+
+async def test_monitor_mode_notifies_without_panel(app):
+    """Hidden ``monitor`` mode still ingests ticks + toasts (no panel needed)."""
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        _set_items(app, ["a"])
+        app._ihl_mode = "monitor"
+        app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
+        toasts: list[tuple] = []
+        app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
+
+        app._ihl_ingest("a", 10.5)  # fresh new high fires despite hidden panel
+        assert len(toasts) == 1
+        assert app._ihl_extremes["a"].high == 10.5
+        assert not app.query_one("#intraday-hl-panel").has_class("on")
+
+
+async def test_cycling_through_off_preserves_fired_rows(app, monkeypatch):
+    """Hiding the panel (panel→off→monitor→panel) keeps previously-fired rows.
+
+    ``off`` freezes rather than wipes, so a breakout that already printed is
+    still shown when the panel is cycled back into view.
+    """
+    monkeypatch.setattr(appmod, "_seed_intraday_extremes", lambda codes, market: {})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        _set_items(app, ["a"])
+        app._ihl_mode = "panel"
+        app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
+        app.notify = lambda *a, **k: None  # type: ignore[method-assign]
+        table = app.query_one("#intraday-hl", DataTable)
+
+        app._ihl_ingest("a", 10.5)  # fires a 新高 row
+        assert table.row_count == 1
+        assert app._ihl_side["a"] == "new_high"
+
+        app.action_intraday_hl()  # panel → off (freeze, not wipe)
+        assert app._ihl_mode == "off"
+        assert app._ihl_side.get("a") == "new_high"  # state survives off
+        app.action_intraday_hl()  # off → monitor
+        app.action_intraday_hl()  # monitor → panel
+        assert app._ihl_mode == "panel"
+        # The previously-fired row is restored (not lost to a re-baseline).
+        assert app.query_one("#intraday-hl", DataTable).row_count == 1
 
 
 async def test_seed_uses_todays_post_start_bars_only(app, monkeypatch):
@@ -96,7 +146,7 @@ async def test_seed_uses_todays_post_start_bars_only(app, monkeypatch):
     async with app.run_test() as pilot:
         await pilot.pause()
         _set_items(app, ["a"])
-        app._ihl_on = True
+        app._ihl_mode = "panel"
         await app._ihl_seed()
         se = app._ihl_extremes["a"]
         # The 09:45 bar (high 20 / low 19) is excluded; only the 10:15 bar seeds.
@@ -110,7 +160,7 @@ async def test_tick_past_high_fires_row_and_debounces_repeats(app):
     async with app.run_test() as pilot:
         await pilot.pause()
         _set_items(app, ["a"])
-        app._ihl_on = True
+        app._ihl_mode = "panel"
         app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
         toasts: list[tuple] = []
         app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
@@ -131,7 +181,7 @@ async def test_opposite_side_toasts_again(app):
     async with app.run_test() as pilot:
         await pilot.pause()
         _set_items(app, ["a"])
-        app._ihl_on = True
+        app._ihl_mode = "panel"
         app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
         toasts: list[tuple] = []
         app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
@@ -147,7 +197,7 @@ async def test_dismiss_and_clear_rearm_on_fresh_trigger(app):
     async with app.run_test() as pilot:
         await pilot.pause()
         _set_items(app, ["a"])
-        app._ihl_on = True
+        app._ihl_mode = "panel"
         app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
         app.notify = lambda *a, **k: None  # type: ignore[method-assign]
         table = app.query_one("#intraday-hl", DataTable)
@@ -172,7 +222,7 @@ async def test_row_selection_opens_detail_screen(app, monkeypatch):
     async with app.run_test() as pilot:
         await pilot.pause()
         _set_items(app, ["a"])
-        app._ihl_on = True
+        app._ihl_mode = "panel"
         app._ihl_extremes = {"a": _seeded(10.0, 9.0)}
         app._ihl_side = {"a": "new_high"}
         app._ihl_last_price = {"a": 10.5}

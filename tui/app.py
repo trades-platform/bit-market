@@ -58,19 +58,21 @@ from tui.config import (
     SWING_N_MIN,
     TuiConfig,
     load_last_indicators,
-    load_last_intraday_hl_enabled,
+    load_last_intraday_hl_mode,
     load_last_intraday_hl_session_start,
     load_last_momentum_period,
     load_last_selection,
     load_last_signal_knobs,
+    load_last_signal_mode,
     load_last_signal_periods,
     load_last_swing_n,
     save_last_indicators,
-    save_last_intraday_hl_enabled,
+    save_last_intraday_hl_mode,
     save_last_intraday_hl_session_start,
     save_last_momentum_period,
     save_last_selection,
     save_last_signal_knobs,
+    save_last_signal_mode,
     save_last_signal_periods,
     save_last_swing_n,
 )
@@ -865,6 +867,18 @@ _SIGNAL_SUPPORTED_PERIODS = tuple(_SIGNAL_PERIOD_META)
 #: Human labels for the two sides, used in the panel and toasts.
 _SIGNAL_SIDE_LABEL = {"buy": "买入", "sell": "卖出"}
 _SIGNAL_SIDE_STYLE = {"buy": "red", "sell": "green"}
+
+#: Key-driven mode cycle for the monitor panels. Starting from the config-driven
+#: default ``"monitor"`` (background notify, panel hidden), the first press
+#: reveals the panel, the next turns everything off, the next resumes background
+#: monitoring. Monitoring (scan/seed + toasts) runs in both ``"monitor"`` and
+#: ``"panel"``; only ``"panel"`` shows the table.
+_PANEL_MODE_CYCLE = {"monitor": "panel", "panel": "off", "off": "monitor"}
+
+#: Short status-bar labels for each monitor mode. ``"off"`` maps to ``None`` so
+#: an idle panel adds nothing to the status line; ``"monitor"`` / ``"panel"``
+#: surface the otherwise-invisible background state.
+_PANEL_MODE_STATUS = {"off": None, "monitor": "监控", "panel": "面板"}
 
 #: China Standard Time (UTC+8, no DST). Kline timestamps are Beijing wall-clock;
 #: pinning the "now" comparison to this offset keeps the forming-bar check
@@ -1910,11 +1924,12 @@ class PortfolioApp(App):
     #topbar Button { height: 3; margin: 0 1 0 0; }
     #status { height: 1; color: $text-muted; }
     DataTable { height: 1fr; }
-    #signals-panel { dock: bottom; height: 12; display: none; }
+    #panels { dock: bottom; height: auto; }
+    #signals-panel { height: 12; display: none; }
     #signals-panel.on { display: block; }
     #signals-title { height: 1; color: $text-muted; }
     #signals { height: 1fr; }
-    #intraday-hl-panel { dock: bottom; height: 12; display: none; }
+    #intraday-hl-panel { height: 12; display: none; }
     #intraday-hl-panel.on { display: block; }
     #intraday-hl-title { height: 1; color: $text-muted; }
     #intraday-hl { height: 1fr; }
@@ -2019,13 +2034,17 @@ class PortfolioApp(App):
         self._swing: dict[str, tuple[float | None, float | None]] = {}
         self._bars_dirty: set[str] = set()
         self._correcting: bool = False
-        #: MA-confluence signal panel state. Off by default (opt-in via ``s``).
+        #: MA-confluence signal panel state. Monitoring is config-driven: the
+        #: scan + toasts run whenever ``_signals_mode`` is not ``"off"`` and at
+        #: least one period is selected, so notifications fire even with the
+        #: panel hidden (``"monitor"``). Only ``"panel"`` shows the table. The
+        #: mode persists across runs (default ``"monitor"``).
         #: The panel monitors any number of user-picked timeframes at once, so
         #: every signal map is keyed by ``(period, code)``. ``_signals`` holds the
         #: latest firing setup; ``_sig_side`` / ``_sig_last_toast`` drive the
         #: rising-edge + cooldown de-bounce so a code hugging its MA toasts once,
         #: not every scan.
-        self._signals_on: bool = False
+        self._signals_mode: str = load_last_signal_mode()
         self._signals: dict[tuple[str, str], MaConfluence] = {}
         self._sig_side: dict[tuple[str, str], str | None] = {}
         self._sig_last_toast: dict[tuple[str, str], pd.Timestamp] = {}
@@ -2064,16 +2083,19 @@ class PortfolioApp(App):
                 DEFAULT_MA60_MIN_ANGLE,
             )
         )
-        #: 日内新高新低 (current-day breakout) panel state. Off by default (opt-in
-        #: via ``h``). Fully independent of the confluence panel above so both
-        #: toggle and de-bounce separately. ``_ihl_extremes`` holds a running
-        #: :class:`SessionExtreme` per web code (seeded from today's 1m bars, then
-        #: tick-driven); ``_ihl_side`` / ``_ihl_last_toast`` drive the per-side
-        #: rising-edge + cooldown de-bounce and also gate the panel — a code only
-        #: gets a row once it has actually printed a new high/low; ``_ihl_last_price``
-        #: caches the latest print; ``_ihl_dismissed`` hides rows until a fresh
-        #: extreme re-arms them.
-        self._ihl_on: bool = load_last_intraday_hl_enabled()
+        #: 日内新高新低 (current-day breakout) panel state. Monitoring is opt-in
+        #: (default ``"off"``): once enabled it runs (seed + tick ingest + toasts)
+        #: whenever ``_ihl_mode`` is not ``"off"``, so notifications fire with the
+        #: panel hidden (``"monitor"``); only ``"panel"`` shows the table. The mode
+        #: persists across runs. Fully independent of the confluence panel above
+        #: so both toggle and de-bounce separately. ``_ihl_extremes`` holds a
+        #: running :class:`SessionExtreme` per web code (seeded from today's 1m
+        #: bars, then tick-driven); ``_ihl_side`` / ``_ihl_last_toast`` drive the
+        #: per-side rising-edge + cooldown de-bounce and also gate the panel — a
+        #: code only gets a row once it has actually printed a new high/low;
+        #: ``_ihl_last_price`` caches the latest print; ``_ihl_dismissed`` hides
+        #: rows until a fresh extreme re-arms them.
+        self._ihl_mode: str = load_last_intraday_hl_mode()
         self._ihl_session_start: dt_time = load_last_intraday_hl_session_start()
         self._ihl_extremes: dict[str, SessionExtreme] = {}
         self._ihl_side: dict[str, str | None] = {}
@@ -2171,20 +2193,25 @@ class PortfolioApp(App):
                 label = f"{label} ↕"
             table.add_column(label, key=key)
         yield table
-        with Vertical(id="signals-panel"):
-            yield Static("均线合流信号", id="signals-title")
-            signals = DataTable(id="signals", zebra_stripes=True, cursor_type="row")
-            for label, key in _SIGNAL_COLUMNS:
-                signals.add_column(label, key=key)
-            yield signals
-        with Vertical(id="intraday-hl-panel"):
-            yield Static("日内新高新低", id="intraday-hl-title")
-            intraday = DataTable(
-                id="intraday-hl", zebra_stripes=True, cursor_type="row"
-            )
-            for label, key in _INTRADAY_HL_COLUMNS:
-                intraday.add_column(label, key=key)
-            yield intraday
+        # Both signal panels share one bottom-docked column so that, when both
+        # are visible, they stack vertically instead of overlapping at the same
+        # docked position (two sibling ``dock: bottom`` widgets land on the same
+        # region, hiding the confluence panel behind the breakout one).
+        with Vertical(id="panels"):
+            with Vertical(id="signals-panel"):
+                yield Static("均线合流信号", id="signals-title")
+                signals = DataTable(id="signals", zebra_stripes=True, cursor_type="row")
+                for label, key in _SIGNAL_COLUMNS:
+                    signals.add_column(label, key=key)
+                yield signals
+            with Vertical(id="intraday-hl-panel"):
+                yield Static("日内新高新低", id="intraday-hl-title")
+                intraday = DataTable(
+                    id="intraday-hl", zebra_stripes=True, cursor_type="row"
+                )
+                for label, key in _INTRADAY_HL_COLUMNS:
+                    intraday.add_column(label, key=key)
+                yield intraday
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -2195,11 +2222,18 @@ class PortfolioApp(App):
         # the rolling buffers from the authoritative kline source (design D5).
         self.set_interval(_MOM_RECOMPUTE_INTERVAL, self._drain_momentum)
         self.set_interval(_MOM_CORRECT_INTERVAL, self._correct_bars)
-        # MA-confluence signal scan (opt-in; the worker no-ops while off).
+        # MA-confluence signal scan. Monitoring is config-driven: the worker
+        # self-gates on ``_signals_mode`` (runs while not "off"), so notifications
+        # fire in the background even with the panel hidden.
         self.set_interval(_SIGNAL_SCAN_INTERVAL, self._scan_signals)
-        # Restore the 日内新高新低 panel if it was left on last run; the baseline
-        # seed runs off-thread once a selection is loaded.
-        if self._ihl_on:
+        # Reflect the persisted panel modes. Monitoring keeps running regardless
+        # of visibility (the scan interval above for signals; the ihl baseline
+        # seeds once a selection loads, see _apply_selection). Only "panel" shows
+        # a table.
+        if self._signals_mode == "panel":
+            self.query_one("#signals-panel", Vertical).set_class(True, "on")
+            self._render_signals_title()
+        if self._ihl_mode == "panel":
             self.query_one("#intraday-hl-panel", Vertical).set_class(True, "on")
             self._render_intraday_hl_title()
 
@@ -2212,7 +2246,7 @@ class PortfolioApp(App):
         self._render_status()
 
     def _render_status(self) -> None:
-        """Show the latest status message with the active sort appended."""
+        """Show the latest status message with the active sort + monitor modes."""
         text = self._status_msg
         if self._sort_col is not None:
             arrow = "↓" if self._sort_desc else "↑"
@@ -2222,6 +2256,12 @@ class PortfolioApp(App):
                 else _SORT_LABELS[self._sort_col]
             )
             text = f"{text}  ·  排序 {label} {arrow}"
+        # Surface the two monitor panels' state, so hidden ``monitor`` mode (no
+        # visible panel) is still distinguishable from ``off``.
+        for name, mode in (("合流", self._signals_mode), ("高低", self._ihl_mode)):
+            tag = _PANEL_MODE_STATUS.get(mode)
+            if tag is not None:
+                text = f"{text}  ·  {name}:{tag}"
         self.query_one("#status", Static).update(text)
 
     async def _load_sources(self) -> None:
@@ -2722,7 +2762,7 @@ class PortfolioApp(App):
             self._refresh_vwap()
         await self._seed_bars()
         # (Re)seed the current-day breakout baseline for the new watchlist.
-        if self._ihl_on:
+        if self._ihl_mode != "off":
             self.run_worker(self._ihl_seed())
 
     async def _resolve_items(self, value: str) -> list[WatchItem]:
@@ -2878,10 +2918,11 @@ class PortfolioApp(App):
             self._quote_raw[web] = q
             # Fold the tick into the rolling 1min bar buffer (design D5).
             self._ingest_tick(web, price)
-            # Fold the tick into the current-day breakout detector (opt-in; only
-            # for feed-backed codes, so the panel is naturally scoped to the live
-            # instruments).
-            if self._ihl_on:
+            # Fold the tick into the current-day breakout detector. Runs while
+            # monitoring is active (mode != "off") even with the panel hidden, so
+            # notifications fire in the background; only feed-backed codes
+            # participate, scoping the detector to the live instruments.
+            if self._ihl_mode != "off":
                 self._ihl_ingest(web, price)
             # Running intraday VWAP (成交均价) from today's turnover/volume, only
             # while the 均价 indicator is active on equities (futures carry none).
@@ -3058,18 +3099,30 @@ class PortfolioApp(App):
     # -- MA-confluence signal panel -----------------------------------------
 
     def action_signals(self) -> None:
-        """Toggle the MA-confluence signals panel (opt-in)."""
-        self._signals_on = not self._signals_on
+        """Cycle the MA-confluence monitor: monitor → panel → off → monitor.
+
+        Monitoring (background scan + toasts) is config-driven and runs from the
+        default ``"monitor"`` mode, so notifications fire without the panel being
+        opened. This key reveals the panel, then turns everything off, then
+        resumes background monitoring. The chosen mode persists across runs.
+        """
+        self._signals_mode = _PANEL_MODE_CYCLE[self._signals_mode]
+        save_last_signal_mode(self._signals_mode)
+        self._apply_signals_mode()
+
+    def _apply_signals_mode(self) -> None:
+        """Reflect ``_signals_mode`` on the panel and (re)arm/kick the scan."""
         panel = self.query_one("#signals-panel", Vertical)
-        panel.set_class(self._signals_on, "on")
-        if self._signals_on:
-            # The worker renders the title as it starts; no need to repaint here.
-            self.run_worker(self._scan_signals())
+        panel.set_class(self._signals_mode == "panel", "on")
+        self._render_status()  # surface the new monitor/panel/off state
+        if self._signals_mode == "off":
+            # Freeze, don't wipe: pause scanning but keep the already-detected
+            # rows/de-bounce so cycling back (…→off→monitor→panel) restores them
+            # instead of losing them. An explicit clear (c) is the only reset.
+            self._render_signals_panel()
         else:
-            # Clear de-bounce/dismissals so re-opening re-toasts fresh entries.
-            self._sig_side.clear()
-            self._sig_last_toast.clear()
-            self._sig_dismissed.clear()
+            # monitor or panel → kick a scan now (the worker renders the title).
+            self.run_worker(self._scan_signals())
 
     def action_signal_settings(self) -> None:
         """Open the combined confluence settings (periods + band/θ/touch/MA60)."""
@@ -3115,7 +3168,7 @@ class PortfolioApp(App):
         self._sig_side.clear()
         self._sig_last_toast.clear()
         self._sig_dismissed.clear()
-        if self._signals_on:
+        if self._signals_mode != "off":
             # The worker renders the title as it starts; no need to repaint here.
             self.run_worker(self._scan_signals())
 
@@ -3139,8 +3192,13 @@ class PortfolioApp(App):
         self.query_one("#signals-title", Static).update(Text.from_markup(text))
 
     async def _scan_signals(self) -> None:
-        """Rescan the watchlist across every monitored timeframe (off-thread)."""
-        if not self._signals_on or self._sig_scanning:
+        """Rescan the watchlist across every monitored timeframe (off-thread).
+
+        Runs while monitoring is active (``_signals_mode`` != ``"off"``), toasting
+        newly-formed setups regardless of whether the panel is visible; the panel
+        table is only shown in ``"panel"`` mode.
+        """
+        if self._signals_mode == "off" or self._sig_scanning:
             return
         self._render_signals_title()
         periods = self._active_signal_periods()
@@ -3191,17 +3249,17 @@ class PortfolioApp(App):
         """Which signal panel the shared ``x`` / ``c`` row-ops act on.
 
         Prefers the panel that currently has keyboard focus; otherwise falls back
-        to whichever is open (confluence first, then breakout). ``None`` when
-        neither panel is on.
+        to whichever is visible (confluence first, then breakout). ``None`` when
+        neither panel is shown (row-ops only apply to a visible table).
         """
         focused = getattr(self.focused, "id", None)
-        if focused == "intraday-hl" and self._ihl_on:
+        if focused == "intraday-hl" and self._ihl_mode == "panel":
             return "intraday-hl"
-        if focused == "signals" and self._signals_on:
+        if focused == "signals" and self._signals_mode == "panel":
             return "signals"
-        if self._signals_on:
+        if self._signals_mode == "panel":
             return "signals"
-        if self._ihl_on:
+        if self._ihl_mode == "panel":
             return "intraday-hl"
         return None
 
@@ -3316,19 +3374,30 @@ class PortfolioApp(App):
     # -- 日内新高新低 (current-day breakout) panel ---------------------------
 
     def action_intraday_hl(self) -> None:
-        """Toggle the current-day new-high / new-low panel (opt-in)."""
-        self._ihl_on = not self._ihl_on
-        save_last_intraday_hl_enabled(self._ihl_on)
+        """Cycle the 日内新高新低 monitor: monitor → panel → off → monitor.
+
+        Once enabled, monitoring (seed + tick ingest + toasts) runs in the
+        background whether or not the panel is shown; only ``"panel"`` reveals the
+        table. The chosen mode persists across runs.
+        """
+        self._ihl_mode = _PANEL_MODE_CYCLE[self._ihl_mode]
+        save_last_intraday_hl_mode(self._ihl_mode)
+        self._apply_ihl_mode()
+
+    def _apply_ihl_mode(self) -> None:
+        """Reflect ``_ihl_mode`` on the panel and (re)seed/clear accordingly."""
         panel = self.query_one("#intraday-hl-panel", Vertical)
-        panel.set_class(self._ihl_on, "on")
-        if self._ihl_on:
+        panel.set_class(self._ihl_mode == "panel", "on")
+        self._render_status()  # surface the new monitor/panel/off state
+        if self._ihl_mode == "off":
+            # Freeze, don't wipe: pause tick ingest but keep the fired rows/
+            # de-bounce so cycling back (…→off→monitor→panel) restores them.
+            # Re-seeding re-baselines extremes; an explicit clear (c) resets.
+            self._render_intraday_hl_panel()
+        else:
+            # monitor or panel → seed the baseline so tick ingest can fire.
             self._render_intraday_hl_title()
             self.run_worker(self._ihl_seed())
-        else:
-            # Drop de-bounce/dismissals so re-opening re-arms fresh breakouts.
-            self._ihl_side.clear()
-            self._ihl_last_toast.clear()
-            self._ihl_dismissed.clear()
 
     def action_intraday_hl_start(self) -> None:
         """Adjust the session-start cut-off feeding the breakout baseline."""
@@ -3348,12 +3417,12 @@ class PortfolioApp(App):
         self._ihl_last_toast.clear()
         self._ihl_dismissed.clear()
         self._render_intraday_hl_title()
-        if self._ihl_on:
+        if self._ihl_mode != "off":
             self.run_worker(self._ihl_seed())
 
     async def _ihl_seed(self) -> None:
         """(Re)seed the running session high/low from today's 1m bars (off-thread)."""
-        if not self._ihl_on or self._ihl_seeding:
+        if self._ihl_mode == "off" or self._ihl_seeding:
             return
         self._render_intraday_hl_title()
         codes = [it.code for it in list(self._items)]

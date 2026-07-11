@@ -52,6 +52,9 @@ def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
     monkeypatch.setattr(appmod, "load_last_signal_periods", lambda *a, **k: [])
     monkeypatch.setattr(appmod, "load_last_signal_knobs", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_signal_mode", lambda *a, **k: "off")
+    monkeypatch.setattr(appmod, "save_last_signal_mode", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_intraday_hl_mode", lambda *a, **k: "off")
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
@@ -61,16 +64,56 @@ def _set_items(app: PortfolioApp, codes: list[str]) -> None:
     app._items = list(items)
 
 
-async def test_action_signals_toggles_panel(app):
+async def test_action_signals_cycles_modes(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app._signals_on is False
-        app.action_signals()
-        assert app._signals_on is True
-        assert app.query_one("#signals-panel").has_class("on")
-        app.action_signals()
-        assert app._signals_on is False
+        assert app._signals_mode == "off"
+        app.action_signals()  # off → monitor (background, panel hidden)
+        assert app._signals_mode == "monitor"
         assert not app.query_one("#signals-panel").has_class("on")
+        app.action_signals()  # monitor → panel (visible)
+        assert app._signals_mode == "panel"
+        assert app.query_one("#signals-panel").has_class("on")
+        app.action_signals()  # panel → off
+        assert app._signals_mode == "off"
+        assert not app.query_one("#signals-panel").has_class("on")
+
+
+async def test_monitor_mode_notifies_without_panel(app, monkeypatch):
+    """In hidden ``monitor`` mode the scan still fires + toasts (no panel needed)."""
+    monkeypatch.setattr(appmod, "_scan_confluence", lambda *a, **k: {"a": _sig("sell")})
+    toasts: list[tuple] = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        _set_items(app, ["a"])
+        app._sig_periods = {"30m"}
+        app._signals_mode = "monitor"
+        app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
+        await app._scan_signals()
+        assert len(toasts) == 1  # notified despite the panel being hidden
+        assert not app.query_one("#signals-panel").has_class("on")
+        assert set(app._signals) == {("30m", "a")}
+
+
+async def test_status_line_reflects_monitor_modes(app):
+    """The status bar surfaces each panel's mode so hidden ``monitor`` is visible."""
+    from textual.widgets import Static
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        status = app.query_one("#status", Static)
+        # Both off → the status line stays clean (no monitor tags).
+        app._signals_mode = "off"
+        app._ihl_mode = "off"
+        app._render_status()
+        assert "合流:" not in str(status.render())
+        assert "高低:" not in str(status.render())
+        # Cycling to monitor (hidden) still advertises the active state.
+        app.action_signals()  # off → monitor
+        assert app._signals_mode == "monitor"
+        assert "合流:监控" in str(status.render())
+        app.action_signals()  # monitor → panel
+        assert "合流:面板" in str(status.render())
 
 
 async def test_scan_renders_firing_rows(app, monkeypatch):
@@ -79,7 +122,7 @@ async def test_scan_renders_firing_rows(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a", "b"])
         app._sig_periods = {"30m"}
-        app._signals_on = True
+        app._signals_mode = "panel"
         await app._scan_signals()
         assert set(app._signals) == {("30m", "a")}
         assert app.query_one("#signals", DataTable).row_count == 1
@@ -91,7 +134,7 @@ async def test_scan_monitors_multiple_periods(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"30m", "2h"}
-        app._signals_on = True
+        app._signals_mode = "panel"
         await app._scan_signals()
         # One code firing on two watched timeframes → two distinct rows.
         assert set(app._signals) == {("30m", "a"), ("2h", "a")}
@@ -106,7 +149,7 @@ async def test_toast_debounce_and_rearm(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"30m"}
-        app._signals_on = True
+        app._signals_mode = "panel"
         app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
 
         await app._scan_signals()
@@ -132,7 +175,7 @@ async def test_toast_repeats_on_each_new_bar(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"30m"}
-        app._signals_on = True
+        app._signals_mode = "panel"
         app.notify = lambda *a, **k: toasts.append((a, k))  # type: ignore[method-assign]
 
         await app._scan_signals()
@@ -214,7 +257,7 @@ async def test_unsupported_period_skips_scan(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"1d"}  # not a signal period → filtered out, nothing to scan
-        app._signals_on = True
+        app._signals_mode = "panel"
         await app._scan_signals()
         assert calls == []  # detector never invoked
         assert app._signals == {}
@@ -227,7 +270,7 @@ async def test_delete_dismisses_until_setup_rearms(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"30m"}
-        app._signals_on = True
+        app._signals_mode = "panel"
 
         await app._scan_signals()
         assert set(app._signals) == {("30m", "a")}
@@ -255,7 +298,7 @@ async def test_clear_dismisses_all_shown(app, monkeypatch):
         await pilot.pause()
         _set_items(app, ["a"])
         app._sig_periods = {"30m", "2h"}
-        app._signals_on = True
+        app._signals_mode = "panel"
 
         await app._scan_signals()
         assert set(app._signals) == {("30m", "a"), ("2h", "a")}

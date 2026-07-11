@@ -408,10 +408,62 @@ def save_last_signal_knobs(
     )
 
 
+#: Monitor/visibility modes shared by the confluence + intraday-hl panels.
+#: ``"off"``     — no background scan/seed, no toasts, panel hidden.
+#: ``"monitor"`` — background scan/seed + toasts run, but the panel stays hidden.
+#: ``"panel"``   — background scan/seed + toasts run *and* the panel is shown.
+#: Monitoring is thus driven by configuration alone (the ``"monitor"`` default),
+#: so notifications fire without the panel having to be opened.
+PANEL_MODES = ("off", "monitor", "panel")
+
+
+def _coerce_panel_mode(raw: object, default: str) -> str:
+    """Return ``raw`` when it is a valid panel mode, else ``default``."""
+    return raw if raw in PANEL_MODES else default
+
+
+def load_last_signal_mode(path: Path | None = None) -> str:
+    """Return the confluence panel mode saved last run.
+
+    Defaults to ``"monitor"`` so signals are scanned + toasted in the background
+    from configuration alone — the panel need not be opened to get notified.
+    """
+    path = default_state_path() if path is None else path
+    return _coerce_panel_mode(_load_state(path).get("signal_mode"), "monitor")
+
+
+def save_last_signal_mode(mode: str, path: Path | None = None) -> None:
+    """Persist the confluence panel mode (best-effort; failures are ignored)."""
+    path = default_state_path() if path is None else path
+    _save_state({"signal_mode": _coerce_panel_mode(mode, "monitor")}, path)
+
+
 #: Default session-start cut-off for the intraday new-high/new-low signal. Bars
 #: (and ticks) before this local time are excluded so the 09:30–10:00 opening
 #: range does not define the day's extreme.
 INTRADAY_HL_SESSION_START_DEFAULT = time(10, 0)
+
+
+def load_last_intraday_hl_mode(path: Path | None = None) -> str:
+    """Return the intraday high/low panel mode saved last run.
+
+    Backward-compatible: when the newer ``intraday_hl_mode`` key is absent, fall
+    back to the legacy ``intraday_hl_enabled`` boolean (``True`` -> ``"panel"``,
+    else ``"off"``). Defaults to ``"off"`` (opt-in) when neither is set, since the
+    breakout monitor is per-user opt-in rather than always-configured.
+    """
+    path = default_state_path() if path is None else path
+    state = _load_state(path)
+    raw = state.get("intraday_hl_mode")
+    if raw in PANEL_MODES:
+        return raw
+    return "panel" if state.get("intraday_hl_enabled") is True else "off"
+
+
+def save_last_intraday_hl_mode(mode: str, path: Path | None = None) -> None:
+    """Persist the intraday high/low panel mode (best-effort)."""
+    path = default_state_path() if path is None else path
+    _save_state({"intraday_hl_mode": _coerce_panel_mode(mode, "off")}, path)
 
 
 def load_last_intraday_hl_enabled(path: Path | None = None) -> bool:
