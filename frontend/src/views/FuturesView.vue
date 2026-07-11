@@ -161,6 +161,16 @@ function openKline(code: string, name: string): void {
   }
   batch.value = { list, index }
 }
+
+// Catalog (pre-screening) name click: open a batch over the visible catalog so
+// A/D steps through the same 期货指数 list the user is looking at, mirroring the
+// screening-results behaviour.
+function openCatalogKline(code: string): void {
+  const list = catalogList.value.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+  const index = list.findIndex((r) => r.code === code)
+  if (index < 0) return
+  batch.value = { list, index }
+}
 const loadingKeys = ref<string[]>([])
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
@@ -712,7 +722,9 @@ function cellColor(leaf: LeafColumn, v: number): string {
         <tbody>
           <tr v-for="inst in catalogList" :key="inst.id" class="border-b border-gray-100">
             <td class="px-4 py-2 font-mono text-gray-900">{{ inst.code }}</td>
-            <td class="px-4 py-2 text-gray-700">{{ inst.name }}</td>
+            <td class="px-4 py-2 text-gray-700">
+              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openCatalogKline(inst.code)">{{ inst.name }}</button>
+            </td>
             <td class="px-4 py-2">
               <span
                 class="inline-block rounded-full px-2 py-0.5 text-xs font-medium"
