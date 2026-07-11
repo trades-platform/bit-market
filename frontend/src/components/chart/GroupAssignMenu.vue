@@ -6,6 +6,7 @@ import {
   listMemberships,
   createGroup,
   batchAddInstrumentsToGroup,
+  removeInstrumentFromGroup,
   type Group,
 } from "../../api/groups"
 import { listInstrumentPage, type InstrumentType } from "../../api/instruments"
@@ -32,6 +33,9 @@ const error = ref("")
 const groups = ref<Group[]>([])
 // Groups the current instrument already belongs to.
 const memberIds = ref<Set<number>>(new Set())
+// The resolved instrument id for the charted code, needed to remove it from a
+// group. Null when it couldn't be resolved (removal is then disabled).
+const instrumentId = ref<number | null>(null)
 // Per-group in-flight add state so a row can show a spinner / stay disabled.
 const busyIds = ref<Set<number>>(new Set())
 const newGroupName = ref("")
@@ -67,29 +71,36 @@ function describeError(err: unknown, fallback: string): string {
   return (typeof detail === "string" && detail.trim()) || fallback
 }
 
-// Lazy-load groups + membership on first open. Membership needs the instrument
-// id, which the chart doesn't have; resolve it by searching instruments of this
-// type for the exact code. If that fails, degrade gracefully: still list groups
-// and allow adding, just show no member ticks.
+// Resolve which of this type's groups the current instrument belongs to, plus
+// its instrument id (needed for removal). Best-effort: the chart only knows the
+// code, so we search instruments of this type for an exact match. On failure we
+// degrade gracefully — no ticks, no removal, but adding still works.
+async function resolveMembership(): Promise<void> {
+  memberIds.value = new Set()
+  instrumentId.value = null
+  try {
+    const page = await listInstrumentPage({ type: props.type, q: props.code, page_size: 100 })
+    const match = page.items.find((it) => it.code === props.code)
+    if (!match) return
+    instrumentId.value = match.id
+    const memberships = await listMemberships()
+    const ids = new Set<number>()
+    for (const [gid, instrumentIds] of Object.entries(memberships)) {
+      if (instrumentIds.includes(match.id)) ids.add(Number(gid))
+    }
+    memberIds.value = ids
+  } catch {
+    // Membership resolution is best-effort; leave ticks empty on failure.
+  }
+}
+
+// Lazy-load groups + membership on first open.
 async function load(): Promise<void> {
   loading.value = true
   error.value = ""
   try {
     groups.value = await listGroups(props.type)
-    try {
-      const page = await listInstrumentPage({ type: props.type, q: props.code, page_size: 100 })
-      const match = page.items.find((it) => it.code === props.code)
-      if (match) {
-        const memberships = await listMemberships()
-        const ids = new Set<number>()
-        for (const [gid, instrumentIds] of Object.entries(memberships)) {
-          if (instrumentIds.includes(match.id)) ids.add(Number(gid))
-        }
-        memberIds.value = ids
-      }
-    } catch {
-      // Membership resolution is best-effort; leave ticks empty on failure.
-    }
+    await resolveMembership()
     loaded.value = true
   } catch (err) {
     error.value = describeError(err, "加载分组失败")
@@ -113,6 +124,18 @@ watch(open, (isOpen) => {
   }
   if (!loaded.value && !loading.value) void load()
 })
+
+// The menu instance is reused as the chart navigates between symbols (no
+// per-code remount), so drop stale membership/id when the code changes and
+// re-resolve if the popover is currently open.
+watch(
+  () => props.code,
+  () => {
+    memberIds.value = new Set()
+    instrumentId.value = null
+    if (open.value && loaded.value) void resolveMembership()
+  },
+)
 
 async function addTo(group: Group): Promise<void> {
   if (busyIds.value.has(group.id) || memberIds.value.has(group.id)) return
@@ -150,6 +173,36 @@ async function createAndAdd(): Promise<void> {
     creating.value = false
   }
 }
+
+async function removeFrom(group: Group): Promise<void> {
+  if (instrumentId.value == null) return
+  if (busyIds.value.has(group.id) || !memberIds.value.has(group.id)) return
+  busyIds.value = new Set(busyIds.value).add(group.id)
+  error.value = ""
+  try {
+    await removeInstrumentFromGroup(group.id, instrumentId.value)
+    const next = new Set(memberIds.value)
+    next.delete(group.id)
+    memberIds.value = next
+    recents.noteUsed(group.id)
+  } catch (err) {
+    error.value = describeError(err, "移出分组失败")
+  } finally {
+    const next = new Set(busyIds.value)
+    next.delete(group.id)
+    busyIds.value = next
+  }
+}
+
+// Whole-row click: add when not a member, remove when it is (and removable).
+function onRowClick(group: Group): void {
+  if (busyIds.value.has(group.id)) return
+  if (memberIds.value.has(group.id)) {
+    if (instrumentId.value != null) void removeFrom(group)
+    return
+  }
+  void addTo(group)
+}
 </script>
 
 <template>
@@ -175,7 +228,7 @@ async function createAndAdd(): Promise<void> {
       <div
         class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border border-gray-200 bg-white p-2 shadow-lg"
       >
-        <p class="px-1.5 pb-1.5 text-xs font-medium text-gray-500">加入分组</p>
+        <p class="px-1.5 pb-1.5 text-xs font-medium text-gray-500">管理分组</p>
 
         <p v-if="loading" class="px-1.5 py-3 text-center text-xs text-gray-400">加载中…</p>
         <p v-else-if="error" class="px-1.5 py-2 text-xs text-red-500">{{ error }}</p>
@@ -184,23 +237,29 @@ async function createAndAdd(): Promise<void> {
           <p v-if="ordered.length === 0" class="px-1.5 py-2 text-xs text-gray-400">
             暂无分组，可在下方新建。
           </p>
-          <button
+          <div
             v-for="g in ordered"
             :key="g.id"
-            type="button"
-            class="flex w-full items-center justify-between gap-2 rounded px-1.5 py-1.5 text-left text-sm hover:bg-gray-50 disabled:cursor-default"
-            :disabled="memberIds.has(g.id) || busyIds.has(g.id)"
-            @click="addTo(g)"
+            class="group/row flex w-full items-center justify-between gap-2 rounded px-1.5 py-1.5 text-left text-sm hover:bg-gray-50"
+            :class="busyIds.has(g.id) ? 'cursor-default' : 'cursor-pointer'"
+            @click="onRowClick(g)"
           >
             <span class="min-w-0 truncate text-gray-700">{{ g.name }}</span>
-            <span
-              v-if="memberIds.has(g.id)"
-              class="shrink-0 text-xs font-medium text-green-600"
-              title="已在此分组"
-            >✓ 已加入</span>
-            <span v-else-if="busyIds.has(g.id)" class="shrink-0 text-xs text-gray-400">…</span>
+            <span v-if="busyIds.has(g.id)" class="shrink-0 text-xs text-gray-400">…</span>
+            <template v-else-if="memberIds.has(g.id)">
+              <!-- Member: show 已加入, swap to 移除 on hover when removable. -->
+              <span
+                v-if="instrumentId == null"
+                class="shrink-0 text-xs font-medium text-green-600"
+                title="已在此分组"
+              >✓ 已加入</span>
+              <span v-else class="shrink-0 text-xs font-medium" title="点击移出该分组">
+                <span class="text-green-600 group-hover/row:hidden">✓ 已加入</span>
+                <span class="hidden text-red-600 group-hover/row:inline">✕ 移除</span>
+              </span>
+            </template>
             <span v-else class="shrink-0 text-xs text-blue-600">加入</span>
-          </button>
+          </div>
         </div>
 
         <!-- Inline create-and-add -->
