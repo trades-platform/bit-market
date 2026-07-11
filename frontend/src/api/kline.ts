@@ -18,7 +18,15 @@ export async function getKlinePayload(
   const { data } = await client.post<ChartPayload>(
     `/market/kline/${symbol}/payload`,
     config,
-    { params: { interval, start, ...(market ? { market } : {}) } },
+    {
+      // Futures (nanhua) K-lines can take 10-20s: every request multiplexes
+      // over one WebSocket and is serialized behind the backend's nanhua gate,
+      // so a multi-interval chart's slowest interval blows past the client's
+      // 10s default and gets aborted mid-flight ("加载失败"). Allow well beyond
+      // that so the browser waits for the 200 the backend actually returns.
+      timeout: 60000,
+      params: { interval, start, ...(market ? { market } : {}) },
+    },
   )
   return data
 }
@@ -33,7 +41,11 @@ export async function getKlineIndicators(
   const { data } = await client.post<IndicatorResponse>(
     `/market/kline/${symbol}/indicators`,
     config,
-    { params: { interval, start, ...(market ? { market } : {}) } },
+    {
+      // Same slow-futures rationale as getKlinePayload above.
+      timeout: 60000,
+      params: { interval, start, ...(market ? { market } : {}) },
+    },
   )
   return data
 }
