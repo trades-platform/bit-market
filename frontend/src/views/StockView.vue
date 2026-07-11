@@ -20,6 +20,7 @@ import KlineModal from "../components/chart/KlineModal.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
+import { percentBColorClass } from "../utils/percentB"
 import { listInstruments, listInstrumentPage } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
 import { useScreenPresets } from "../composables/useScreenPresets"
@@ -644,6 +645,12 @@ function scoreColor(v: number): string {
   return "text-gray-900"
 }
 
+// %B is a position-in-band ratio, not a signed score, so it gets its own banded
+// palette (see utils/percentB); every other screener keeps the red/green split.
+function cellColor(leaf: LeafColumn, v: number): string {
+  return leaf.screener === "boll_percent_b" ? percentBColorClass(v) : scoreColor(v)
+}
+
 // 多 (bullish) shows red, 空 (bearish) shows green — matches score coloring.
 function dirColor(d: string): string {
   return d === "多" ? "text-red-600" : "text-green-600"
@@ -856,7 +863,7 @@ function formatMomentum(v: number | null): string {
             </template>
             <template v-for="leaf in leafColumns" :key="leaf.key">
               <td class="px-2 py-2 text-center text-gray-900 sm:px-4 sm:text-left" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
-                <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(row.scores[leaf.key])" class="font-medium">
+                <span v-if="row.scores[leaf.key] !== undefined" :class="cellColor(leaf, row.scores[leaf.key])" class="font-medium">
                   {{ formatScore(row.scores[leaf.key]) }}
                 </span>
                 <span v-else-if="loadingKeys.includes(leaf.key)" class="text-gray-300">…</span>

@@ -130,31 +130,26 @@ def test_position_tag_boundaries():
     assert B.position_tag(None) == "-"
 
 
-# --- percent_b_color (shade by distance from mid) ---------------------------
+# --- percent_b_color (discrete bands) ---------------------------------------
 
 def _rgb(h: str) -> tuple[int, int, int]:
     return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
 
 
-def test_percent_b_color_anchors_and_clamp():
-    assert B.percent_b_color(0.5) == "#ecb8b8"   # pale red at mid (depth 0)
-    assert B.percent_b_color(1.0) == "#ff6b6b"   # vivid red at the upper band
-    assert B.percent_b_color(1.5) == "#ff6b6b"   # clamped beyond the band
-    assert B.percent_b_color(0.0) == "#5fd070"   # vivid green at the lower band
-    assert B.percent_b_color(-0.5) == "#5fd070"  # clamped below the band
-
-
-def test_percent_b_color_grows_more_vivid_away_from_mid():
-    # Red side: green channel drops as %B rises from mid toward the band.
-    near = _rgb(B.percent_b_color(0.55))[1]
-    far = _rgb(B.percent_b_color(0.95))[1]
-    assert far < near
-    # Green side: red channel drops as %B falls from mid toward the band.
-    near_r = _rgb(B.percent_b_color(0.45))[0]
-    far_r = _rgb(B.percent_b_color(0.05))[0]
-    assert far_r < near_r
+def test_percent_b_color_bands():
+    # <0 green, 0–0.5 blue, 0.5–0.8 orange, >=0.8 red — boundaries inclusive on
+    # the lower edge of each band.
+    assert B.percent_b_color(-0.5) == B._PB_GREEN_HI  # broke the lower band
+    assert B.percent_b_color(-0.01) == B._PB_GREEN_HI
+    assert B.percent_b_color(0.0) == B._PB_BLUE       # lower half starts at 0
+    assert B.percent_b_color(0.25) == B._PB_BLUE
+    assert B.percent_b_color(0.49) == B._PB_BLUE
+    assert B.percent_b_color(0.5) == B._PB_ORANGE     # upper half starts at 0.5
+    assert B.percent_b_color(0.79) == B._PB_ORANGE
+    assert B.percent_b_color(0.8) == B._PB_RED_HI     # near the upper band
+    assert B.percent_b_color(1.5) == B._PB_RED_HI     # over the upper band
 
 
 def test_percent_b_color_red_above_green_below():
     assert _rgb(B.percent_b_color(0.9))[0] > _rgb(B.percent_b_color(0.9))[1]  # reddish
-    assert _rgb(B.percent_b_color(0.1))[1] > _rgb(B.percent_b_color(0.1))[0]  # greenish
+    assert _rgb(B.percent_b_color(-0.1))[1] > _rgb(B.percent_b_color(-0.1))[0]  # greenish

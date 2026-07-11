@@ -153,34 +153,28 @@ def position_tag(p: float | None) -> str:
     return "破下轨"
 
 
-#: %B color-gradient endpoints (A-share convention: red above mid, green below).
-#: Pale near the mid, vivid at/beyond the bands — vividness encodes distance.
-#: Tuned for >=4.5:1 contrast on Textual's default dark ``$panel`` (#1e1e2e); the
-#: deep firebrick/forest-green band endpoints used previously dropped to ~2.5:1
-#: there, so band-breaking %B cells (price at/over a band) rendered blank.
-_PB_RED_LO = "#ecb8b8"  # pale red near the mid
-_PB_RED_HI = "#ff6b6b"  # vivid red at/above the upper band
-_PB_GREEN_LO = "#b8dcb8"  # pale green near the mid
-_PB_GREEN_HI = "#5fd070"  # vivid green at/below the lower band
-
-
-def _lerp_hex(lo: str, hi: str, t: float) -> str:
-    """Linear-interpolate two ``#rrggbb`` colors at ``t`` in [0, 1]."""
-    r0, g0, b0 = int(lo[1:3], 16), int(lo[3:5], 16), int(lo[5:7], 16)
-    r1, g1, b1 = int(hi[1:3], 16), int(hi[3:5], 16), int(hi[5:7], 16)
-    r = round(r0 + (r1 - r0) * t)
-    g = round(g0 + (g1 - g0) * t)
-    b = round(b0 + (b1 - b0) * t)
-    return f"#{r:02x}{g:02x}{b:02x}"
+#: %B band colors (discrete bands, not a gradient). Tuned for >=4.5:1 contrast
+#: on Textual's default dark ``$panel`` (#1e1e2e). Semantics mirror the web
+#: screening cells: below the lower band is green, the band's lower half blue,
+#: its upper half orange, and near/over the upper band red. ``_PB_RED_HI`` /
+#: ``_PB_GREEN_HI`` double as the 扩张↑/↓ band-state arrow colors.
+_PB_GREEN_HI = "#5fd070"  # %B < 0     (broke the lower band)
+_PB_BLUE = "#6cb6ff"      # 0   <= %B < 0.5 (lower half)
+_PB_ORANGE = "#ffa94d"    # 0.5 <= %B < 0.8 (upper half)
+_PB_RED_HI = "#ff6b6b"    # %B >= 0.8  (near/over the upper band)
 
 
 def percent_b_color(pb: float) -> str:
-    """Hex color whose intensity tracks %B's distance from the mid (0.5).
+    """Discrete band color for a Bollinger %B value.
 
-    Pale near the mid, vivid at and beyond the bands; red above the mid, green
-    below. Callers render a dim ``-`` for the not-warmed case themselves.
+    ``< 0`` (broke the lower band) green, ``0–0.5`` blue, ``0.5–0.8`` orange,
+    ``>= 0.8`` (near/over the upper band) red. Callers render a dim ``-`` for
+    the not-warmed case themselves.
     """
-    depth = min(1.0, abs(pb - 0.5) / 0.5)  # 0 at mid, 1 at a band or beyond
-    if pb >= 0.5:
-        return _lerp_hex(_PB_RED_LO, _PB_RED_HI, depth)
-    return _lerp_hex(_PB_GREEN_LO, _PB_GREEN_HI, depth)
+    if pb < 0.0:
+        return _PB_GREEN_HI
+    if pb < 0.5:
+        return _PB_BLUE
+    if pb < 0.8:
+        return _PB_ORANGE
+    return _PB_RED_HI
