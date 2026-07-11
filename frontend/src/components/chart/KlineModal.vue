@@ -213,6 +213,10 @@ watch(() => props.overlayOpen, (overlay) => {
 // Initial load
 watch(() => props.symbol, () => {
   payloads.value = {}
+  // Safety: never let the group popover carry over to a new symbol. If it were
+  // left open (e.g. the host reuses this instance without a :key remount), its
+  // `groupMenuOpen` guard would keep swallowing the A/D navigation keys.
+  groupMenuOpen.value = false
   nextTick(() => loadAll())
 }, { immediate: true })
 </script>
