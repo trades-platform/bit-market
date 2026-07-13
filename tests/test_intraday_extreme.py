@@ -98,8 +98,15 @@ def test_empty_seed_first_tick_initialises_without_verdict():
     se = SessionExtreme()
     se.seed(frame)
     assert not se.seeded
-    ts = pd.Timestamp("2026-07-09 09:45")
-    # First tick initialises the baseline silently (no prior extreme to break).
+    # Pre-session ticks are ignored entirely: they neither seed the baseline nor
+    # fire, so the opening range can't trigger new highs/lows before 10:00.
+    assert se.update(50.0, pd.Timestamp("2026-07-09 09:45")) is None
+    assert not se.seeded
+    assert se.update(9999.0, pd.Timestamp("2026-07-09 09:59")) is None
+    assert not se.seeded
+    # The first in-session tick initialises the baseline silently (no prior
+    # extreme to break).
+    ts = pd.Timestamp("2026-07-09 10:05")
     assert se.update(50.0, ts) is None
     assert se.seeded
     assert se.high == 50.0

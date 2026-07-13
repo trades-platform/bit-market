@@ -118,9 +118,18 @@ class SessionExtreme:
         to break). Thereafter a tick strictly above the high emits ``new_high``
         (and raises the high); strictly below the low emits ``new_low`` (and lowers
         the low); a tick inside the range emits ``None`` and leaves both unchanged.
+
+        Ticks before ``session_start`` never seed the baseline: the opening range
+        (09:30–10:00 by default) is ignored so a pre-cutoff tick can't become the
+        reference and make every later pre-cutoff tick fire a spurious extreme.
+        Once a baseline exists (seeded from ≥ ``session_start`` bars, or from the
+        first in-session tick), breakouts are judged normally.
         """
         price = float(price)
         if self.high is None or self.low is None:
+            if ts is not None and ts.time() < self.session_start:
+                # Pre-session tick: do not seed, do not emit — wait for the cut-off.
+                return None
             self.high = price
             self.low = price
             self.as_of = ts
