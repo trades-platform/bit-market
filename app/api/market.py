@@ -78,6 +78,9 @@ _VALID_MARKETS = frozenset(
         "cn_future_index",
         "cn_future_continuous",
         "cn_future_main",
+        # CN options -> tdx (umbrella + ETF sub-domain).
+        "cn_option",
+        "cn_etf_option",
     }
 )
 
@@ -86,6 +89,11 @@ _VALID_MARKETS = frozenset(
 # the free-backend chain. The endpoints below pass ``market`` and let core-data
 # route, except where an explicit source label is needed (the K-line disk cache)
 # or a concurrency gate.
+
+# CN option domains routed to tdx (umbrella + ETF sub-domain). Kept as a named
+# set so the gate predicate below is explicit (an ``endswith("option")`` would
+# be clever but fragile).
+_OPTION_DOMAINS = frozenset({"cn_option", "cn_etf_option"})
 
 
 def _cache_source(market: str | None) -> str:
@@ -120,6 +128,12 @@ def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: st
             # cn_future -> nanhua, so no explicit source is needed.
             with _nanhua_fetch_gate():
                 return fetch_kline(symbol, interval, market=market, start=start)
+        if market in _OPTION_DOMAINS:
+            # Options route to tdx (small connection pool, same shape as sector
+            # boards); cap the multi-interval fan-out so concurrent option K-lines
+            # don't saturate the pool. Routing resolves cn_option* -> tdx.
+            with _tdx_fetch_gate():
+                return fetch_kline(symbol, interval, market=market, start=start)
         # Sector boards (-> tdx) and CN/HK/US equities route via the route table.
         return fetch_kline(symbol, interval, market=market, start=start)
     return fetch_kline(symbol, interval, start=start)
@@ -141,9 +155,10 @@ def _load_ohlc_batch(
         return fetch_klines_batch(codes, interval, start=start)
     # Sector boards route to tdx; gate the batch fetch so the chart wall's
     # concurrent fan-out doesn't saturate the small tdx connection pool (see
-    # _tdx_fetch_gate). Futures (-> nanhua) and CN/HK/US equities route via the
-    # route table, ungated here.
-    if market in _SECTOR_DOMAINS:
+    # _tdx_fetch_gate). Options (-> tdx) gate the same way so a future option
+    # chart wall doesn't saturate the pool either. Futures (-> nanhua) and
+    # CN/HK/US equities route via the route table, ungated here.
+    if market in _SECTOR_DOMAINS or market in _OPTION_DOMAINS:
         with _tdx_fetch_gate():
             return fetch_klines_batch(codes, interval, market=market, start=start)
     return fetch_klines_batch(codes, interval, market=market, start=start)

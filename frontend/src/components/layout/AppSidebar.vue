@@ -17,6 +17,7 @@ const navItems: NavItem[] = [
   { label: "股票", icon: "stock", path: "/stock" },
   { label: "板块", icon: "grid", path: "/sectors" },
   { label: "期货", icon: "trending", path: "/futures" },
+  { label: "期权", icon: "option", path: "/options" },
   { label: "筛选", icon: "filter", path: "/screening" },
   { label: "AI 分析", icon: "sparkles", path: "/ai-chat" },
   { label: "系统管理", icon: "settings", path: "/admin", meta: { requiresAdmin: true } },
@@ -89,6 +90,8 @@ const iconMap: Record<string, string> = {
   grid: "M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 018.25 20.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z",
   // 期货: up-down arrows (bidirectional)
   trending: "M21 16l-4 4-4-4M17 20V4M3 8l4-4 4 4M7 4v16",
+  // 期权: strike ladder (行权价阶梯) — two rails + rungs = option strikes.
+  option: "M7 4v16 M17 4v16 M7 8h10 M7 13h10 M7 18h10",
   // 筛选: funnel filter
   filter: "M3 4h18l-7 8v6l-4 2v-8L3 4z",
   sparkles: "M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z",

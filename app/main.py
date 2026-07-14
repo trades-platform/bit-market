@@ -44,6 +44,15 @@ def configure_market_data(settings: Settings) -> None:
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
         core_data_config.set_route(domain, ["nanhua"])
 
+    # CN options are served by the tdx backend (core-data commit 409190b added
+    # tdx CN option kline/quote/members). ETF options (cn_etf_option) are this
+    # change's scope; the umbrella cn_option domain is routed too so the option
+    # chain view's K-line requests (market=cn_option) resolve via tdx by
+    # code->category lookup. No set_backend_options: tdx reuses its existing
+    # connection pool / tdx_max_concurrent_fetches configuration.
+    for domain in ("cn_option", "cn_etf_option"):
+        core_data_config.set_route(domain, ["tdx"])
+
     if not settings.tickflow_api_key:
         return
 

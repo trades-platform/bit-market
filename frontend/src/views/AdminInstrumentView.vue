@@ -27,6 +27,7 @@ import {
   removeInstrumentFromGroup,
 } from "../api/groups"
 import { syncFutures, type SyncResult } from "../api/futures"
+import { syncOptions, type OptionSyncResult } from "../api/options"
 import { syncHkConnect, type HkConnectSyncResult } from "../api/hkConnect"
 import { getSectorBoards, syncSectorInstruments, type SectorSyncResult } from "../api/sectorSync"
 import KlineModal from "../components/chart/KlineModal.vue"
@@ -48,6 +49,7 @@ const TYPE_CONFIG: TypeConfig[] = [
   { type: "hk_stock", label: "港股", market: "hk" },
   { type: "us_stock", label: "美股", market: "us" },
   { type: "futures", label: "期货", market: "cn" },
+  { type: "option", label: "期权", market: "cn" },
   { type: "sector", label: "板块", market: "cn" },
 ]
 
@@ -266,6 +268,10 @@ const hkSyncResult = ref<HkConnectSyncResult | null>(null)
 // sector-only: sync 行业/概念/策略/申万 boards from tdx into sector instruments.
 const syncingSectors = ref(false)
 const sectorSyncResult = ref<SectorSyncResult | null>(null)
+
+// option-only: sync ETF option contracts from the tdx backend.
+const syncingOptions = ref(false)
+const optionSyncResult = ref<OptionSyncResult | null>(null)
 
 // List filters (品种 is handled by activeType, not a filter).
 const searchQuery = ref("")
@@ -611,6 +617,19 @@ async function handleSyncFutures() {
   }
 }
 
+async function handleSyncOptions() {
+  syncingOptions.value = true
+  error.value = ""
+  try {
+    optionSyncResult.value = await syncOptions()
+    await loadAll()
+  } catch (err) {
+    error.value = describeError(err, "同步期权数据失败。")
+  } finally {
+    syncingOptions.value = false
+  }
+}
+
 async function handleSyncHkConnect() {
   syncingHk.value = true
   error.value = ""
@@ -767,6 +786,36 @@ onBeforeUnmount(() => {
       </div>
       <p class="mt-2 text-xs text-gray-500">
         从南华获取主力、指数、连续合约列表；主力换月时会自动把旧合约的分组迁移到新主力合约。
+      </p>
+    </section>
+
+    <!-- option-only: sync ETF option contracts from the tdx backend -->
+    <section
+      v-if="activeType === 'option'"
+      class="rounded-lg border border-gray-200 bg-white p-4"
+    >
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          :disabled="syncingOptions"
+          class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+          @click="handleSyncOptions"
+        >
+          <svg v-if="syncingOptions" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+          </svg>
+          {{ syncingOptions ? "同步中..." : "同步期权数据" }}
+        </button>
+        <span v-if="optionSyncResult" class="text-sm text-gray-500">
+          新增 <strong class="text-gray-900">{{ optionSyncResult.added }}</strong>
+          · 保留 <strong class="text-gray-900">{{ optionSyncResult.kept }}</strong>
+          · 移除 <strong class="text-gray-900">{{ optionSyncResult.removed }}</strong>
+          · 共 <strong class="text-gray-900">{{ optionSyncResult.total }}</strong> 只
+        </span>
+      </div>
+      <p class="mt-2 text-xs text-gray-500">
+        从 tdx 获取 ETF 期权合约列表；首次同步需构建期权合约清单（约 130 次请求，之后缓存 7 天）。期权链在「期权」页面按标的 / 到期月 / 认购认沽 / 行权价展开。
       </p>
     </section>
 

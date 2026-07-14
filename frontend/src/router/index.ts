@@ -57,6 +57,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "期货" },
   },
   {
+    path: "/options",
+    name: "options",
+    component: () => import("../views/OptionsView.vue"),
+    meta: { title: "期权" },
+  },
+  {
     path: "/screening",
     name: "screening",
     component: () => import("../views/ScreeningView.vue"),
