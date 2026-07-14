@@ -452,6 +452,106 @@ def _series_to_snapshot(symbol: str, series) -> QuoteSnapshot:
     )
 
 
+def _snapshot_from_frame(symbol: str, batch: pd.DataFrame) -> QuoteSnapshot | None:
+    """Extract a priced snapshot for ``symbol`` from a ``get_quote`` frame.
+
+    Returns ``None`` when the symbol is absent or the backend row carries no
+    usable price (so callers can treat it as still-missing).
+    """
+    if symbol not in batch.index:
+        return None
+    row = batch.loc[symbol]
+    # Defensive: a duplicated index can return a DataFrame; keep the first row.
+    if isinstance(row, pd.DataFrame):
+        if row.empty:
+            return None
+        row = row.iloc[0]
+    snap = _series_to_snapshot(symbol, row)
+    return snap if snap.price is not None else None
+
+
+def _fallback_backends(
+    symbols: list[str], market: str | None, source: str | list[str] | None
+) -> list[str]:
+    """Ordered backend names to retry for symbols the primary fetch missed.
+
+    core-data's batch quote path stops at the first backend that returns without
+    error, even if that backend only served *some* of the requested symbols; the
+    rest are silently dropped rather than retried against the next backend. To
+    recover them we replay the per-domain route chain here, one backend at a
+    time, so a later backend can fill what the first one skipped.
+
+    * ``source`` a list  -> that explicit chain (e.g. hk/us tencent->tdx->baidu).
+    * ``source`` a str   -> single pinned backend; nothing left to fall back to.
+    * ``source`` ``None`` -> the configured route(s) for the relevant domain(s):
+      the ``market`` override when given, else the domain resolved per symbol.
+    """
+    if isinstance(source, str):
+        return []
+    if isinstance(source, list):
+        return list(source)
+
+    domains: list[str] = []
+    if market:
+        domains.append(market)
+    else:
+        try:
+            from core_data.resolver import symbol_resolver
+        except Exception:
+            symbol_resolver = None  # type: ignore[assignment]
+        if symbol_resolver is not None:
+            for symbol in symbols:
+                try:
+                    _, domain = symbol_resolver.resolve(symbol, None)
+                except Exception:
+                    continue
+                if domain not in domains:
+                    domains.append(domain)
+
+    chain: list[str] = []
+    for domain in domains:
+        for backend in core_data_config.get_route(domain):
+            if backend not in chain:
+                chain.append(backend)
+    return chain
+
+
+def _fill_missing_quotes(
+    missing: list[str],
+    market: str | None,
+    source: str | list[str] | None,
+    quotes: dict[str, QuoteSnapshot],
+) -> None:
+    """Recover missing symbols by replaying the route chain backend-by-backend.
+
+    Mutates ``quotes`` in place, adding any symbol a later backend can price.
+    Blocking; run under a thread from the async endpoint.
+    """
+    remaining = [s for s in missing if s not in quotes]
+    if not remaining:
+        return
+    for backend in _fallback_backends(remaining, market, source):
+        if not remaining:
+            break
+        try:
+            batch = fetch_quote(remaining, market=market, source=backend)
+        except Exception:
+            logger.debug(
+                "market.quote.fallback_failed",
+                backend=backend,
+                symbols=remaining,
+                exc_info=True,
+            )
+            continue
+        if not isinstance(batch, pd.DataFrame) or batch.empty:
+            continue
+        for symbol in list(remaining):
+            snap = _snapshot_from_frame(symbol, batch)
+            if snap is not None:
+                quotes[symbol] = snap
+        remaining = [s for s in remaining if s not in quotes]
+
+
 @router.get("/quote", response_model=QuoteResponse)
 async def get_quote_snapshot(
     symbols: list[str] = Query(..., description="Web-coded symbols to snapshot"),
@@ -491,16 +591,8 @@ async def get_quote_snapshot(
 
     if isinstance(batch, pd.DataFrame) and not batch.empty:
         for symbol in symbols:
-            if symbol not in batch.index:
-                continue
-            row = batch.loc[symbol]
-            # Defensive: duplicated index can return a DataFrame; keep first row.
-            if isinstance(row, pd.DataFrame):
-                if row.empty:
-                    continue
-                row = row.iloc[0]
-            snap = _series_to_snapshot(symbol, row)
-            if snap.price is not None:
+            snap = _snapshot_from_frame(symbol, batch)
+            if snap is not None:
                 quotes[symbol] = snap
     else:
         # Fallback for older/partial core-data behavior.
@@ -520,7 +612,22 @@ async def get_quote_snapshot(
         )
         quotes = {s: snap for s, snap in zip(symbols, results) if snap is not None}
 
-    logger.info("market.quote", requested=len(symbols), returned=len(quotes))
+    # Recover symbols the primary fetch missed by replaying the route chain one
+    # backend at a time (core-data stops at the first non-erroring backend even
+    # when it only served part of the batch).
+    missing = [s for s in symbols if s not in quotes]
+    if missing:
+        await asyncio.to_thread(_fill_missing_quotes, missing, market, source, quotes)
+        recovered = sum(1 for s in missing if s in quotes)
+    else:
+        recovered = 0
+
+    logger.info(
+        "market.quote",
+        requested=len(symbols),
+        returned=len(quotes),
+        recovered=recovered,
+    )
     return QuoteResponse(quotes=quotes)
 
 

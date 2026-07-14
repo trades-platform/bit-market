@@ -165,6 +165,83 @@ def test_quote_hk_us_route_through_tencent(monkeypatch):
     assert isinstance(seen["source"], list) and seen["source"][0] == "tencent"
 
 
+def test_quote_missing_recovered_via_fallback_backend(monkeypatch):
+    # core-data's batch quote stops at the first non-erroring backend even when
+    # it only served part of the batch. The endpoint must replay the route chain
+    # backend-by-backend so a later backend fills what the first one skipped.
+    monkeypatch.setattr(
+        "app.api.market.core_data_config.get_route",
+        lambda domain: ["tdx", "tencent", "baidu"],
+    )
+
+    def fake(code, market=None, source=None):
+        codes = code if isinstance(code, list) else [code]
+        rows = []
+        for c in codes:
+            if c == "600000.SH":
+                # Served by the primary (default-route) fetch.
+                rows.append({"code": c, "name": "甲", "price": 10.0})
+            elif c == "000001.SZ" and source == "tencent":
+                # Only tencent prices this one — the primary frame omits it.
+                rows.append({"code": c, "name": "乙", "price": 20.0})
+        if not rows:
+            return pd.DataFrame()
+        return pd.DataFrame(rows).set_index("code")
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params=[
+            ("symbols", "600000.SH"),
+            ("symbols", "000001.SZ"),
+            ("market", "cn_stock"),
+        ],
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quotes = res.json()["quotes"]
+    assert quotes["600000.SH"]["price"] == 10.0
+    # 000001.SZ was absent from the primary frame but recovered by replaying the
+    # route chain onto tencent.
+    assert quotes["000001.SZ"]["price"] == 20.0
+    assert quotes["000001.SZ"]["name"] == "乙"
+
+
+def test_quote_missing_not_recovered_when_no_backend_serves(monkeypatch):
+    # When no backend in the chain can price a symbol, it stays omitted rather
+    # than failing the whole request.
+    monkeypatch.setattr(
+        "app.api.market.core_data_config.get_route",
+        lambda domain: ["tdx", "tencent", "baidu"],
+    )
+
+    def fake(code, market=None, source=None):
+        codes = code if isinstance(code, list) else [code]
+        rows = [
+            {"code": c, "name": "甲", "price": 10.0}
+            for c in codes
+            if c == "600000.SH"
+        ]
+        if not rows:
+            return pd.DataFrame()
+        return pd.DataFrame(rows).set_index("code")
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params=[
+            ("symbols", "600000.SH"),
+            ("symbols", "999999.SZ"),
+            ("market", "cn_stock"),
+        ],
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quotes = res.json()["quotes"]
+    assert "600000.SH" in quotes
+    assert "999999.SZ" not in quotes
+
+
 def test_quote_requires_auth():
     res = client.get("/api/v1/market/quote", params={"symbols": "600000.SH"})
     assert res.status_code == 401

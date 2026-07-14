@@ -18,10 +18,20 @@ def configure_market_data(settings: Settings) -> None:
     """Inject the tickflow backend credentials into core-data, if configured."""
     from core_data import config as core_data_config
 
-    # Default routing: free backends as fallback for all CN markets.
+    # Default routing: free backends for on-exchange equities and indices.
+    # tdx/tencent serve the quote; baidu adds kline/members coverage.
     default_chain = ["tdx", "tencent", "baidu"]
-    for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
+    for domain in ("cn_stock", "cn_index"):
         core_data_config.set_route(domain, default_chain)
+
+    # Fund domains (ETF / LOF). On-exchange funds carry a 6-digit SH/SZ code and
+    # are quoted just like equities, so tencent serves their quotes/klines
+    # directly (it now declares cn_etf/cn_lof); a cross-listed LOF such as 161226
+    # (国投白银LOF, which the frontend requests as cn_etf) resolves through it.
+    # eastmoney stays behind tencent as a fallback. cn_fund (open-end, off-
+    # exchange) has no free quote backend, so it is left unrouted.
+    for domain in ("cn_etf", "cn_lof"):
+        core_data_config.set_route(domain, ["tencent", "eastmoney"])
 
     # HK / US stocks share the same free-backend chain (tencent/baidu/tdx are
     # the only backends serving these domains; incl. the 港股通 member list,
@@ -51,9 +61,14 @@ def configure_market_data(settings: Settings) -> None:
     if settings.tickflow_base_url:
         opts["base_url"] = settings.tickflow_base_url
     core_data_config.set_backend_options("tickflow", opts)
-    # Prefer tickflow when available.
-    for domain in ("cn_stock", "cn_index", "cn_fund", "cn_etf"):
+    # Prefer tickflow where it serves the domain (equities + indices).
+    for domain in ("cn_stock", "cn_index"):
         core_data_config.set_route(domain, ["tickflow"] + default_chain)
+    # tickflow serves cn_etf but not cn_lof, and returns nothing for cross-
+    # listed LOFs requested as cn_etf; keep tencent (then eastmoney) behind it so
+    # those still resolve (the /market/quote fallback then fills what tickflow
+    # skips).
+    core_data_config.set_route("cn_etf", ["tickflow", "tencent", "eastmoney"])
 
 
 @asynccontextmanager
