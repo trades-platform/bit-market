@@ -26,7 +26,7 @@ pyproject.toml
 ## Commands
 
 ```bash
-uv sync --extra dev          # Install dependencies
+uv sync                      # Install dependencies (includes dev group)
 uv run pytest -v             # Run tests
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload  # Dev server
 uv run ruff check .          # Lint
