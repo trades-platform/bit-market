@@ -51,6 +51,8 @@ class _StubClient:
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     # These tests exercise the momentum pipeline, so default the (opt-in)
     # indicator set to 动量 — a fresh install shows no indicator column.
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: ["mom"])
@@ -115,7 +117,7 @@ async def test_minute_rollover_closes_bar_and_marks_dirty(app, monkeypatch):
         app._ingest_tick("a", 10.5)
         clock["t"] += 120  # advance past the minute boundary
         app._ingest_tick("a", 10.8)  # closes the prior bar (close=10.5), opens a new one
-        assert app._bar_buf["a"] == [(10.5, 10.0, 10.5)]
+        assert app._bar_buf[("a", "1m")] == [(10.5, 10.0, 10.5)]
         assert "a" in app._bars_dirty
 
 
@@ -126,7 +128,7 @@ async def test_drain_momentum_populates_cell(app):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        app._bar_buf["a"] = _rising_bars(120)
+        app._bar_buf[("a", "1m")] = _rising_bars(120)
         app._bars_dirty.add("a")
         await app._drain_momentum()
         assert "a" in app._momentum
@@ -165,7 +167,7 @@ async def test_seed_bars_loads_buffer_in_one_batch(app, monkeypatch):
         # One batched fetch for the whole watchlist, not one per code.
         assert calls["n"] == 1
         assert calls["codes"] == ["a", "b"]
-        assert len(app._bar_buf["a"]) == app._max_bars  # trimmed to the rolling cap
+        assert len(app._bar_buf[("a", "1m")]) == app._max_bars  # trimmed to the rolling cap
         assert "a" in app._momentum and "b" in app._momentum
 
 
@@ -191,7 +193,7 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        app._bar_buf["a"] = _rising_bars(50)  # stale / gapped buffer
+        app._bar_buf[("a", "1m")] = _rising_bars(50)  # stale / gapped buffer
         calls = {"n": 0}
 
         def fake_fetch(codes, period):
@@ -201,7 +203,7 @@ async def test_correct_bars_replaces_buffer(app, monkeypatch):
         monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
         await app._correct_bars()
         assert calls["n"] == 1  # reconciled from the authoritative source
-        assert len(app._bar_buf["a"]) == app._max_bars  # replaced, not appended
+        assert len(app._bar_buf[("a", "1m")]) == app._max_bars  # replaced, not appended
 
 
 async def test_apply_selection_seeds_momentum(app, monkeypatch):
@@ -258,13 +260,13 @@ async def test_ticks_ignored_for_slower_period(app, monkeypatch):
     monkeypatch.setattr(appmod.time, "time", lambda: clock["t"])
     async with app.run_test() as pilot:
         await pilot.pause()
-        app._period = "5m"
+        app._periods = {ind: "5m" for ind in appmod._PERIODIC_INDICATORS}
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
         app._ingest_tick("a", 10.0)
         clock["t"] += 120  # would have closed a 1m bar
         app._ingest_tick("a", 10.8)
-        assert "a" not in app._bar_buf
+        assert ("a", "1m") not in app._bar_buf
         assert "a" not in app._bar_forming
         assert "a" not in app._bars_dirty
 
@@ -278,13 +280,13 @@ async def test_apply_period_switches_and_reseeds_from_klines(app, monkeypatch):
         return {code: _rising_bars(120) for code in codes}
 
     monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
-    monkeypatch.setattr(appmod, "save_last_momentum_period", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_period("15m")
-        assert app._period == "15m"
+        await app._apply_period("mom", "15m")
+        assert app._periods["mom"] == "15m"
         assert seen["period"] == "15m"  # sourced at the new interval
         assert "a" in app._momentum
         assert app._momentum_title() == "15min动量"
@@ -296,13 +298,13 @@ async def test_one_minute_period_keeps_live_tick_path(app, monkeypatch):
     monkeypatch.setattr(appmod.time, "time", lambda: clock["t"])
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app._period == "1m"
+        assert app._periods["mom"] == "1m"
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
         app._ingest_tick("a", 10.0)
         clock["t"] += 120
         app._ingest_tick("a", 10.8)  # closes the prior 1m bar
-        assert app._bar_buf["a"] == [(10.0, 10.0, 10.0)]
+        assert app._bar_buf[("a", "1m")] == [(10.0, 10.0, 10.0)]
         assert "a" in app._bars_dirty
 
 
@@ -310,12 +312,95 @@ async def test_restore_period_adopts_persisted_choice(monkeypatch):
     """On launch the column starts at the persisted period, not the config default."""
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: "30m")
+    monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: ["mom"])
     restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
     async with restored.run_test() as pilot:
         await pilot.pause()
-        assert restored._period == "30m"  # config default is 1m
+        # Legacy single-period migration seeds every indicator from momentum_period.
+        assert restored._periods["mom"] == "30m"  # config default is 1m
         assert restored._momentum_title() == "30min动量"
+
+
+async def test_restore_per_indicator_periods_independently(monkeypatch):
+    """Persisted per-indicator periods restore each column on its own timeframe."""
+    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(
+        appmod,
+        "load_last_indicator_periods",
+        lambda *a, **k: {"mom": "5m", "boll": "30m", "swing": "1d"},
+    )
+    monkeypatch.setattr(
+        appmod, "load_last_indicators", lambda *a, **k: ["mom", "boll", "swing"]
+    )
+    restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
+    async with restored.run_test() as pilot:
+        await pilot.pause()
+        assert restored._periods == {"mom": "5m", "boll": "30m", "swing": "1d"}
+        assert restored._momentum_title() == "5min动量"
+
+
+async def test_apply_period_changes_only_target_indicator(app, monkeypatch):
+    """Retuning one indicator leaves the others' periods untouched."""
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {c: _rising_bars(120) for c in codes},
+    )
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicators(["mom", "boll", "swing"])
+        await app._apply_period("boll", "30m")
+        assert app._periods["boll"] == "30m"
+        # 动量 / 涨跌幅 keep their own (unchanged) periods.
+        assert app._periods["mom"] == "1m"
+        assert app._periods["swing"] == "1m"
+
+
+async def test_shared_period_fetched_once(app, monkeypatch):
+    """When indicators share a timeframe it is fetched a single time per seed."""
+    periods: list[str] = []
+
+    def fake_fetch(codes, period):
+        periods.append(period)
+        return {c: _rising_bars(120) for c in codes}
+
+    monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._indicators = ["mom", "boll", "swing"]  # all default to 1m
+        app._rebuild_indicator_columns()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._seed_bars()
+        assert periods == ["1m"]  # one fetch for the shared timeframe
+
+
+async def test_distinct_periods_fetched_separately(app, monkeypatch):
+    """Indicators on different timeframes each drive their own fetch + buffer."""
+    periods: list[str] = []
+
+    def fake_fetch(codes, period):
+        periods.append(period)
+        return {c: _rising_bars(120) for c in codes}
+
+    monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._indicators = ["mom", "boll"]
+        app._periods = {"mom": "1m", "boll": "30m", "swing": "1m"}
+        app._rebuild_indicator_columns()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._seed_bars()
+        assert sorted(periods) == ["1m", "30m"]
+        # Each period lands in its own buffer keyed by (code, period).
+        assert ("a", "1m") in app._bar_buf
+        assert ("a", "30m") in app._bar_buf
 
 
 # --- detail-screen panel (5.4) ---------------------------------------------
@@ -325,7 +410,7 @@ async def test_momentum_panel_shows_four_factors_and_composite(app):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        app._bar_buf["a"] = _rising_bars(120)
+        app._bar_buf[("a", "1m")] = _rising_bars(120)
         app._bars_dirty.add("a")
         await app._drain_momentum()
         panel = app._render_momentum_panel("a")
@@ -339,9 +424,12 @@ async def test_momentum_panel_shows_four_factors_and_composite(app):
 async def test_panel_shows_percent_b_after_drain(app):
     async with app.run_test() as pilot:
         await pilot.pause()
+        # %B is only computed while 布林%B is an active indicator (its own period).
+        app._indicators = ["mom", "boll"]
+        app._rebuild_indicator_columns()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        app._bar_buf["a"] = _rising_bars(120)
+        app._bar_buf[("a", "1m")] = _rising_bars(120)
         app._bars_dirty.add("a")
         await app._drain_momentum()
         # %B + bandwidth are computed alongside the composite and stored.

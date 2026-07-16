@@ -48,6 +48,8 @@ def _has_column(table: DataTable, key: str) -> bool:
 def app(monkeypatch):
     monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
     monkeypatch.setattr(appmod, "save_last_indicators", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_swing_n", lambda *a, **k: 30)
@@ -403,16 +405,16 @@ async def test_swing_n_button_hidden_for_other_indicators(app):
 
 
 def test_swing_span_label_from_period_and_n(app):
-    """The ≈N天 hint converts N bars at the active period into trading days."""
-    app._period = "1m"
+    """The ≈N天 hint converts N bars at the 涨跌幅 period into trading days."""
+    app._periods["swing"] = "1m"
     app._swing_n = 240  # one A-share session
     assert app._swing_span_label() == "≈1.0天"
     app._swing_n = 480
     assert app._swing_span_label() == "≈2.0天"
-    app._period = "60m"
+    app._periods["swing"] = "60m"
     app._swing_n = 4  # 4 * 60min = one session
     assert app._swing_span_label() == "≈1.0天"
-    app._period = "1d"
+    app._periods["swing"] = "1d"
     app._swing_n = 21
     assert app._swing_span_label() == "≈1月"
     app._swing_n = 252
@@ -450,16 +452,16 @@ async def test_period_applies_to_bollinger(app, monkeypatch):
         return {c: _rising_bars(120) for c in codes}
 
     monkeypatch.setattr(appmod, "_fetch_period_bars_batch", fake_fetch)
-    monkeypatch.setattr(appmod, "save_last_momentum_period", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
         await app._apply_indicators(["boll"])
-        await app._apply_period("15m")
-        assert app._period == "15m"
+        await app._apply_period("boll", "15m")
+        assert app._periods["boll"] == "15m"
         assert seen["period"] == "15m"  # %B re-sourced at the new interval
-        assert str(app.query_one("#period", Button).label) == "周期：15min ▾"
+        assert str(app.query_one("#period", Button).label) == "周期：布林%B15min ▾"
         assert "a" in app._boll
 
 
@@ -474,13 +476,13 @@ async def test_slower_period_boll_folds_live_price(app, monkeypatch):
         "_fetch_period_bars_batch",
         lambda codes, period: {c: _rising_bars(120) for c in codes},
     )
-    monkeypatch.setattr(appmod, "save_last_momentum_period", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
         await app._apply_indicators(["boll"])
-        await app._apply_period("30m")  # slower period -> live folding active
+        await app._apply_period("boll", "30m")  # slower period -> live folding active
         before, _ = app._boll["a"]
         assert before is not None
         app._ingest_tick("a", 1.0)  # far below the rising band
@@ -501,7 +503,7 @@ async def test_one_minute_boll_does_not_fold_ticks(app, monkeypatch):
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
         await app._apply_indicators(["boll"])  # default period is 1m
-        assert app._period == "1m"
+        assert app._periods["boll"] == "1m"
         before, _ = app._boll["a"]
         app._ingest_tick("a", 1.0)
         after, _ = app._boll["a"]

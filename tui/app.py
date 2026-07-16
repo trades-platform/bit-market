@@ -57,6 +57,7 @@ from tui.config import (
     SWING_N_MAX,
     SWING_N_MIN,
     TuiConfig,
+    load_last_indicator_periods,
     load_last_indicators,
     load_last_intraday_hl_mode,
     load_last_intraday_hl_session_start,
@@ -66,6 +67,7 @@ from tui.config import (
     load_last_signal_mode,
     load_last_signal_periods,
     load_last_swing_n,
+    save_last_indicator_periods,
     save_last_indicators,
     save_last_intraday_hl_mode,
     save_last_intraday_hl_session_start,
@@ -198,6 +200,11 @@ _INDICATOR_COLUMNS: dict[str, tuple[str, ...]] = {
 #: exception — it reads live turnover/volume, not bars — so enabling only it
 #: keeps the bar scanner idle.
 _BAR_INDICATORS = frozenset({"mom", "boll", "swing"})
+
+#: Bar-pipeline indicators that each carry an independently selectable period,
+#: in canonical (display) order. 均价 is period-independent and excluded. Kept in
+#: sync with :data:`tui.config.PERIODIC_INDICATORS` (the persistence contract).
+_PERIODIC_INDICATORS: tuple[str, ...] = ("mom", "boll", "swing")
 
 #: Minimum bars before the 涨跌幅 indicator shows a reading. The window length
 #: itself (N) is user-adjustable (see ``self._swing_n`` / the N input) and at
@@ -435,6 +442,69 @@ class PeriodPicker(ModalScreen[str | None]):
             if freq == self._current:
                 highlighted = index
         option_list.highlighted = highlighted
+        option_list.focus()
+
+    def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        self.dismiss(event.option.id)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class PeriodTargetPicker(ModalScreen[str | None]):
+    """Centered popup for choosing *which* bar indicator's period to retune.
+
+    Only shown when more than one bar indicator (动量 / 布林%B / 涨跌幅) is active,
+    so the user first names the target column, then its timeframe. Each row shows
+    the indicator label and its current period; selecting dismisses with that
+    indicator id, ``Esc`` dismisses with ``None`` (no change).
+    """
+
+    CSS = """
+    PeriodTargetPicker {
+        align: center middle;
+    }
+    #period-target-dialog {
+        width: 34;
+        height: auto;
+        max-height: 80%;
+        padding: 1 2;
+        border: round $accent;
+        background: $panel;
+    }
+    #period-target-title {
+        height: 1;
+        text-align: center;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #period-target-list {
+        height: auto;
+        max-height: 20;
+    }
+    """
+    BINDINGS = [Binding("escape", "cancel", "取消")]
+
+    def __init__(self, indicators: list[str], periods: dict[str, str]) -> None:
+        super().__init__()
+        self._indicators = indicators
+        self._periods = dict(periods)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="period-target-dialog"):
+            yield Static("选择指标周期", id="period-target-title")
+            yield OptionList(id="period-target-list")
+
+    def on_mount(self) -> None:
+        option_list = self.query_one("#period-target-list", OptionList)
+        for ind in self._indicators:
+            label = _INDICATORS[ind]
+            freq = self._periods.get(ind, "")
+            period_label = _MOM_PERIODS[freq][0] if freq in _MOM_PERIODS else freq
+            option_list.add_option(Option(f"  {label}  [{period_label}]", id=ind))
+        option_list.highlighted = 0
         option_list.focus()
 
     def on_option_list_option_selected(
@@ -2007,11 +2077,14 @@ class PortfolioApp(App):
         #: (feeds the direction arrow / run-length) and the run-length suffix cap.
         self._mom_ema: int = mcfg.ema_period
         self._mom_run_cap: int = mcfg.run_cap
-        #: Active momentum timeframe (one of ``_MOM_PERIODS``); seeded from config
-        #: and overridden by the persisted choice on startup. Drives both the data
-        #: source (``1m`` aggregates ticks; slower periods are kline-only) and the
-        #: column/badge/panel labels.
-        self._period: str = mcfg.period
+        #: Active timeframe *per bar-pipeline indicator* (动量 / 布林%B / 涨跌幅),
+        #: each one of ``_MOM_PERIODS``. Seeded from config and overridden by the
+        #: persisted per-indicator choice on startup. Each indicator computes off
+        #: bars of its own period (``1m`` aggregates ticks; slower periods are
+        #: kline-only) and its column/badge labels read that period independently.
+        self._periods: dict[str, str] = {
+            ind: mcfg.period for ind in _PERIODIC_INDICATORS
+        }
         #: Active watch-table indicators (a subset of ``_INDICATORS`` keys, kept
         #: in canonical order; empty = no indicator columns). Indicators are
         #: opt-in: nothing shows until the user toggles them in the 指标 picker,
@@ -2021,7 +2094,7 @@ class PortfolioApp(App):
         #: 涨跌幅 lookback N (bars), user-adjustable via the N input and persisted.
         self._swing_n: int = load_last_swing_n()
         self._max_bars: int = self._max_bars_for(self._swing_n)
-        self._bar_buf: dict[str, list[tuple[float, float, float]]] = {}
+        self._bar_buf: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
         self._bar_minute: dict[str, int] = {}
         self._bar_forming: dict[str, tuple[float, float, float] | None] = {}
         self._momentum: dict[str, tuple[list[float], str, int]] = {}
@@ -2055,14 +2128,15 @@ class PortfolioApp(App):
         self._sig_scanning: bool = False
         #: Timeframes the signal scan monitors (user-selectable via ``d``); each
         #: is scanned independently. Restored from the last run when the saved
-        #: timeframes are still servable, else defaults to the active period (or
+        #: timeframes are still servable, else defaults to the 动量 period (or
         #: the shortest supported one).
         _saved_periods = [
             p for p in load_last_signal_periods() if p in _SIGNAL_SUPPORTED_PERIODS
         ]
+        _default_sig_period = self._periods["mom"]
         self._sig_periods: set[str] = set(_saved_periods) or {
-            self._period
-            if self._period in _SIGNAL_SUPPORTED_PERIODS
+            _default_sig_period
+            if _default_sig_period in _SIGNAL_SUPPORTED_PERIODS
             else _SIGNAL_SUPPORTED_PERIODS[0]
         }
         #: Tunable confluence knobs, restored from the last run when saved, else
@@ -2104,13 +2178,30 @@ class PortfolioApp(App):
         self._ihl_dismissed: set[str] = set()
         self._ihl_seeding: bool = False
 
-    def _period_label(self) -> str:
-        """Display label for the active period (e.g. ``1m`` -> ``1min``)."""
-        return _MOM_PERIODS[self._period][0]
+    def _period_label(self, period: str) -> str:
+        """Display label for a period (e.g. ``1m`` -> ``1min``)."""
+        return _MOM_PERIODS[period][0]
+
+    def _period_for(self, indicator: str) -> str:
+        """Active timeframe for one bar-pipeline indicator (动量 / 布林%B / 涨跌幅)."""
+        return self._periods.get(indicator, self._periods["mom"])
+
+    def _active_bar_periods(self) -> list[str]:
+        """Distinct periods used by the currently-active bar indicators.
+
+        De-duplicated and in canonical period order, so the seed/correct paths
+        fetch each timeframe at most once even when two indicators share it.
+        """
+        wanted = {
+            self._periods[ind]
+            for ind in self._indicators
+            if ind in _BAR_INDICATORS
+        }
+        return [p for p in SUPPORTED_MOMENTUM_PERIODS if p in wanted]
 
     def _momentum_title(self) -> str:
-        """Momentum column / badge title for the active period (e.g. ``15min动量``)."""
-        return f"{self._period_label()}动量"
+        """Momentum column / badge title for the 动量 period (e.g. ``15min动量``)."""
+        return f"{self._period_label(self._period_for('mom'))}动量"
 
     def _indicator_label(self, indicator: str) -> str:
         """Short header label for one indicator (period-aware for 动量)."""
@@ -2158,12 +2249,12 @@ class PortfolioApp(App):
         return max(self._strip_bars + _MOM_WARM_MARGIN, swing_n)
 
     def _swing_span_label(self) -> str:
-        """Approx wall-clock span of the 涨跌幅 window (N bars at the active period).
+        """Approx wall-clock span of the 涨跌幅 window (N bars at its own period).
 
         Expressed in trading days (~240min/day), rolled up to months (~21d) or
         years (~252d) when long. Empty when the period has no known cadence.
         """
-        days = self._swing_n * _PERIOD_BAR_DAYS.get(self._period, 0.0)
+        days = self._swing_n * _PERIOD_BAR_DAYS.get(self._period_for("swing"), 0.0)
         if days <= 0:
             return ""
         if days >= 252:
@@ -2180,7 +2271,7 @@ class PortfolioApp(App):
         yield Horizontal(
             Button("监控：未选择 ▾", id="picker"),
             Button("指标：无 ▾", id="indicator"),
-            Button(f"周期：{self._period_label()} ▾", id="period"),
+            Button(f"周期：{self._periods_summary()} ▾", id="period"),
             Button(f"N：{self._swing_n} ▾", id="swing-n"),
             Button("刷新", id="refresh"),
             id="topbar",
@@ -2429,10 +2520,22 @@ class PortfolioApp(App):
             await self._apply_selection(saved)
 
     def _restore_period(self) -> None:
-        """Adopt the persisted momentum period (falling back to the config default)."""
-        saved = load_last_momentum_period()
-        if saved and saved != self._period:
-            self._period = saved
+        """Adopt the persisted per-indicator periods (backward compatible).
+
+        Prefers the per-indicator selections; when none are stored, falls back to
+        the legacy single ``momentum_period`` (or the configured default already
+        seeded in ``__init__``) applied to every indicator.
+        """
+        saved = load_last_indicator_periods()
+        if saved:
+            for ind, period in saved.items():
+                if ind in self._periods and period in _MOM_PERIODS:
+                    self._periods[ind] = period
+        else:
+            legacy = load_last_momentum_period()
+            if legacy and legacy in _MOM_PERIODS:
+                for ind in self._periods:
+                    self._periods[ind] = legacy
         self._update_period_label()
 
     def _restore_indicators(self) -> None:
@@ -2444,9 +2547,24 @@ class PortfolioApp(App):
         self._sync_period_button()
         self._sync_swing_n_button()
 
+    def _periods_summary(self) -> str:
+        """Compact per-indicator period summary for the 周期 button.
+
+        Shows only the active bar indicators, each tagged with its own period
+        (e.g. ``动量1min·%B30min·涨跌日线``). Falls back to the 动量 period alone
+        when no bar indicator is active yet (button is hidden in that case).
+        """
+        active = [ind for ind in self._indicators if ind in _PERIODIC_INDICATORS]
+        if not active:
+            return self._period_label(self._periods["mom"])
+        return "·".join(
+            f"{_INDICATORS[ind]}{self._period_label(self._periods[ind])}"
+            for ind in active
+        )
+
     def _update_period_label(self) -> None:
-        """Reflect the active period on the top period button."""
-        self.query_one("#period", Button).label = f"周期：{self._period_label()} ▾"
+        """Reflect the per-indicator periods on the top period button."""
+        self.query_one("#period", Button).label = f"周期：{self._periods_summary()} ▾"
 
     def _update_indicator_label(self) -> None:
         """Reflect the active indicator set on the top indicator button."""
@@ -2459,8 +2577,8 @@ class PortfolioApp(App):
     def _sync_period_button(self) -> None:
         """Show the 周期 button whenever a bar-pipeline indicator is active.
 
-        The bar-derived indicators (动量 / 布林%B / 涨跌幅) all read the same rolling
-        bars seeded at ``self._period``, so the timeframe applies to all of them.
+        The bar-derived indicators (动量 / 布林%B / 涨跌幅) each read their own
+        per-indicator timeframe, so the button opens the target/period pickers.
         ``均价`` (``vwap``) is period-independent, so a vwap-only selection hides
         the button just like the empty state.
         """
@@ -2526,21 +2644,50 @@ class PortfolioApp(App):
 
     def _relabel_indicator_columns(self) -> None:
         """Refresh the active indicator column headers (period / 涨跌幅-span change)."""
-        table = self.query_one("#quotes", DataTable)
         for ind in self._indicators:
-            for key in _INDICATOR_COLUMNS[ind]:
-                if self._has_indicator_column(table, key):
-                    table.columns[key].label = self._indicator_header_text(key)
+            self._relabel_indicator(ind)
+
+    def _relabel_indicator(self, indicator: str) -> None:
+        """Refresh just one indicator's column header(s) (period / span change)."""
+        table = self.query_one("#quotes", DataTable)
+        for key in _INDICATOR_COLUMNS.get(indicator, ()):
+            if self._has_indicator_column(table, key):
+                table.columns[key].label = self._indicator_header_text(key)
         table.refresh(layout=True)
 
     def action_period(self) -> None:
-        """Open the momentum-period picker."""
-        self.push_screen(PeriodPicker(self._period), self._on_period_dismissed)
+        """Open the period picker for one bar indicator.
 
-    def _on_period_dismissed(self, value: str | None) -> None:
-        """Apply the period chosen in the popup (or do nothing on cancel/no-op)."""
-        if value and value != self._period:
-            self.run_worker(self._apply_period(value))
+        The period is per-indicator now, so first pick which indicator to retune
+        (skipped when only one bar indicator is active), then its timeframe.
+        """
+        active = [ind for ind in self._indicators if ind in _PERIODIC_INDICATORS]
+        if not active:
+            return
+        if len(active) == 1:
+            self._open_period_picker(active[0])
+            return
+        self.push_screen(
+            PeriodTargetPicker(active, self._periods),
+            self._on_period_target_dismissed,
+        )
+
+    def _on_period_target_dismissed(self, indicator: str | None) -> None:
+        """After choosing which indicator to retune, open its period picker."""
+        if indicator and indicator in self._periods:
+            self._open_period_picker(indicator)
+
+    def _open_period_picker(self, indicator: str) -> None:
+        """Open the timeframe picker bound to ``indicator``'s current period."""
+        self.push_screen(
+            PeriodPicker(self._periods.get(indicator)),
+            lambda value, ind=indicator: self._on_period_dismissed(ind, value),
+        )
+
+    def _on_period_dismissed(self, indicator: str, value: str | None) -> None:
+        """Apply the period chosen for ``indicator`` (no-op on cancel/no-op)."""
+        if value and value != self._periods.get(indicator):
+            self.run_worker(self._apply_period(indicator, value))
 
     def action_indicator(self) -> None:
         """Open the indicator picker (multi-select toggle)."""
@@ -2633,33 +2780,57 @@ class PortfolioApp(App):
         self._swing = {}
         self._bars_dirty.clear()
 
-    async def _apply_period(self, period: str) -> None:
-        """Switch the active indicators to ``period``: persist, clear, re-seed.
+    def _reset_indicator_state(self, indicator: str) -> None:
+        """Drop just one indicator's derived read (leaving the others intact)."""
+        if indicator == "mom":
+            self._momentum.clear()
+            self._mom_votes.clear()
+            self._last_mom.clear()
+        elif indicator == "boll":
+            self._boll.clear()
+            self._band_state.clear()
+        elif indicator == "swing":
+            self._swing.clear()
 
-        Applies to every active indicator — they share the same rolling bars,
-        which this re-seeds at the new timeframe.
+    def _prune_bar_buffers(self) -> None:
+        """Drop per-``(code, period)`` buffers no active bar indicator still uses."""
+        active = set(self._active_bar_periods())
+        for key in list(self._bar_buf):
+            if key[1] not in active:
+                del self._bar_buf[key]
+
+    async def _apply_period(self, indicator: str, period: str) -> None:
+        """Retune one indicator's timeframe: persist, clear its read, re-seed.
+
+        Only ``indicator`` changes — the other columns keep their period, read,
+        and buffers. Re-seeding fetches the (possibly new) period's bars while
+        leaving already-warmed shared buffers alone.
         """
-        if period == self._period or period not in _MOM_PERIODS:
+        if indicator not in _PERIODIC_INDICATORS or period not in _MOM_PERIODS:
             return
-        self._period = period
-        save_last_momentum_period(period)
+        if self._periods.get(indicator) == period:
+            return
+        self._periods[indicator] = period
+        save_last_indicator_periods(self._periods)
         self._update_period_label()
-        if self._indicators:
-            self._relabel_indicator_columns()
-        # Drop the old timeframe's buffers/composite so nothing stale lingers.
-        self._reset_bar_state()
-        for it in self._items:
-            for ind in self._indicators:
-                if ind in _BAR_INDICATORS:
-                    self._set_cell(it.code, ind, "[dim]-[/dim]")
-        if not self._items or not self._has_bar_indicator():
+        if indicator in self._indicators:
+            self._relabel_indicator(indicator)
+        # Drop this indicator's stale read + any buffer no column needs anymore.
+        self._reset_indicator_state(indicator)
+        self._prune_bar_buffers()
+        if indicator in self._indicators:
+            for it in self._items:
+                self._set_cell(it.code, indicator, "[dim]-[/dim]")
+        if not self._items or indicator not in self._indicators:
             return
         self._set_status("重新计算指标…")
         # Hold the correction guard so the periodic resync can't double-seed the
         # freshly-cleared buffers concurrently mid-switch.
         self._correcting = True
         try:
-            await self._seed_bars()
+            # Re-seed only this indicator's (possibly new) timeframe; other
+            # columns keep their already-warmed buffers.
+            await self._seed_bars([period])
         finally:
             self._correcting = False
         self._set_status(f"监控 {len(self._items)} 个标的")
@@ -2982,19 +3153,28 @@ class PortfolioApp(App):
         # bars), so skip aggregation.
         if not self._has_bar_indicator():
             return
-        # Only the 1m column is built live from ticks; slower periods are
-        # kline-only for momentum and refresh on the correction cadence
-        # (design D2). %B / 涨跌幅 are the exception: they fold the live price so
-        # they track it like a chart even on slower periods.
-        if self._period != "1m":
-            if "boll" in self._indicators:
-                self._refresh_live_boll(web_code, _to_float(price))
-            if "swing" in self._indicators:
-                self._refresh_live_swing(web_code, _to_float(price))
-            return
         p = _to_float(price)
-        if p is None:
-            return
+        # The live 1m bar is only built when some indicator reads the 1m
+        # timeframe; slower periods are kline-only for momentum and refresh on
+        # the correction cadence (design D2).
+        if p is not None and "1m" in self._active_bar_periods():
+            self._ingest_minute_bar(web_code, p)
+        # %B / 涨跌幅 fold the live price so they track it like a chart. %B does so
+        # only on slower periods (on 1m the forming bar already carries it via
+        # aggregation); 涨跌幅 always folds the live tick regardless of period.
+        if "boll" in self._indicators and self._periods["boll"] != "1m":
+            self._refresh_live_boll(web_code, p)
+        if "swing" in self._indicators:
+            self._refresh_live_swing(web_code, p)
+
+    def _ingest_minute_bar(self, web_code: str, p: float) -> None:
+        """Fold a tick into the rolling 1min HLC buffer keyed ``(code, "1m")``.
+
+        Bars close on minute boundaries: when the wall-clock minute advances, the
+        just-finished bar's (high, low, close) is appended (and the code marked
+        dirty for recompute). Within a minute the forming bar tracks the tick's
+        high/low/close.
+        """
         minute = int(time.time() // 60)
         cur = self._bar_minute.get(web_code)
         forming = self._bar_forming.get(web_code)
@@ -3002,7 +3182,7 @@ class PortfolioApp(App):
             self._bar_minute[web_code] = minute
             self._bar_forming[web_code] = (p, p, p)
         elif cur != minute:
-            buf = self._bar_buf.setdefault(web_code, [])
+            buf = self._bar_buf.setdefault((web_code, "1m"), [])
             buf.append(forming)
             del buf[: max(0, len(buf) - self._max_bars)]
             self._bars_dirty.add(web_code)
@@ -3011,9 +3191,6 @@ class PortfolioApp(App):
         else:
             hi, lo, _ = forming
             self._bar_forming[web_code] = (max(hi, p), min(lo, p), p)
-        # 涨跌幅 reflects the live tick within the forming minute too.
-        if "swing" in self._indicators:
-            self._refresh_live_swing(web_code, p)
 
     async def _drain_momentum(self) -> None:
         """Recompute the active indicators for codes whose bar closed (off the UI thread)."""
@@ -3022,67 +3199,92 @@ class PortfolioApp(App):
             return
         dirty = sorted(self._bars_dirty)
         self._bars_dirty.clear()
-        snapshots = {code: list(self._bar_buf.get(code, [])) for code in dirty}
+        periods = self._active_bar_periods()
+        # Snapshot every active timeframe's buffer per dirty code; each indicator
+        # then reads the result computed for *its own* period.
+        snapshots = {
+            (code, period): list(self._bar_buf.get((code, period), []))
+            for code in dirty
+            for period in periods
+        }
         results = await asyncio.to_thread(self._compute_batch, snapshots)
-        for code, (mom_res, pct_b, bw, state, sw) in results.items():
-            if mom_res is not None:
-                window, badge_text, votes, run_len = mom_res
-                self._momentum[code] = (window, badge_text, run_len)
-                self._mom_votes[code] = votes
-                self._last_mom[code] = _momentum_sort_key(window)
-            self._boll[code] = (pct_b, bw)
-            self._band_state[code] = state
-            self._swing[code] = sw
+        active = set(self._indicators)
+        for code in dirty:
+            if "mom" in active:
+                res = results.get((code, self._periods["mom"]))
+                if res is not None and res[0] is not None:
+                    window, badge_text, votes, run_len = res[0]
+                    self._momentum[code] = (window, badge_text, run_len)
+                    self._mom_votes[code] = votes
+                    self._last_mom[code] = _momentum_sort_key(window)
+            if "boll" in active:
+                res = results.get((code, self._periods["boll"]))
+                if res is not None:
+                    self._boll[code] = (res[1], res[2])
+                    self._band_state[code] = res[3]
+            if "swing" in active:
+                res = results.get((code, self._periods["swing"]))
+                if res is not None:
+                    self._swing[code] = res[4]
             self._render_indicator_cells(code)
         # Slower-period %B tracks the live price by folding it into the forming
         # bar (the completed-bar value computed above is the baseline).
-        if "boll" in self._indicators and self._period != "1m":
-            for code in results:
+        if "boll" in active and self._periods["boll"] != "1m":
+            for code in dirty:
                 self._refresh_live_boll(code)
         # 涨跌幅 always folds the live tick (any period) onto the completed bars.
-        if "swing" in self._indicators:
-            for code in results:
+        if "swing" in active:
+            for code in dirty:
                 self._refresh_live_swing(code)
         # Cells update in place each drain (no cursor jump); re-ranking by
         # momentum happens on a refresh (r), mirroring the Chg%/Dev% columns.
 
     def _compute_batch(
-        self, snapshots: dict[str, list[tuple[float, float, float]]]
-    ) -> dict[str, _CodeResult]:
-        out: dict[str, _CodeResult] = {}
-        for code, bars in snapshots.items():
+        self, snapshots: dict[tuple[str, str], list[tuple[float, float, float]]]
+    ) -> dict[tuple[str, str], _CodeResult]:
+        out: dict[tuple[str, str], _CodeResult] = {}
+        for key, bars in snapshots.items():
             res = _compute_code(
                 bars, self._strip_bars, self._turn_n, self._swing_n, self._mom_ema
             )
             if res is not None:
-                out[code] = res
+                out[key] = res
         return out
 
-    async def _seed_bars(self) -> None:
-        """(Re)load every watch code's HLC bars at the active period, then recompute.
+    async def _seed_bars(self, periods: list[str] | None = None) -> None:
+        """(Re)load HLC bars for the given timeframes (default: all active), then recompute.
 
-        Seeds the whole watchlist in a single batched fetch (off the UI thread)
-        instead of a per-code serial loop, cutting first-load / period-switch /
-        300s-resync latency to roughly one round-trip's worth. Codes the batch
-        omits leave their buffer unseeded (the momentum cell stays ``-``).
+        Seeds the whole watchlist per distinct period in a single batched
+        fetch (off the UI thread) instead of a per-code serial loop. Timeframes
+        shared by two indicators are fetched once. Passing ``periods`` restricts
+        the refetch to those timeframes so a single-indicator retune leaves the
+        other columns' already-warmed buffers untouched. Codes the batch omits
+        leave their buffer unseeded (the indicator cell stays ``-``).
         """
         codes = [it.code for it in list(self._items)]
         if not codes or not self._has_bar_indicator():
             return
+        active = self._active_bar_periods()
+        target = active if periods is None else [p for p in active if p in periods]
+        if not target:
+            return
         market = _FUTURES_KLINE_MARKET if self._futures_mode else None
-        bars_by_code = await asyncio.to_thread(
-            _fetch_period_bars_batch, codes, self._period, **_market_kw(market)
-        )
         now_minute = int(time.time() // 60)
+        for period in target:
+            bars_by_code = await asyncio.to_thread(
+                _fetch_period_bars_batch, codes, period, **_market_kw(market)
+            )
+            for code in codes:
+                bars = bars_by_code.get(code)
+                if not bars:
+                    continue
+                buf = self._bar_buf.setdefault((code, period), [])
+                buf.clear()
+                buf.extend(bars[-self._max_bars:])
+                if period == "1m":
+                    self._bar_minute[code] = now_minute
+                    self._bar_forming[code] = None
         for code in codes:
-            bars = bars_by_code.get(code)
-            if not bars:
-                continue
-            buf = self._bar_buf.setdefault(code, [])
-            buf.clear()
-            buf.extend(bars[-self._max_bars:])
-            self._bar_minute[code] = now_minute
-            self._bar_forming[code] = None
             self._bars_dirty.add(code)
         await self._drain_momentum()
 
@@ -3674,13 +3876,17 @@ class PortfolioApp(App):
         """
         if "swing" not in self._indicators:
             return
-        bars = self._bar_buf.get(web_code)
+        period = self._periods["swing"]
+        bars = self._bar_buf.get((web_code, period))
         if not bars:
             return
         win = bars[-self._swing_n:]
         highs = [b[0] for b in win]
         lows = [b[1] for b in win]
-        forming = self._bar_forming.get(web_code)
+        # The forming bar is the live 1m bar; only extend the window's high/low
+        # with it when 涨跌幅 is itself on 1m. On slower periods fold the live
+        # price as a degenerate point instead.
+        forming = self._bar_forming.get(web_code) if period == "1m" else None
         if forming is not None:
             highs.append(forming[0])
             lows.append(forming[1])
@@ -3715,9 +3921,9 @@ class PortfolioApp(App):
         is a deliberate no-op there. With no settled buffer yet (un-seeded code)
         it leaves the cell untouched.
         """
-        if "boll" not in self._indicators or self._period == "1m":
+        if "boll" not in self._indicators or self._periods["boll"] == "1m":
             return
-        bars = self._bar_buf.get(web_code)
+        bars = self._bar_buf.get((web_code, self._periods["boll"]))
         if not bars:
             return
         closes = [b[2] for b in bars]
@@ -3774,7 +3980,7 @@ class PortfolioApp(App):
             else "[dim]-[/dim]"
         )
         swing_line = Text.from_markup(
-            f"涨跌幅(近{self._swing_n}{self._period_label()})  涨 {ru_md}  跌 {dd_md}"
+            f"涨跌幅(近{self._swing_n}{self._period_label(self._period_for('swing'))})  涨 {ru_md}  跌 {dd_md}"
         )
         table = Table(
             box=SIMPLE_HEAD,

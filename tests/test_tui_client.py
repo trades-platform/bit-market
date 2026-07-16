@@ -218,6 +218,55 @@ def test_selection_and_period_persist_independently(tmp_path):
     assert load_last_momentum_period(state) == "30m"
 
 
+def test_indicator_periods_persist_roundtrip(tmp_path):
+    from tui.config import load_last_indicator_periods, save_last_indicator_periods
+
+    state = tmp_path / "tui_state.json"
+    # Nothing persisted yet -> None so the caller applies its fallback.
+    assert load_last_indicator_periods(state) is None
+    save_last_indicator_periods({"mom": "5m", "boll": "30m", "swing": "1d"}, state)
+    # Each indicator restores its own period independently.
+    assert load_last_indicator_periods(state) == {
+        "mom": "5m",
+        "boll": "30m",
+        "swing": "1d",
+    }
+
+
+def test_indicator_periods_mirror_legacy_momentum_period(tmp_path):
+    """Saving mirrors the 动量 selection into the legacy single-period key."""
+    from tui.config import load_last_momentum_period, save_last_indicator_periods
+
+    state = tmp_path / "tui_state.json"
+    save_last_indicator_periods({"mom": "30m", "boll": "5m", "swing": "1d"}, state)
+    # An older build that only reads momentum_period still resumes sensibly.
+    assert load_last_momentum_period(state) == "30m"
+
+
+def test_indicator_periods_drop_invalid_entries(tmp_path):
+    import json as _json
+
+    from tui.config import load_last_indicator_periods
+
+    state = tmp_path / "tui_state.json"
+    state.write_text(
+        _json.dumps({"indicator_periods": {"mom": "7m", "boll": "30m", "x": "1m"}})
+    )
+    # "7m" (unsupported) and "x" (unknown indicator) are dropped.
+    assert load_last_indicator_periods(state) == {"boll": "30m"}
+
+
+def test_indicator_periods_absent_returns_none(tmp_path):
+    """Legacy state without indicator_periods yields None (caller migrates)."""
+    import json as _json
+
+    from tui.config import load_last_indicator_periods
+
+    state = tmp_path / "tui_state.json"
+    state.write_text(_json.dumps({"momentum_period": "15m"}))
+    assert load_last_indicator_periods(state) is None
+
+
 def test_signal_periods_persist_roundtrip(tmp_path):
     from tui.config import load_last_signal_periods, save_last_signal_periods
 

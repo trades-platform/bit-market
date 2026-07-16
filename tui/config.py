@@ -267,6 +267,54 @@ def save_last_momentum_period(period: str | None, path: Path | None = None) -> N
     _save_state({"momentum_period": period}, path)
 
 
+#: Bar-pipeline indicators that carry an independently selectable period. The
+#: 均价 (``vwap``) indicator is period-independent and is deliberately excluded.
+PERIODIC_INDICATORS: tuple[str, ...] = ("mom", "boll", "swing")
+
+
+def load_last_indicator_periods(path: Path | None = None) -> dict[str, str] | None:
+    """Return the per-indicator periods saved on the previous run.
+
+    Each of :data:`PERIODIC_INDICATORS` (动量 / 布林%B / 涨跌幅) may carry its own
+    timeframe. Only entries whose value is a currently-supported period are
+    returned; invalid or unknown entries are dropped so the caller can fall back
+    to the configured default. Returns ``None`` when nothing usable is persisted
+    (e.g. a fresh install or only the legacy single ``momentum_period`` key),
+    letting the caller apply its backward-compatible fallback.
+    """
+    path = default_state_path() if path is None else path
+    raw = _load_state(path).get("indicator_periods")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    for ind in PERIODIC_INDICATORS:
+        value = raw.get(ind)
+        if isinstance(value, str) and value in SUPPORTED_MOMENTUM_PERIODS:
+            out[ind] = value
+    return out or None
+
+
+def save_last_indicator_periods(
+    periods: dict[str, str], path: Path | None = None
+) -> None:
+    """Persist the per-indicator periods (best-effort; failures are ignored).
+
+    Only supported ``indicator -> period`` pairs are written. The legacy
+    ``momentum_period`` key is mirrored from the 动量 selection so an older build
+    that only understands the single-period state still resumes sensibly.
+    """
+    path = default_state_path() if path is None else path
+    clean = {
+        ind: period
+        for ind, period in periods.items()
+        if ind in PERIODIC_INDICATORS and period in SUPPORTED_MOMENTUM_PERIODS
+    }
+    updates: dict[str, object] = {"indicator_periods": clean}
+    if "mom" in clean:
+        updates["momentum_period"] = clean["mom"]
+    _save_state(updates, path)
+
+
 #: Watch-table indicators the user can opt into (``None`` = no indicator column).
 #: ``vwap`` surfaces the 成交均价 (AvgPx) + Dev% pair as one opt-in indicator.
 SUPPORTED_INDICATORS: tuple[str, ...] = ("vwap", "mom", "boll", "swing")
