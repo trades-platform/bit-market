@@ -144,6 +144,9 @@ class ScreenerDescriptor(BaseModel):
     label: str
     description: str
     params: list[ScreenerParamSpec]
+    # Allowed request frequencies for a single-frequency screener; empty means
+    # all catalog frequencies are accepted.
+    supported_frequencies: list[str] = Field(default_factory=list)
     # Fixed frequencies a multi-frequency screener evaluates together; empty for
     # ordinary single-frequency screeners (which honor the request frequency).
     frequencies: list[str] = Field(default_factory=list)

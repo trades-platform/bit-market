@@ -58,6 +58,9 @@ export interface ScreenerDescriptor {
   label: string
   description: string
   params: ScreenerParamSpec[]
+  // Allowed request frequencies for a single-frequency screener; empty means
+  // every catalog frequency is accepted.
+  supported_frequencies: string[]
   // Fixed frequencies a multi-frequency screener evaluates together; empty for
   // single-frequency screeners. When non-empty the UI locks the period freq.
   frequencies: string[]

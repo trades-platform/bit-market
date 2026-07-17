@@ -152,6 +152,77 @@ def test_run_screen_requires_auth():
     assert resp.status_code == 401
 
 
+def test_swing_screener_in_catalog(seed):
+    resp = client.get("/api/v1/screening/screeners", headers=auth_headers())
+    assert resp.status_code == 200, resp.text
+    catalog = {s["name"]: s for s in resp.json()["screeners"]}
+    assert "swing" in catalog
+    swing = catalog["swing"]
+    assert swing["label"] == "涨跌幅"
+    assert swing["supported_frequencies"] == ["1d"]
+    params = {p["name"]: p for p in swing["params"]}
+    assert params["days"]["type"] == "int"
+    assert params["days"]["default"] == 30
+    assert params["direction"]["type"] == "enum"
+    assert {o["value"] for o in params["direction"]["options"]} == {"rise", "fall"}
+
+
+def test_run_swing_screener_ranks_by_rise(seed, fake_service):
+    # A steady ramp: latest close well above the window low -> a run-up hit.
+    fake_service({"588000": _df(list(range(1, 60)))})
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "screener": "swing",
+            "params": {"days": 30, "direction": "rise"},
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["screener"] == "swing"
+    assert [r["code"] for r in body["results"]] == ["588000"]
+    hit = body["results"][0]
+    assert hit["score"] > 0
+    assert "runup_pct" in hit["snapshot"] and "drawdown_pct" in hit["snapshot"]
+
+
+def test_run_swing_screener_rejects_intraday(seed, fake_service):
+    fake_service({})
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "screener": "swing",
+            "frequency": "1m",
+            "params": {"days": 30, "direction": "rise"},
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 422
+    assert "only supports frequencies" in resp.json()["detail"]
+
+
+def test_run_swing_screener_reports_invalid_window_as_skipped(seed, fake_service):
+    frame = _df(list(range(1, 31)))
+    frame.loc[frame.index[0], "low"] = float("nan")
+    fake_service({"588000": frame})
+    resp = client.post(
+        "/api/v1/screening/run",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "screener": "swing",
+            "params": {"days": 30, "direction": "rise"},
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["results"] == []
+    assert resp.json()["skipped"] == ["588000"]
+    assert resp.json()["evaluated"] == 0
+
+
 def test_run_batch_success_and_keys(seed, fake_service):
     fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(

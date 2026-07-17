@@ -44,9 +44,13 @@ export function useConditionBuilder(
     for (const p of screenerParams(name)) row[p.name] = p.default
     return row
   }
-  function defaultFreq(): string {
-    const has = frequencies.value.some((f) => f.value === "1d")
-    return has ? "1d" : frequencies.value[0]?.value ?? "1d"
+  function allowedFreqs(name: string): string[] {
+    const supported = screeners.value.find((s) => s.name === name)?.supported_frequencies ?? []
+    return supported.length ? supported : frequencies.value.map((f) => f.value)
+  }
+  function defaultFreq(name: string): string {
+    const allowed = allowedFreqs(name)
+    return allowed.includes("1d") ? "1d" : allowed[0] ?? "1d"
   }
   // A multi-frequency screener (e.g. 趋势象限) fetches its own fixed frequencies and
   // ignores the per-period freq, so the UI locks the selector for it.
@@ -61,7 +65,7 @@ export function useConditionBuilder(
       .join("+")
   }
   function makePeriod(screener: string): PeriodCond {
-    return { id: nextId(), freq: defaultFreq(), params: defaultParams(screener) }
+    return { id: nextId(), freq: defaultFreq(screener), params: defaultParams(screener) }
   }
   function makeCondition(screener: string): Condition {
     return { id: nextId(), screener, periods: [makePeriod(screener)] }
@@ -77,7 +81,11 @@ export function useConditionBuilder(
   function changeScreener(cond: Condition, name: string) {
     cond.screener = name
     // Param shape differs per indicator, so reseed each period's range.
-    for (const p of cond.periods) p.params = defaultParams(name)
+    const allowed = new Set(allowedFreqs(name))
+    for (const p of cond.periods) {
+      p.params = defaultParams(name)
+      if (!allowed.has(p.freq)) p.freq = defaultFreq(name)
+    }
   }
   function addPeriod(cond: Condition) {
     cond.periods.push(makePeriod(cond.screener))
@@ -91,6 +99,7 @@ export function useConditionBuilder(
     conditions,
     nextId,
     screenerParams,
+    allowedFreqs,
     defaultParams,
     defaultFreq,
     isMultiFreq,

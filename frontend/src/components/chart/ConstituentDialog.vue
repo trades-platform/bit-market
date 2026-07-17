@@ -14,6 +14,13 @@ import { useResponsiveTable } from "../../composables/useResponsiveTable"
 import { useConditionBuilder } from "../../composables/useConditionBuilder"
 import { useScreenPresets } from "../../composables/useScreenPresets"
 import { useScreenPresetActions } from "../../composables/useScreenPresetActions"
+import {
+  compareScreenScores,
+  defaultScreenSortDirection,
+  displayScreenScore,
+  effectiveScreenParams,
+  screenColumnLabel,
+} from "../../utils/screenScore"
 import ScreenConditionDialog from "../screening/ScreenConditionDialog.vue"
 
 // A full-screen, stackable (the user calls it "non-modal") dialog over an ETF's
@@ -109,15 +116,6 @@ const {
   dismissPresetBanner,
 } = useScreenPresetActions(presetsApi, conditions, canRun)
 
-function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(raw)) {
-    if (v === "" || v === null || v === undefined) continue
-    out[k] = v
-  }
-  return out
-}
-
 // --- Run state ---
 const showFilter = ref(false)
 const running = ref(false)
@@ -190,6 +188,7 @@ interface LeafColumn {
   screener: string
   freq: string
   label: string
+  params: Record<string, unknown>
 }
 interface ColumnGroup {
   screener: string
@@ -218,7 +217,10 @@ const sortedRows = computed<ScoreRow[]>(() => {
     const bv = b.scores[key]
     if (av === undefined) return bv === undefined ? 0 : 1
     if (bv === undefined) return -1
-    return (bv - av) * sign
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    return leaf
+      ? compareScreenScores(leaf.screener, leaf.params, av, bv, sortDir.value)
+      : (bv - av) * sign
   })
 })
 function toggleSort(key: string) {
@@ -226,7 +228,10 @@ function toggleSort(key: string) {
     sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
   } else {
     sortKey.value = key
-    sortDir.value = "desc"
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    sortDir.value = leaf
+      ? defaultScreenSortDirection(leaf.screener, leaf.params)
+      : "desc"
   }
 }
 function formatScore(v: number): string {
@@ -236,6 +241,9 @@ function scoreColor(v: number): string {
   if (v > 0) return "text-red-600"
   if (v < 0) return "text-green-600"
   return "text-gray-900"
+}
+function displayScore(leaf: LeafColumn, score: number): number {
+  return displayScreenScore(leaf.screener, leaf.params, score)
 }
 
 async function run() {
@@ -255,18 +263,19 @@ async function run() {
   const groupsLayout = conditions.value.map((c) => {
     const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
     const leaves: Leaf[] = c.periods.map((p) => {
+      const params = effectiveScreenParams(p.params, screenerParams(c.screener))
       const freqLabel = isMultiFreq(c.screener)
         ? multiFreqLabel(c.screener)
         : (frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq)
       const enumParts = screenerParams(c.screener)
-        .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
-        .map((sp) => sp.options?.find((o) => o.value === p.params[sp.name])?.label ?? String(p.params[sp.name]))
+        .filter((sp) => sp.type === "enum" && params[sp.name] != null)
+        .map((sp) => sp.options?.find((o) => o.value === params[sp.name])?.label ?? String(params[sp.name]))
       return {
         key: `${c.id}:${p.id}`,
         screener: c.screener,
         freq: p.freq,
-        label: enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel,
-        params: cleanParams(p.params),
+        label: screenColumnLabel(c.screener, params, enumParts, freqLabel),
+        params,
       }
     })
     return { screener: c.screener, label, leaves }
@@ -281,12 +290,15 @@ async function run() {
       screener: l.screener,
       freq: l.freq,
       label: l.label,
+      params: { ...l.params },
     })),
   }))
   rows.value = []
   loadingKeys.value = leaves.map((l) => l.key)
   sortKey.value = leaves[0]?.key ?? ""
-  sortDir.value = "desc"
+  sortDir.value = leaves[0]
+    ? defaultScreenSortDirection(leaves[0].screener, leaves[0].params)
+    : "desc"
   showFilter.value = false
 
   const codes = members.value.map((m) => m.code)
@@ -530,7 +542,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code)">{{ row.name }}</button>
                 </td>
                 <td v-for="l in leafColumns" :key="l.key" class="px-4 py-2 text-gray-900" :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''">
-                  <span v-if="row.scores[l.key] !== undefined" :class="scoreColor(row.scores[l.key])" class="font-medium">{{ formatScore(row.scores[l.key]) }}</span>
+                  <span v-if="row.scores[l.key] !== undefined" :class="scoreColor(displayScore(l, row.scores[l.key]))" class="font-medium">{{ formatScore(displayScore(l, row.scores[l.key])) }}</span>
                   <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
                   <span v-else class="text-gray-300">—</span>
                 </td>

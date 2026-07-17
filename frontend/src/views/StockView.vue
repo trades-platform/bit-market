@@ -24,6 +24,13 @@ import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { percentBColorClass } from "../utils/percentB"
+import {
+  compareScreenScores,
+  defaultScreenSortDirection,
+  displayScreenScore,
+  effectiveScreenParams,
+  screenColumnLabel,
+} from "../utils/screenScore"
 import { listInstruments, listInstrumentPage } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
 import { useScreenPresets } from "../composables/useScreenPresets"
@@ -248,6 +255,7 @@ interface LeafColumn {
   screener: string
   freq: string
   label: string
+  params: Record<string, unknown>
 }
 interface ColumnGroup {
   screener: string
@@ -317,7 +325,10 @@ const sortedRows = computed<ScoreRow[]>(() => {
     const bv = b.scores[key]
     if (av === undefined) return bv === undefined ? 0 : 1
     if (bv === undefined) return -1
-    return (bv - av) * sign
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    return leaf
+      ? compareScreenScores(leaf.screener, leaf.params, av, bv, sortDir.value)
+      : (bv - av) * sign
   })
 })
 
@@ -326,7 +337,10 @@ function toggleSort(key: string) {
     sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
   } else {
     sortKey.value = key
-    sortDir.value = "desc"
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    sortDir.value = leaf
+      ? defaultScreenSortDirection(leaf.screener, leaf.params)
+      : "desc"
   }
 }
 
@@ -498,17 +512,24 @@ async function run() {
       leaves: [],
     }
     for (const p of cond.periods) {
+      const params = effectiveScreenParams(p.params, screenerParams(cond.screener))
       const key = `${cond.screener}:${p.id}`
       const freqLabel = frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
       // Append enum param values to the leaf label so columns like "MA20 日线" / "MA60 日线" are distinguishable.
       const enumParts = screenerParams(cond.screener)
-        .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
+        .filter((sp) => sp.type === "enum" && params[sp.name] != null)
         .map((sp) => {
-          const opt = sp.options?.find((o) => o.value === p.params[sp.name])
-          return opt?.label ?? String(p.params[sp.name])
+          const opt = sp.options?.find((o) => o.value === params[sp.name])
+          return opt?.label ?? String(params[sp.name])
         })
-      const label = enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel
-      grp.leaves.push({ key, screener: cond.screener, freq: p.freq, label })
+      const label = screenColumnLabel(cond.screener, params, enumParts, freqLabel)
+      grp.leaves.push({
+        key,
+        screener: cond.screener,
+        freq: p.freq,
+        label,
+        params,
+      })
       allLeaves.push(grp.leaves[grp.leaves.length - 1])
     }
     columnGroups.value.push(grp)
@@ -530,21 +551,12 @@ async function run() {
   // Build one batch request for all condition × period columns. The server
   // resolves the scope once and fetches each frequency once, sharing the frames
   // across every job — far faster than firing one request per column.
-  const jobs = conditions.value.flatMap((cond) =>
-    cond.periods.map((p) => {
-      const cleanedParams: Record<string, unknown> = {}
-      for (const [k, v] of Object.entries(p.params)) {
-        if (v === "" || v === null || v === undefined) continue
-        cleanedParams[k] = v
-      }
-      return {
-        key: `${cond.screener}:${p.id}`,
-        screener: cond.screener,
-        frequency: p.freq,
-        params: cleanedParams,
-      }
-    }),
-  )
+  const jobs = allLeaves.map((leaf) => ({
+    key: leaf.key,
+    screener: leaf.screener,
+    frequency: leaf.freq,
+    params: leaf.params,
+  }))
 
   try {
     const { items } = await runScreenBatch({ ...screenScope.value, jobs })
@@ -654,10 +666,16 @@ function scoreColor(v: number): string {
   return "text-gray-900"
 }
 
+function displayScore(leaf: LeafColumn, score: number): number {
+  return displayScreenScore(leaf.screener, leaf.params, score)
+}
+
 // %B is a position-in-band ratio, not a signed score, so it gets its own banded
 // palette (see utils/percentB); every other screener keeps the red/green split.
 function cellColor(leaf: LeafColumn, v: number): string {
-  return leaf.screener === "boll_percent_b" ? percentBColorClass(v) : scoreColor(v)
+  return leaf.screener === "boll_percent_b"
+    ? percentBColorClass(v)
+    : scoreColor(displayScore(leaf, v))
 }
 
 // 多 (bullish) shows red, 空 (bearish) shows green — matches score coloring.
@@ -885,7 +903,7 @@ function formatMomentum(v: number | null): string {
             <template v-for="leaf in leafColumns" :key="leaf.key">
               <td class="px-2 py-2 text-center text-gray-900 sm:px-4 sm:text-left" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="cellColor(leaf, row.scores[leaf.key])" class="font-medium">
-                  {{ formatScore(row.scores[leaf.key]) }}
+                  {{ formatScore(displayScore(leaf, row.scores[leaf.key])) }}
                 </span>
                 <span v-else-if="loadingKeys.includes(leaf.key)" class="text-gray-300">…</span>
                 <span v-else class="text-gray-300">—</span>

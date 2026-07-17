@@ -102,6 +102,10 @@ def _eval_single(
         if len(df) < min_bars:
             skipped.append(code)
             continue
+        has_usable_data = getattr(screener, "has_usable_data", None)
+        if has_usable_data is not None and not has_usable_data(df, parsed):
+            skipped.append(code)
+            continue
         evaluated += 1
         hit = screener.evaluate(df, parsed, freq)
         if hit is None:
@@ -683,6 +687,10 @@ def _describe_screener(screener: Any) -> dict[str, Any]:
         "label": getattr(screener, "label", screener.name),
         "description": getattr(screener, "description", ""),
         "params": params,
+        # Empty means every globally supported request frequency is allowed.
+        "supported_frequencies": list(
+            getattr(screener, "supported_frequencies", ())
+        ),
         # Non-empty for multi-frequency screeners; the UI then locks the period
         # frequency selector since the screener fetches these fixed frequencies.
         "frequencies": list(getattr(screener, "frequencies", ())),

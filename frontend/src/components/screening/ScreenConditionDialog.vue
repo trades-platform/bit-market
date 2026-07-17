@@ -10,7 +10,7 @@ import ScreenPresetBar from "./ScreenPresetBar.vue"
 // slot; everything below it — quick-select presets and the indicator × period ×
 // range builder — is common. Presets are optional: pass `enablePresets=false`
 // to hide the quick-select bar for scopes without a preset backing.
-withDefaults(
+const props = withDefaults(
   defineProps<{
     conditions: Condition[]
     screeners: ScreenerDescriptor[]
@@ -47,6 +47,13 @@ defineEmits<{
   remove: [id: number]
   dismiss: []
 }>()
+
+function frequencyOptions(screener: string): FrequencyOption[] {
+  const supported = props.screeners.find((item) => item.name === screener)?.supported_frequencies
+  if (!supported?.length) return props.frequencies
+  const allowed = new Set(supported)
+  return props.frequencies.filter((frequency) => allowed.has(frequency.value))
+}
 </script>
 
 <template>
@@ -120,7 +127,7 @@ defineEmits<{
               v-model="p.freq"
               class="shrink-0 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
             >
-              <option v-for="f in frequencies" :key="f.value" :value="f.value">
+              <option v-for="f in frequencyOptions(cond.screener)" :key="f.value" :value="f.value">
                 {{ f.label }}
               </option>
             </select>

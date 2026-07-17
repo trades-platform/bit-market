@@ -18,6 +18,13 @@ import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { percentBColorClass } from "../utils/percentB"
+import {
+  compareScreenScores,
+  defaultScreenSortDirection,
+  displayScreenScore,
+  effectiveScreenParams,
+  screenColumnLabel,
+} from "../utils/screenScore"
 import { listInstruments } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
 import { useScreenPresets } from "../composables/useScreenPresets"
@@ -225,6 +232,7 @@ interface LeafColumn {
   screener: string
   freq: string
   label: string
+  params: Record<string, unknown>
 }
 interface ColumnGroup {
   screener: string
@@ -312,7 +320,10 @@ const sortedRows = computed<ScoreRow[]>(() => {
     // Rows without a score for this column sink to the bottom either way.
     if (av === undefined) return bv === undefined ? 0 : 1
     if (bv === undefined) return -1
-    return (bv - av) * sign
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    return leaf
+      ? compareScreenScores(leaf.screener, leaf.params, av, bv, sortDir.value)
+      : (bv - av) * sign
   })
 })
 
@@ -332,7 +343,10 @@ function toggleSort(key: string) {
     sortDir.value = sortDir.value === "desc" ? "asc" : "desc"
   } else {
     sortKey.value = key
-    sortDir.value = "desc"
+    const leaf = leafColumns.value.find((item) => item.key === key)
+    sortDir.value = leaf
+      ? defaultScreenSortDirection(leaf.screener, leaf.params)
+      : "desc"
   }
 }
 
@@ -348,16 +362,6 @@ const canRun = computed(
     (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
     !loading.value,
 )
-
-// Drop blank range bounds so an empty field means "no filter".
-function cleanParams(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(raw)) {
-    if (v === "" || v === null || v === undefined) continue
-    out[k] = v
-  }
-  return out
-}
 
 onMounted(async () => {
   try {
@@ -462,22 +466,23 @@ async function run() {
   const groupsLayout = conditions.value.map((c) => {
     const label = screeners.value.find((s) => s.name === c.screener)?.label ?? c.screener
     const leaves: Leaf[] = c.periods.map((p) => {
+      const params = effectiveScreenParams(p.params, screenerParams(c.screener))
       const freqLabel = isMultiFreq(c.screener)
         ? multiFreqLabel(c.screener)
         : frequencies.value.find((f) => f.value === p.freq)?.label ?? p.freq
       // Append enum param values to the leaf label so columns like "MA20 日线" / "MA60 日线" are distinguishable.
       const enumParts = screenerParams(c.screener)
-        .filter((sp) => sp.type === "enum" && p.params[sp.name] != null)
+        .filter((sp) => sp.type === "enum" && params[sp.name] != null)
         .map((sp) => {
-          const opt = sp.options?.find((o) => o.value === p.params[sp.name])
-          return opt?.label ?? String(p.params[sp.name])
+          const opt = sp.options?.find((o) => o.value === params[sp.name])
+          return opt?.label ?? String(params[sp.name])
         })
       return {
         key: `${c.id}:${p.id}`,
         screener: c.screener,
         freq: p.freq,
-        label: enumParts.length ? `${enumParts.join(" ")} ${freqLabel}` : freqLabel,
-        params: cleanParams(p.params),
+        label: screenColumnLabel(c.screener, params, enumParts, freqLabel),
+        params,
       }
     })
     return { screener: c.screener, label, leaves }
@@ -494,6 +499,7 @@ async function run() {
       screener: l.screener,
       freq: l.freq,
       label: l.label,
+      params: { ...l.params },
     })),
   }))
   rows.value = []
@@ -501,7 +507,9 @@ async function run() {
   hasRun.value = true
   showDialog.value = false
   sortKey.value = leaves[0]?.key ?? ""
-  sortDir.value = "desc"
+  sortDir.value = leaves[0]
+    ? defaultScreenSortDirection(leaves[0].screener, leaves[0].params)
+    : "desc"
 
   // Per-leaf hit maps (key -> code -> {name, score}); the visible rows are the
   // intersection of codes that hit in EVERY completed leaf (AND filter).
@@ -647,10 +655,16 @@ function scoreColor(v: number): string {
   return 'text-gray-900'
 }
 
+function displayScore(leaf: LeafColumn, score: number): number {
+  return displayScreenScore(leaf.screener, leaf.params, score)
+}
+
 // %B is a position-in-band ratio, not a signed score, so it gets its own banded
 // palette (see utils/percentB); every other screener keeps the red/green split.
 function cellColor(leaf: LeafColumn, v: number): string {
-  return leaf.screener === 'boll_percent_b' ? percentBColorClass(v) : scoreColor(v)
+  return leaf.screener === 'boll_percent_b'
+    ? percentBColorClass(v)
+    : scoreColor(displayScore(leaf, v))
 }
 
 // 多 (bullish) shows red, 空 (bearish) shows green — matches score coloring.
@@ -879,7 +893,7 @@ function formatMomentum(v: number | null): string {
               :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''"
             >
               <span v-if="row.scores[l.key] !== undefined" :class="cellColor(l, row.scores[l.key])" class="font-medium">
-                {{ formatScore(row.scores[l.key]) }}
+                {{ formatScore(displayScore(l, row.scores[l.key])) }}
               </span>
               <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
               <span v-else class="text-gray-300">—</span>

@@ -100,6 +100,12 @@ export function useScreenPresets(
       }
       const specs = desc.params
       const multiFreq = desc.frequencies.length > 0
+      const allowedFreqs = new Set(
+        desc.supported_frequencies.length ? desc.supported_frequencies : freqValues,
+      )
+      const screenerFallbackFreq = allowedFreqs.has("1d")
+        ? "1d"
+        : [...allowedFreqs][0] ?? fallbackFreq
       const periods: PeriodCond[] = []
       for (const p of sc.periods ?? []) {
         const params: Record<string, unknown> = {}
@@ -121,9 +127,9 @@ export function useScreenPresets(
         let freq = p.freq
         if (multiFreq) {
           freq = fallbackFreq
-        } else if (!freqValues.has(freq)) {
+        } else if (!freqValues.has(freq) || !allowedFreqs.has(freq)) {
           warnings.add(`「${desc.label}」不支持周期「${freq}」，已回退为默认周期`)
-          freq = fallbackFreq
+          freq = screenerFallbackFreq
         }
         periods.push({ id: nextId(), freq, params })
       }
