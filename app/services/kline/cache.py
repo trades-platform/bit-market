@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import pandas as pd
 import structlog
@@ -352,6 +352,11 @@ class KlineDiskCache:
         # Single-flight registry: key -> Event signalling the owning fetch is done.
         self._inflight: dict[CacheKey, threading.Event] = {}
         self._inflight_lock = threading.Lock()
+        # Read-path hit/miss counters. Best-effort (unsynchronized increments):
+        # callers snapshot deltas around a run rather than reading absolutes, so a
+        # racy miss here or there does not distort the diagnostic picture.
+        self.stats_hits = 0
+        self.stats_misses = 0
 
     def _compute_expires_at(self, freq: str, fetched_at: float) -> float:
         """Freshness deadline for an entry of *freq* written at *fetched_at*.
@@ -414,8 +419,10 @@ class KlineDiskCache:
         if entry is not None and self._fresh(entry, now):
             df = self._load(entry)
             if df is not None:
+                self.stats_hits += 1
                 return _slice(df, start, bars)
 
+        self.stats_misses += 1
         df = self._single_flight(key, fetch_one)
         if df is None:
             return None
@@ -516,6 +523,8 @@ class KlineDiskCache:
                     continue
             missing.append(key)
 
+        self.stats_hits += len(keys) - len(missing)
+        self.stats_misses += len(missing)
         if missing:
             owned, waited = self._claim(missing)
             if owned:
@@ -610,6 +619,36 @@ def _build_store(store_type: str, db_path: str) -> CacheStore:
     if store_type == "sqlite":
         return SQLiteStore(db_path)
     raise ValueError(f"unsupported kline cache store '{store_type}'")
+
+
+def cache_stats_snapshot(cache: Any) -> tuple[int, int]:
+    """Capture the cumulative hit/miss counters to diff against later.
+
+    Defensive (``getattr`` default 0) so a non-cache stub (e.g. tests faking
+    ``get_kline_cache()``) does not crash the diagnostic. The cache is a
+    process-wide singleton shared by every job, so the delta attributes one run's
+    reads only when no other job read concurrently — best-effort by design.
+    """
+    return getattr(cache, "stats_hits", 0), getattr(cache, "stats_misses", 0)
+
+
+def log_cache_stats(
+    logger: Any, event: str, cache: Any, snapshot: tuple[int, int], **extra: Any
+) -> None:
+    """Emit a ``<event>`` line with the hit/miss delta since ``snapshot``."""
+    hits0, misses0 = snapshot
+    hits = getattr(cache, "stats_hits", 0) - hits0
+    misses = getattr(cache, "stats_misses", 0) - misses0
+    reads = hits + misses
+    hit_rate = round(hits / reads * 100, 1) if reads else 0.0
+    logger.info(
+        event,
+        reads=reads,
+        cache_hits=hits,
+        cache_misses=misses,
+        hit_rate_pct=hit_rate,
+        **extra,
+    )
 
 
 @lru_cache

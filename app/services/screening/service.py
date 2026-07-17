@@ -360,9 +360,9 @@ class ScreeningService:
             )
 
         if prepared:
+            from app.core.parallel import auto_workers
             from app.services.screening.parallel import (
                 ShardJob,
-                auto_workers,
                 evaluate_shard,
                 run_parallel,
             )

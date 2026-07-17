@@ -640,7 +640,7 @@ async def test_run_batch_parallel_matches_inline(_seed, monkeypatch):
     """
     from app.core.config import get_settings
     from app.core.database import async_session
-    from app.services.screening.parallel import shutdown_pool
+    from app.core.parallel import shutdown_pool
     from app.services.screening.service import ScreenJobSpec
 
     codes = [f"60000{i:02d}" for i in range(8)]

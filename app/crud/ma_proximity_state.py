@@ -16,6 +16,7 @@ import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.crud._bulk import bulk_upsert
 from app.models.instrument import InstrumentType
 from app.models.ma_proximity_state import MaProximityState
 from app.services.analysis.ma_proximity import MaProximity
@@ -87,6 +88,25 @@ async def upsert_ma_proximity_state(
     await session.commit()
     await session.refresh(row)
     return row
+
+
+async def upsert_ma_proximity_state_many(
+    session: AsyncSession,
+    rows: list[tuple[InstrumentType | str, str, str, MaProximity]],
+) -> int:
+    """Bulk insert/overwrite proximity state for many ``(type, code, timeframe)``.
+
+    One ``INSERT ... ON CONFLICT (type, code, timeframe) DO UPDATE`` and one
+    commit for the whole batch — replacing the per-row select/commit/refresh that
+    made ``ma_proximity_scan`` commit ~20k times per run. Returns rows written.
+    """
+    return await bulk_upsert(
+        session,
+        MaProximityState,
+        ["type", "code", "timeframe"],
+        [(_type_value(t), code, tf, prox) for t, code, tf, prox in rows],
+        _row_fields,
+    )
 
 
 async def filter_ma_proximity(

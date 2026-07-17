@@ -117,6 +117,11 @@ async def _run() -> None:
     finally:
         logger.info("scheduler.stopping")
         scheduler.shutdown(wait=True)
+        # Reap the scan-jobs process pool (the web app tears down its own via
+        # the lifespan; the scheduler is a separate process and must do it here).
+        from app.core.parallel import shutdown_pool
+
+        shutdown_pool()
         logger.info("scheduler.stopped")
 
 
