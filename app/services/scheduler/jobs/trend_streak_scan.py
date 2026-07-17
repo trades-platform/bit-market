@@ -24,19 +24,26 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import structlog
 from core_data import Frequency
 from sqlalchemy import select
 
-from app.crud.trend_state import upsert_trend_state
+from app.core.parallel import auto_workers, map_shards
+from app.crud.trend_state import upsert_trend_state_many
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
-from app.services.analysis.trend_streak import compute_trend_streak
+from app.services.analysis.trend_streak import TrendStreak
 from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.indicators import MIN_BARS
 # Scheduler jobs share a dedicated K-line cache, fully isolated from the
 # interactive screening cache (see get_scheduler_kline_cache); bound to the
 # local name the job body uses.
-from app.services.kline.cache import get_scheduler_kline_cache as get_kline_cache
+from app.services.kline.cache import (
+    cache_stats_snapshot,
+    get_scheduler_kline_cache as get_kline_cache,
+    log_cache_stats,
+)
 from app.services.scheduler.context import JobContext
+from app.services.scheduler.jobs._workers import compute_trend_shard
 from app.services.scheduler.registry import ParamField, job_registry
 from app.services.screening.provider import MarketDataProvider
 
@@ -55,6 +62,8 @@ _BARS = MIN_BARS + 60
 #: concurrency (chunk_size / max_workers) parallelise the backend round-trips,
 #: instead of one serial single-code request per code.
 _BATCH_SIZE = 50
+
+logger = structlog.get_logger(__name__)
 
 
 def _read_batch(
@@ -192,19 +201,37 @@ async def trend_streak_scan(
     # it serves fresh frames from cache and fetches+stores misses, routing each
     # code by market the same way the interactive app does.
     provider = MarketDataProvider(cache=cache)
+    workers = auto_workers(ctx.settings.scan_max_workers)
 
     upserted = 0
     skipped = 0
+    # Snapshot the cumulative cache counters now to diff after the loop. High
+    # miss rate ⇒ runtime is backend round-trips (cold keys); low miss rate ⇒ it
+    # is compute/upsert below, not the cache.
+    snap = cache_stats_snapshot(cache)
     for start in range(0, len(universe), _BATCH_SIZE):
         batch = universe[start : start + _BATCH_SIZE]
         frames_by_code = await asyncio.to_thread(_read_batch, provider, batch)
-        for type_value, code in batch:
-            frames = frames_by_code[code]
-            streak = compute_trend_streak(frames[0], frames[1], frames[2], frames[3])
+        # Compute every code's streak across CPU cores (the compute is
+        # GIL-bound, so a process pool), then one bulk upsert + one commit.
+        items = [(type_value, code, frames_by_code[code]) for type_value, code in batch]
+        computed = await asyncio.to_thread(map_shards, items, compute_trend_shard, workers)
+        pending: list[tuple[str, str, TrendStreak]] = []
+        for type_value, code, streak in computed:
             if streak is None:
                 skipped += 1
                 continue
-            await upsert_trend_state(ctx.db, type_value, code, streak)
-            upserted += 1
+            pending.append((type_value, code, streak))
+        upserted += await upsert_trend_state_many(ctx.db, pending)
+
+    log_cache_stats(
+        logger,
+        "trend_streak_scan.cache_stats",
+        cache,
+        snap,
+        universe=len(universe),
+        upserted=upserted,
+        skipped=skipped,
+    )
 
     return {"state": {"upserted": upserted, "skipped": skipped}, "payload": None}

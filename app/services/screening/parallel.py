@@ -19,23 +19,13 @@ is a lazily-created, reused module-level singleton.
 
 from __future__ import annotations
 
-import os
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from multiprocessing import get_context
 from typing import Any
 
 import pandas as pd
 
+from app.core.parallel import get_pool
 from app.services.screening.registry import registry
-
-#: Upper bound on pool workers when ``screening_max_workers`` is auto (``0``).
-_MAX_AUTO_WORKERS = 8
-
-#: Start method for pool workers. ``forkserver`` avoids the deadlock risk of
-#: forking the multi-threaded async server while still amortizing heavy imports
-#: across workers (unlike ``spawn``, which re-imports per worker).
-_START_METHOD = "forkserver"
 
 #: ``(index -> (results, skipped, evaluated))`` returned by a shard.
 ShardOutcome = dict[int, tuple[list, list[str], int]]
@@ -53,38 +43,10 @@ class ShardJob:
     min_bars: int
 
 
-def auto_workers(configured: int) -> int:
-    """Resolve the configured worker count (``0`` = auto: ``min(cpu, 8)``)."""
-    if configured and configured > 0:
-        return configured
-    cpu = os.cpu_count() or 1
-    return max(1, min(cpu, _MAX_AUTO_WORKERS))
-
-
-_POOL: ProcessPoolExecutor | None = None
-_POOL_WORKERS = 0
-
-
-def _get_pool(max_workers: int) -> ProcessPoolExecutor:
-    """Return the shared forkserver-based pool, (re)creating it if size changed."""
-    global _POOL, _POOL_WORKERS
-    if _POOL is None or _POOL_WORKERS != max_workers:
-        if _POOL is not None:
-            _POOL.shutdown(wait=False)
-        _POOL = ProcessPoolExecutor(
-            max_workers=max_workers, mp_context=get_context(_START_METHOD)
-        )
-        _POOL_WORKERS = max_workers
-    return _POOL
-
-
-def shutdown_pool() -> None:
-    """Tear down the shared pool (used on app shutdown / in tests)."""
-    global _POOL, _POOL_WORKERS
-    if _POOL is not None:
-        _POOL.shutdown(wait=False)
-        _POOL = None
-        _POOL_WORKERS = 0
+# The forkserver pool, worker-count resolution, and shutdown live in
+# :mod:`app.core.parallel` (shared with the scheduler scan jobs). This module
+# keeps only the screening-specific shard/evaluate logic and calls back into
+# ``get_pool`` to dispatch.
 
 
 def evaluate_shard(
@@ -155,7 +117,7 @@ def run_parallel(
     if len(shards) <= 1:
         return evaluate_shard(jobs, data_by_freq, screen_codes, name_by_code)
 
-    pool = _get_pool(max_workers)
+    pool = get_pool(max_workers)
     futures = []
     for shard in shards:
         shard_set = set(shard)

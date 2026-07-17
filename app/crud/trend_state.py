@@ -14,6 +14,7 @@ import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.crud._bulk import bulk_upsert
 from app.models.instrument import InstrumentType
 from app.models.trend_state import TrendState
 from app.services.analysis.trend_streak import TrendStreak
@@ -88,6 +89,24 @@ async def upsert_trend_state(
     await session.commit()
     await session.refresh(row)
     return row
+
+
+async def upsert_trend_state_many(
+    session: AsyncSession,
+    rows: list[tuple[InstrumentType | str, str, TrendStreak]],
+) -> int:
+    """Bulk insert/overwrite trend state for many ``(type, code)``.
+
+    One ``INSERT ... ON CONFLICT (type, code) DO UPDATE`` and one commit for the
+    whole batch, replacing the per-row select/commit/refresh. Returns rows written.
+    """
+    return await bulk_upsert(
+        session,
+        TrendState,
+        ["type", "code"],
+        [(_type_value(t), code, streak) for t, code, streak in rows],
+        _row_fields,
+    )
 
 
 async def filter_by_streak(

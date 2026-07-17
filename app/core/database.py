@@ -20,9 +20,19 @@ if _is_sqlite:
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - driver glue
         # WAL improves read/write concurrency across the web + scheduler processes.
+        # synchronous=NORMAL (with WAL) skips the per-commit fsync of the WAL, so
+        # the scheduler's write-heavy scan jobs (thousands of upserts/run) don't
+        # pay an fsync per row — only the periodic WAL checkpoint does. This is
+        # connection-scoped, hence DATABASE-WIDE: it weakens durability for every
+        # table on this file (users, PATs, scheduled_jobs, job_runs, …), not just
+        # the recomputed scan tables. The trade is that a power loss — not an
+        # app/OS crash — may drop the last un-checkpointed transaction; the DB
+        # stays consistent (WAL autocheckpoint bounds the window), and only power
+        # loss (never a crash) loses data.
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=30000")
         finally:
             cursor.close()

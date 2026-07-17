@@ -112,6 +112,11 @@ class Settings(BaseSettings):
     # Below this the fork/pickle overhead outweighs the parallel speedup, so the
     # batch is evaluated inline.
     screening_parallel_min_units: int = 1500
+    # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
+    # the per-instrument indicator compute. Same trade-off as screening: the
+    # compute is GIL-bound, so a process pool is the only way to use the cores.
+    # ``0`` = auto (min(cpu, 8)), ``1`` = disable (compute inline, single core).
+    scan_max_workers: int = 0
     # SMTP for the scheduler's `email` notification channel. Leave smtp_host
     # empty to disable email delivery (the channel then skips with a clear error).
     smtp_host: str = ""
