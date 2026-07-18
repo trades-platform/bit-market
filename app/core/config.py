@@ -95,6 +95,18 @@ class Settings(BaseSettings):
     # Below this the fork/pickle overhead outweighs the parallel speedup, so the
     # batch is evaluated inline.
     screening_parallel_min_units: int = 1500
+    # Screening market-data fetch chunking + pacing. tickflow serves a batch in
+    # parallel (~5 ms/code; a 50-code request ~0.27 s) but enforces a HARD
+    # 120-requests/minute sliding-window limit per API key — breaching it returns
+    # ``请求频率超限 (120/min)`` and, after core_data's single retry, drops the
+    # over-limit codes as "no data". ``screening_fetch_chunk_size`` cuts the
+    # request count (the main lever within the limit: chunk=5 -> ~600 codes/min,
+    # chunk=50 -> ~6000 codes/min); ``screening_fetch_rate_limit_per_min`` caps
+    # admission so no codes are lost to the limit. Measured by probes 2026-07-18
+    # (see openspec/changes/screening-tickflow-fetch-pacing/design.md).
+    screening_fetch_chunk_size: int = 50
+    screening_fetch_max_workers: int = 8
+    screening_fetch_rate_limit_per_min: int = 120
     # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
     # the per-instrument indicator compute. Same trade-off as screening: the
     # compute is GIL-bound, so a process pool is the only way to use the cores.
