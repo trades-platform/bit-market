@@ -82,7 +82,16 @@ uv run ruff check .          # Lint
     `seed_bars` (300) pull; keys that already have history get a short
     `refresh_bars` (15) tail merged in. Codes are warmed in `batch_size` chunks.
     Uses a deliberately gentle backend fan-out (`chunk_size`/`max_workers`
-    default 50/2, far below the interactive 5/8) so the whole-universe sweep
-    stays well under tickflow's rate limit, and re-fetches dropped codes up to
-    `max_retries` (2) times so coverage converges in one run.
+    default 50/2, leaving the shared tickflow budget for live screens) and
+    re-fetches dropped codes up to `max_retries` (2) times so coverage converges
+    in one run.
+- **tickflow rate limit (load-bearing).** tickflow enforces a hard **120
+  requests/minute** sliding-window limit per API key and serves each batch
+  request **in parallel** (~5 ms/code, NOT serial). The screening provider paces
+  every tickflow request through a process-wide `SlidingWindowRateLimiter`
+  (`app/core/rate_limit.py`, cap = `screening_fetch_rate_limit_per_min`) shared by
+  all screening + scan fetches, and uses `screening_fetch_chunk_size` (default 50)
+  so one request carries many codes. Without pacing the provider bursts past the
+  cap and `core_data` drops codes as "no data" (recovered slowly via the tdx
+  fallback) — that is the root cause of slow large-universe screens.
 

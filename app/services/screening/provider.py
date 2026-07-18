@@ -19,6 +19,7 @@ import pandas as pd
 from core_data import Adjust, Frequency, batch_klines
 
 from app.core.markets import SECTOR_DOMAINS
+from app.core.rate_limit import RateLimiterRegistry, get_rate_limiter_registry
 from app.core.timing import log_timing
 from app.services.kline.cache import CacheKey, KlineDiskCache
 
@@ -59,13 +60,19 @@ _SECTOR_SOURCE = "tdx"
 #: cannot serve. Some instruments (e.g. certain LOF funds) have no tickflow data
 #: but are carried by tdx.
 _CN_EQUITY_FALLBACK_SOURCE = "tdx"
-#: Codes per concurrent sub-batch. The tickflow batch endpoint processes a
-#: request's codes server-side serially (~310ms/code), so one giant batch loses
-#: all parallelism. Splitting into small sub-batches fetched concurrently cuts
-#: per-code latency ~6x. Kept moderate so request count stays well under the
-#: backend's 120-requests/minute rate limit (e.g. 200 codes -> 40 requests).
-_CHUNK_SIZE = 5
-#: Upper bound on concurrent sub-batch requests in flight.
+#: Codes per backend request (sub-batch). tickflow serves a batch IN PARALLEL
+#: (~5 ms/code; a 50-code request ~0.27 s, barely more than a 5-code request's
+#: ~0.08 s), NOT serially — so a larger batch carries ~10x the data per request
+#: at ~3x the latency. That is the main lever under tickflow's HARD
+#: 120-requests/minute sliding-window limit (per API key): breaching it drops
+#: codes as "no data", so chunk_size is paired with the sliding-window rate
+#: limiter (see app/core/rate_limit.py) that paces admission under the cap. This
+#: is the interactive default; ScreeningService overrides it from settings
+#: (screening_fetch_chunk_size). Measured by probes 2026-07-18.
+_CHUNK_SIZE = 50
+#: Upper bound on concurrent sub-batch requests in flight. Admission is still
+#: gated by the rate limiter, so at the cap workers mostly wait on the limiter
+#: rather than the pool; this only bounds peak thread count.
 _MAX_WORKERS = 8
 
 
@@ -108,6 +115,7 @@ class MarketDataProvider:
         chunk_size: int = _CHUNK_SIZE,
         max_workers: int = _MAX_WORKERS,
         cache: KlineDiskCache | None = None,
+        rate_limiters: RateLimiterRegistry | None = None,
     ) -> None:
         self._source = source
         self._adjust = adjust
@@ -116,6 +124,12 @@ class MarketDataProvider:
         self._chunk_size = max(1, chunk_size)
         self._max_workers = max(1, max_workers)
         self._cache = cache
+        # Default -> the process-wide registry, so every screening/scan provider
+        # shares each backend's limiter (matching the per-API-key cap). Each chunk
+        # looks up its own source's limiter, so gating is automatic for any
+        # backend registered there (tickflow today; tdx/nanhua when added). Tests
+        # inject a fresh registry to stay isolated.
+        self._rate_limiters = rate_limiters or get_rate_limiter_registry()
 
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
@@ -243,9 +257,13 @@ class MarketDataProvider:
         """Fetch *codes* straight from the backend(s), grouped + chunked.
 
         Group codes by ``(market, source)`` so each backend gets the right source,
-        then split each group into small sub-batches. The tickflow batch endpoint
-        serializes a request's codes server-side, so issuing many small sub-batches
-        concurrently is ~6x faster than one giant batch.
+        then split each group into sub-batches of ``chunk_size`` fetched
+        concurrently (up to ``max_workers`` in flight). tickflow serves a batch in
+        parallel, so ``chunk_size`` is sized to carry many codes per request; each
+        sub-batch is admitted through that source's sliding-window rate limiter
+        (``self._rate_limiters``, if registered) so no codes are dropped to a
+        backend rate limit and the tdx fallback only fires for codes the primary
+        backend genuinely cannot serve.
         """
         if not codes:
             return {}
@@ -263,6 +281,14 @@ class MarketDataProvider:
 
         def _fetch_chunk(task: tuple[str | None, str, list[str]]) -> dict[str, pd.DataFrame]:
             market, source, chunk = task
+            # Pace any backend that has a registered rate limiter (tickflow's
+            # 120/min today) so it never drops codes to its rate limit. Backends
+            # with no registered limiter (``get`` returns None) run ungated. Runs
+            # in a worker thread (see _run_tasks), so a blocking acquire never
+            # stalls the event loop.
+            limiter = self._rate_limiters.get(source)
+            if limiter is not None:
+                limiter.acquire()
             return self._fetch(
                 list(chunk),
                 freq=freq,

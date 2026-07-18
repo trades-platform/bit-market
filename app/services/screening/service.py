@@ -214,7 +214,14 @@ class ScreeningService:
         provider: MarketDataProvider | None = None,
         screener_registry: ScreenerRegistry = registry,
     ) -> None:
-        self._provider = provider or MarketDataProvider(cache=get_screening_kline_cache())
+        if provider is None:
+            settings = get_settings()
+            provider = MarketDataProvider(
+                cache=get_screening_kline_cache(),
+                chunk_size=settings.screening_fetch_chunk_size,
+                max_workers=settings.screening_fetch_max_workers,
+            )
+        self._provider = provider
         self._registry = screener_registry
 
     async def run(

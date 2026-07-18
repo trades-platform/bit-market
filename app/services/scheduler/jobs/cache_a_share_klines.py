@@ -29,15 +29,15 @@ Design choices worth knowing:
   one at a time per frequency. The provider already fans each call into small
   concurrent sub-batches; this coarser layer bounds peak memory and confines a
   failure to a single batch instead of the whole frequency.
-* **Gentler fan-out than interactive screening**: the provider's default
-  ``chunk_size``/``max_workers`` (5/8) are tuned for low latency on a single
-  ad-hoc screen, but during a whole-universe sweep that burst rate runs *over*
-  tickflow's 120-requests/minute limit, so the backend sheds load and returns
-  empty frames for some codes. This job overrides them with far fewer, larger
-  concurrent requests (see ``_DEFAULT_CHUNK_SIZE``/``_DEFAULT_MAX_WORKERS``) so
-  the steady-state request rate stays a small fraction of the limit — a slow but
-  throttle-free background trickle. Both are job params, overridable per
-  ``scheduled_jobs`` row.
+* **Gentler fan-out than interactive screening**: every provider now paces
+  tickflow through the shared sliding-window rate limiter (120 req/min, see
+  ``app/core/rate_limit.py``), so neither this job nor interactive screening can
+  burst past the cap and drop codes. On top of that shared guard this job still
+  uses fewer, larger concurrent requests (see ``_DEFAULT_CHUNK_SIZE`` /
+  ``_DEFAULT_MAX_WORKERS``) than the interactive default — a deliberately gentle
+  background trickle that leaves most of the shared 120/min budget for live
+  screens rather than spending it on a whole-universe sweep. Both are job params,
+  overridable per ``scheduled_jobs`` row.
 * **Straggler retry**: a code the backend still drops from an otherwise-ok
   response is re-fetched (just the misses) up to ``max_retries`` times with a
   short backoff, so coverage converges within a single run rather than leaking
@@ -84,18 +84,17 @@ _DEFAULT_REFRESH_BARS = 15
 #: small concurrent sub-batches internally; this coarser layer simply bounds how
 #: many frames are held in memory at once and isolates failures to one batch.
 _DEFAULT_BATCH_SIZE = 100
-#: Codes per concurrent backend sub-batch for *this* job, far larger than the
-#: provider's interactive default (5). tickflow processes a request's codes
-#: server-side serially (~0.31s/code), so total server time is fixed; a bigger
-#: chunk just means fewer, longer requests. Combined with the low worker count
-#: below, the steady-state request rate (~``max_workers / (chunk * 0.31s)``)
-#: stays far under tickflow's 120-requests/minute limit (~8/minute), trading
-#: speed for a sweep the backend never throttles into dropping codes.
+#: Codes per backend sub-batch for *this* job (matches the provider's interactive
+#: default). tickflow serves a batch in parallel (~5 ms/code), so a larger chunk
+#: is essentially free latency-wise but cuts the request count — and since the
+#: shared rate limiter already caps admission at 120 req/min regardless of chunk
+#: size, a larger chunk here simply means this trickle consumes fewer of those
+#: 120 slots per code, leaving more budget for live screens.
 _DEFAULT_CHUNK_SIZE = 50
 #: Concurrent sub-batch requests in flight for this job, well below the
-#: provider's interactive default (8). Kept deliberately low so the daily sweep
-#: is a gentle background trickle that never contends with interactive screening
-#: or trips the backend rate limit.
+#: provider's interactive default. Kept deliberately low so the daily sweep is a
+#: gentle background trickle that leaves the shared 120/min budget for live
+#: screening rather than spending it on warming.
 _DEFAULT_MAX_WORKERS = 2
 #: Extra attempts for codes a fetch returns no data for. Backend load-shedding
 #: occasionally drops a code from an otherwise-ok response; re-fetching just the
