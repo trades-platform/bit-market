@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue"
 import { listGroups, listGroupInstruments, type Group } from "../api/groups"
 import {
   getScreeners,
-  runScreen,
+  runScreenBatch,
   type ScreenerDescriptor,
   type FrequencyOption,
 } from "../api/screening"
@@ -540,31 +540,36 @@ async function run() {
     rows.value = out
   }
 
-  await Promise.all(
-    leaves.map((l) =>
-      runScreen({
-        ...screenScope.value,
-        screener: l.screener,
-        frequency: l.freq,
-        params: l.params,
-      })
-        .then((res) => {
-          const m = new Map<string, { name: string; score: number }>()
-          for (const r of res.results) m.set(r.code, { name: r.name, score: r.score })
-          hits.set(l.key, m)
-          rebuild()
-        })
-        .catch((e: unknown) => {
-          const detail =
-            (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-          error.value = error.value || detail || "部分条件筛选失败"
-        })
-        .finally(() => {
-          loadingKeys.value = loadingKeys.value.filter((v) => v !== l.key)
-        }),
-    ),
-  )
-  loading.value = false
+  // One batch request for all condition × period columns: the server resolves
+  // the scope once and fetches each frequency once, shared across every column.
+  const jobs = leaves.map((l) => ({
+    key: l.key,
+    screener: l.screener,
+    frequency: l.freq,
+    params: l.params,
+  }))
+  try {
+    const { items } = await runScreenBatch({ ...screenScope.value, jobs })
+    for (const item of items) {
+      const leaf = leaves.find((l) => l.key === item.key)
+      if (!leaf) continue
+      if (item.run) {
+        const m = new Map<string, { name: string; score: number }>()
+        for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+        hits.set(leaf.key, m)
+      } else if (item.error) {
+        error.value = error.value || item.error || "部分条件筛选失败"
+      }
+    }
+    rebuild()
+  } catch (e: unknown) {
+    const detail =
+      (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    error.value = detail || "筛选失败"
+  } finally {
+    loadingKeys.value = []
+    loading.value = false
+  }
 }
 
 async function analyze() {
