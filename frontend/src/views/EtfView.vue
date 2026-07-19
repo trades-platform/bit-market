@@ -295,6 +295,7 @@ function openConstituentsFromKline() {
 
 // Leaf-column keys whose request is still in flight (per-column loading state).
 const loadingKeys = ref<string[]>([])
+let screenReqId = 0
 // Leaf column to sort by and direction; defaults to the first column, desc.
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
@@ -422,6 +423,7 @@ async function loadQuotes() {
 async function run() {
   if (!canRun.value) return
   loading.value = true
+  const reqId = ++screenReqId
   error.value = ""
   searchQuery.value = ""
   view.value = "screen"
@@ -540,35 +542,61 @@ async function run() {
     rows.value = out
   }
 
-  // One batch request for all condition × period columns: the server resolves
-  // the scope once and fetches each frequency once, shared across every column.
-  const jobs = leaves.map((l) => ({
-    key: l.key,
-    screener: l.screener,
-    frequency: l.freq,
-    params: l.params,
-  }))
+  // Group leaves by frequency: one runScreenBatch per frequency group so the
+  // first-finishing frequency renders progressively (a merged run_batch is atomic
+  // — one response for every frequency — so it blocks the faster behind the
+  // slower). Same-frequency columns still share one request.
+  const freqGroups = new Map<string, typeof leaves>()
+  for (const l of leaves) {
+    const group = freqGroups.get(l.freq)
+    if (group) group.push(l)
+    else freqGroups.set(l.freq, [l])
+  }
   try {
-    const { items } = await runScreenBatch({ ...screenScope.value, jobs })
-    for (const item of items) {
-      const leaf = leaves.find((l) => l.key === item.key)
-      if (!leaf) continue
-      if (item.run) {
-        const m = new Map<string, { name: string; score: number }>()
-        for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
-        hits.set(leaf.key, m)
-      } else if (item.error) {
-        error.value = error.value || item.error || "部分条件筛选失败"
-      }
-    }
-    rebuild()
-  } catch (e: unknown) {
-    const detail =
-      (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || "筛选失败"
+    await Promise.all(
+      [...freqGroups.values()].map((groupLeaves) =>
+        runScreenBatch({
+          ...screenScope.value,
+          jobs: groupLeaves.map((l) => ({
+            key: l.key,
+            screener: l.screener,
+            frequency: l.freq,
+            params: l.params,
+          })),
+        })
+          .then(({ items }) => {
+            if (reqId !== screenReqId) return
+            for (const item of items) {
+              const leaf = groupLeaves.find((l) => l.key === item.key)
+              if (!leaf) continue
+              if (item.run) {
+                const m = new Map<string, { name: string; score: number }>()
+                for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+                hits.set(leaf.key, m)
+              } else if (item.error) {
+                error.value = error.value || item.error || "部分条件筛选失败"
+              }
+            }
+            rebuild()
+          })
+          .catch((e: unknown) => {
+            if (reqId !== screenReqId) return
+            const detail =
+              (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+            error.value = error.value || detail || "筛选失败"
+          })
+          .finally(() => {
+            if (reqId !== screenReqId) return
+            const done = new Set(groupLeaves.map((l) => l.key))
+            loadingKeys.value = loadingKeys.value.filter((v) => !done.has(v))
+          }),
+      ),
+    )
   } finally {
-    loadingKeys.value = []
-    loading.value = false
+    if (reqId === screenReqId) {
+      loadingKeys.value = []
+      loading.value = false
+    }
   }
 }
 
