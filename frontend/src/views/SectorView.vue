@@ -16,6 +16,7 @@ import { getSectorBoards } from "../api/sectorSync"
 import {
   getScreeners,
   runScreen,
+  runScreenBatch,
   type ScreenerDescriptor,
   type FrequencyOption,
 } from "../api/screening"
@@ -363,35 +364,44 @@ async function run() {
     rows.value = out
   }
 
-  await Promise.all(
-    leaves.map((l) =>
-      runScreen({
-        group_ids: [],
-        codes,
-        market: category.value,
-        screener: l.screener,
-        frequency: l.freq,
-        params: l.params,
-      })
-        .then((res) => {
-          if (reqId !== screenReqId) return
-          const m = new Map<string, { name: string; score: number }>()
-          for (const r of res.results) m.set(r.code, { name: r.name, score: r.score })
-          hits.set(l.key, m)
-          rebuild()
-        })
-        .catch((e: unknown) => {
-          if (reqId !== screenReqId) return
-          const detail =
-            (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-          error.value = error.value || detail || "部分条件筛选失败"
-        })
-        .finally(() => {
-          loadingKeys.value = loadingKeys.value.filter((v) => v !== l.key)
-        }),
-    ),
-  )
-  loading.value = false
+  // One batch request for all condition × period columns: the server resolves
+  // the scope once and fetches each frequency once, shared across every column.
+  // ``market: category.value`` routes the 板块 board names to the tdx backend.
+  const jobs = leaves.map((l) => ({
+    key: l.key,
+    screener: l.screener,
+    frequency: l.freq,
+    params: l.params,
+  }))
+  try {
+    const { items } = await runScreenBatch({ group_ids: [], codes, market: category.value, jobs })
+    if (reqId !== screenReqId) return
+    for (const item of items) {
+      const leaf = leaves.find((l) => l.key === item.key)
+      if (!leaf) continue
+      if (item.run) {
+        const m = new Map<string, { name: string; score: number }>()
+        for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+        hits.set(leaf.key, m)
+      } else if (item.error) {
+        error.value = error.value || item.error || "部分条件筛选失败"
+      }
+    }
+    rebuild()
+  } catch (e: unknown) {
+    if (reqId !== screenReqId) return
+    const detail =
+      (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    error.value = detail || "部分条件筛选失败"
+  } finally {
+    // Stale guard: if a newer run superseded this one (screenReqId moved on),
+    // leave its loading state intact — only the current run owns the teardown,
+    // so a stale return doesn't blank the in-flight screen's spinners.
+    if (reqId === screenReqId) {
+      loadingKeys.value = []
+      loading.value = false
+    }
+  }
 }
 
 // --- 分析 (trend quadrant + momentum), mirrors FuturesView ---

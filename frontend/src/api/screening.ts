@@ -94,6 +94,9 @@ export interface ScreenBatchRequest {
   instrument_type?: string
   futures_category?: "index" | "continuous" | "main"
   codes?: string[]
+  // Routing domain for codes — 板块 domains route to the tdx backend. Optional;
+  // omitted on stock/ETF screens (they resolve through the default chain).
+  market?: string
   jobs: ScreenJob[]
 }
 

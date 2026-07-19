@@ -100,12 +100,21 @@ class ScreenBatchRequest(BaseModel):
     instrument_type: InstrumentType | None = None
     futures_category: Literal["index", "continuous", "main"] | None = None
     codes: list[str] = Field(default_factory=list)
+    # Routing domain for ``codes`` — A-share 板块 domains (TDX-only) or equity
+    # markets. Lets 板块 boards (e.g. 半导体) resolve to the tdx backend instead
+    # of the default chain. Mirrors ``ScreenRequest.market``.
+    market: str | None = None
     jobs: list[ScreenJobRequest] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenBatchRequest":
         if self.instrument_type is None and not self.group_ids and not self.codes:
             raise ValueError("Provide group_ids, instrument_type, or codes")
+        if self.market is not None and self.market not in SCREEN_MARKETS:
+            raise ValueError(
+                f"unsupported market '{self.market}'; expected one of "
+                f"{sorted(SCREEN_MARKETS)}"
+            )
         return self
 
 
@@ -216,6 +225,7 @@ async def run_screen_batch(
         body.instrument_type,
         body.futures_category,
         codes=body.codes,
+        market=body.market,
     )
     items = [
         ScreenBatchItem(
