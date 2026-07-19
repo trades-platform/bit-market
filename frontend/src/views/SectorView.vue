@@ -364,39 +364,63 @@ async function run() {
     rows.value = out
   }
 
-  // One batch request for all condition × period columns: the server resolves
-  // the scope once and fetches each frequency once, shared across every column.
-  // ``market: category.value`` routes the 板块 board names to the tdx backend.
-  const jobs = leaves.map((l) => ({
-    key: l.key,
-    screener: l.screener,
-    frequency: l.freq,
-    params: l.params,
-  }))
+  // Group leaves by frequency: one runScreenBatch per frequency group so the
+  // first-finishing frequency renders progressively. A merged run_batch is atomic
+  // (one response for every frequency), so it blocks the faster frequency behind
+  // the slower; per-frequency requests return independently. Same-frequency
+  // columns still share one request. ``market: category.value`` routes the 板块
+  // board names to the tdx backend.
+  const freqGroups = new Map<string, typeof leaves>()
+  for (const l of leaves) {
+    const group = freqGroups.get(l.freq)
+    if (group) group.push(l)
+    else freqGroups.set(l.freq, [l])
+  }
   try {
-    const { items } = await runScreenBatch({ group_ids: [], codes, market: category.value, jobs })
-    if (reqId !== screenReqId) return
-    for (const item of items) {
-      const leaf = leaves.find((l) => l.key === item.key)
-      if (!leaf) continue
-      if (item.run) {
-        const m = new Map<string, { name: string; score: number }>()
-        for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
-        hits.set(leaf.key, m)
-      } else if (item.error) {
-        error.value = error.value || item.error || "部分条件筛选失败"
-      }
-    }
-    rebuild()
-  } catch (e: unknown) {
-    if (reqId !== screenReqId) return
-    const detail =
-      (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || "部分条件筛选失败"
+    await Promise.all(
+      [...freqGroups.values()].map((groupLeaves) =>
+        runScreenBatch({
+          group_ids: [],
+          codes,
+          market: category.value,
+          jobs: groupLeaves.map((l) => ({
+            key: l.key,
+            screener: l.screener,
+            frequency: l.freq,
+            params: l.params,
+          })),
+        })
+          .then(({ items }) => {
+            if (reqId !== screenReqId) return
+            for (const item of items) {
+              const leaf = groupLeaves.find((l) => l.key === item.key)
+              if (!leaf) continue
+              if (item.run) {
+                const m = new Map<string, { name: string; score: number }>()
+                for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+                hits.set(leaf.key, m)
+              } else if (item.error) {
+                error.value = error.value || item.error || "部分条件筛选失败"
+              }
+            }
+            rebuild()
+          })
+          .catch((e: unknown) => {
+            if (reqId !== screenReqId) return
+            const detail =
+              (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+            error.value = error.value || detail || "部分条件筛选失败"
+          })
+          .finally(() => {
+            if (reqId !== screenReqId) return
+            const done = new Set(groupLeaves.map((l) => l.key))
+            loadingKeys.value = loadingKeys.value.filter((v) => !done.has(v))
+          }),
+      ),
+    )
   } finally {
     // Stale guard: if a newer run superseded this one (screenReqId moved on),
-    // leave its loading state intact — only the current run owns the teardown,
-    // so a stale return doesn't blank the in-flight screen's spinners.
+    // leave its loading state intact — only the current run owns the teardown.
     if (reqId === screenReqId) {
       loadingKeys.value = []
       loading.value = false
