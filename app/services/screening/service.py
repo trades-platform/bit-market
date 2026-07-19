@@ -320,6 +320,7 @@ class ScreeningService:
         instrument_type: InstrumentType | None = None,
         futures_category: str | None = None,
         codes: list[str] | None = None,
+        market: str | None = None,
     ) -> list[BatchOutcome]:
         """Run many screener jobs over a single shared scope and data fetch.
 
@@ -380,7 +381,7 @@ class ScreeningService:
                 "screen.batch", threshold_ms=1500, jobs=len(prepared)
             ) as span:
                 name_by_code, markets, screen_codes = await self._resolve_scope(
-                    session, user_id, group_ids, instrument_type, futures_category, codes
+                    session, user_id, group_ids, instrument_type, futures_category, codes, market
                 )
 
                 # Fetch each distinct frequency once, at the largest bar
