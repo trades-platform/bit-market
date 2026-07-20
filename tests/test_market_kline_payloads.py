@@ -32,7 +32,7 @@ def test_payloads_returns_ohlcv_per_code(monkeypatch):
     def fake_batch(codes, interval, start, market):
         return {code: _frame([10.0, 11.0, 12.0]) for code in codes}
 
-    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
 
     res = client.post(
         "/api/v1/market/kline/payloads",
@@ -59,7 +59,7 @@ def test_payloads_default_config_has_no_indicators(monkeypatch):
     def fake_batch(codes, interval, start, market):
         return {code: _frame([10.0, 11.0, 12.0]) for code in codes}
 
-    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
 
     res = client.post(
         "/api/v1/market/kline/payloads",
@@ -79,7 +79,7 @@ def test_payloads_unresolvable_code_yields_null_payload(monkeypatch):
         # Backend only serves one of the requested codes.
         return {"600519": _frame([10.0, 11.0])}
 
-    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
 
     res = client.post(
         "/api/v1/market/kline/payloads",
@@ -100,7 +100,7 @@ def test_payloads_rejects_unsupported_market(monkeypatch):
         called = True
         return {}
 
-    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
 
     res = client.post(
         "/api/v1/market/kline/payloads",
@@ -117,7 +117,7 @@ def test_payloads_groups_by_market(monkeypatch):
         calls.append((market, tuple(codes)))
         return {code: _frame([10.0, 11.0]) for code in codes}
 
-    monkeypatch.setattr(market_api, "_load_ohlc_batch_cached", fake_batch)
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
 
     res = client.post(
         "/api/v1/market/kline/payloads",

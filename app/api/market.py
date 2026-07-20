@@ -2,7 +2,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from core_data import Adjust
 from core_data import batch_klines as fetch_klines_batch
 from core_data import config as core_data_config
 from core_data import get_kline as fetch_kline
@@ -22,7 +21,6 @@ from app.services.kline import (
     render_image,
     to_payload,
 )
-from app.services.kline.cache import CacheKey, get_kline_cache
 
 import asyncio
 import math
@@ -84,19 +82,8 @@ _VALID_MARKETS = frozenset(
 # Per-domain backend routing lives in ``configure_market_data`` (app.main):
 # sector boards (``_SECTOR_DOMAINS``) -> tdx, futures -> nanhua, CN/HK/US ->
 # the free-backend chain. The endpoints below pass ``market`` and let core-data
-# route, except where an explicit source label is needed (the K-line disk cache)
-# or a concurrency gate.
+# route, except where a concurrency gate is needed.
 
-
-def _cache_source(market: str | None) -> str:
-    """Cache-key source label, derived from the route table so it tracks how the
-    fetch is actually routed. Single-backend routes (板块 -> tdx, futures ->
-    nanhua) use that backend; multi-backend / default routes share ``"default"``
-    (the cache deliberately doesn't distinguish backends within the chain)."""
-    if not market:
-        return "default"
-    chain = core_data_config.get_route(market)
-    return chain[0] if len(chain) == 1 else "default"
 
 def _load_ohlc(symbol: str, interval: str = "1d", start: str = "-1y", market: str | None = None):
     """Fetch real OHLCV data for a symbol via core-data.
@@ -147,46 +134,6 @@ def _load_ohlc_batch(
         with _tdx_fetch_gate():
             return fetch_klines_batch(codes, interval, market=market, start=start)
     return fetch_klines_batch(codes, interval, market=market, start=start)
-
-
-def _load_ohlc_batch_cached(
-    codes: list[str], interval: str, start: str, market: str | None
-) -> dict:
-    """Batch fetch via the K-line disk cache when enabled, else straight through.
-
-    Serves fresh frames from the cache and routes only the misses to
-    ``_load_ohlc_batch``. The cache key uses the request's interval (frequency)
-    and the routed source; ``start`` is intentionally not part of the key (the
-    cache does no window matching). The realtime single-chart path does not use
-    this helper.
-    """
-    cache = get_kline_cache()
-    if cache is None:
-        return _load_ohlc_batch(codes, interval, start, market)
-
-    # Source label for the cache key, derived from the route table (matches how
-    # _load_ohlc_batch actually routes): single-backend -> that backend, else
-    # "default". Keeps sector/futures entries aligned with the screening provider.
-    source = _cache_source(market)
-    # Match the screening provider's adjust label so both paths share entries.
-    # core-data already fetches forward-adjusted bars by default, so this only
-    # corrects the cache key (no change to the fetched data).
-    adjust = str(Adjust.FORWARD)
-    keys: dict[str, CacheKey] = {
-        code: CacheKey(
-            source=source, market=market, code=code, freq=interval, adjust=adjust
-        )
-        for code in codes
-    }
-    code_by_key = {key: code for code, key in keys.items()}
-
-    def fetch_missing(missing: list[CacheKey]) -> dict[CacheKey, object]:
-        miss_codes = [code_by_key[k] for k in missing]
-        fetched = _load_ohlc_batch(miss_codes, interval, start, market)
-        return {keys[code]: df for code, df in fetched.items()}
-
-    cached = cache.get_many(list(keys.values()), fetch_missing)
-    return {code_by_key[key]: df for key, df in cached.items()}
 
 
 def _load_and_build(
@@ -319,7 +266,7 @@ async def post_kline_payloads(body: BatchImageRequest) -> BatchPayloadResponse:
     def build_group(market: str | None, codes: list[str]) -> dict[str, ChartPayload]:
         # Fetch + indicator computation are CPU/IO bound; run off the event loop.
         try:
-            batch = _load_ohlc_batch_cached(codes, body.interval, body.start, market)
+            batch = _load_ohlc_batch(codes, body.interval, body.start, market)
         except Exception:
             logger.debug(
                 "market.kline.payloads.fetch_failed", market=market, codes=codes, exc_info=True
