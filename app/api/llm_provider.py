@@ -75,6 +75,7 @@ class ConnectivityTestResponse(BaseModel):
     ok: bool
     status: int | None = None
     message: str
+    tool_support: Literal["yes", "no", "unknown"] = "unknown"
 
 
 @router.post(
@@ -119,7 +120,10 @@ async def test_provider_draft(
         model=body.model,
     )
     return ConnectivityTestResponse(
-        ok=result.ok, status=result.status, message=result.message
+        ok=result.ok,
+        status=result.status,
+        message=result.message,
+        tool_support=result.tool_support,
     )
 
 
@@ -151,7 +155,10 @@ async def test_provider_saved(
         model=provider.model,
     )
     return ConnectivityTestResponse(
-        ok=result.ok, status=result.status, message=result.message
+        ok=result.ok,
+        status=result.status,
+        message=result.message,
+        tool_support=result.tool_support,
     )
 
 

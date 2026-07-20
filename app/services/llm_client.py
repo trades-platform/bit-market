@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal
 
 import httpx
 import structlog
@@ -29,6 +29,8 @@ ANTHROPIC = "anthropic"
 SUPPORTED_PROTOCOLS = (OPENAI, ANTHROPIC)
 
 _TIMEOUT = 15.0
+#: Timeout for the (non-streaming) tool-support probe.
+_PROBE_TIMEOUT = 20.0
 #: Timeout for a (non-streaming) tool-calling round.
 _CHAT_TIMEOUT = 60.0
 #: Timeout for the streaming final answer.
@@ -37,11 +39,19 @@ _STREAM_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 _MAX_TOKENS = 2048
 
 
+#: Tool-calling support as observed by the probe. ``unknown`` never blocks a
+#: provider from being saved; it just means the probe was inconclusive.
+ToolSupport = Literal["yes", "no", "unknown"]
+
+
 @dataclass(frozen=True)
 class ConnectivityResult:
     ok: bool
     status: int | None
     message: str
+    #: Whether the model can call tools. ``unknown`` when the probe could not
+    #: run or was inconclusive; it does not affect ``ok``.
+    tool_support: ToolSupport = "unknown"
 
 
 def _build_request(
@@ -88,7 +98,10 @@ async def test_connection(
         return ConnectivityResult(False, None, f"连接失败: {exc}")
 
     if resp.is_success:
-        return ConnectivityResult(True, resp.status_code, "连接成功")
+        # Provider is reachable; now probe whether the model can call tools.
+        # A probe hiccup must never flip ``ok`` — it maps to ``unknown``.
+        tool_support = await _probe_tool_support(protocol, base_url, api_key, model)
+        return ConnectivityResult(True, resp.status_code, "连接成功", tool_support)
 
     # Surface a concise reason from the provider error body when available.
     detail = ""
@@ -101,6 +114,100 @@ async def test_connection(
     if detail:
         message += f": {detail}"
     return ConnectivityResult(False, resp.status_code, message)
+
+
+def _build_probe_request(
+    protocol: str, base_url: str, api_key: str, model: str
+) -> tuple[str, dict[str, str], dict]:
+    """Build a minimal request that offers one trivial tool to the model.
+
+    The prompt asks the model to invoke a no-op tool; a well-formed tool call in
+    the response means the model supports tool calling for this protocol.
+    """
+    root = base_url.rstrip("/")
+    prompt = "Call the noop tool now to acknowledge."
+    if protocol == ANTHROPIC:
+        url = f"{root}/messages"
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": prompt}],
+            "tools": [
+                {
+                    "name": "noop",
+                    "description": "A no-op acknowledgement tool. Call it with no arguments.",
+                    "input_schema": {"type": "object", "properties": {}},
+                }
+            ],
+        }
+    else:  # OpenAI-compatible
+        url = f"{root}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": prompt}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "noop",
+                        "description": "A no-op acknowledgement tool. Call it with no arguments.",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+        }
+    return url, headers, payload
+
+
+def _response_has_tool_call(protocol: str, data: dict) -> bool:
+    if protocol == ANTHROPIC:
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_use"
+            for block in (data.get("content") or [])
+        )
+    message = (data.get("choices") or [{}])[0].get("message") or {}
+    return bool(message.get("tool_calls"))
+
+
+async def _probe_tool_support(
+    protocol: str, base_url: str, api_key: str, model: str
+) -> ToolSupport:
+    """Probe whether the model supports tool calling. Never raises.
+
+    Returns ``yes`` on a well-formed tool call, ``no`` when the request succeeds
+    without one (or the provider rejects the ``tools`` argument), and ``unknown``
+    when the probe itself errors or times out.
+    """
+    url, headers, payload = _build_probe_request(protocol, base_url, api_key, model)
+    try:
+        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT) as http:
+            resp = await http.post(url, headers=headers, json=payload)
+    except httpx.HTTPError:
+        return "unknown"
+    if not resp.is_success:
+        # Reachability already passed with the same credentials, so a client
+        # error here (e.g. 400/422) means the provider rejected the ``tools``
+        # argument — i.e. no tool support. A rate limit or server error is
+        # transient and inconclusive, so it stays ``unknown``.
+        if resp.status_code == 429 or resp.status_code >= 500:
+            return "unknown"
+        return "no"
+    try:
+        data = resp.json()
+    except ValueError:
+        return "unknown"
+    return "yes" if _response_has_tool_call(protocol, data) else "no"
 
 
 # --- Agentic tool calling + streaming ------------------------------------

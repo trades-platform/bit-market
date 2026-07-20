@@ -401,7 +401,12 @@ def test_api_test_draft(monkeypatch):
         headers=h,
     )
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "status": 200, "message": "连接成功"}
+    assert resp.json() == {
+        "ok": True,
+        "status": 200,
+        "message": "连接成功",
+        "tool_support": "unknown",
+    }
 
 
 def test_api_test_draft_requires_auth():
@@ -438,4 +443,132 @@ def test_api_test_saved(monkeypatch):
 def test_api_test_saved_404(monkeypatch):
     h = auth_headers()
     assert client.post("/api/v1/llm-providers/999999/test", headers=h).status_code == 404
+
+
+# --- Tool-support probe --------------------------------------------------
+
+
+async def test_probe_openai_yes(monkeypatch):
+    from app.services import llm_client
+
+    payload = {"choices": [{"message": {"tool_calls": [{"id": "1"}]}}]}
+    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    support = await llm_client._probe_tool_support(
+        "openai", "https://api.deepseek.com", "sk-1", "m"
+    )
+    assert support == "yes"
+
+
+async def test_probe_openai_no(monkeypatch):
+    from app.services import llm_client
+
+    payload = {"choices": [{"message": {"content": "hi"}}]}
+    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    support = await llm_client._probe_tool_support(
+        "openai", "https://api.deepseek.com", "sk-1", "m"
+    )
+    assert support == "no"
+
+
+async def test_probe_openai_rejects_tools_is_no(monkeypatch):
+    from app.services import llm_client
+
+    _patch_httpx(monkeypatch, response=_FakeResponse(400, {"error": {"message": "no tools"}}))
+    support = await llm_client._probe_tool_support(
+        "openai", "https://api.deepseek.com", "sk-1", "m"
+    )
+    assert support == "no"
+
+
+async def test_probe_transient_failure_is_unknown(monkeypatch):
+    from app.services import llm_client
+
+    for code in (429, 500, 503):
+        _patch_httpx(monkeypatch, response=_FakeResponse(code))
+        support = await llm_client._probe_tool_support(
+            "openai", "https://api.deepseek.com", "sk-1", "m"
+        )
+        assert support == "unknown"
+
+
+async def test_probe_error_is_unknown(monkeypatch):
+    import httpx
+
+    from app.services import llm_client
+
+    _patch_httpx(monkeypatch, raise_exc=httpx.ConnectError("boom"))
+    support = await llm_client._probe_tool_support(
+        "openai", "https://api.deepseek.com", "sk-1", "m"
+    )
+    assert support == "unknown"
+
+
+async def test_probe_anthropic_yes(monkeypatch):
+    from app.services import llm_client
+
+    payload = {"content": [{"type": "tool_use", "id": "t", "name": "noop", "input": {}}]}
+    captured = _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    support = await llm_client._probe_tool_support(
+        "anthropic", "https://api.anthropic.com/v1", "sk-2", "c"
+    )
+    assert support == "yes"
+    assert captured["url"] == "https://api.anthropic.com/v1/messages"
+    assert captured["json"]["tools"][0]["name"] == "noop"
+
+
+async def test_probe_anthropic_no(monkeypatch):
+    from app.services import llm_client
+
+    payload = {"content": [{"type": "text", "text": "hello"}]}
+    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    support = await llm_client._probe_tool_support(
+        "anthropic", "https://api.anthropic.com/v1", "sk-2", "c"
+    )
+    assert support == "no"
+
+
+async def test_connection_success_probes_and_reports(monkeypatch):
+    """A reachable provider whose model returns a tool call reports yes."""
+    from app.services import llm_client
+
+    payload = {"choices": [{"message": {"tool_calls": [{"id": "1"}]}}]}
+    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    result = await llm_client.test_connection(
+        protocol="openai", base_url="https://api.deepseek.com", api_key="sk-1", model="m"
+    )
+    assert result.ok is True
+    assert result.tool_support == "yes"
+
+
+async def test_connection_failure_skips_probe(monkeypatch):
+    """Reachability failure short-circuits before the probe is attempted."""
+    import httpx
+
+    from app.services import llm_client
+
+    calls = {"n": 0}
+
+    class _CountingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls["n"] += 1
+            return _FakeResponse(401, {"error": {"message": "bad key"}})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _CountingClient)
+    result = await llm_client.test_connection(
+        protocol="openai", base_url="u", api_key="sk", model="m"
+    )
+    assert result.ok is False
+    assert result.tool_support == "unknown"
+    # Only the reachability request was issued; no probe.
+    assert calls["n"] == 1
+
 

@@ -119,9 +119,39 @@ const createTest = reactive<{ running: boolean; result: ConnectivityTestResult |
 const savedTesting = ref<number | null>(null)
 const savedTestResults = reactive<Record<number, ConnectivityTestResult>>({})
 
+// Only meaningful once a reachability test succeeded; "no" is a soft warning
+// (the provider can still be saved, but AI analysis will not work).
+function toolSupportBadge(
+  result: ConnectivityTestResult,
+): { label: string; class: string } | null {
+  if (!result.ok) return null
+  switch (result.tool_support) {
+    case "yes":
+      return { label: "支持工具调用", class: "text-green-700" }
+    case "no":
+      return { label: "不支持工具调用（AI 分析将不可用）", class: "text-amber-600" }
+    default:
+      return { label: "工具调用未知", class: "text-gray-500" }
+  }
+}
+
+const createTestBadge = computed(() =>
+  createTest.result ? toolSupportBadge(createTest.result) : null,
+)
+const savedTestBadges = computed(() =>
+  Object.fromEntries(
+    Object.entries(savedTestResults).map(([id, result]) => [id, toolSupportBadge(result)]),
+  ),
+)
+
 async function testCreate(): Promise<void> {
   if (!createForm.base_url.trim() || !createForm.api_key || !createForm.model.trim()) {
-    createTest.result = { ok: false, status: null, message: "请先填写 Base URL、API Key 和模型" }
+    createTest.result = {
+      ok: false,
+      status: null,
+      message: "请先填写 Base URL、API Key 和模型",
+      tool_support: "unknown",
+    }
     return
   }
   createTest.running = true
@@ -134,7 +164,12 @@ async function testCreate(): Promise<void> {
       model: createForm.model,
     })
   } catch (err) {
-    createTest.result = { ok: false, status: null, message: describeError(err, "测试失败") }
+    createTest.result = {
+      ok: false,
+      status: null,
+      message: describeError(err, "测试失败"),
+      tool_support: "unknown",
+    }
   } finally {
     createTest.running = false
   }
@@ -150,6 +185,7 @@ async function testSaved(provider: LlmProvider): Promise<void> {
       ok: false,
       status: null,
       message: describeError(err, "测试失败"),
+      tool_support: "unknown",
     }
   } finally {
     savedTesting.value = null
@@ -443,6 +479,11 @@ onMounted(() => {
           :class="createTest.result.ok ? 'text-green-700' : 'text-red-700'"
         >
           {{ createTest.result.ok ? "✓" : "✗" }} {{ createTest.result.message }}
+          <span
+            v-if="createTestBadge"
+            class="ml-2"
+            :class="createTestBadge.class"
+          >· {{ createTestBadge.label }}</span>
         </p>
       </form>
     </section>
@@ -561,6 +602,11 @@ onMounted(() => {
                   :class="savedTestResults[p.id].ok ? 'text-green-700' : 'text-red-700'"
                 >
                   {{ savedTestResults[p.id].ok ? "✓" : "✗" }} {{ savedTestResults[p.id].message }}
+                  <span
+                    v-if="savedTestBadges[p.id]"
+                    class="ml-2"
+                    :class="savedTestBadges[p.id]!.class"
+                  >· {{ savedTestBadges[p.id]!.label }}</span>
                 </p>
               </div>
               <div class="flex shrink-0 gap-2 text-sm">

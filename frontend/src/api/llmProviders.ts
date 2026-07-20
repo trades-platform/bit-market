@@ -40,6 +40,7 @@ export interface ConnectivityTestResult {
   ok: boolean
   status: number | null
   message: string
+  tool_support: "yes" | "no" | "unknown"
 }
 
 // On update, omit api_key (or send blank) to preserve the stored key.
