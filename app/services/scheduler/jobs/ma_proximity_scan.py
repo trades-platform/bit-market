@@ -38,7 +38,10 @@ from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentTyp
 from app.services.analysis.ma_proximity import compute_ma_proximity
 from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.indicators import MIN_BARS
-from app.services.kline.cache import get_kline_cache
+# Scheduler jobs share a dedicated K-line cache, fully isolated from the
+# interactive screening cache (see get_scheduler_kline_cache); bound to the
+# local name the job body uses.
+from app.services.kline.cache import get_scheduler_kline_cache as get_kline_cache
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.registry import ParamField, job_registry
 from app.services.screening.provider import MarketDataProvider

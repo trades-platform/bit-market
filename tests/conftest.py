@@ -17,7 +17,7 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_PATH.as_posix()}"
 
 # Keep the K-line disk cache out of the test working tree: default-constructed
 # services (e.g. a bare ScreeningService) build the cache from settings, which
-# would otherwise create data/kline-cache.db. Tests that need the cache inject
+# would otherwise create data/kline-cache-*.db. Tests that need the cache inject
 # their own instance against a tmp path.
 os.environ.setdefault("KLINE_CACHE_ENABLED", "false")
 

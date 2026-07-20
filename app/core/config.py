@@ -72,21 +72,24 @@ class Settings(BaseSettings):
     # time out, leaving some periods' cells empty (same shape as the nanhua
     # saturation above). ``0``/``1`` both mean "one at a time".
     tdx_max_concurrent_fetches: int = 2
-    # Persistent disk cache for backend K-line DataFrames (non-realtime paths:
-    # screening + batch payloads). Disable to fetch directly from the backend.
+    # Persistent disk cache for backend K-line DataFrames (the screening and
+    # scheduler paths). Disable to fetch directly from the backend.
     kline_cache_enabled: bool = True
     # Storage backend for the cache. Only "sqlite" is implemented.
     kline_cache_store: str = "sqlite"
-    # Dedicated SQLite database file for the cache (separate from the main DB).
-    # Shared by the chart, analysis and scheduler paths.
-    kline_cache_db_path: str = "data/kline-cache.db"
     # Separate SQLite file for the interactive screening pages' cache, so their
-    # short session-aware TTL (below) never evicts or shortens the shared
-    # cache's long-lived entries that the scheduler warm/scan jobs rely on.
+    # short session-aware TTL (below) never evicts or shortens the scheduler
+    # cache's long-lived entries.
     kline_cache_screening_db_path: str = "data/kline-cache-screening.db"
+    # Separate SQLite file for the scheduler warm + scan jobs
+    # (``cache_a_share_klines`` writes it; ``ma_proximity_scan`` /
+    # ``trend_streak_scan`` read it), fully isolated from the screening cache so
+    # the background sweep and the interactive pages never share or evict each
+    # other's entries.
+    kline_cache_scheduler_db_path: str = "data/kline-cache-scheduler.db"
     # SLOW-tier (``2h``/``1d``/``1w``/``1M``) time-to-live, in seconds
-    # (default ~7 days) for the SHARED cache (chart/analysis/scheduler). FAST
-    # intraday tiers derive their own session-aware TTL.
+    # (default ~7 days) for the scheduler cache. FAST intraday tiers derive
+    # their own session-aware TTL.
     # An expired entry is treated as a miss and refetched/overwritten wholesale.
     kline_cache_ttl_seconds: float = 7 * 24 * 60 * 60
     # FAST-tier (``1m``..``60m``) time-to-live when fetched OUTSIDE the trading
@@ -98,7 +101,7 @@ class Settings(BaseSettings):
     # FAST tier (this fixed life in-session, ``kline_cache_offsession_ttl_seconds``
     # off-session, both capped to the next session open) so the筛选 pages show
     # fresh daily data during the session. ``None`` falls back to the flat
-    # ``kline_cache_ttl_seconds``. The shared cache always uses the flat TTL.
+    # ``kline_cache_ttl_seconds``. The scheduler cache always uses the flat TTL.
     kline_cache_slow_insession_ttl_seconds: float | None = 5 * 60
     # Screening batch parallelism. The per-code screener compute is pure-Python
     # and GIL-bound, so neither asyncio nor threads parallelize it; a process

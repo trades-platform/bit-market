@@ -696,39 +696,42 @@ def test_slow_in_session_refetches_after_ttl(tmp_path):
     assert out["close"].iloc[0] == 9.5
 
 
-# 5.3c Screening cache is isolated from the shared cache --------------------- #
+# 5.3c Screening / scheduler cache isolation -------------------------------- #
 
 
-def test_screening_cache_isolated_from_shared(tmp_path, monkeypatch):
-    """The screening cache is a separate DB with session-aware SLOW; the shared
-    cache keeps the flat long SLOW TTL so scheduler warm/scan jobs are undisturbed."""
+def test_screening_and_scheduler_caches_isolated(tmp_path, monkeypatch):
+    """Screening and scheduler use separate DBs with different SLOW policies, so
+    the screening pages' short session-aware TTL never disturbs the scheduler's
+    long-lived warmed entries."""
     from app.core.config import get_settings
     from app.services.kline import cache as cache_mod
 
     settings = get_settings()
     monkeypatch.setattr(settings, "kline_cache_enabled", True)
-    monkeypatch.setattr(settings, "kline_cache_db_path", str(tmp_path / "shared.db"))
     monkeypatch.setattr(
         settings, "kline_cache_screening_db_path", str(tmp_path / "screening.db")
     )
-    cache_mod.get_kline_cache.cache_clear()
+    monkeypatch.setattr(
+        settings, "kline_cache_scheduler_db_path", str(tmp_path / "scheduler.db")
+    )
     cache_mod.get_screening_kline_cache.cache_clear()
-    shared = screening = None
+    cache_mod.get_scheduler_kline_cache.cache_clear()
+    screening = scheduler = None
     try:
-        shared = cache_mod.get_kline_cache()
         screening = cache_mod.get_screening_kline_cache()
-        assert shared is not screening
-        # Shared: flat long SLOW (no session-aware in-session TTL).
-        assert shared._slow_insession_ttl is None
+        scheduler = cache_mod.get_scheduler_kline_cache()
+        # Distinct instances backed by distinct SQLite files.
+        assert screening is not scheduler
+        # Scheduler: flat long SLOW (no session-aware in-session TTL).
+        assert scheduler._slow_insession_ttl is None
         # Screening: session-aware SLOW (fixed 5min in-session).
         assert screening._slow_insession_ttl == 5 * 60
     finally:
-        if shared is not None:
-            shared.close()
-        if screening is not None:
-            screening.close()
-        cache_mod.get_kline_cache.cache_clear()
+        for c in (screening, scheduler):
+            if c is not None:
+                c.close()
         cache_mod.get_screening_kline_cache.cache_clear()
+        cache_mod.get_scheduler_kline_cache.cache_clear()
 
 
 # 5.4 legacy entry ---------------------------------------------------------- #

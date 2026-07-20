@@ -633,26 +633,26 @@ def _build_store(store_type: str, db_path: str) -> CacheStore:
 
 
 @lru_cache
-def get_kline_cache() -> KlineDiskCache | None:
-    """Return the process-wide cache built from settings, or ``None`` if disabled.
+def get_scheduler_kline_cache() -> KlineDiskCache | None:
+    """Dedicated cache for the scheduler warm + scan jobs, or ``None`` if disabled.
 
-    Cached as a singleton because :class:`SQLiteStore` owns a database
-    connection. When disabled, callers fall back to fetching the backend
-    directly.
+    A SEPARATE SQLite file from the screening cache. The ``cache_a_share_klines``
+    warm job populates it and the ``ma_proximity_scan`` / ``trend_streak_scan``
+    jobs read it, so the background sweep is fully self-contained and never
+    shares or evicts entries with the interactive screening cache (and it never
+    disturbs the scheduler's warmed history). Flat long SLOW TTL so a warmed
+    daily frame stays reusable across a scan cycle.
     """
     from app.core.config import get_settings
 
     settings = get_settings()
     if not settings.kline_cache_enabled:
         return None
-    store = _build_store(settings.kline_cache_store, settings.kline_cache_db_path)
+    store = _build_store(settings.kline_cache_store, settings.kline_cache_scheduler_db_path)
     return KlineDiskCache(
         store,
         ttl_seconds=settings.kline_cache_ttl_seconds,
         offsession_ttl_seconds=settings.kline_cache_offsession_ttl_seconds,
-        # The shared cache (chart/analysis/scheduler) keeps the flat long SLOW
-        # TTL so warm/scan jobs reuse day-old entries; only the screening cache
-        # opts into session-aware SLOW.
     )
 
 
@@ -660,11 +660,10 @@ def get_kline_cache() -> KlineDiskCache | None:
 def get_screening_kline_cache() -> KlineDiskCache | None:
     """Cache for the interactive screening pages, or ``None`` if disabled.
 
-    A SEPARATE SQLite file from :func:`get_kline_cache` so the two never share
-    or evict each other's entries. Its SLOW tiers are session-aware (a short
-    in-session TTL, the off-session TTL otherwise) so the筛选 pages surface fresh
-    daily data during the trading session without shortening the shared cache the
-    scheduler warm/scan jobs depend on.
+    A SEPARATE SQLite file from the scheduler cache so the pages never share or
+    evict entries with the scheduler jobs. Its SLOW tiers are session-aware (a
+    short in-session TTL, the off-session TTL otherwise) so the筛选 pages surface
+    fresh daily data during the trading session.
     """
     from app.core.config import get_settings
 
