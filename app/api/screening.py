@@ -37,36 +37,6 @@ _FREQUENCY_LABELS = {
 }
 
 
-class ScreenRequest(BaseModel):
-    group_ids: list[int] = Field(default_factory=list)
-    screener: str = Field(min_length=1)
-    frequency: str = Field(default="1d")
-    params: dict[str, Any] = Field(default_factory=dict)
-    # When set, screen every instrument of this type (including ungrouped ones)
-    # instead of resolving from ``group_ids``.
-    instrument_type: InstrumentType | None = None
-    # Narrows a futures screen to one category; ignored for non-futures scopes.
-    futures_category: Literal["index", "continuous", "main"] | None = None
-    # Ad-hoc code list to screen directly (e.g. ETF constituents, sector boards),
-    # bypassing group/type resolution. Names default to the code; the caller enriches.
-    codes: list[str] = Field(default_factory=list)
-    # Routing domain for ``codes`` — A-share 板块 domains (TDX-only) or equity
-    # markets (cn_stock/hk_stock/us_stock). Lets a board name (e.g. 半导体) or
-    # HK/US ETF constituent resolve instead of being skipped or routed wrong.
-    market: str | None = None
-
-    @model_validator(mode="after")
-    def _require_scope(self) -> "ScreenRequest":
-        if self.instrument_type is None and not self.group_ids and not self.codes:
-            raise ValueError("Provide group_ids, instrument_type, or codes")
-        if self.market is not None and self.market not in SCREEN_MARKETS:
-            raise ValueError(
-                f"unsupported market '{self.market}'; expected one of "
-                f"{sorted(SCREEN_MARKETS)}"
-            )
-        return self
-
-
 class ScreenResultResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -177,32 +147,6 @@ async def list_screeners(user: User = Depends(get_current_user)):
     }
 
 
-@router.post("/run", response_model=ScreenRunResponse)
-async def run_screen(
-    body: ScreenRequest,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    try:
-        run = await _service.run(
-            db,
-            user.id,
-            body.group_ids,
-            body.screener,
-            body.params,
-            body.frequency,
-            body.instrument_type,
-            body.futures_category,
-            codes=body.codes,
-            market=body.market,
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
-    return run
-
-
 @router.post("/run-batch", response_model=ScreenBatchResponse)
 async def run_screen_batch(
     body: ScreenBatchRequest,
@@ -211,11 +155,11 @@ async def run_screen_batch(
 ):
     """Run many screener jobs over one shared scope and data fetch.
 
-    Equivalent to issuing several ``/run`` calls but far cheaper: the scope is
-    resolved once and each distinct frequency is fetched and deserialized once,
-    then shared across every job. Per-job validation errors are reported inline
-    (``item.error``) so one bad job never fails the batch. Items are returned in
-    request order, each echoing the job's ``key``.
+    The sole screening entry point: the scope is resolved once and each distinct
+    frequency is fetched and deserialized once, then shared across every job — so
+    a single-column screen is just a one-job batch. Per-job validation errors are
+    reported inline (``item.error``) so one bad job never fails the batch. Items
+    are returned in request order, each echoing the job's ``key``.
     """
     outcomes = await _service.run_batch(
         db,

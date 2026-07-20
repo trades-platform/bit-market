@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.screening import MarketDataProvider, ScreeningService
+from app.services.screening.service import ScreenJobSpec
 
 
 def _df(closes: list[float]) -> pd.DataFrame:
@@ -78,13 +79,11 @@ async def test_service_builds_sector_markets_map():
     provider = _RecordingProvider({"半导体": _df(_RISING), "银行": _df(_RISING)})
     service = ScreeningService(provider=provider)
     async with async_session() as session:
-        await service.run(
+        await service.run_batch(
             session,
             1,  # unused — the codes scope bypasses the DB
             [],
-            "ma_cross",
-            {},
-            "1d",
+            [ScreenJobSpec("ma_cross", "1d", {})],
             None,
             None,
             codes=["半导体", "银行"],
@@ -97,16 +96,20 @@ async def test_service_builds_sector_markets_map():
 
 
 def test_screen_request_rejects_unknown_market():
-    from app.api.screening import ScreenRequest
+    from app.api.screening import ScreenBatchRequest
 
     with pytest.raises(Exception):
-        ScreenRequest(codes=["半导体"], market="cn_bogus", screener="momentum")
+        ScreenBatchRequest(
+            codes=["半导体"], market="cn_bogus", jobs=[{"screener": "momentum"}]
+        )
 
 
 def test_screen_request_accepts_sector_market():
-    from app.api.screening import ScreenRequest
+    from app.api.screening import ScreenBatchRequest
 
-    req = ScreenRequest(codes=["半导体"], market="cn_sw_l1", screener="momentum")
+    req = ScreenBatchRequest(
+        codes=["半导体"], market="cn_sw_l1", jobs=[{"screener": "momentum"}]
+    )
     assert req.market == "cn_sw_l1"
 
 
@@ -129,13 +132,11 @@ async def test_screening_api_rejects_unknown_market():
     headers = {"Authorization": f"Bearer {tok}"}
 
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "codes": ["半导体"],
             "market": "cn_bogus",
-            "screener": "momentum",
-            "frequency": "1d",
-            "params": {},
+            "jobs": [{"screener": "momentum", "frequency": "1d", "params": {}}],
         },
         headers=headers,
     )

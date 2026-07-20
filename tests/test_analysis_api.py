@@ -79,47 +79,53 @@ def fake_service(monkeypatch):
 def test_run_trend_quadrant_success(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "trend_quadrant"},
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "jobs": [{"screener": "trend_quadrant"}],
+        },
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert [r["code"] for r in body["results"]] == ["588000"]
-    row = body["results"][0]
+    run = resp.json()["items"][0]["run"]
+    assert [r["code"] for r in run["results"]] == ["588000"]
+    row = run["results"][0]
     snap = row["snapshot"]
     assert snap["quadrant"] == 1  # rising -> both horizons up
     assert snap["short"] > 0 and snap["long"] > 0
     assert row["score"] == snap["long"]
     assert set(snap) >= {"short", "long", "quadrant", "intraday", "daily"}
-    assert body["skipped"] == []
+    assert run["skipped"] == []
 
 
 def test_run_trend_quadrant_by_instrument_type(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"instrument_type": "etf", "screener": "trend_quadrant"},
+        "/api/v1/screening/run-batch",
+        json={"instrument_type": "etf", "jobs": [{"screener": "trend_quadrant"}]},
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    assert [r["code"] for r in resp.json()["results"]] == ["588000"]
+    assert [r["code"] for r in resp.json()["items"][0]["run"]["results"]] == ["588000"]
 
 
 def test_run_trend_quadrant_foreign_group_ignored(seed, fake_service):
     fake_service({"588000": _df(_RISING)})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [seed[OTHER[0]]["group_id"]], "screener": "trend_quadrant"},
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[OTHER[0]]["group_id"]],
+            "jobs": [{"screener": "trend_quadrant"}],
+        },
         headers=auth_headers(USER),
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["results"] == []
+    assert resp.json()["items"][0]["run"]["results"] == []
 
 
 def test_run_trend_quadrant_requires_auth():
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [1], "screener": "trend_quadrant"},
+        "/api/v1/screening/run-batch",
+        json={"group_ids": [1], "jobs": [{"screener": "trend_quadrant"}]},
     )
     assert resp.status_code == 401

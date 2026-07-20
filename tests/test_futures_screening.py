@@ -9,6 +9,7 @@ from app.main import app
 from app.models.instrument import InstrumentType
 from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.screening import ScreeningService
+from app.services.screening.service import ScreenJobSpec
 
 client = TestClient(app)
 
@@ -111,13 +112,11 @@ async def test_category_narrows_scope_to_index(seed):
     from app.core.database import async_session
 
     async with async_session() as session:
-        await service.run(
+        await service.run_batch(
             session,
             seed[OTHER[0]]["user_id"],
             [],
-            "ma_cross",
-            {},
-            "1d",
+            [ScreenJobSpec("ma_cross", "1d", {})],
             InstrumentType.FUTURES,
             "index",
         )
@@ -132,13 +131,11 @@ async def test_no_category_routes_each_code_to_its_domain(seed):
     from app.core.database import async_session
 
     async with async_session() as session:
-        await service.run(
+        await service.run_batch(
             session,
             seed[OTHER[0]]["user_id"],
             [],
-            "ma_cross",
-            {},
-            "1d",
+            [ScreenJobSpec("ma_cross", "1d", {})],
             InstrumentType.FUTURES,
             None,
         )
@@ -159,16 +156,15 @@ async def test_blacklist_excludes_member(seed):
     from app.core.database import async_session
 
     async with async_session() as session:
-        run = await service.run(
+        outcomes = await service.run_batch(
             session,
             seed[USER[0]]["user_id"],
             [],
-            "ma_cross",
-            {},
-            "1d",
+            [ScreenJobSpec("ma_cross", "1d", {})],
             InstrumentType.FUTURES,
             None,
         )
+    run = outcomes[0].run
     # The blacklisted dated contract is dropped before fetching and ranking.
     assert "au2608" not in provider.codes
     assert set(provider.codes) == {"AU8888", "AU9999"}
@@ -182,13 +178,11 @@ async def test_blacklist_is_per_user_noop(seed):
     from app.core.database import async_session
 
     async with async_session() as session:
-        await service.run(
+        await service.run_batch(
             session,
             seed[OTHER[0]]["user_id"],
             [],
-            "ma_cross",
-            {},
-            "1d",
+            [ScreenJobSpec("ma_cross", "1d", {})],
             InstrumentType.FUTURES,
             None,
         )
@@ -207,12 +201,11 @@ def _auth_headers(creds=USER) -> dict[str, str]:
 
 def test_invalid_futures_category_rejected(seed):
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "instrument_type": "futures",
-            "screener": "ma_cross",
-            "params": {},
             "futures_category": "bogus",
+            "jobs": [{"screener": "ma_cross", "params": {}}],
         },
         headers=_auth_headers(),
     )
@@ -226,16 +219,15 @@ def test_valid_futures_category_accepted(seed, monkeypatch):
         screening_api, "_service", ScreeningService(provider=_CapturingProvider())
     )
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "instrument_type": "futures",
-            "screener": "ma_cross",
-            "params": {},
             "futures_category": "index",
+            "jobs": [{"screener": "ma_cross", "params": {}}],
         },
         headers=_auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    body = resp.json()
+    run = resp.json()["items"][0]["run"]
     # Only the index contract is screened under the index category.
-    assert [r["code"] for r in body["results"]] == ["AU8888"]
+    assert [r["code"] for r in run["results"]] == ["AU8888"]

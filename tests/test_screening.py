@@ -3,6 +3,7 @@ import pytest
 from sqlalchemy import delete
 
 from app.services.screening import MarketDataProvider, ScreeningService, registry
+from app.services.screening.service import ScreenJobSpec
 from app.services.screening.screeners.ma_angle import MaAngleParams, MaAngleScreener
 from app.services.screening.screeners.ma_angle_streak import (
     MaAngleStreakParams,
@@ -415,26 +416,33 @@ async def test_service_ranks_and_filters(_seed):
     )
     service = ScreeningService(provider=provider)
     async with async_session() as session:
-        run = await service.run(
+        outcomes = await service.run_batch(
             session,
             _seed["user_id"],
             _seed["group_ids"],
-            "ma_cross",
-            {"min_value": 0},
+            [ScreenJobSpec("ma_cross", "1d", {"min_value": 0})],
         )
+    run = outcomes[0].run
     codes = [r.code for r in run.results]
     assert "588000" in codes  # positive gap, kept
     assert "600519" not in codes  # negative gap, filtered out
     assert "IF2406" not in codes  # futures filtered out before fetch
 
 
-async def test_service_unknown_screener_raises(_seed):
+async def test_service_unknown_screener_reports_error(_seed):
     from app.core.database import async_session
 
     service = ScreeningService(provider=_FakeProvider({}))
     async with async_session() as session:
-        with pytest.raises(KeyError):
-            await service.run(session, _seed["user_id"], _seed["group_ids"], "nope", {})
+        outcomes = await service.run_batch(
+            session,
+            _seed["user_id"],
+            _seed["group_ids"],
+            [ScreenJobSpec("nope", "1d", {})],
+        )
+    # An unknown screener is a per-job error, not a raised exception.
+    assert outcomes[0].run is None
+    assert outcomes[0].error is not None
 
 
 # --- Multi-frequency screening (trend_quadrant) --------------------------
@@ -473,9 +481,10 @@ async def test_service_multi_frequency_fetches_each_frequency(_seed):
     provider = _MultiFreqProvider({"588000": _df(_RISING)})
     service = ScreeningService(provider=provider)
     async with async_session() as session:
-        run = await service.run(
-            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], [ScreenJobSpec("trend_quadrant", "1d", {})]
         )
+    run = outcomes[0].run
     # Both declared frequencies are fetched (concurrently) for the same scope.
     assert set(provider.freqs_requested) == {"2h", "1d"}
     assert run.frequency == "2h+1d"
@@ -493,9 +502,10 @@ async def test_service_multi_frequency_skips_when_one_freq_missing(_seed):
     provider = _MultiFreqProvider({"588000": _df(_RISING)}, missing_on={"588000": {"2h"}})
     service = ScreeningService(provider=provider)
     async with async_session() as session:
-        run = await service.run(
-            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], [ScreenJobSpec("trend_quadrant", "1d", {})]
         )
+    run = outcomes[0].run
     assert "588000" not in [r.code for r in run.results]
     assert "588000" in run.skipped
 
@@ -507,9 +517,10 @@ async def test_service_single_frequency_reports_requested_freq(_seed):
     provider = _FakeProvider({"588000": _df(_RISING)})
     service = ScreeningService(provider=provider)
     async with async_session() as session:
-        run = await service.run(
-            session, _seed["user_id"], _seed["group_ids"], "ma_angle", {}, "1d"
+        outcomes = await service.run_batch(
+            session, _seed["user_id"], _seed["group_ids"], [ScreenJobSpec("ma_angle", "1d", {})]
         )
+    run = outcomes[0].run
     assert run.frequency == "1d"
     assert "588000" in [r.code for r in run.results]
 
@@ -596,38 +607,6 @@ async def test_run_batch_all_invalid_skips_fetch(_seed):
 def _result_tuples(run):
     """Comparable ``(code, score, snapshot)`` list for a run's ranked results."""
     return [(r.code, r.score, r.snapshot) for r in run.results]
-
-
-async def test_run_batch_matches_single_run(_seed):
-    """A batched job is numerically identical to the same standalone ``run()``.
-
-    This pins the indicator pre-warm (shared columns computed once per frame):
-    core-ti reuses an already-present column, so a batched screener must produce
-    exactly what it produces computing fresh. Covers a single-frequency screener
-    and the multi-frequency ``trend_quadrant`` (whose scoring reuses the warmed
-    ``ma_angle`` columns).
-    """
-    from app.core.database import async_session
-    from app.services.screening.service import ScreenJobSpec
-
-    data = {"588000": _df(_RISING), "600519": _df(_FALLING)}
-    async with async_session() as session:
-        single_angle = await ScreeningService(provider=_FakeProvider(dict(data))).run(
-            session, _seed["user_id"], _seed["group_ids"], "ma_angle", {}, "1d"
-        )
-        single_tq = await ScreeningService(provider=_FakeProvider(dict(data))).run(
-            session, _seed["user_id"], _seed["group_ids"], "trend_quadrant", {}
-        )
-        outcomes = await ScreeningService(provider=_FakeProvider(dict(data))).run_batch(
-            session,
-            _seed["user_id"],
-            _seed["group_ids"],
-            [ScreenJobSpec("ma_angle", "1d", {}), ScreenJobSpec("trend_quadrant", "1d", {})],
-        )
-
-    by_name = {o.screener: o for o in outcomes}
-    assert _result_tuples(by_name["ma_angle"].run) == _result_tuples(single_angle)
-    assert _result_tuples(by_name["trend_quadrant"].run) == _result_tuples(single_tq)
 
 
 async def test_run_batch_parallel_matches_inline(_seed, monkeypatch):

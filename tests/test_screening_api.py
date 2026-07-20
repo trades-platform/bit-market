@@ -74,23 +74,26 @@ def fake_service(monkeypatch):
 def test_run_screen_success(seed, fake_service):
     fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "ma_cross",
-              "params": {}},
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "jobs": [{"screener": "ma_cross", "params": {}}],
+        },
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["screener"] == "ma_cross"
-    assert [r["code"] for r in body["results"]] == ["588000"]
-    assert body["results"][0]["score"] > 0
+    item = resp.json()["items"][0]
+    assert item["screener"] == "ma_cross"
+    run = item["run"]
+    assert [r["code"] for r in run["results"]] == ["588000"]
+    assert run["results"][0]["score"] > 0
 
 
 def test_run_screen_empty_group_ids(seed, fake_service):
     fake_service({})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [], "screener": "ma_cross", "params": {}},
+        "/api/v1/screening/run-batch",
+        json={"group_ids": [], "jobs": [{"screener": "ma_cross", "params": {}}]},
         headers=auth_headers(),
     )
     assert resp.status_code == 422
@@ -99,25 +102,32 @@ def test_run_screen_empty_group_ids(seed, fake_service):
 def test_run_screen_unknown_screener(seed, fake_service):
     fake_service({})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [seed[USER[0]]["group_id"]], "screener": "nope", "params": {}},
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[USER[0]]["group_id"]],
+            "jobs": [{"screener": "nope", "params": {}}],
+        },
         headers=auth_headers(),
     )
-    assert resp.status_code == 400
-    assert "ma_cross" in resp.json()["detail"]
+    # An unknown screener is a per-job error, not an HTTP error.
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["items"][0]
+    assert item["run"] is None
+    assert "ma_cross" in item["error"]
 
 
 def test_run_screen_foreign_group_ignored(seed, fake_service):
     fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [seed[OTHER[0]]["group_id"]], "screener": "ma_cross",
-              "params": {}},
+        "/api/v1/screening/run-batch",
+        json={
+            "group_ids": [seed[OTHER[0]]["group_id"]],
+            "jobs": [{"screener": "ma_cross", "params": {}}],
+        },
         headers=auth_headers(USER),
     )
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["results"] == []
+    assert resp.json()["items"][0]["run"]["results"] == []
 
 
 def test_run_screen_hk_constituents_market_accepted(seed, fake_service):
@@ -125,20 +135,27 @@ def test_run_screen_hk_constituents_market_accepted(seed, fake_service):
     # hk_stock/us_stock must be accepted, not only sector domains.
     fake_service({"01801": _df(list(range(1, 330)))})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"codes": ["01801"], "screener": "ma_angle",
-              "params": {"period": 20}, "frequency": "1d", "market": "hk_stock"},
+        "/api/v1/screening/run-batch",
+        json={
+            "codes": ["01801"],
+            "market": "hk_stock",
+            "jobs": [{"screener": "ma_angle", "frequency": "1d", "params": {"period": 20}}],
+        },
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    assert [r["code"] for r in resp.json()["results"]] == ["01801"]
+    assert [r["code"] for r in resp.json()["items"][0]["run"]["results"]] == ["01801"]
 
 
 def test_run_screen_unsupported_market_rejected(seed, fake_service):
     fake_service({})
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"codes": ["01801"], "screener": "ma_angle", "market": "jp_stock"},
+        "/api/v1/screening/run-batch",
+        json={
+            "codes": ["01801"],
+            "market": "jp_stock",
+            "jobs": [{"screener": "ma_angle", "params": {}}],
+        },
         headers=auth_headers(),
     )
     assert resp.status_code == 422
@@ -146,8 +163,8 @@ def test_run_screen_unsupported_market_rejected(seed, fake_service):
 
 def test_run_screen_requires_auth():
     resp = client.post(
-        "/api/v1/screening/run",
-        json={"group_ids": [1], "screener": "ma_cross", "params": {}},
+        "/api/v1/screening/run-batch",
+        json={"group_ids": [1], "jobs": [{"screener": "ma_cross", "params": {}}]},
     )
     assert resp.status_code == 401
 
@@ -171,19 +188,19 @@ def test_run_swing_screener_ranks_by_rise(seed, fake_service):
     # A steady ramp: latest close well above the window low -> a run-up hit.
     fake_service({"588000": _df(list(range(1, 60)))})
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "group_ids": [seed[USER[0]]["group_id"]],
-            "screener": "swing",
-            "params": {"days": 30, "direction": "rise"},
+            "jobs": [{"screener": "swing", "params": {"days": 30, "direction": "rise"}}],
         },
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["screener"] == "swing"
-    assert [r["code"] for r in body["results"]] == ["588000"]
-    hit = body["results"][0]
+    item = resp.json()["items"][0]
+    assert item["screener"] == "swing"
+    run = item["run"]
+    assert [r["code"] for r in run["results"]] == ["588000"]
+    hit = run["results"][0]
     assert hit["score"] > 0
     assert "runup_pct" in hit["snapshot"] and "drawdown_pct" in hit["snapshot"]
 
@@ -191,17 +208,24 @@ def test_run_swing_screener_ranks_by_rise(seed, fake_service):
 def test_run_swing_screener_rejects_intraday(seed, fake_service):
     fake_service({})
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "group_ids": [seed[USER[0]]["group_id"]],
-            "screener": "swing",
-            "frequency": "1m",
-            "params": {"days": 30, "direction": "rise"},
+            "jobs": [
+                {
+                    "screener": "swing",
+                    "frequency": "1m",
+                    "params": {"days": 30, "direction": "rise"},
+                }
+            ],
         },
         headers=auth_headers(),
     )
-    assert resp.status_code == 422
-    assert "only supports frequencies" in resp.json()["detail"]
+    # An unsupported frequency is a per-job error, not an HTTP error.
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["items"][0]
+    assert item["run"] is None
+    assert "only supports frequencies" in item["error"]
 
 
 def test_run_swing_screener_reports_invalid_window_as_skipped(seed, fake_service):
@@ -209,18 +233,18 @@ def test_run_swing_screener_reports_invalid_window_as_skipped(seed, fake_service
     frame.loc[frame.index[0], "low"] = float("nan")
     fake_service({"588000": frame})
     resp = client.post(
-        "/api/v1/screening/run",
+        "/api/v1/screening/run-batch",
         json={
             "group_ids": [seed[USER[0]]["group_id"]],
-            "screener": "swing",
-            "params": {"days": 30, "direction": "rise"},
+            "jobs": [{"screener": "swing", "params": {"days": 30, "direction": "rise"}}],
         },
         headers=auth_headers(),
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["results"] == []
-    assert resp.json()["skipped"] == ["588000"]
-    assert resp.json()["evaluated"] == 0
+    run = resp.json()["items"][0]["run"]
+    assert run["results"] == []
+    assert run["skipped"] == ["588000"]
+    assert run["evaluated"] == 0
 
 
 def test_run_batch_success_and_keys(seed, fake_service):

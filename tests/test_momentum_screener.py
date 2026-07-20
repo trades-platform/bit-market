@@ -11,7 +11,7 @@ from app.services.screening.screeners.momentum import (
     MomentumScreener,
     _slope_r2,
 )
-from app.services.screening.service import ScreenResult, ScreeningService
+from app.services.screening.service import ScreenJobSpec, ScreenResult, ScreeningService
 from app.services.screening import MarketDataProvider
 
 
@@ -269,18 +269,18 @@ class TestCrossSectionalZScore:
 class TestFrequencyRestriction:
     @pytest.mark.anyio
     async def test_non_daily_frequency_raises(self):
-        """Requesting a non-daily frequency for momentum should raise ValueError."""
+        """Requesting a non-daily frequency for momentum is a per-job error."""
         svc = ScreeningService()
         session = AsyncMock()
-        with pytest.raises(ValueError, match="only supports frequencies"):
-            await svc.run(
-                session=session,
-                user_id=1,
-                group_ids=[],
-                screener_name="momentum",
-                frequency="60m",
-                codes=["FAKE"],
-            )
+        outcomes = await svc.run_batch(
+            session=session,
+            user_id=1,
+            group_ids=[],
+            jobs=[ScreenJobSpec("momentum", "60m", {})],
+            codes=["FAKE"],
+        )
+        assert outcomes[0].run is None
+        assert "only supports frequencies" in outcomes[0].error
 
     @pytest.mark.anyio
     async def test_daily_frequency_accepted(self):
@@ -292,14 +292,14 @@ class TestFrequencyRestriction:
         provider = MarketDataProvider(fetch=fake_fetch)
         svc = ScreeningService(provider=provider)
         session = AsyncMock()
-        result = await svc.run(
+        outcomes = await svc.run_batch(
             session=session,
             user_id=1,
             group_ids=[],
-            screener_name="momentum",
-            frequency="1d",
+            jobs=[ScreenJobSpec("momentum", "1d", {})],
             codes=["TEST001"],
         )
+        result = outcomes[0].run
         assert result.screener == "momentum"
         assert len(result.results) == 1
 
@@ -363,14 +363,14 @@ class TestMomentumIntegration:
         provider = MarketDataProvider(fetch=fake_fetch)
         svc = ScreeningService(provider=provider)
         session = AsyncMock()
-        result = await svc.run(
+        outcomes = await svc.run_batch(
             session=session,
             user_id=1,
             group_ids=[],
-            screener_name="momentum",
-            frequency="1d",
+            jobs=[ScreenJobSpec("momentum", "1d", {})],
             codes=["RISE", "FALL", "FLAT"],
         )
+        result = outcomes[0].run
 
         assert result.screener == "momentum"
         assert result.evaluated == 3
