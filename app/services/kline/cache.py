@@ -48,6 +48,13 @@ DEFAULT_TTL_SECONDS: float = 7 * 24 * 60 * 60
 #: Default FAST-tier time-to-live when fetched outside the trading session (6h).
 DEFAULT_OFFSESSION_TTL_SECONDS: float = 6 * 60 * 60
 
+#: Default SLOW-tier in-session TTL used when the cache is opted into
+#: session-aware SLOW freshness (5 min). With it set, SLOW tiers (``2h``/``1d``/
+#: ``1w``/``1M``) refresh like the FAST tier — a fixed short life in-session and
+#: the off-session TTL otherwise — instead of the flat multi-day TTL. Off-session
+#: SLOW reuses the FAST off-session TTL.
+DEFAULT_SLOW_INSESSION_TTL_SECONDS: float = 5 * 60
+
 #: FAST intraday frequencies: freshness tracks the bar cadence and the session.
 #: The mapping is freq -> bar period in seconds. Any frequency NOT listed here
 #: (``2h``, ``1d``, ``1w``, ``1M``) is SLOW: a flat long TTL with no session cap.
@@ -344,10 +351,15 @@ class KlineDiskCache:
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         clock: Callable[[], float] = time.time,
         offsession_ttl_seconds: float = DEFAULT_OFFSESSION_TTL_SECONDS,
+        slow_insession_ttl_seconds: float | None = None,
     ) -> None:
         self._store = store
         self._ttl = ttl_seconds
         self._offsession_ttl = offsession_ttl_seconds
+        # When set, SLOW tiers become session-aware (fixed in-session TTL /
+        # off-session TTL, capped to the next open) instead of the flat
+        # ``ttl_seconds``. ``None`` keeps the legacy flat SLOW behavior.
+        self._slow_insession_ttl = slow_insession_ttl_seconds
         self._clock = clock
         # Single-flight registry: key -> Event signalling the owning fetch is done.
         self._inflight: dict[CacheKey, threading.Event] = {}
@@ -359,11 +371,19 @@ class KlineDiskCache:
         FAST intraday tiers (``1m``..``60m``) are session-aware: ``period-30s``
         in-session, the off-session TTL otherwise, and in both cases capped to
         the next session open so an off-hours life never leaks into the next
-        trading session. SLOW tiers (``2h``+) get a flat long TTL with no cap.
+        trading session.
+
+        SLOW tiers (``2h``+) get a flat long TTL with no cap by default. When
+        ``slow_insession_ttl_seconds`` is configured they instead mirror the FAST
+        tier: the fixed in-session TTL while trading, the off-session TTL
+        otherwise, both capped to the next session open.
         """
         period = _FAST_PERIOD_SECONDS.get(freq)
-        if period is None:  # SLOW tier (or any unknown freq): flat, uncapped.
-            return fetched_at + self._ttl
+        if period is None:  # SLOW tier (or any unknown freq).
+            if self._slow_insession_ttl is None:
+                return fetched_at + self._ttl  # legacy flat, uncapped
+            ttl = self._slow_insession_ttl if is_trading(fetched_at) else self._offsession_ttl
+            return min(fetched_at + ttl, next_session_open(fetched_at))
         if is_trading(fetched_at):
             ttl = period - _FAST_MARGIN_SECONDS
         else:
@@ -630,4 +650,31 @@ def get_kline_cache() -> KlineDiskCache | None:
         store,
         ttl_seconds=settings.kline_cache_ttl_seconds,
         offsession_ttl_seconds=settings.kline_cache_offsession_ttl_seconds,
+        # The shared cache (chart/analysis/scheduler) keeps the flat long SLOW
+        # TTL so warm/scan jobs reuse day-old entries; only the screening cache
+        # opts into session-aware SLOW.
+    )
+
+
+@lru_cache
+def get_screening_kline_cache() -> KlineDiskCache | None:
+    """Cache for the interactive screening pages, or ``None`` if disabled.
+
+    A SEPARATE SQLite file from :func:`get_kline_cache` so the two never share
+    or evict each other's entries. Its SLOW tiers are session-aware (a short
+    in-session TTL, the off-session TTL otherwise) so the筛选 pages surface fresh
+    daily data during the trading session without shortening the shared cache the
+    scheduler warm/scan jobs depend on.
+    """
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if not settings.kline_cache_enabled:
+        return None
+    store = _build_store(settings.kline_cache_store, settings.kline_cache_screening_db_path)
+    return KlineDiskCache(
+        store,
+        ttl_seconds=settings.kline_cache_ttl_seconds,
+        offsession_ttl_seconds=settings.kline_cache_offsession_ttl_seconds,
+        slow_insession_ttl_seconds=settings.kline_cache_slow_insession_ttl_seconds,
     )

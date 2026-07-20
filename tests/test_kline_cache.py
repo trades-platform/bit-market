@@ -641,6 +641,96 @@ def test_slow_uses_flat_ttl_without_session_cap(tmp_path):
     assert expires > next_session_open(_WED_IN_SESSION)
 
 
+# 5.3b SLOW session-aware (opt-in) ------------------------------------------ #
+
+
+def _slow_aware_cache(tmp_path, start: float, *, insession: float = 300.0):
+    """A cache opted into session-aware SLOW freshness (fixed in-session TTL)."""
+    clock = FakeClock(start)
+    store = SQLiteStore(tmp_path / f"slow-aware-{int(start)}.db")
+    cache = KlineDiskCache(
+        store,
+        ttl_seconds=7 * 24 * 3600,
+        clock=clock,
+        offsession_ttl_seconds=6 * 3600,
+        slow_insession_ttl_seconds=insession,
+    )
+    return cache, clock
+
+
+def test_slow_in_session_uses_fixed_insession_ttl(tmp_path):
+    # Mid-session daily write: a fixed 5min life, capped to the next open.
+    cache, _ = _slow_aware_cache(tmp_path, _WED_IN_SESSION)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df())
+    assert cache._store.get(k).expires_at == pytest.approx(_WED_IN_SESSION + 300)
+
+
+def test_slow_off_session_uses_offsession_ttl(tmp_path):
+    # Evening daily write: next open is >6h away, so the 6h off-session TTL binds.
+    cache, _ = _slow_aware_cache(tmp_path, _WED_EVENING)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df())
+    assert cache._store.get(k).expires_at == pytest.approx(_WED_EVENING + 6 * 3600)
+
+
+def test_slow_off_session_capped_to_next_open(tmp_path):
+    # Pre-dawn daily write: 6h would cross the open, so expiry caps at 09:30.
+    cache, _ = _slow_aware_cache(tmp_path, _WED_PREDAWN)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df())
+    assert cache._store.get(k).expires_at == pytest.approx(next_session_open(_WED_PREDAWN))
+
+
+def test_slow_in_session_refetches_after_ttl(tmp_path):
+    # Within 5min the entry is served; past it a re-fetch overwrites wholesale.
+    cache, clock = _slow_aware_cache(tmp_path, _WED_IN_SESSION)
+    k = _key(freq="1d")
+    cache.get(k, lambda: make_df(base=1))
+    clock.t += 200  # still within 300s
+    cache.get(k, _never)  # served from cache
+    clock.t += 200  # now 400s past the write, beyond 300s
+    calls = []
+    out = cache.get(k, lambda: (calls.append(1), make_df(base=9))[1])
+    assert calls == [1]
+    assert out["close"].iloc[0] == 9.5
+
+
+# 5.3c Screening cache is isolated from the shared cache --------------------- #
+
+
+def test_screening_cache_isolated_from_shared(tmp_path, monkeypatch):
+    """The screening cache is a separate DB with session-aware SLOW; the shared
+    cache keeps the flat long SLOW TTL so scheduler warm/scan jobs are undisturbed."""
+    from app.core.config import get_settings
+    from app.services.kline import cache as cache_mod
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "kline_cache_enabled", True)
+    monkeypatch.setattr(settings, "kline_cache_db_path", str(tmp_path / "shared.db"))
+    monkeypatch.setattr(
+        settings, "kline_cache_screening_db_path", str(tmp_path / "screening.db")
+    )
+    cache_mod.get_kline_cache.cache_clear()
+    cache_mod.get_screening_kline_cache.cache_clear()
+    shared = screening = None
+    try:
+        shared = cache_mod.get_kline_cache()
+        screening = cache_mod.get_screening_kline_cache()
+        assert shared is not screening
+        # Shared: flat long SLOW (no session-aware in-session TTL).
+        assert shared._slow_insession_ttl is None
+        # Screening: session-aware SLOW (fixed 5min in-session).
+        assert screening._slow_insession_ttl == 5 * 60
+    finally:
+        if shared is not None:
+            shared.close()
+        if screening is not None:
+            screening.close()
+        cache_mod.get_kline_cache.cache_clear()
+        cache_mod.get_screening_kline_cache.cache_clear()
+
+
 # 5.4 legacy entry ---------------------------------------------------------- #
 
 
