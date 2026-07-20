@@ -4,6 +4,7 @@ import { getMembers, type MemberItem } from "../../api/members"
 import {
   getScreeners,
   runScreen,
+  runScreenBatch,
   type ScreenerDescriptor,
   type FrequencyOption,
 } from "../../api/screening"
@@ -326,20 +327,40 @@ async function run() {
     rows.value = out
   }
 
+  // Group leaves by frequency: one runScreenBatch per frequency group so the
+  // first-finishing frequency renders progressively, while same-frequency
+  // columns still share a single request.
+  const freqGroups = new Map<string, typeof leaves>()
+  for (const l of leaves) {
+    const group = freqGroups.get(l.freq)
+    if (group) group.push(l)
+    else freqGroups.set(l.freq, [l])
+  }
   await Promise.all(
-    leaves.map((l) =>
-      runScreen({
+    [...freqGroups.values()].map((groupLeaves) =>
+      runScreenBatch({
         codes,
         group_ids: [],
-        screener: l.screener,
-        frequency: l.freq,
-        params: l.params,
         market: screenMarket.value,
+        jobs: groupLeaves.map((l) => ({
+          key: l.key,
+          screener: l.screener,
+          frequency: l.freq,
+          params: l.params,
+        })),
       })
-        .then((res) => {
-          const m = new Map<string, number>()
-          for (const r of res.results) m.set(r.code, r.score)
-          hits.set(l.key, m)
+        .then(({ items }) => {
+          for (const item of items) {
+            const leaf = groupLeaves.find((l) => l.key === item.key)
+            if (!leaf) continue
+            if (item.run) {
+              const m = new Map<string, number>()
+              for (const r of item.run.results) m.set(r.code, r.score)
+              hits.set(leaf.key, m)
+            } else if (item.error) {
+              runError.value = runError.value || item.error || "部分条件筛选失败"
+            }
+          }
           rebuild()
         })
         .catch((e: unknown) => {
@@ -347,7 +368,8 @@ async function run() {
           runError.value = runError.value || detail || "部分条件筛选失败"
         })
         .finally(() => {
-          loadingKeys.value = loadingKeys.value.filter((v) => v !== l.key)
+          const done = new Set(groupLeaves.map((l) => l.key))
+          loadingKeys.value = loadingKeys.value.filter((v) => !done.has(v))
         }),
     ),
   )

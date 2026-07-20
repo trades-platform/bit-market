@@ -62,14 +62,31 @@ interface ScreenRun {
   skipped: string[]
 }
 
+interface ScreenBatchItem {
+  key?: string | null
+  screener: string
+  frequency: string
+  run: ScreenRun | null
+  error: string | null
+}
+
+interface ScreenBatchResponse {
+  items: ScreenBatchItem[]
+}
+
 export async function runAnalysis(req: AnalysisRequest): Promise<AnalysisRun> {
-  const { data } = await client.post<ScreenRun>("/screening/run", {
+  // Delivered by the `trend_quadrant` screener via the batch endpoint (a one-job
+  // batch), so it shares the same server code path as every other screen.
+  const { data } = await client.post<ScreenBatchResponse>("/screening/run-batch", {
     ...req,
-    screener: "trend_quadrant",
-    params: {},
+    jobs: [{ screener: "trend_quadrant", frequency: "1d", params: {} }],
   })
+  const item = data.items[0]
+  if (!item || !item.run) {
+    throw new Error(item?.error || "analysis failed")
+  }
   return {
-    results: data.results.map((r) => ({
+    results: item.run.results.map((r) => ({
       code: r.code,
       name: r.name,
       short_score: r.snapshot.short,
@@ -77,6 +94,6 @@ export async function runAnalysis(req: AnalysisRequest): Promise<AnalysisRun> {
       group: r.snapshot.quadrant,
       snapshot: { intraday: r.snapshot.intraday, daily: r.snapshot.daily },
     })),
-    skipped: data.skipped,
+    skipped: item.run.skipped,
   }
 }

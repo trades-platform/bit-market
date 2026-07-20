@@ -5,7 +5,7 @@
 // / momentum) over the boards themselves — "which sectors are strongest?".
 // Data flows through core_data via two endpoints:
 //   * board list / 成分股 -> GET /market/members/{code}  (getMembers)
-//   * 筛选 / 分析          -> POST /screening/run         (runScreen / runAnalysis)
+//   * 筛选 / 分析          -> POST /screening/run-batch   (runScreenBatch / runAnalysis)
 // Boards are addressed by NAME and routed to tdx via market=<sector domain>; the
 // screening provider resolves the name → numeric board code internally.
 // 筛选 uses the shared condition builder composable; 分析 mirrors FuturesView's

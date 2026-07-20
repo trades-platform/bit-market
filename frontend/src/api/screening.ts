@@ -77,8 +77,19 @@ export async function getScreeners(): Promise<ScreenerCatalog> {
 }
 
 export async function runScreen(req: ScreenRequest): Promise<ScreenRun> {
-  const { data } = await client.post<ScreenRun>("/screening/run", req)
-  return data
+  // Route single-screener runs through the batch endpoint too, so every
+  // screening call shares one server code path (one scope resolution + one
+  // fetch per frequency). A one-job batch returns exactly one item.
+  const { screener, frequency, params, ...scope } = req
+  const { items } = await runScreenBatch({
+    ...scope,
+    jobs: [{ screener, frequency, params }],
+  })
+  const item = items[0]
+  if (!item || !item.run) {
+    throw new Error(item?.error || "screen failed")
+  }
+  return item.run
 }
 
 export interface ScreenJob {
