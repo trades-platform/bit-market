@@ -279,10 +279,10 @@ async function remove(provider: LlmProvider): Promise<void> {
 
 // Global AI analysis settings (singleton).
 const settingsForm = reactive<AiSettings>({
-  max_tool_rounds: 6,
-  tool_timeout_seconds: 10,
-  max_instruments: 10,
-  max_tokens: 2048,
+  max_tool_rounds: 12,
+  tool_timeout_seconds: 20,
+  max_instruments: 25,
+  max_tokens: 4096,
   updated_at: null,
 })
 const settingsLoading = ref(false)
@@ -653,10 +653,10 @@ onMounted(() => {
             v-model.number="settingsForm.max_tool_rounds"
             type="number"
             min="1"
-            max="20"
+            max="50"
             class="rounded border border-gray-300 px-2 py-1"
           />
-          <span class="mt-1 text-xs text-gray-400">1–20</span>
+          <span class="mt-1 text-xs text-gray-400">1–50</span>
         </label>
         <label class="flex flex-col text-sm">
           <span class="mb-1 text-gray-700">单工具超时（秒）</span>
@@ -664,10 +664,10 @@ onMounted(() => {
             v-model.number="settingsForm.tool_timeout_seconds"
             type="number"
             min="1"
-            max="120"
+            max="300"
             class="rounded border border-gray-300 px-2 py-1"
           />
-          <span class="mt-1 text-xs text-gray-400">1–120</span>
+          <span class="mt-1 text-xs text-gray-400">1–300</span>
         </label>
         <label class="flex flex-col text-sm">
           <span class="mb-1 text-gray-700">单次最大标的数</span>
@@ -675,10 +675,10 @@ onMounted(() => {
             v-model.number="settingsForm.max_instruments"
             type="number"
             min="1"
-            max="50"
+            max="200"
             class="rounded border border-gray-300 px-2 py-1"
           />
-          <span class="mt-1 text-xs text-gray-400">1–50</span>
+          <span class="mt-1 text-xs text-gray-400">1–200</span>
         </label>
         <label class="flex flex-col text-sm">
           <span class="mb-1 text-gray-700">单次回复最大 token 数</span>

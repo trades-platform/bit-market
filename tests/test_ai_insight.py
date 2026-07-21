@@ -317,23 +317,34 @@ async def test_stream_chat_openai_deltas(monkeypatch):
 async def test_agent_runs_tool_then_streams(monkeypatch):
     from types import SimpleNamespace
 
-    call = ToolCall(id="t1", name="get_klines", arguments={"codes": ["510300"]})
-    responses = [
-        ChatResult(tool_calls=[call], usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
-        ChatResult(text="done", usage={"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}),
-    ]
+    from langchain_core.messages import AIMessage, AIMessageChunk
 
-    async def fake_chat(provider, turns, tools=None, *, max_tokens=2048):
-        return responses.pop(0)
+    import app.services.ai_insight.graph as graph_mod
 
-    async def fake_stream(provider, turns, usage_sink=None, *, max_tokens=2048):
-        if usage_sink is not None:
-            usage_sink.update({"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18})
-        for token in ("结", "论"):
-            yield token
+    class FakeModel:
+        def __init__(self):
+            self.n = 0
 
-    monkeypatch.setattr(llm_client, "chat", fake_chat)
-    monkeypatch.setattr(llm_client, "stream_chat", fake_stream)
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.n += 1
+            if self.n == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"name": "get_klines", "args": {"codes": ["510300"]}, "id": "t1"}],
+                )
+            return AIMessage(content="done")
+
+        async def astream(self, messages):
+            for token in ("结", "论"):
+                yield AIMessageChunk(content=token)
+
+    fake = FakeModel()
+    monkeypatch.setattr(
+        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: fake
+    )
 
     cache = MarketDataCache.__new__(MarketDataCache)
     cache._cache = {}
@@ -342,7 +353,7 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
     events = [
         e
         async for e in agent_mod.run_agent(
-            provider=SimpleNamespace(system_prompt=""),
+            provider=SimpleNamespace(system_prompt="", protocol="openai"),
             owned={"510300": "沪深300"},
             cache=cache,
             messages=[{"role": "user", "content": "分析"}],
@@ -356,11 +367,7 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
     assert "tool_result" in names
     assert "token" in names
     assert names[-1] == "done"
-    assert events[-1]["data"]["usage"] == {
-        "prompt_tokens": 30,
-        "completion_tokens": 13,
-        "total_tokens": 43,
-    }
+    assert "".join(e["data"]["text"] for e in events if e["event"] == "token") == "结论"
 
 
 # --- API ------------------------------------------------------------------

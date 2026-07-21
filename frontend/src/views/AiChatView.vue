@@ -16,10 +16,12 @@ interface ToolStep {
   name: string
   args: Record<string, unknown>
   ok: boolean | null
+  result: unknown
 }
 interface ChatTurn {
   role: "user" | "assistant"
   content: string
+  reasoning: string
   steps: ToolStep[]
   phase: string
   failed: boolean
@@ -75,6 +77,7 @@ async function openConversation(id: number) {
     turns.value = detail.messages.map((m) => ({
       role: m.role,
       content: m.content,
+      reasoning: "",
       steps: [],
       phase: "",
       failed: false,
@@ -126,17 +129,24 @@ function handleEvent(turn: ChatTurn, event: AiEvent) {
     case "status":
       turn.phase = String(event.data.phase ?? "")
       break
+    case "reasoning":
+      turn.reasoning += String(event.data.text ?? "")
+      break
     case "tool_call":
       turn.steps.push({
         name: String(event.data.name ?? ""),
         args: (event.data.arguments as Record<string, unknown>) ?? {},
         ok: null,
+        result: null,
       })
       break
     case "tool_result": {
       const name = String(event.data.name ?? "")
       const pending = [...turn.steps].reverse().find((s) => s.name === name && s.ok === null)
-      if (pending) pending.ok = Boolean(event.data.ok)
+      if (pending) {
+        pending.ok = Boolean(event.data.ok)
+        pending.result = event.data.result ?? null
+      }
       break
     }
     case "token":
@@ -160,10 +170,11 @@ async function send() {
   input.value = ""
   error.value = ""
 
-  turns.value.push({ role: "user", content: question, steps: [], phase: "", failed: false, usage: null })
+  turns.value.push({ role: "user", content: question, reasoning: "", steps: [], phase: "", failed: false, usage: null })
   const assistant: ChatTurn = {
     role: "assistant",
     content: "",
+    reasoning: "",
     steps: [],
     phase: "thinking",
     failed: false,
@@ -205,25 +216,29 @@ const phaseLabels: Record<string, string> = {
 
 <template>
   <div class="flex h-full flex-col">
-    <div class="mb-4 flex items-end justify-between gap-4">
-      <div>
-        <h1 class="text-2xl font-bold text-gray-900">AI 分析</h1>
-      </div>
-      <div class="flex items-center gap-2">
+    <!-- Model selector on mobile (the sidebar carries it on ≥sm). -->
+    <div class="mb-2 sm:hidden">
+      <select
+        v-model="providerId"
+        :disabled="streaming || providers.length === 0"
+        class="w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm text-gray-700 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-gray-50"
+      >
+        <option v-if="providers.length === 0" :value="null">默认模型</option>
+        <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
+      </select>
+    </div>
+
+    <div class="flex min-h-0 flex-1 gap-3">
+      <!-- History sidebar -->
+      <aside class="hidden w-48 shrink-0 flex-col overflow-y-auto rounded-lg border border-gray-200 bg-white p-2 sm:flex">
         <select
           v-model="providerId"
           :disabled="streaming || providers.length === 0"
-          class="rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm text-gray-700 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-gray-50"
+          class="mb-2 w-full rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-700 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-gray-50"
         >
           <option v-if="providers.length === 0" :value="null">默认模型</option>
           <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }}</option>
         </select>
-      </div>
-    </div>
-
-    <div class="flex min-h-0 flex-1 gap-4">
-      <!-- History sidebar -->
-      <aside class="hidden w-56 shrink-0 flex-col overflow-y-auto rounded-lg border border-gray-200 bg-white p-2 sm:flex">
         <button
           type="button"
           :disabled="streaming"
@@ -274,7 +289,7 @@ const phaseLabels: Record<string, string> = {
       </aside>
 
       <div class="flex min-h-0 flex-1 flex-col">
-        <div class="flex-1 space-y-4 overflow-y-auto rounded-lg border border-gray-200 bg-white p-4">
+        <div class="flex-1 space-y-3 overflow-y-auto rounded-lg border border-gray-200 bg-white p-3">
           <div v-for="(turn, idx) in turns" :key="idx" class="flex flex-col gap-1">
             <div
               v-if="turn.role === 'user'"
@@ -283,24 +298,37 @@ const phaseLabels: Record<string, string> = {
               {{ turn.content }}
             </div>
             <div v-else class="self-start max-w-full">
+              <details
+                v-if="turn.reasoning"
+                class="mb-1.5 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800"
+              >
+                <summary class="cursor-pointer select-none font-medium">思考过程</summary>
+                <pre class="mt-1 whitespace-pre-wrap break-words font-sans text-amber-900">{{ turn.reasoning }}</pre>
+              </details>
               <div
                 v-if="turn.steps.length"
                 class="mb-1.5 space-y-1 rounded-md bg-gray-50 px-3 py-2 text-xs text-gray-600"
               >
-                <div v-for="(step, sIdx) in turn.steps" :key="sIdx" class="flex items-center gap-1.5">
-                  <span
-                    class="inline-block h-1.5 w-1.5 rounded-full"
-                    :class="
-                      step.ok === null
-                        ? 'bg-amber-400'
-                        : step.ok
-                          ? 'bg-emerald-500'
-                          : 'bg-red-500'
-                    "
-                  ></span>
-                  <span class="font-medium">{{ step.name }}</span>
-                  <span class="truncate text-gray-400">{{ JSON.stringify(step.args) }}</span>
-                </div>
+                <details v-for="(step, sIdx) in turn.steps" :key="sIdx">
+                  <summary class="flex cursor-pointer select-none items-center gap-1.5">
+                    <span
+                      class="inline-block h-1.5 w-1.5 rounded-full"
+                      :class="
+                        step.ok === null
+                          ? 'bg-amber-400'
+                          : step.ok
+                            ? 'bg-emerald-500'
+                            : 'bg-red-500'
+                      "
+                    ></span>
+                    <span class="font-medium">{{ step.name }}</span>
+                    <span class="truncate text-gray-400">{{ JSON.stringify(step.args) }}</span>
+                  </summary>
+                  <pre
+                    v-if="step.result !== null"
+                    class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-white p-2 text-[11px] text-gray-700"
+                  >{{ JSON.stringify(step.result, null, 2) }}</pre>
+                </details>
               </div>
               <div class="rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-800">
                 <div v-if="turn.content" class="markdown-body" v-html="renderMarkdown(turn.content)"></div>
@@ -322,7 +350,7 @@ const phaseLabels: Record<string, string> = {
 
         <p v-if="error" class="mt-2 text-sm text-red-600">{{ error }}</p>
 
-        <form class="mt-3 flex gap-2" @submit.prevent="send">
+        <form class="mt-2 flex gap-2" @submit.prevent="send">
           <input
             v-model="input"
             type="text"

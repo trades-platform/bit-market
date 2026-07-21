@@ -47,8 +47,10 @@ register(
     ToolSpec(
         name="list_groups",
         description=(
-            "scope: the caller's own instrument groups (id, name, type). Use to "
-            "learn how the user organizes their instruments. Takes no arguments."
+            "scope: list the caller's own instrument groups (id, name, type). Call "
+            "this whenever the user asks about their groups / 分组 / 自选分组 or how "
+            "their instruments are organized — do not answer from memory. Takes no "
+            "arguments."
         ),
         parameters={"type": "object", "properties": {}, "required": []},
         executor=_list_groups,
@@ -59,8 +61,9 @@ register(
     ToolSpec(
         name="list_holdings",
         description=(
-            "scope: the caller's own holdings (code, name, type). Use to see which "
-            "instruments the user holds. Takes no arguments."
+            "scope: list the caller's own holdings (code, name, type). Call this "
+            "whenever the user asks about their holdings / 持仓 / 自选 / 组合 — do not "
+            "answer from memory. Takes no arguments."
         ),
         parameters={"type": "object", "properties": {}, "required": []},
         executor=_list_holdings,

@@ -23,7 +23,6 @@ from app.services.ai_insight.tools import (
     tool_specs,
 )
 from app.services.indicators import get_engine
-from app.services.llm_client import ChatResult, ToolCall
 
 USER = ("aitooluser", "aitoolpass123")
 CATALOG = {
@@ -353,26 +352,33 @@ def _agent_cache():
     return cache
 
 
-async def _run_budget(monkeypatch, *, tool_call, **budget):
-    responses_left = {"n": 8}
+async def _run_budget(monkeypatch, *, codes, **budget):
+    from langchain_core.messages import AIMessage, AIMessageChunk
 
-    async def fake_chat(provider, turns, tools=None, *, max_tokens=2048):
-        # Keep asking for the tool until the loop stops us.
-        if responses_left["n"] > 0:
-            responses_left["n"] -= 1
-            return ChatResult(tool_calls=[tool_call])
-        return ChatResult(text="done")
+    import app.services.ai_insight.graph as graph_mod
 
-    async def fake_stream(provider, turns, usage_sink=None, *, max_tokens=2048):
-        yield "结论"
+    class FakeModel:
+        def bind_tools(self, tools):
+            return self
 
-    monkeypatch.setattr(agent_mod.llm_client, "chat", fake_chat)
-    monkeypatch.setattr(agent_mod.llm_client, "stream_chat", fake_stream)
+        async def ainvoke(self, messages):
+            # Keep asking for the tool until the graph's budget/rounds stop us.
+            return AIMessage(
+                content="",
+                tool_calls=[{"name": "get_klines", "args": {"codes": codes}, "id": "t"}],
+            )
+
+        async def astream(self, messages):
+            yield AIMessageChunk(content="结论")
+
+    monkeypatch.setattr(
+        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: FakeModel()
+    )
 
     events = [
         e
         async for e in agent_mod.run_agent(
-            provider=SimpleNamespace(system_prompt=""),
+            provider=SimpleNamespace(system_prompt="", protocol="openai"),
             owned={"510300": "沪深300"},
             cache=_agent_cache(),
             messages=[{"role": "user", "content": "分析"}],
@@ -386,24 +392,21 @@ async def _run_budget(monkeypatch, *, tool_call, **budget):
 
 
 async def test_budget_total_tool_call_cap(monkeypatch):
-    call = ToolCall(id="t", name="get_klines", arguments={"codes": ["510300"]})
-    events = await _run_budget(monkeypatch, tool_call=call, max_total_tool_calls=1)
+    events = await _run_budget(monkeypatch, codes=["510300"], max_total_tool_calls=1)
     reasons = [e["data"].get("reason") for e in events if e["event"] == "status"]
     assert "tool_call_cap" in reasons
     assert events[-1]["event"] == "done"
 
 
 async def test_budget_total_codes_cap(monkeypatch):
-    call = ToolCall(id="t", name="get_klines", arguments={"codes": ["a", "b", "c"]})
-    events = await _run_budget(monkeypatch, tool_call=call, max_codes_across_calls=2)
+    events = await _run_budget(monkeypatch, codes=["a", "b", "c"], max_codes_across_calls=2)
     reasons = [e["data"].get("reason") for e in events if e["event"] == "status"]
     assert "codes_cap" in reasons
     assert events[-1]["event"] == "done"
 
 
 async def test_budget_wall_clock(monkeypatch):
-    call = ToolCall(id="t", name="get_klines", arguments={"codes": ["510300"]})
-    events = await _run_budget(monkeypatch, tool_call=call, tool_wall_clock_seconds=0.0)
+    events = await _run_budget(monkeypatch, codes=["510300"], tool_wall_clock_seconds=0.0)
     reasons = [e["data"].get("reason") for e in events if e["event"] == "status"]
     assert "wall_clock" in reasons
     assert any(e["event"] == "token" for e in events)

@@ -28,13 +28,13 @@ class AiSettingsResponse(BaseModel):
 
 
 class AiSettingsUpdate(BaseModel):
-    max_tool_rounds: int | None = Field(default=None, ge=1, le=20)
-    tool_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
-    max_instruments: int | None = Field(default=None, ge=1, le=50)
+    max_tool_rounds: int | None = Field(default=None, ge=1, le=50)
+    tool_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
+    max_instruments: int | None = Field(default=None, ge=1, le=200)
     max_tokens: int | None = Field(default=None, ge=256, le=32768)
-    max_total_tool_calls: int | None = Field(default=None, ge=1, le=200)
-    max_codes_across_calls: int | None = Field(default=None, ge=1, le=5000)
-    tool_wall_clock_seconds: int | None = Field(default=None, ge=1, le=600)
+    max_total_tool_calls: int | None = Field(default=None, ge=1, le=500)
+    max_codes_across_calls: int | None = Field(default=None, ge=1, le=20000)
+    tool_wall_clock_seconds: int | None = Field(default=None, ge=1, le=1800)
 
 
 @router.get("", response_model=AiSettingsResponse)

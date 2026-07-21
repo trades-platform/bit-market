@@ -25,19 +25,19 @@ class AiSettings(Base):
     max_instruments: Mapped[int] = mapped_column(Integer, nullable=False)
     # Token ceiling for each model reply in the agentic loop.
     max_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("2048")
+        Integer, nullable=False, server_default=text("4096")
     )
     # Per-request tool budgets (applied across the whole analysis request, in
     # addition to per-call limits). When any is exhausted the agent stops calling
     # tools and answers from the data already gathered.
     max_total_tool_calls: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("20")
+        Integer, nullable=False, server_default=text("40")
     )
     max_codes_across_calls: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("200")
+        Integer, nullable=False, server_default=text("500")
     )
     tool_wall_clock_seconds: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("60")
+        Integer, nullable=False, server_default=text("150")
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
