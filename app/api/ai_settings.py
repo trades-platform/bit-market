@@ -19,6 +19,9 @@ class AiSettingsResponse(BaseModel):
     tool_timeout_seconds: int
     max_instruments: int
     max_tokens: int
+    max_total_tool_calls: int
+    max_codes_across_calls: int
+    tool_wall_clock_seconds: int
     updated_at: datetime | None = None
 
     model_config = {"from_attributes": True}
@@ -29,6 +32,9 @@ class AiSettingsUpdate(BaseModel):
     tool_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
     max_instruments: int | None = Field(default=None, ge=1, le=50)
     max_tokens: int | None = Field(default=None, ge=256, le=32768)
+    max_total_tool_calls: int | None = Field(default=None, ge=1, le=200)
+    max_codes_across_calls: int | None = Field(default=None, ge=1, le=5000)
+    tool_wall_clock_seconds: int | None = Field(default=None, ge=1, le=600)
 
 
 @router.get("", response_model=AiSettingsResponse)
@@ -56,5 +62,8 @@ async def write_ai_settings(
         tool_timeout_seconds=payload.tool_timeout_seconds,
         max_instruments=payload.max_instruments,
         max_tokens=payload.max_tokens,
+        max_total_tool_calls=payload.max_total_tool_calls,
+        max_codes_across_calls=payload.max_codes_across_calls,
+        tool_wall_clock_seconds=payload.tool_wall_clock_seconds,
     )
     return AiSettingsResponse.model_validate(settings)

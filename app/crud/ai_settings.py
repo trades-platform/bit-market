@@ -16,6 +16,9 @@ DEFAULT_MAX_TOOL_ROUNDS = 6
 DEFAULT_TOOL_TIMEOUT_SECONDS = 10
 DEFAULT_MAX_INSTRUMENTS = 10
 DEFAULT_MAX_TOKENS = 2048
+DEFAULT_MAX_TOTAL_TOOL_CALLS = 20
+DEFAULT_MAX_CODES_ACROSS_CALLS = 200
+DEFAULT_TOOL_WALL_CLOCK_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,9 @@ class AiSettingsValues:
     tool_timeout_seconds: int = DEFAULT_TOOL_TIMEOUT_SECONDS
     max_instruments: int = DEFAULT_MAX_INSTRUMENTS
     max_tokens: int = DEFAULT_MAX_TOKENS
+    max_total_tool_calls: int = DEFAULT_MAX_TOTAL_TOOL_CALLS
+    max_codes_across_calls: int = DEFAULT_MAX_CODES_ACROSS_CALLS
+    tool_wall_clock_seconds: int = DEFAULT_TOOL_WALL_CLOCK_SECONDS
 
 
 async def get_ai_settings(session: AsyncSession) -> AiSettings | AiSettingsValues:
@@ -46,6 +52,9 @@ async def update_ai_settings(
     tool_timeout_seconds: int | None = None,
     max_instruments: int | None = None,
     max_tokens: int | None = None,
+    max_total_tool_calls: int | None = None,
+    max_codes_across_calls: int | None = None,
+    tool_wall_clock_seconds: int | None = None,
 ) -> AiSettings:
     """Upsert the singleton settings row, applying any provided fields."""
     row = await session.get(AiSettings, SETTINGS_ID)
@@ -56,6 +65,9 @@ async def update_ai_settings(
             tool_timeout_seconds=DEFAULT_TOOL_TIMEOUT_SECONDS,
             max_instruments=DEFAULT_MAX_INSTRUMENTS,
             max_tokens=DEFAULT_MAX_TOKENS,
+            max_total_tool_calls=DEFAULT_MAX_TOTAL_TOOL_CALLS,
+            max_codes_across_calls=DEFAULT_MAX_CODES_ACROSS_CALLS,
+            tool_wall_clock_seconds=DEFAULT_TOOL_WALL_CLOCK_SECONDS,
         )
         session.add(row)
 
@@ -67,6 +79,12 @@ async def update_ai_settings(
         row.max_instruments = max_instruments
     if max_tokens is not None:
         row.max_tokens = max_tokens
+    if max_total_tool_calls is not None:
+        row.max_total_tool_calls = max_total_tool_calls
+    if max_codes_across_calls is not None:
+        row.max_codes_across_calls = max_codes_across_calls
+    if tool_wall_clock_seconds is not None:
+        row.tool_wall_clock_seconds = tool_wall_clock_seconds
 
     await session.commit()
     await session.refresh(row)

@@ -164,3 +164,18 @@ async def filter_ma_proximity(
         stmt.order_by(ordered, MaProximityState.type, MaProximityState.code)
     )
     return list(result.scalars().all())
+
+
+async def list_by_codes(
+    session: AsyncSession, codes: list[str]
+) -> list[MaProximityState]:
+    """Return persisted proximity rows for the given codes (all timeframes)."""
+    if not codes:
+        return []
+    result = await session.execute(
+        select(MaProximityState)
+        .where(MaProximityState.code.in_(codes))
+        .order_by(MaProximityState.code, MaProximityState.timeframe)
+    )
+    return list(result.scalars().all())
+

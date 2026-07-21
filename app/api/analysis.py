@@ -88,6 +88,11 @@ async def ai_analysis(
             max_tool_rounds=settings.max_tool_rounds,
             tool_timeout=float(settings.tool_timeout_seconds),
             max_tokens=settings.max_tokens,
+            session=db,
+            user_id=user.id,
+            max_total_tool_calls=settings.max_total_tool_calls,
+            max_codes_across_calls=settings.max_codes_across_calls,
+            tool_wall_clock_seconds=float(settings.tool_wall_clock_seconds),
         ):
             yield _sse(event)
 

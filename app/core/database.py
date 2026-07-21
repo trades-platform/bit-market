@@ -66,6 +66,12 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
     """
     additions = {
         "scheduled_jobs": {"run_requested_at": "DATETIME"},
+        "ai_settings": {
+            "max_tokens": "INTEGER NOT NULL DEFAULT 2048",
+            "max_total_tool_calls": "INTEGER NOT NULL DEFAULT 20",
+            "max_codes_across_calls": "INTEGER NOT NULL DEFAULT 200",
+            "tool_wall_clock_seconds": "INTEGER NOT NULL DEFAULT 60",
+        },
     }
     for table, columns in additions.items():
         existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}

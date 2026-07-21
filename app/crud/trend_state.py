@@ -135,3 +135,16 @@ async def filter_by_streak(
 
     result = await session.execute(stmt.order_by(TrendState.type, TrendState.code))
     return list(result.scalars().all())
+
+
+async def list_by_codes(
+    session: AsyncSession, codes: list[str]
+) -> list[TrendState]:
+    """Return persisted trend-state rows for the given codes (any type)."""
+    if not codes:
+        return []
+    result = await session.execute(
+        select(TrendState).where(TrendState.code.in_(codes))
+    )
+    return list(result.scalars().all())
+

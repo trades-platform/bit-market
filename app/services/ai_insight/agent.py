@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, AsyncIterator
 
 from app.crud.llm_provider import ResolvedProvider
@@ -87,9 +88,20 @@ async def run_agent(
     max_tool_rounds: int,
     tool_timeout: float,
     max_tokens: int,
+    session: Any = None,
+    user_id: int | None = None,
+    max_total_tool_calls: int = 1_000_000,
+    max_codes_across_calls: int = 1_000_000,
+    tool_wall_clock_seconds: float = 1e12,
 ) -> AsyncIterator[dict]:
-    """Drive the agentic loop, yielding structured events."""
-    ctx = ToolContext(owned=owned, cache=cache)
+    """Drive the agentic loop, yielding structured events.
+
+    Per-request budgets (``max_total_tool_calls`` / ``max_codes_across_calls`` /
+    ``tool_wall_clock_seconds``) bound the tool phase across the whole request in
+    addition to ``max_tool_rounds``; when any is exhausted the loop stops calling
+    tools and proceeds to a final answer without erroring.
+    """
+    ctx = ToolContext(owned=owned, cache=cache, session=session, user_id=user_id)
     specs = tool_specs()
     turns = _build_seed_turns(provider, owned, messages)
 
@@ -98,6 +110,12 @@ async def run_agent(
     ready_to_answer = False
     usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     has_usage = False
+
+    # Per-request budget counters.
+    tool_calls_made = 0
+    codes_used = 0
+    started_at = time.monotonic()
+    budget_stop: str | None = None
 
     def _add_usage(usage: dict[str, int] | None) -> None:
         nonlocal has_usage
@@ -108,6 +126,9 @@ async def run_agent(
             usage_total[key] += int(usage.get(key) or 0)
 
     while rounds < max_tool_rounds:
+        if time.monotonic() - started_at >= tool_wall_clock_seconds:
+            budget_stop = "wall_clock"
+            break
         rounds += 1
         yield {"event": "status", "data": {"phase": "thinking", "round": rounds}}
         try:
@@ -129,7 +150,24 @@ async def run_agent(
                 "event": "tool_call",
                 "data": {"name": call.name, "arguments": call.arguments},
             }
-            output = await _execute_tool(call.name, call.arguments, ctx, tool_timeout)
+            codes_arg = call.arguments.get("codes")
+            n_codes = len(codes_arg) if isinstance(codes_arg, list) else 0
+            if tool_calls_made >= max_total_tool_calls:
+                budget_stop = "tool_call_cap"
+                output = {
+                    "error": "tool-call budget reached; stop calling tools and "
+                    "answer from the data already gathered"
+                }
+            elif codes_used + n_codes > max_codes_across_calls:
+                budget_stop = "codes_cap"
+                output = {
+                    "error": "code budget reached; stop calling tools and answer "
+                    "from the data already gathered"
+                }
+            else:
+                output = await _execute_tool(call.name, call.arguments, ctx, tool_timeout)
+                tool_calls_made += 1
+                codes_used += n_codes
             yield {
                 "event": "tool_result",
                 "data": {"name": call.name, "ok": "error" not in output},
@@ -142,9 +180,14 @@ async def run_agent(
                 }
             )
         turns.append({"role": "tool_results", "results": tool_results})
+        if budget_stop is not None:
+            break
+
+    if budget_stop is not None:
+        yield {"event": "status", "data": {"phase": "budget_reached", "reason": budget_stop}}
 
     if not ready_to_answer:
-        # Round cap hit while still requesting tools: nudge a final answer.
+        # Round cap or budget hit while still requesting tools: nudge a final answer.
         turns.append(
             {
                 "role": "user",
