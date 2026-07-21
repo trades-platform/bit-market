@@ -8,6 +8,7 @@ export interface AiAnalysisRequest {
   instrument_ids: number[]
   messages: { role: "user" | "assistant"; content: string }[]
   provider_id?: number | null
+  conversation_id?: number | null
 }
 
 export interface AiEvent {

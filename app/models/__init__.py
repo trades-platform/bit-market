@@ -1,4 +1,5 @@
 from app.models.ai_settings import AiSettings
+from app.models.ai_conversation import AiConversation
 from app.models.instrument import (
     Group,
     Holding,
@@ -23,6 +24,7 @@ __all__ = [
     "Holding",
     "LlmProvider",
     "AiSettings",
+    "AiConversation",
     "ScheduledJob",
     "JobRun",
     "Alert",

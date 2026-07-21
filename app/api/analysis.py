@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user
 from app.core.database import get_db
+from app.crud import ai_conversation as conv_crud
 from app.crud.ai_settings import get_ai_settings
 from app.crud.exceptions import ValidationError
 from app.crud.instrument import get_instrument, list_instruments
@@ -33,6 +34,9 @@ class AiAnalysisRequest(BaseModel):
     instrument_ids: list[int] = Field(default_factory=list)
     messages: list[ChatMessage] = Field(default_factory=list)
     provider_id: int | None = None
+    # When set, append to this existing conversation; otherwise a new one is
+    # created. The request ``messages`` are the authoritative thread state.
+    conversation_id: int | None = None
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -76,10 +80,38 @@ async def ai_analysis(
             detail="You have no instruments to analyze; add some first.",
         )
 
-    cache = MarketDataCache()
     messages = [message.model_dump() for message in body.messages]
 
+    # Resolve or create the conversation before opening the stream so failures
+    # surface as ordinary HTTP errors and the id is stable for the client.
+    if body.conversation_id is not None:
+        conversation = await conv_crud.get_conversation(db, user.id, body.conversation_id)
+        if conversation is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found"
+            )
+        is_new_conversation = False
+    else:
+        conversation = await conv_crud.create_conversation(
+            db,
+            user_id=user.id,
+            messages=messages,
+            instrument_ids=body.instrument_ids,
+        )
+        is_new_conversation = True
+
+    cache = MarketDataCache()
+
     async def event_stream() -> AsyncIterator[str]:
+        # Let the client capture the conversation id up front (for a new thread).
+        yield _sse(
+            {
+                "event": "conversation",
+                "data": {"id": conversation.id, "mode": conversation.mode},
+            }
+        )
+        answer_parts: list[str] = []
+        completed = False
         async for event in run_agent(
             provider=provider,
             owned=owned,
@@ -94,7 +126,25 @@ async def ai_analysis(
             max_codes_across_calls=settings.max_codes_across_calls,
             tool_wall_clock_seconds=float(settings.tool_wall_clock_seconds),
         ):
+            if event["event"] == "token":
+                answer_parts.append(str(event["data"].get("text", "")))
+            elif event["event"] == "done":
+                completed = True
+            elif event["event"] == "error":
+                completed = False
             yield _sse(event)
+
+        # Persist only a completed turn pair; a stream that errored before a
+        # final answer leaves the stored thread unchanged.
+        answer = "".join(answer_parts).strip()
+        if completed and answer:
+            await conv_crud.save_thread(
+                db, conversation, messages=messages, assistant_answer=answer
+            )
+        elif is_new_conversation:
+            # The first turn produced no answer: drop the empty thread we just
+            # created so a failed opener never litters the history.
+            await conv_crud.delete_conversation(db, user.id, conversation.id)
 
     return StreamingResponse(
         event_stream(),
