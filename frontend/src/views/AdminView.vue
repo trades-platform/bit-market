@@ -11,6 +11,7 @@ const subNav: SubNavItem[] = [
   { label: "标的管理", to: "/admin/instruments" },
   { label: "AI 配置", to: "/admin/llm-providers" },
   { label: "定时任务", to: "/admin/scheduled-jobs" },
+  { label: "告警记录", to: "/admin/alerts" },
   { label: "邮件通知", to: "/admin/email-settings" },
   { label: "访问令牌", to: "/admin/tokens" },
 ]

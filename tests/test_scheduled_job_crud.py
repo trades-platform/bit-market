@@ -1,8 +1,8 @@
 """CRUD tests for optional `code` on scheduled jobs.
 
-Universe jobs (e.g. ``trend_streak_scan``) resolve their own targets from
-``params`` and must be creatable without a ``code``; per-code jobs (e.g.
-``below_ma_streak``) must still reject a blank one.
+Universe jobs (e.g. ``trend_streak_scan``, and ``below_ma_streak`` in group mode)
+resolve their own targets from ``params`` and must be creatable without a
+``code``; a job declaring ``requires_code`` must still reject a blank one.
 """
 
 import pytest
@@ -11,6 +11,7 @@ from sqlalchemy import delete
 from app.crud.exceptions import ValidationError
 from app.crud.scheduled_job import create_job, update_job
 from app.models.scheduled_job import ScheduledJob
+from app.services.scheduler.registry import job_registry
 
 
 @pytest.fixture(autouse=True)
@@ -63,18 +64,41 @@ async def test_blank_code_normalized_to_none():
 async def test_per_code_job_requires_code():
     from app.core.database import async_session
 
+    # A job declaring requires_code=True must reject a blank code at creation.
+    @job_registry.job(name="_test_requires_code", requires_code=True)
+    async def _needs_code(ctx, state, **_):  # pragma: no cover - not executed here
+        return {"state": {}, "payload": None}
+
     async with async_session() as db:
         with pytest.raises(ValidationError, match="requires a non-empty code"):
             await create_job(
                 db,
-                name="ma",
-                job_name="below_ma_streak",
+                name="needs",
+                job_name="_test_requires_code",
                 frequency="1d",
                 trigger_kind="fixed_time",
                 trigger_params={"time": "15:00"},
                 params={},
                 channels=[],
             )
+
+
+async def test_below_ma_streak_creates_without_code_for_group():
+    from app.core.database import async_session
+
+    # below_ma_streak is now universe-capable: a group-targeted row needs no code.
+    async with async_session() as db:
+        job = await create_job(
+            db,
+            name="ma-group",
+            job_name="below_ma_streak",
+            frequency="1d",
+            trigger_kind="fixed_time",
+            trigger_params={"time": "15:00"},
+            params={"group_id": 1},
+            channels=[],
+        )
+        assert job.code is None
 
 
 async def test_update_can_clear_code_to_none():

@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.ai_settings import router as ai_settings_router
+from app.api.alert import router as alert_router
 from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.conversations import router as conversations_router
@@ -35,6 +36,7 @@ api_router.include_router(conversations_router)
 api_router.include_router(llm_provider_router)
 api_router.include_router(ai_settings_router)
 api_router.include_router(email_config_router)
+api_router.include_router(alert_router)
 api_router.include_router(scheduled_job_router)
 api_router.include_router(futures_router)
 api_router.include_router(hk_connect_router)

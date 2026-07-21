@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from "vue"
 import { AxiosError } from "axios"
 import {
   type JobNameChoice,
+  type JobParamField,
   type JobRun,
   type ScheduledJob,
   type ScheduledJobCreate,
@@ -20,6 +21,8 @@ import {
 } from "../api/scheduledJobs"
 import JobParamsEditor from "../components/scheduler/JobParamsEditor.vue"
 import TriggerParamsEditor from "../components/scheduler/TriggerParamsEditor.vue"
+import GroupCombobox from "../components/scheduler/GroupCombobox.vue"
+import { type Group, listGroups } from "../api/groups"
 import { formatLocalDateTime } from "../utils/datetime"
 
 interface JobForm {
@@ -78,6 +81,7 @@ function emptyForm(): JobForm {
 
 const meta = ref<SchedulerMeta | null>(null)
 const jobs = ref<ScheduledJob[]>([])
+const groups = ref<Group[]>([])
 const loading = ref(false)
 const error = ref("")
 
@@ -265,11 +269,96 @@ const createParamFields = computed(() => jobSpec(createForm.job_name)?.params ??
 const editParamFields = computed(() => jobSpec(editForm.job_name)?.params ?? [])
 const createRequiresCode = computed(() => jobSpec(createForm.job_name)?.requires_code ?? true)
 const editRequiresCode = computed(() => jobSpec(editForm.job_name)?.requires_code ?? true)
+const createSupportsGroup = computed(() => jobSpec(createForm.job_name)?.supports_group ?? false)
+const editSupportsGroup = computed(() => jobSpec(editForm.job_name)?.supports_group ?? false)
+
+// The dedicated group picker owns ``group_id`` for group-capable jobs, so hide
+// it from the generic params editor to avoid a duplicate raw-number input.
+function visibleParamFields(fields: JobParamField[], supportsGroup: boolean): JobParamField[] {
+  return supportsGroup ? fields.filter((f) => f.name !== "group_id") : fields
+}
+const createVisibleParamFields = computed(() =>
+  visibleParamFields(createParamFields.value, createSupportsGroup.value),
+)
+const editVisibleParamFields = computed(() =>
+  visibleParamFields(editParamFields.value, editSupportsGroup.value),
+)
+
+function selectedGroupId(form: JobForm): number | "" {
+  const v = form.params.group_id
+  return typeof v === "number" ? v : ""
+}
+
+// Any universe target set in params (group / instrument type / explicit codes).
+// A group-capable job must target a single code OR a universe, never both.
+function hasUniverseTarget(form: JobForm): boolean {
+  const p = form.params
+  const byGroup = typeof p.group_id === "number"
+  const byType = typeof p.scope_type === "string" && p.scope_type.trim() !== ""
+  const byCodes = Array.isArray(p.codes) && p.codes.length > 0
+  return byGroup || byType || byCodes
+}
+
+// Groups are chosen in two steps — instrument type, then a group of that type —
+// so etf / stock / … never crowd one flat list.
+type GroupType = Group["type"]
+const GROUP_TYPE_LABELS: Record<string, string> = {
+  etf: "ETF",
+  cn_stock: "A 股",
+  hk_stock: "港股",
+  us_stock: "美股",
+  futures: "期货",
+  sector: "板块",
+}
+const createGroupType = ref<GroupType | "">("")
+const editGroupType = ref<GroupType | "">("")
+
+// Only offer types that actually have groups, in a stable label order.
+const groupTypeOptions = computed(() => {
+  const present = new Set(groups.value.map((g) => g.type))
+  return Object.keys(GROUP_TYPE_LABELS)
+    .filter((t) => present.has(t as GroupType))
+    .map((t) => ({ value: t as GroupType, label: GROUP_TYPE_LABELS[t] }))
+})
+
+function groupsOfType(type: GroupType | ""): Group[] {
+  return type ? groups.value.filter((g) => g.type === type) : []
+}
+function groupTypeOf(groupId: number | ""): GroupType | "" {
+  if (groupId === "") return ""
+  return groups.value.find((g) => g.id === groupId)?.type ?? ""
+}
+
+// Switching the type invalidates any previously chosen group of another type.
+function onGroupTypeChange(form: JobForm, typeRef: "create" | "edit", raw: string): void {
+  const type = raw as GroupType | ""
+  if (typeRef === "create") createGroupType.value = type
+  else editGroupType.value = type
+  delete form.params.group_id
+}
+
+// Code and group are mutually exclusive targets: choosing one clears the other.
+function setGroup(form: JobForm, id: number | ""): void {
+  if (id === "") {
+    delete form.params.group_id
+  } else {
+    form.params.group_id = id
+    form.code = ""
+  }
+}
+function onCodeInput(form: JobForm, supportsGroup: boolean): void {
+  // Entering a code clears any universe target so the two never conflict.
+  if (supportsGroup && form.code.trim()) {
+    delete form.params.group_id
+    delete form.params.scope_type
+    delete form.params.codes
+  }
+}
 
 // Candidate parents for an after_job chain (id + name only).
 const parentJobOptions = computed(() => jobs.value.map((j) => ({ id: j.id, name: j.name })))
 
-function buildPayload(form: JobForm, requiresCode: boolean): ScheduledJobCreate {
+function buildPayload(form: JobForm, requiresCode: boolean, supportsGroup: boolean): ScheduledJobCreate {
   // An after_job chain is defined solely by its parent reference; drop any
   // clock-trigger leftovers (days/sessions/…) so switching from another kind
   // never persists stray, ignored keys.
@@ -279,10 +368,14 @@ function buildPayload(form: JobForm, requiresCode: boolean): ScheduledJobCreate 
         ? { parent_id: form.trigger_params.parent_id }
         : {}
       : form.trigger_params
+  // A group-capable job may target a single code OR a group (in params); a
+  // strict per-code job always sends its code; a pure universe job sends none.
+  const code =
+    requiresCode || supportsGroup ? form.code.trim() || null : null
   return {
     name: form.name.trim(),
     job_name: form.job_name,
-    code: requiresCode ? form.code.trim() : null,
+    code,
     frequency: form.frequency,
     trigger_kind: form.trigger_kind,
     trigger_params: triggerParams,
@@ -299,6 +392,12 @@ async function load(): Promise<void> {
     const [m, list] = await Promise.all([getSchedulerMeta(), listScheduledJobs()])
     meta.value = m
     jobs.value = list
+    // Group picker source for group-capable jobs; failure is non-fatal.
+    try {
+      groups.value = await listGroups()
+    } catch {
+      groups.value = []
+    }
     if (!createForm.job_name && m.job_names.length > 0) {
       createForm.job_name = m.job_names[0].name
       createForm.params = defaultParams(createForm.job_name)
@@ -312,6 +411,7 @@ async function load(): Promise<void> {
 
 function onCreateJobNameChange(): void {
   createForm.params = defaultParams(createForm.job_name)
+  createGroupType.value = ""
   if (!createRequiresCode.value) createForm.code = ""
 }
 
@@ -331,7 +431,7 @@ function toggleChannel(form: JobForm, channel: string): void {
 
 async function submitCreate(): Promise<void> {
   error.value = ""
-  const payload = buildPayload(createForm, createRequiresCode.value)
+  const payload = buildPayload(createForm, createRequiresCode.value, createSupportsGroup.value)
   if (!payload.name || !payload.job_name) {
     error.value = "请填写任务名称并选择任务类型"
     return
@@ -339,6 +439,17 @@ async function submitCreate(): Promise<void> {
   if (createRequiresCode.value && !payload.code) {
     error.value = "请填写标的代码"
     return
+  }
+  if (createSupportsGroup.value) {
+    const hasUniverse = hasUniverseTarget(createForm)
+    if (!payload.code && !hasUniverse) {
+      error.value = "请填写标的代码，或选择分组/类型"
+      return
+    }
+    if (payload.code && hasUniverse) {
+      error.value = "标的代码与分组/类型只能二选一"
+      return
+    }
   }
   if (payload.trigger_kind === "after_job" && !payload.trigger_params.parent_id) {
     error.value = "请选择父任务"
@@ -348,6 +459,7 @@ async function submitCreate(): Promise<void> {
   try {
     await createScheduledJob(payload)
     Object.assign(createForm, emptyForm())
+    createGroupType.value = ""
     if (meta.value && meta.value.job_names.length > 0) {
       createForm.job_name = meta.value.job_names[0].name
       createForm.params = defaultParams(createForm.job_name)
@@ -374,6 +486,8 @@ function startEdit(job: ScheduledJob): void {
     channels: [...job.channels],
     enabled: job.enabled,
   })
+  // Preselect the type filter from the currently targeted group (if any).
+  editGroupType.value = groupTypeOf(selectedGroupId(editForm))
 }
 
 function cancelEdit(): void {
@@ -383,10 +497,21 @@ function cancelEdit(): void {
 async function submitEdit(): Promise<void> {
   if (editingId.value === null) return
   error.value = ""
-  const payload = buildPayload(editForm, editRequiresCode.value)
+  const payload = buildPayload(editForm, editRequiresCode.value, editSupportsGroup.value)
   if (editRequiresCode.value && !payload.code) {
     error.value = "请填写标的代码"
     return
+  }
+  if (editSupportsGroup.value) {
+    const hasUniverse = hasUniverseTarget(editForm)
+    if (!payload.code && !hasUniverse) {
+      error.value = "请填写标的代码，或选择分组/类型"
+      return
+    }
+    if (payload.code && hasUniverse) {
+      error.value = "标的代码与分组/类型只能二选一"
+      return
+    }
   }
   if (payload.trigger_kind === "after_job" && !payload.trigger_params.parent_id) {
     error.value = "请选择父任务"
@@ -501,7 +626,40 @@ onMounted(() => {
             </option>
           </select>
         </label>
-        <label v-if="createRequiresCode" class="block text-sm">
+        <template v-if="createSupportsGroup">
+          <label class="block text-sm">
+            <span class="text-gray-700">标的代码</span>
+            <input
+              v-model="createForm.code"
+              type="text"
+              placeholder="例如：000300（与分组二选一）"
+              class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
+              @input="onCodeInput(createForm, true)"
+            />
+          </label>
+          <label class="block text-sm">
+            <span class="text-gray-700">或监控分组</span>
+            <div class="mt-1 flex gap-2">
+              <select
+                :value="createGroupType"
+                class="w-28 shrink-0 rounded border border-gray-300 px-2 py-2 text-sm"
+                @change="onGroupTypeChange(createForm, 'create', ($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">类型…</option>
+                <option v-for="t in groupTypeOptions" :key="t.value" :value="t.value">
+                  {{ t.label }}
+                </option>
+              </select>
+              <GroupCombobox
+                :groups="groupsOfType(createGroupType)"
+                :model-value="selectedGroupId(createForm)"
+                :disabled="!createGroupType"
+                @update:model-value="setGroup(createForm, $event)"
+              />
+            </div>
+          </label>
+        </template>
+        <label v-else-if="createRequiresCode" class="block text-sm">
           <span class="text-gray-700">标的代码</span>
           <input
             v-model="createForm.code"
@@ -566,7 +724,7 @@ onMounted(() => {
         <div class="block text-sm md:col-span-2">
           <span class="text-gray-700">任务参数</span>
           <div class="mt-1">
-            <JobParamsEditor v-model="createForm.params" :fields="createParamFields" />
+            <JobParamsEditor v-model="createForm.params" :fields="createVisibleParamFields" />
           </div>
         </div>
       </div>
@@ -764,7 +922,40 @@ onMounted(() => {
                   </option>
                 </select>
               </label>
-              <label v-if="editRequiresCode" class="block text-sm">
+              <template v-if="editSupportsGroup">
+                <label class="block text-sm">
+                  <span class="text-gray-700">标的代码</span>
+                  <input
+                    v-model="editForm.code"
+                    type="text"
+                    placeholder="例如：000300（与分组二选一）"
+                    class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
+                    @input="onCodeInput(editForm, true)"
+                  />
+                </label>
+                <label class="block text-sm">
+                  <span class="text-gray-700">或监控分组</span>
+                  <div class="mt-1 flex gap-2">
+                    <select
+                      :value="editGroupType"
+                      class="w-28 shrink-0 rounded border border-gray-300 px-2 py-2 text-sm"
+                      @change="onGroupTypeChange(editForm, 'edit', ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">类型…</option>
+                      <option v-for="t in groupTypeOptions" :key="t.value" :value="t.value">
+                        {{ t.label }}
+                      </option>
+                    </select>
+                    <GroupCombobox
+                      :groups="groupsOfType(editGroupType)"
+                      :model-value="selectedGroupId(editForm)"
+                      :disabled="!editGroupType"
+                      @update:model-value="setGroup(editForm, $event)"
+                    />
+                  </div>
+                </label>
+              </template>
+              <label v-else-if="editRequiresCode" class="block text-sm">
                 <span class="text-gray-700">标的代码</span>
                 <input
                   v-model="editForm.code"
@@ -829,7 +1020,7 @@ onMounted(() => {
               <div class="block text-sm">
                 <span class="text-gray-700">任务参数</span>
                 <div class="mt-1">
-                  <JobParamsEditor v-model="editForm.params" :fields="editParamFields" />
+                  <JobParamsEditor v-model="editForm.params" :fields="editVisibleParamFields" />
                 </div>
               </div>
             </div>

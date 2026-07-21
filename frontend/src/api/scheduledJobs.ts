@@ -62,6 +62,7 @@ export interface JobNameChoice {
   name: string
   description: string
   requires_code: boolean
+  supports_group: boolean
   params: JobParamField[]
 }
 

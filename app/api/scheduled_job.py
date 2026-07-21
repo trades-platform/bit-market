@@ -93,6 +93,7 @@ class JobNameChoice(BaseModel):
     name: str
     description: str
     requires_code: bool
+    supports_group: bool
     params: list[JobParamField]
 
 
@@ -112,6 +113,7 @@ async def get_meta(user: User = Depends(get_current_user)):
                 name=spec.name,
                 description=spec.description,
                 requires_code=spec.requires_code,
+                supports_group=spec.supports_group,
                 params=[
                     JobParamField(
                         name=field.name,

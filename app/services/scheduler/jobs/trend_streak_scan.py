@@ -12,11 +12,12 @@ be obtained (no cache, no data) is skipped. The job is idempotent: streaks are
 recomputed from the (re)fetched klines each run, so a missed or extra run cannot
 skew them.
 
-The universe is resolved from the instruments table (distinct across users) and
-narrowed by optional params: ``scope_type`` (one instrument type), ``group_id``
-(members of a group), or an explicit ``codes`` list of ``{"type", "code"}``.
-Futures are further restricted to their **index** contract (``XX8888``); the
-continuous and dated main contracts are skipped (see :func:`_keep_pair`).
+The universe is resolved (via the shared ``resolve_universe`` helper) from the
+instruments table (distinct across users) and narrowed by optional params:
+``scope_type`` (one instrument type), ``group_id`` (members of a group), or an
+explicit ``codes`` list of ``{"type", "code"}``. Futures are further restricted
+to their **index** contract (``XX8888``); the continuous and dated main contracts
+are skipped (see ``app.services.scheduler.universe.keep_pair``).
 """
 
 from __future__ import annotations
@@ -26,13 +27,12 @@ from typing import Any
 
 import structlog
 from core_data import Frequency
-from sqlalchemy import select
 
 from app.core.parallel import auto_workers, map_shards
 from app.crud.trend_state import upsert_trend_state_many
-from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
+from app.models.instrument import InstrumentType
 from app.services.analysis.trend_streak import TrendStreak
-from app.services.futures import classify_future_category, future_domain_for_code
+from app.services.futures import future_domain_for_code
 from app.services.indicators import MIN_BARS
 # Scheduler jobs share a dedicated K-line cache, fully isolated from the
 # interactive screening cache (see get_scheduler_kline_cache); bound to the
@@ -45,6 +45,7 @@ from app.services.kline.cache import (
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.jobs._workers import compute_trend_shard
 from app.services.scheduler.registry import ParamField, job_registry
+from app.services.scheduler.universe import resolve_universe
 from app.services.screening.provider import MarketDataProvider
 
 #: Timeframes computed per instrument, in ``compute_trend_streak`` argument order.
@@ -93,68 +94,6 @@ def _read_batch(
     return {code: [data.get(code) for data in per_freq] for code in codes}
 
 
-def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
-    """Coerce an explicit ``codes`` param into ``(type, code)`` pairs."""
-    out: list[tuple[str, str]] = []
-    for item in codes:
-        if isinstance(item, dict):
-            out.append((str(item["type"]), str(item["code"])))
-        else:
-            type_value, code = item
-            out.append((str(type_value), str(code)))
-    return out
-
-
-def _keep_pair(type_value: str, code: str, name: str = "") -> bool:
-    """Whether a ``(type, code)`` pair belongs in the scan universe.
-
-    Futures are restricted to the **index** contract (``XX8888``): the per-product
-    continuous (``9999``) and dated main contracts share the same trend as their
-    index but churn on rollover, so scanning them adds noise and duplicate work.
-    A-shares whose name contains "ST" (*ST, ST, S*ST …) are excluded — these have
-    limited trading and rarely produce meaningful trend streaks.
-    Every other instrument type is kept as-is.
-    """
-    if type_value == InstrumentType.FUTURES.value:
-        return classify_future_category(code) == "index"
-    if type_value == InstrumentType.CN_STOCK.value and "ST" in (name or "").upper():
-        return False
-    return True
-
-
-async def _resolve_universe(
-    ctx: JobContext,
-    *,
-    scope_type: str | None,
-    group_id: int | None,
-    codes: list[Any] | None,
-) -> list[tuple[str, str]]:
-    """Resolve the ``(type, code)`` universe from params or the instruments table.
-
-    Futures are narrowed to the index contract (see :func:`_keep_pair`) on every
-    resolution path, so the rule holds for an explicit ``codes`` list as well as
-    the instruments-table sweep. A-shares with "ST" in their name are excluded.
-    """
-    if codes:
-        return [(t, c) for t, c in _normalise_codes(codes) if _keep_pair(t, c)]
-
-    stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
-    if group_id is not None:
-        stmt = stmt.join(
-            InstrumentGroupLink,
-            InstrumentGroupLink.instrument_id == Instrument.id,
-        ).where(InstrumentGroupLink.group_id == int(group_id))
-    if scope_type is not None:
-        stmt = stmt.where(Instrument.type == str(scope_type))
-
-    rows = (await ctx.db.execute(stmt)).all()
-    return [
-        (str(type_value), str(code))
-        for type_value, code, name in rows
-        if _keep_pair(str(type_value), str(code), str(name or ""))
-    ]
-
-
 @job_registry.job(
     name="trend_streak_scan",
     description="扫描指定(类型、代码)范围,计算并入库多周期趋势连涨/连跌 bar 数。",
@@ -193,7 +132,7 @@ async def trend_streak_scan(
             "payload": None,
         }
 
-    universe = await _resolve_universe(
+    universe = await resolve_universe(
         ctx, scope_type=scope_type, group_id=group_id, codes=codes
     )
 

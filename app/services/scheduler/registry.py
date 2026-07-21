@@ -42,14 +42,18 @@ class JobSpec:
 
     ``requires_code`` says whether the job analyzes a single instrument (so the
     admin form must collect a ``code``) or resolves its own universe from
-    ``params`` (so ``code`` is left blank). ``params`` declares the job's
-    operator-editable extras so the UI can render a structured form for them.
+    ``params`` (so ``code`` is left blank). ``supports_group`` says the job can be
+    targeted at a self-selected group (via ``params["group_id"]``) in addition to
+    an optional single ``code``, so the admin form offers a group picker.
+    ``params`` declares the job's operator-editable extras so the UI can render a
+    structured form for them.
     """
 
     name: str
     fn: JobFn
     description: str = ""
     requires_code: bool = True
+    supports_group: bool = False
     params: tuple[ParamField, ...] = ()
 
 
@@ -69,6 +73,7 @@ class JobRegistry:
         description: str = "",
         *,
         requires_code: bool = True,
+        supports_group: bool = False,
         params: tuple[ParamField, ...] = (),
     ) -> Callable[[JobFn], JobFn]:
         """Decorator form: register ``fn`` under ``name``."""
@@ -80,6 +85,7 @@ class JobRegistry:
                     fn=fn,
                     description=description,
                     requires_code=requires_code,
+                    supports_group=supports_group,
                     params=tuple(params),
                 )
             )
