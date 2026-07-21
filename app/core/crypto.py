@@ -47,8 +47,12 @@ def decrypt(ciphertext: str) -> str:
 
 
 def mask_secret(plaintext: str, visible: int = 4) -> str:
-    """Return a masked hint exposing only the last ``visible`` characters."""
+    """Return a masked hint exposing only the last ``visible`` characters.
+
+    Secrets no longer than ``visible`` are fully masked (no characters revealed),
+    so a short secret is never leaked in full via its hint."""
     if not plaintext:
         return ""
-    tail = plaintext[-visible:] if len(plaintext) > visible else plaintext
-    return f"\u2022\u2022\u2022\u2022{tail}"
+    if len(plaintext) <= visible:
+        return "\u2022\u2022\u2022\u2022"
+    return f"\u2022\u2022\u2022\u2022{plaintext[-visible:]}"

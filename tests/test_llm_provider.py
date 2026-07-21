@@ -56,6 +56,9 @@ def test_mask_secret():
     assert mask_secret("sk-secret-1234").endswith("1234")
     assert "secret" not in mask_secret("sk-secret-1234")
     assert mask_secret("") == ""
+    # A secret no longer than the visible tail is fully masked, never leaked.
+    assert mask_secret("abcd") == "\u2022\u2022\u2022\u2022"
+    assert "abc" not in mask_secret("abc")
 
 
 # --- CRUD ----------------------------------------------------------------

@@ -129,16 +129,9 @@ class Settings(BaseSettings):
     # compute is GIL-bound, so a process pool is the only way to use the cores.
     # ``0`` = auto (min(cpu, 8)), ``1`` = disable (compute inline, single core).
     scan_max_workers: int = 0
-    # SMTP for the scheduler's `email` notification channel. Leave smtp_host
-    # empty to disable email delivery (the channel then skips with a clear error).
-    smtp_host: str = ""
-    smtp_port: int = 587
-    smtp_username: str = ""
-    smtp_password: str = ""
-    smtp_use_tls: bool = True
-    smtp_from: str = ""
-    # Default recipients for alert emails when a job does not override them.
-    alert_email_to: list[str] = []
+    # SMTP for the scheduler's `email` notification channel is configured in the
+    # database via the admin 邮件通知 settings page (app/crud/email_config.py),
+    # not through env vars.
     # Frontend static files directory.  Empty = auto-detect frontend/dist.
     static_dir: str = ""
 
