@@ -157,7 +157,7 @@ async def _resolve_universe(
 
 @job_registry.job(
     name="trend_streak_scan",
-    description="Scan a (type, code) universe and upsert multi-timeframe trend streaks.",
+    description="扫描指定(类型、代码)范围,计算并入库多周期趋势连涨/连跌 bar 数。",
     requires_code=False,
     params=(
         ParamField(

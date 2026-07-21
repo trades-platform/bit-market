@@ -23,7 +23,7 @@ _MIN_BARS_PAD = 2
 
 @job_registry.job(
     name="below_ma_streak",
-    description="Alert when a code closes at/below its SMA for a run of bars within [lo, hi].",
+    description="当标的连续 [lo, hi] 根 bar 收在 SMA 均线上/下方时告警。",
     requires_code=True,
     params=(
         ParamField(
