@@ -49,8 +49,8 @@ class _StubClient:
 
 @pytest.fixture
 def app(monkeypatch):
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     # These tests exercise the momentum pipeline, so default the (opt-in)
@@ -310,8 +310,8 @@ async def test_one_minute_period_keeps_live_tick_path(app, monkeypatch):
 
 async def test_restore_period_adopts_persisted_choice(monkeypatch):
     """On launch the column starts at the persisted period, not the config default."""
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: "30m")
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: "30m")
     monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: ["mom"])
     restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
@@ -324,8 +324,8 @@ async def test_restore_period_adopts_persisted_choice(monkeypatch):
 
 async def test_restore_per_indicator_periods_independently(monkeypatch):
     """Persisted per-indicator periods restore each column on its own timeframe."""
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(
         appmod,
         "load_last_indicator_periods",

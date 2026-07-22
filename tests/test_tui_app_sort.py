@@ -43,8 +43,8 @@ class _StubClient:
 @pytest.fixture
 def app(monkeypatch):
     # Don't restore a real saved selection (would trigger a network fetch).
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 

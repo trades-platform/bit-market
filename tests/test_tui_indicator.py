@@ -46,8 +46,8 @@ def _has_column(table: DataTable, key: str) -> bool:
 
 @pytest.fixture
 def app(monkeypatch):
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "save_last_indicator_periods", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
@@ -344,7 +344,7 @@ async def test_swing_picker_lists_and_persists(app, monkeypatch):
 
     assert "swing" in SUPPORTED_INDICATORS
     saved: list[list[str]] = []
-    monkeypatch.setattr(appmod, "save_last_indicators", lambda v: saved.append(v))
+    monkeypatch.setattr(appmod, "save_last_indicators", lambda v, *a, **k: saved.append(v))
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
@@ -370,7 +370,7 @@ async def test_swing_n_input_changes_lookback_window(app, monkeypatch):
         lambda codes, period: {c: list(swing_then_flat) for c in codes},
     )
     saved: list[int] = []
-    monkeypatch.setattr(appmod, "save_last_swing_n", lambda v: saved.append(v))
+    monkeypatch.setattr(appmod, "save_last_swing_n", lambda v, *a, **k: saved.append(v))
     async with app.run_test() as pilot:
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
@@ -529,8 +529,8 @@ async def test_apply_empty_set_removes_columns(app, monkeypatch):
 
 
 async def test_restore_indicators_adopts_persisted_set(monkeypatch):
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(
         appmod, "load_last_indicators", lambda *a, **k: ["boll", "swing"]
     )

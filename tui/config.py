@@ -28,6 +28,10 @@ ENV_MOMENTUM_TURN_CONFIRM_N = "BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N"
 ENV_MOMENTUM_PERIOD = "BITMARKET_TUI_MOMENTUM_PERIOD"
 ENV_MOMENTUM_EMA_PERIOD = "BITMARKET_TUI_MOMENTUM_EMA_PERIOD"
 ENV_MOMENTUM_RUN_CAP = "BITMARKET_TUI_MOMENTUM_RUN_CAP"
+#: Override for the UI state file path (see :func:`resolve_state_path`). Lets
+#: multiple TUI processes keep separate state instead of clobbering one global
+#: ``tui_state.json``. The ``--state`` CLI option takes precedence over this.
+ENV_STATE = "BITMARKET_TUI_STATE"
 
 #: Timeframes the momentum column may be computed on (design D1). The watch
 #: screen lets the user pick one of these; ``app.py`` maps each to a display
@@ -215,6 +219,18 @@ def load_config(
 def default_state_path() -> Path:
     """Return the path of the file that remembers UI state between runs."""
     return default_config_dir() / "tui_state.json"
+
+
+def resolve_state_path(override: str | None = None) -> Path:
+    """Resolve the effective UI-state file path.
+
+    Precedence: an explicit ``override`` (e.g. the ``--state`` CLI option) beats
+    the ``BITMARKET_TUI_STATE`` environment variable, which beats the built-in
+    :func:`default_state_path`. Giving each TUI process its own path stops
+    multiple instances from clobbering a single global ``tui_state.json``.
+    """
+    chosen = override or os.environ.get(ENV_STATE)
+    return Path(chosen).expanduser() if chosen else default_state_path()
 
 
 def _load_state(path: Path) -> dict[str, object]:

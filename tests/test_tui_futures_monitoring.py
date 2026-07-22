@@ -143,8 +143,8 @@ class _StubClient:
 
 
 def _make_app(monkeypatch, *, tickflow_key: str | None = "k"):
-    monkeypatch.setattr(appmod, "load_last_selection", lambda: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda: None)
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
     cfg = TuiConfig(api_url="http://x", token="t", tickflow_api_key=tickflow_key)
     return PortfolioApp(_StubClient(), cfg)

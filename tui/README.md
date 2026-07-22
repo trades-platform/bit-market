@@ -69,6 +69,7 @@ Any value can be overridden by environment variables, which take precedence:
 | `BITMARKET_TOKEN`    | `token`              |
 | `TICKFLOW_API_KEY`   | `tickflow_api_key`   |
 | `TICKFLOW_BASE_URL`  | `tickflow_base_url`  |
+| `BITMARKET_TUI_STATE` | UI-state file path (see `--state` under [Run](#run)) |
 | `BITMARKET_TUI_MOMENTUM_STRIP_BARS`    | `[tui.momentum] strip_bars`     |
 | `BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N`| `[tui.momentum] turn_confirm_n` |
 | `BITMARKET_TUI_MOMENTUM_PERIOD`        | `[tui.momentum] period`         |
@@ -205,6 +206,28 @@ local development.
 ```bash
 python -m tui
 ```
+
+### Separate state per instance (`--state`)
+
+The UI remembers state (watch selection incl. the chosen group, indicators,
+periods, signal knobs, …) between runs. By default this is a single global file
+`~/.config/bitmarket/tui_state.json`, so running **several TUI processes** makes
+them clobber each other's state.
+
+Give each instance its own state file to keep them independent — and to
+export/reload a specific layout:
+
+```bash
+python -m tui --state ~/tui/desk-a.json      # this instance loads & saves here
+BITMARKET_TUI_STATE=~/tui/desk-b.json python -m tui   # env-var equivalent
+```
+
+Precedence: `--state` > `BITMARKET_TUI_STATE` > the default `tui_state.json`.
+The same file is used for both startup load and in-session saves, so the file is
+its own "export"; relaunch with the same `--state` to restore it. If a saved
+group can no longer be resolved (deleted/renamed, or a different account for an
+exported file), startup degrades to the empty view with a note instead of
+breaking.
 
 Commands (type in the bottom input, then Enter):
 

@@ -18,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time as dt_time
 from datetime import timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -57,6 +58,7 @@ from tui.config import (
     SWING_N_MAX,
     SWING_N_MIN,
     TuiConfig,
+    default_state_path,
     load_last_indicator_periods,
     load_last_indicators,
     load_last_intraday_hl_mode,
@@ -71,7 +73,6 @@ from tui.config import (
     save_last_indicators,
     save_last_intraday_hl_mode,
     save_last_intraday_hl_session_start,
-    save_last_momentum_period,
     save_last_selection,
     save_last_signal_knobs,
     save_last_signal_mode,
@@ -2023,10 +2024,18 @@ class PortfolioApp(App):
         Binding("ctrl+q", "quit", "退出", show=False),
     ]
 
-    def __init__(self, client: BitMarketClient, config: TuiConfig) -> None:
+    def __init__(
+        self,
+        client: BitMarketClient,
+        config: TuiConfig,
+        state_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self._client = client
         self._config = config
+        # UI-state file for this instance's load/save calls; defaults to the
+        # global tui_state.json when not overridden (--state / BITMARKET_TUI_STATE).
+        self._state_path = state_path if state_path is not None else default_state_path()
         self._groups: list[Group] = []
         self._items: list[WatchItem] = []
         # the active watch selection (e.g. "hold:etf" or "group:3"), persisted
@@ -2092,7 +2101,7 @@ class PortfolioApp(App):
         #: The rolling-bar pipeline only runs while at least one is active.
         self._indicators: list[str] = []
         #: 涨跌幅 lookback N (bars), user-adjustable via the N input and persisted.
-        self._swing_n: int = load_last_swing_n()
+        self._swing_n: int = load_last_swing_n(self._state_path)
         self._max_bars: int = self._max_bars_for(self._swing_n)
         self._bar_buf: dict[tuple[str, str], list[tuple[float, float, float]]] = {}
         self._bar_minute: dict[str, int] = {}
@@ -2117,7 +2126,7 @@ class PortfolioApp(App):
         #: latest firing setup; ``_sig_side`` / ``_sig_last_toast`` drive the
         #: rising-edge + cooldown de-bounce so a code hugging its MA toasts once,
         #: not every scan.
-        self._signals_mode: str = load_last_signal_mode()
+        self._signals_mode: str = load_last_signal_mode(self._state_path)
         self._signals: dict[tuple[str, str], MaConfluence] = {}
         self._sig_side: dict[tuple[str, str], str | None] = {}
         self._sig_last_toast: dict[tuple[str, str], pd.Timestamp] = {}
@@ -2131,7 +2140,7 @@ class PortfolioApp(App):
         #: timeframes are still servable, else defaults to the 动量 period (or
         #: the shortest supported one).
         _saved_periods = [
-            p for p in load_last_signal_periods() if p in _SIGNAL_SUPPORTED_PERIODS
+            p for p in load_last_signal_periods(self._state_path) if p in _SIGNAL_SUPPORTED_PERIODS
         ]
         _default_sig_period = self._periods["mom"]
         self._sig_periods: set[str] = set(_saved_periods) or {
@@ -2141,7 +2150,7 @@ class PortfolioApp(App):
         }
         #: Tunable confluence knobs, restored from the last run when saved, else
         #: the backtest defaults. Adjustable at runtime.
-        _saved_knobs = load_last_signal_knobs()
+        _saved_knobs = load_last_signal_knobs(self._state_path)
         (
             self._sig_band,
             self._sig_theta,
@@ -2169,8 +2178,8 @@ class PortfolioApp(App):
         #: code only gets a row once it has actually printed a new high/low;
         #: ``_ihl_last_price`` caches the latest print; ``_ihl_dismissed`` hides
         #: rows until a fresh extreme re-arms them.
-        self._ihl_mode: str = load_last_intraday_hl_mode()
-        self._ihl_session_start: dt_time = load_last_intraday_hl_session_start()
+        self._ihl_mode: str = load_last_intraday_hl_mode(self._state_path)
+        self._ihl_session_start: dt_time = load_last_intraday_hl_session_start(self._state_path)
         self._ihl_extremes: dict[str, SessionExtreme] = {}
         self._ihl_side: dict[str, str | None] = {}
         self._ihl_last_toast: dict[str, pd.Timestamp] = {}
@@ -2363,7 +2372,15 @@ class PortfolioApp(App):
             self._set_status(f"认证失败：{exc}")
             return
         except CloudError as exc:
-            self._set_status(f"无法连接服务器：{exc}")
+            # Listing groups failed (e.g. a transient 502 from the gateway). The
+            # picker can't show groups this run, but a non-group watch selection
+            # (ETF / holdings) doesn't need the group list — still restore it.
+            # A saved *group* selection will fail to resolve and degrade
+            # gracefully. Surface the server error only if nothing was restored.
+            self._groups = []
+            await self._restore_selection()
+            if self._selection is None:
+                self._set_status(f"无法连接服务器：{exc}")
             return
         self._set_status("")
         await self._restore_selection()
@@ -2515,9 +2532,16 @@ class PortfolioApp(App):
 
     async def _restore_selection(self) -> None:
         """Reapply the watch selection saved on the previous run, if any."""
-        saved = load_last_selection()
-        if saved:
-            await self._apply_selection(saved)
+        saved = load_last_selection(self._state_path)
+        if not saved:
+            return
+        await self._apply_selection(saved)
+        # A stale saved source (deleted/renamed/empty group, or one that belongs
+        # to a different account for a custom/exported state file) resolves to no
+        # items, so ``_apply_selection`` leaves ``_selection`` unset. Degrade to
+        # the default (empty) view with a clear note instead of a broken watch.
+        if self._selection is None:
+            self._set_status("上次的监控选择已不可用，请点击“监控”重新选择")
 
     def _restore_period(self) -> None:
         """Adopt the persisted per-indicator periods (backward compatible).
@@ -2526,13 +2550,13 @@ class PortfolioApp(App):
         the legacy single ``momentum_period`` (or the configured default already
         seeded in ``__init__``) applied to every indicator.
         """
-        saved = load_last_indicator_periods()
+        saved = load_last_indicator_periods(self._state_path)
         if saved:
             for ind, period in saved.items():
                 if ind in self._periods and period in _MOM_PERIODS:
                     self._periods[ind] = period
         else:
-            legacy = load_last_momentum_period()
+            legacy = load_last_momentum_period(self._state_path)
             if legacy and legacy in _MOM_PERIODS:
                 for ind in self._periods:
                     self._periods[ind] = legacy
@@ -2540,7 +2564,7 @@ class PortfolioApp(App):
 
     def _restore_indicators(self) -> None:
         """Adopt the persisted indicator set (indicators are opt-in; default none)."""
-        saved = load_last_indicators()
+        saved = load_last_indicators(self._state_path)
         self._indicators = [ind for ind in _INDICATORS if ind in saved]
         self._update_indicator_label()
         self._rebuild_indicator_columns()
@@ -2706,7 +2730,7 @@ class PortfolioApp(App):
     async def _apply_indicators(self, indicators: list[str]) -> None:
         """Switch the active indicator set: persist, rebuild columns, re-seed."""
         self._indicators = [ind for ind in _INDICATORS if ind in indicators]
-        save_last_indicators(self._indicators)
+        save_last_indicators(self._indicators, self._state_path)
         self._update_indicator_label()
         self._rebuild_indicator_columns()
         self._sync_period_button()
@@ -2750,7 +2774,7 @@ class PortfolioApp(App):
     async def _apply_swing_n(self, n: int) -> None:
         """Change the 涨跌幅 lookback N: persist, grow the buffer, re-seed/recompute."""
         self._swing_n = n
-        save_last_swing_n(n)
+        save_last_swing_n(n, self._state_path)
         self._max_bars = self._max_bars_for(n)
         self.query_one("#swing-n", Button).label = f"N：{n} ▾"
         if "swing" in self._indicators:
@@ -2811,7 +2835,7 @@ class PortfolioApp(App):
         if self._periods.get(indicator) == period:
             return
         self._periods[indicator] = period
-        save_last_indicator_periods(self._periods)
+        save_last_indicator_periods(self._periods, self._state_path)
         self._update_period_label()
         if indicator in self._indicators:
             self._relabel_indicator(indicator)
@@ -2923,7 +2947,7 @@ class PortfolioApp(App):
             return
         self._selection = value
         self._update_picker_label()
-        save_last_selection(value)
+        save_last_selection(value, self._state_path)
         self._set_status(f"监控 {len(items)} 个标的")
         self._refresh_quotes()
         await self._resubscribe()
@@ -3309,7 +3333,7 @@ class PortfolioApp(App):
         resumes background monitoring. The chosen mode persists across runs.
         """
         self._signals_mode = _PANEL_MODE_CYCLE[self._signals_mode]
-        save_last_signal_mode(self._signals_mode)
+        save_last_signal_mode(self._signals_mode, self._state_path)
         self._apply_signals_mode()
 
     def _apply_signals_mode(self) -> None:
@@ -3358,14 +3382,14 @@ class PortfolioApp(App):
         if periods_changed:
             self._sig_periods = periods
             save_last_signal_periods(
-                [p for p in _SIGNAL_SUPPORTED_PERIODS if p in periods]
+                [p for p in _SIGNAL_SUPPORTED_PERIODS if p in periods], self._state_path
             )
         if knobs_changed:
             self._sig_band = band
             self._sig_theta = theta
             self._sig_touch_tol = touch_tol
             self._sig_ma60_angle = ma60_min_angle
-            save_last_signal_knobs(band, theta, touch_tol, ma60_min_angle)
+            save_last_signal_knobs(band, theta, touch_tol, ma60_min_angle, self._state_path)
         # Any change invalidates the current de-bounce; re-arm all codes.
         self._sig_side.clear()
         self._sig_last_toast.clear()
@@ -3583,7 +3607,7 @@ class PortfolioApp(App):
         table. The chosen mode persists across runs.
         """
         self._ihl_mode = _PANEL_MODE_CYCLE[self._ihl_mode]
-        save_last_intraday_hl_mode(self._ihl_mode)
+        save_last_intraday_hl_mode(self._ihl_mode, self._state_path)
         self._apply_ihl_mode()
 
     def _apply_ihl_mode(self) -> None:
@@ -3613,7 +3637,7 @@ class PortfolioApp(App):
         if value is None or value == self._ihl_session_start:
             return
         self._ihl_session_start = value
-        save_last_intraday_hl_session_start(value)
+        save_last_intraday_hl_session_start(value, self._state_path)
         # A new cut-off invalidates every seeded baseline and its de-bounce.
         self._ihl_side.clear()
         self._ihl_last_toast.clear()
@@ -4037,6 +4061,6 @@ class PortfolioApp(App):
             table.add_row(*row, key=it.code)
 
 
-def run(client: BitMarketClient, config: TuiConfig) -> None:
+def run(client: BitMarketClient, config: TuiConfig, state_path: Path | None = None) -> None:
     """Run the Textual app to completion."""
-    PortfolioApp(client, config).run()
+    PortfolioApp(client, config, state_path).run()
