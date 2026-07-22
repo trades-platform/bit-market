@@ -1,14 +1,13 @@
 """Read API for the market-global ``ma_proximity_state`` table.
 
 Surfaces the price-to-MA proximity snapshots computed by the
-``ma_proximity_scan`` scheduler job so the frontend can filter instruments that
-are *slowly approaching* an MA on a given timeframe. The hit definition is
-assembled from optional query params — a proximity ``band`` (``|dist|`` upper
-bound), a minimum convergence-bar count ``min_conv``, MA-angle bounds
-``min_angle`` / ``max_angle`` (trend direction: positive = rising, negative =
-falling) and an above / below ``side`` — so thresholds are tuned at the URL
-without re-running the job. Names are enriched from the requesting user's own
-instrument list, falling back to the bare code for not-yet-tracked symbols.
+``ma_proximity_scan`` scheduler job. Returns the full set for one instrument
+type on a given ``timeframe`` (one stored row per ``(type, code, timeframe)``);
+the frontend panel caches it and applies the hit definition — target (ma20/ma60),
+proximity band, convergence, MA-angle bounds, side and ordering — **client-side**,
+since every row already carries both MA columns. Names are enriched from the
+requesting user's own instrument list, falling back to the bare code for
+not-yet-tracked symbols.
 """
 
 from datetime import datetime
@@ -29,8 +28,6 @@ router = APIRouter(prefix="/ma-proximity-states", tags=["ma-proximity-states"])
 
 #: Selectable timeframes stored as the ``timeframe`` column.
 _TIMEFRAMES = {"2h", "1d", "1w", "1M"}
-#: Selectable MA targets and the snapshot field each yields for display.
-_TARGETS = {"ma20", "ma60"}
 
 
 class MaProximityItem(BaseModel):
@@ -59,7 +56,6 @@ class MaProximityItem(BaseModel):
 
 class MaProximityResponse(BaseModel):
     timeframe: str
-    target: str
     count: int
     results: list[MaProximityItem]
 
@@ -101,14 +97,7 @@ def _item(row: MaProximityState, name: str) -> MaProximityItem:
 @router.get("", response_model=MaProximityResponse)
 async def list_ma_proximity_states(
     timeframe: str = Query("1d"),
-    target: str = Query("ma20"),
     type: InstrumentType | None = Query(None),
-    band: float | None = Query(None, description="偏离度绝对值上限 %(|dist| ≤ band)"),
-    min_conv: int | None = Query(None, description="最小连续收敛 bar 数"),
-    min_angle: float | None = Query(None, description="MA 角度下限(度,正=上涨趋势)"),
-    max_angle: float | None = Query(None, description="MA 角度上限(度,负=下跌趋势)"),
-    side: str = Query("any", pattern="^(above|below|any)$"),
-    order: str = Query("asc", pattern="^(asc|desc)$"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MaProximityResponse:
@@ -117,27 +106,11 @@ async def list_ma_proximity_states(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"unknown timeframe '{timeframe}' (use one of {sorted(_TIMEFRAMES)})",
         )
-    if target not in _TARGETS:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"unknown target '{target}' (use one of {sorted(_TARGETS)})",
-        )
 
-    rows = await filter_ma_proximity(
-        db,
-        timeframe=timeframe,
-        target=target,
-        type=type,
-        band=band,
-        min_conv=min_conv,
-        min_angle=min_angle,
-        max_angle=max_angle,
-        side=side,
-        order=order,
-    )
+    # Full set for one (type, timeframe); target/band/conv/angle/side/order are
+    # applied client-side (each row carries both MA columns).
+    rows = await filter_ma_proximity(db, timeframe=timeframe, type=type)
 
     names = await _name_map(db, current_user.id, rows)
     items = [_item(row, names.get((row.type, row.code), row.code)) for row in rows]
-    return MaProximityResponse(
-        timeframe=timeframe, target=target, count=len(items), results=items
-    )
+    return MaProximityResponse(timeframe=timeframe, count=len(items), results=items)

@@ -27,30 +27,20 @@ export interface TrendStateItem {
 }
 
 export interface TrendStateResponse {
-  timeframe: string
   count: number
   results: TrendStateItem[]
 }
 
 export interface TrendStateQuery {
-  timeframe?: TrendTimeframe
+  // Coarse scope; sorting / streak-range / group filtering are done client-side.
   type?: InstrumentType
-  group_id?: number
-  min_streak?: number
-  max_streak?: number
-  order?: "asc" | "desc"
 }
 
 export async function listTrendStates(
   query: TrendStateQuery = {},
 ): Promise<TrendStateResponse> {
-  const params: Record<string, string | number> = {}
-  if (query.timeframe) params.timeframe = query.timeframe
+  const params: Record<string, string> = {}
   if (query.type) params.type = query.type
-  if (query.group_id !== undefined) params.group_id = query.group_id
-  if (query.min_streak !== undefined) params.min_streak = query.min_streak
-  if (query.max_streak !== undefined) params.max_streak = query.max_streak
-  if (query.order) params.order = query.order
   const { data } = await client.get<TrendStateResponse>("/trend-states", { params })
   return data
 }

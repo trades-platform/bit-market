@@ -23,36 +23,22 @@ export interface MaProximityItem {
 
 export interface MaProximityResponse {
   timeframe: string
-  target: string
   count: number
   results: MaProximityItem[]
 }
 
 export interface MaProximityQuery {
+  // Coarse scope; target/band/side/angle/order are applied client-side.
   timeframe?: MaProximityTimeframe
-  target?: MaProximityTarget
   type?: InstrumentType
-  band?: number
-  min_conv?: number
-  min_angle?: number
-  max_angle?: number
-  side?: MaProximitySide
-  order?: "asc" | "desc"
 }
 
 export async function listMaProximityStates(
   query: MaProximityQuery = {},
 ): Promise<MaProximityResponse> {
-  const params: Record<string, string | number> = {}
+  const params: Record<string, string> = {}
   if (query.timeframe) params.timeframe = query.timeframe
-  if (query.target) params.target = query.target
   if (query.type) params.type = query.type
-  if (query.band !== undefined) params.band = query.band
-  if (query.min_conv !== undefined) params.min_conv = query.min_conv
-  if (query.min_angle !== undefined) params.min_angle = query.min_angle
-  if (query.max_angle !== undefined) params.max_angle = query.max_angle
-  if (query.side) params.side = query.side
-  if (query.order) params.order = query.order
   const { data } = await client.get<MaProximityResponse>("/ma-proximity-states", { params })
   return data
 }

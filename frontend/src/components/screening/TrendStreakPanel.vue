@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
   type TrendStateItem,
@@ -11,12 +11,14 @@ import {
   batchAddInstrumentsToGroup,
   createGroup,
   listGroups,
+  listGroupInstruments,
   type Group,
   type GroupBatchAssignResponse,
 } from "../../api/groups"
 import KlineModal from "../../components/chart/KlineModal.vue"
 import KlineGridModal from "../../components/chart/KlineGridModal.vue"
 import { futuresMarket } from "../../utils/futures"
+import { useVirtualRows } from "../../composables/useVirtualRows"
 
 /**
  * Resolve the K-line routing domain for a row. Futures must be pinned to their
@@ -81,6 +83,10 @@ const loading = ref(false)
 const error = ref("")
 const items = ref<TrendStateItem[]>([])
 const asOf = ref<string | null>(null)
+// One fetch per instrument type, cached client-side; switching to a cached type
+// is instant. Group member codes are fetched once per group and cached too.
+const cache = ref<Partial<Record<InstrumentType, TrendStateItem[]>>>({})
+const groupCodes = ref<Record<number, Set<string>>>({})
 
 const groups = ref<Group[]>([])
 const groupLoadError = ref("")
@@ -108,13 +114,69 @@ function onResize(): void {
   resizeRaf = requestAnimationFrame(() => {
     resizeRaf = 0
     updatePreviewItemLimit()
+    measureViewport()
   })
 }
 
 // Multi-select for batch chart viewing.
 const selectedKeys = ref<Set<string>>(new Set())
 
-const selectedItems = computed(() => items.value.filter(isSelected))
+// Client-side view over the loaded type: group filter (cached member codes) +
+// streak range, then sort by the selected timeframe's streak (nulls last),
+// mirroring the old server behaviour. No network on sort/filter/group change.
+const displayItems = computed<TrendStateItem[]>(() => {
+  let rows = items.value
+  if (trendGroupFilter.value !== "all") {
+    const codes = groupCodes.value[trendGroupFilter.value]
+    rows = codes ? rows.filter((r) => codes.has(r.code)) : []
+  }
+  const key = STREAK_KEYS[timeframe.value]
+  const lo = minStreak.value
+  const hi = maxStreak.value
+  if (lo !== null || hi !== null) {
+    rows = rows.filter((r) => {
+      const v = r[key] as number | null
+      if (v === null || v === undefined) return false // range drops nulls (as the old SQL did)
+      if (lo !== null && v < lo) return false
+      if (hi !== null && v > hi) return false
+      return true
+    })
+  }
+  const reverse = order.value === "desc"
+  return [...rows].sort((a, b) => {
+    const av = a[key] as number | null
+    const bv = b[key] as number | null
+    const an = av === null || av === undefined
+    const bn = bv === null || bv === undefined
+    if (an && bn) return 0
+    if (an) return 1 // nulls always last
+    if (bn) return -1
+    return reverse ? bv! - av! : av! - bv!
+  })
+})
+
+// Virtualized rendering: only the rows in the viewport are mounted. The row
+// height must sit >= the natural content height (name + code + padding); a ``tr``
+// height is a *minimum*, so a value above the content pins every row to exactly
+// ROW_HEIGHT and keeps the windowing math drift-free.
+const ROW_HEIGHT = 56
+const scrollBox = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewportHeight = ref(600)
+const { visible: visibleRows, padTop, padBottom } = useVirtualRows(
+  displayItems,
+  scrollTop,
+  viewportHeight,
+  ROW_HEIGHT,
+)
+function onTableScroll(e: Event): void {
+  scrollTop.value = (e.target as HTMLElement).scrollTop
+}
+function measureViewport(): void {
+  viewportHeight.value = scrollBox.value?.clientHeight ?? 600
+}
+
+const selectedItems = computed(() => displayItems.value.filter(isSelected))
 
 // Batch chart viewer: a list of items paged through one full-screen chart.
 const batch = ref<{ list: TrendStateItem[]; index: number } | null>(null)
@@ -152,7 +214,7 @@ const failedPreviewItems = computed(() =>
 // Image wall (grid of mini charts). Shows checked items, or all when none checked.
 const showWall = ref(false)
 const wallItems = computed(() =>
-  (selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value).map((item) => ({
+  (selectedKeys.value.size > 0 ? displayItems.value.filter(isSelected) : displayItems.value).map((item) => ({
     code: item.code,
     name: item.name,
     market: marketFor(item),
@@ -253,17 +315,19 @@ const formattedAsOf = computed(() => {
 })
 
 async function load(): Promise<void> {
+  const t = type.value
+  const cached = cache.value[t]
+  if (cached) {
+    items.value = cached
+    asOf.value = cached.length > 0 ? cached[0].as_of : null
+    selectedKeys.value = new Set()
+    return
+  }
   loading.value = true
   error.value = ""
   try {
-    const resp = await listTrendStates({
-      timeframe: timeframe.value,
-      type: type.value,
-      group_id: trendGroupFilter.value === "all" ? undefined : trendGroupFilter.value,
-      min_streak: typeof minStreak.value === "number" ? minStreak.value : undefined,
-      max_streak: typeof maxStreak.value === "number" ? maxStreak.value : undefined,
-      order: order.value,
-    })
+    const resp = await listTrendStates({ type: t })
+    cache.value = { ...cache.value, [t]: resp.results }
     items.value = resp.results
     asOf.value = resp.results.length > 0 ? resp.results[0].as_of : null
     selectedKeys.value = new Set()
@@ -314,6 +378,18 @@ watch(type, async () => {
   await load()
 })
 
+// Fetch a group's member codes once when first selected; the filter is applied
+// client-side against the loaded type (no reload of the big dataset).
+watch(trendGroupFilter, async (gid) => {
+  if (gid === "all" || groupCodes.value[gid]) return
+  try {
+    const insts = await listGroupInstruments(gid)
+    groupCodes.value = { ...groupCodes.value, [gid]: new Set(insts.map((i) => i.code)) }
+  } catch {
+    groupLoadError.value = "加载分组成员失败"
+  }
+})
+
 function sortBy(tf: TrendTimeframe): void {
   if (timeframe.value === tf) {
     order.value = order.value === "desc" ? "asc" : "desc"
@@ -321,8 +397,18 @@ function sortBy(tf: TrendTimeframe): void {
     timeframe.value = tf
     order.value = "desc"
   }
-  void load()
 }
+
+// Re-measure the scroll viewport once the table (re)appears with data, and reset
+// the scroll position so a new dataset starts from the top.
+watch(
+  () => displayItems.value.length,
+  (n, prev) => {
+    if (n > 0 && (prev ?? 0) === 0) void nextTick(measureViewport)
+    if (scrollBox.value) scrollBox.value.scrollTop = 0
+    scrollTop.value = 0
+  },
+)
 
 function keyOf(item: TrendStateItem): string {
   return `${item.type}-${item.code}`
@@ -341,13 +427,13 @@ function toggleSelect(item: TrendStateItem): void {
 }
 
 const allSelected = computed(
-  () => items.value.length > 0 && selectedKeys.value.size === items.value.length,
+  () => displayItems.value.length > 0 && selectedKeys.value.size === displayItems.value.length,
 )
 
 function toggleSelectAll(): void {
   selectedKeys.value = allSelected.value
     ? new Set()
-    : new Set(items.value.map(keyOf))
+    : new Set(displayItems.value.map(keyOf))
 }
 
 function openBatchAssignDialog(): void {
@@ -434,7 +520,7 @@ async function submitBatchAssign(): Promise<void> {
 /** Open the viewer starting at the given item.
  *  Uses checked items if any, otherwise all items in table order. */
 function openKline(item: TrendStateItem): void {
-  const list = selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value
+  const list = selectedKeys.value.size > 0 ? displayItems.value.filter(isSelected) : displayItems.value
   const index = list.indexOf(item)
   batch.value = { list, index: Math.max(0, index) }
 }
@@ -452,6 +538,7 @@ onMounted(() => {
   window.addEventListener("resize", onResize)
   void loadGroups()
   void load()
+  void nextTick(measureViewport)
 })
 
 onBeforeUnmount(() => {
@@ -482,7 +569,6 @@ onBeforeUnmount(() => {
         <select
           v-model="trendGroupFilter"
           class="mt-1 block w-40 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option value="all">全部分组</option>
           <option v-for="group in trendFilterGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
@@ -493,7 +579,6 @@ onBeforeUnmount(() => {
         <select
           v-model="timeframe"
           class="mt-1 block w-28 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option v-for="t in TIMEFRAMES" :key="t.value" :value="t.value">{{ t.label }}</option>
         </select>
@@ -503,7 +588,6 @@ onBeforeUnmount(() => {
         <select
           v-model="order"
           class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option value="desc">连涨优先</option>
           <option value="asc">连跌优先</option>
@@ -516,7 +600,6 @@ onBeforeUnmount(() => {
           type="number"
           placeholder="不限"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <label class="block text-sm">
@@ -526,7 +609,6 @@ onBeforeUnmount(() => {
           type="number"
           placeholder="不限"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <button
@@ -539,7 +621,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="rounded border border-blue-600 px-3 py-2 text-sm font-medium text-blue-600 enabled:hover:bg-blue-50 disabled:opacity-40"
-        :disabled="items.length === 0"
+        :disabled="displayItems.length === 0"
         @click="showWall = true"
       >
         图片墙{{ selectedKeys.size > 0 ? `（${selectedKeys.size}）` : "" }}
@@ -552,7 +634,7 @@ onBeforeUnmount(() => {
       >
         批量入组（{{ selectedItems.length }}）
       </button>
-      <span class="ml-auto text-xs text-gray-400">共 {{ items.length }} 条</span>
+      <span class="ml-auto text-xs text-gray-400">共 {{ displayItems.length }} 条</span>
     </section>
 
     <p v-if="groupLoadError" class="mb-4 rounded bg-amber-50 px-3 py-2 text-sm text-amber-700">
@@ -590,9 +672,14 @@ onBeforeUnmount(() => {
     <p v-else-if="items.length === 0" class="text-sm text-gray-500">
       暂无数据。请确认 trend_streak_scan 任务已运行。
     </p>
-    <div v-else class="overflow-x-auto rounded-lg border border-gray-200">
+    <div
+      v-else
+      ref="scrollBox"
+      class="max-h-[70vh] overflow-auto rounded-lg border border-gray-200"
+      @scroll="onTableScroll"
+    >
       <table class="w-full text-left text-sm">
-        <thead class="bg-gray-50 text-xs text-gray-500">
+        <thead class="sticky top-0 z-10 bg-gray-50 text-xs text-gray-500">
           <tr>
             <th class="w-10 px-3 py-2 text-center">
               <input
@@ -618,11 +705,15 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody>
+          <tr v-if="padTop > 0" :style="{ height: padTop + 'px' }">
+            <td :colspan="TIMEFRAMES.length + 2"></td>
+          </tr>
           <tr
-            v-for="item in items"
+            v-for="item in visibleRows"
             :key="`${item.type}-${item.code}`"
             class="cursor-pointer border-t border-gray-100 hover:bg-gray-50"
             :class="isSelected(item) ? 'bg-blue-50/40' : ''"
+            :style="{ height: ROW_HEIGHT + 'px' }"
             @click="openKline(item)"
           >
             <td class="w-10 px-3 py-2 text-center" @click.stop>
@@ -651,6 +742,9 @@ onBeforeUnmount(() => {
             >
               {{ streakText(streakValue(item, t.value)) }}
             </td>
+          </tr>
+          <tr v-if="padBottom > 0" :style="{ height: padBottom + 'px' }">
+            <td :colspan="TIMEFRAMES.length + 2"></td>
           </tr>
         </tbody>
       </table>

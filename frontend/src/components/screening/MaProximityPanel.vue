@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import {
   type MaProximityItem,
@@ -19,6 +19,7 @@ import {
 import KlineModal from "../../components/chart/KlineModal.vue"
 import KlineGridModal from "../../components/chart/KlineGridModal.vue"
 import { futuresMarket } from "../../utils/futures"
+import { useVirtualRows } from "../../composables/useVirtualRows"
 
 /**
  * Resolve the K-line routing domain for a row. Futures must be pinned to their
@@ -70,6 +71,9 @@ const loading = ref(false)
 const error = ref("")
 const items = ref<MaProximityItem[]>([])
 const asOf = ref<string | null>(null)
+// One fetch per (type, timeframe), cached client-side; target/band/side/angle/
+// order are applied client-side, so only a type/timeframe change hits the network.
+const cache = ref<Record<string, MaProximityItem[]>>({})
 
 const groups = ref<Group[]>([])
 const groupLoadError = ref("")
@@ -96,13 +100,70 @@ function onResize(): void {
   resizeRaf = requestAnimationFrame(() => {
     resizeRaf = 0
     updatePreviewItemLimit()
+    measureViewport()
   })
 }
 
 // Multi-select for batch chart viewing.
 const selectedKeys = ref<Set<string>>(new Set())
 
-const selectedItems = computed(() => items.value.filter(isSelected))
+// Client-side view over the loaded (type, timeframe): apply side/band/conv/angle
+// filters and order by |dist|, mirroring the old server behaviour. The target
+// (ma20/ma60) selects which columns the filters read. No network on change.
+const displayItems = computed<MaProximityItem[]>(() => {
+  let rows = items.value
+  if (side.value === "above") rows = rows.filter((r) => { const d = distValue(r); return d !== null && d > 0 })
+  else if (side.value === "below") rows = rows.filter((r) => { const d = distValue(r); return d !== null && d < 0 })
+  if (band.value !== null) {
+    const b = band.value
+    rows = rows.filter((r) => { const d = distValue(r); return d !== null && Math.abs(d) <= b })
+  }
+  if (minConv.value !== null) {
+    const c = minConv.value
+    rows = rows.filter((r) => convValue(r) >= c)
+  }
+  if (minAngle.value !== null) {
+    const a = minAngle.value
+    rows = rows.filter((r) => { const g = angleValue(r); return g !== null && g >= a })
+  }
+  if (maxAngle.value !== null) {
+    const a = maxAngle.value
+    rows = rows.filter((r) => { const g = angleValue(r); return g !== null && g <= a })
+  }
+  const asc = order.value === "asc"
+  return [...rows].sort((x, y) => {
+    const dx = distValue(x)
+    const dy = distValue(y)
+    const nx = dx === null || dx === undefined
+    const ny = dy === null || dy === undefined
+    if (nx && ny) return 0
+    if (nx) return 1 // nulls last
+    if (ny) return -1
+    return asc ? Math.abs(dx!) - Math.abs(dy!) : Math.abs(dy!) - Math.abs(dx!)
+  })
+})
+
+// Virtualized rendering: only the rows in the viewport are mounted. ROW_HEIGHT
+// must be >= the natural row content height (a ``tr`` height is a minimum), so it
+// pins every row exactly and keeps the windowing math drift-free.
+const ROW_HEIGHT = 56
+const scrollBox = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewportHeight = ref(600)
+const { visible: visibleRows, padTop, padBottom } = useVirtualRows(
+  displayItems,
+  scrollTop,
+  viewportHeight,
+  ROW_HEIGHT,
+)
+function onTableScroll(e: Event): void {
+  scrollTop.value = (e.target as HTMLElement).scrollTop
+}
+function measureViewport(): void {
+  viewportHeight.value = scrollBox.value?.clientHeight ?? 600
+}
+
+const selectedItems = computed(() => displayItems.value.filter(isSelected))
 
 // Batch chart viewer: a list of items paged through one full-screen chart.
 const batch = ref<{ list: MaProximityItem[]; index: number } | null>(null)
@@ -135,7 +196,7 @@ const failedPreviewItems = computed(() =>
 // Image wall (grid of mini charts). Shows checked items, or all when none checked.
 const showWall = ref(false)
 const wallItems = computed(() =>
-  (selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value).map((item) => ({
+  (selectedKeys.value.size > 0 ? displayItems.value.filter(isSelected) : displayItems.value).map((item) => ({
     code: item.code,
     name: item.name,
     market: marketFor(item),
@@ -185,20 +246,19 @@ const formattedAsOf = computed(() => {
 })
 
 async function load(): Promise<void> {
+  const key = `${type.value}:${timeframe.value}`
+  const cached = cache.value[key]
+  if (cached) {
+    items.value = cached
+    asOf.value = cached.length > 0 ? cached[0].as_of : null
+    selectedKeys.value = new Set()
+    return
+  }
   loading.value = true
   error.value = ""
   try {
-    const resp = await listMaProximityStates({
-      timeframe: timeframe.value,
-      target: target.value,
-      type: type.value,
-      band: typeof band.value === "number" ? band.value : undefined,
-      min_conv: typeof minConv.value === "number" ? minConv.value : undefined,
-      min_angle: typeof minAngle.value === "number" ? minAngle.value : undefined,
-      max_angle: typeof maxAngle.value === "number" ? maxAngle.value : undefined,
-      side: side.value,
-      order: order.value,
-    })
+    const resp = await listMaProximityStates({ type: type.value, timeframe: timeframe.value })
+    cache.value = { ...cache.value, [key]: resp.results }
     items.value = resp.results
     asOf.value = resp.results.length > 0 ? resp.results[0].as_of : null
     selectedKeys.value = new Set()
@@ -246,6 +306,22 @@ watch(type, async () => {
   await load()
 })
 
+// Timeframe selects which stored rows exist, so it triggers a (cached) reload;
+// target/band/side/angle/order are client-side only.
+watch(timeframe, () => {
+  void load()
+})
+
+// Re-measure the scroll viewport once data appears and reset scroll to the top.
+watch(
+  () => displayItems.value.length,
+  (n, prev) => {
+    if (n > 0 && (prev ?? 0) === 0) void nextTick(measureViewport)
+    if (scrollBox.value) scrollBox.value.scrollTop = 0
+    scrollTop.value = 0
+  },
+)
+
 function keyOf(item: MaProximityItem): string {
   return `${item.type}-${item.code}`
 }
@@ -263,13 +339,13 @@ function toggleSelect(item: MaProximityItem): void {
 }
 
 const allSelected = computed(
-  () => items.value.length > 0 && selectedKeys.value.size === items.value.length,
+  () => displayItems.value.length > 0 && selectedKeys.value.size === displayItems.value.length,
 )
 
 function toggleSelectAll(): void {
   selectedKeys.value = allSelected.value
     ? new Set()
-    : new Set(items.value.map(keyOf))
+    : new Set(displayItems.value.map(keyOf))
 }
 
 function openBatchAssignDialog(): void {
@@ -356,7 +432,7 @@ async function submitBatchAssign(): Promise<void> {
 /** Open the viewer starting at the given item.
  *  Uses checked items if any, otherwise all items in table order. */
 function openKline(item: MaProximityItem): void {
-  const list = selectedKeys.value.size > 0 ? items.value.filter(isSelected) : items.value
+  const list = selectedKeys.value.size > 0 ? displayItems.value.filter(isSelected) : displayItems.value
   const index = list.indexOf(item)
   batch.value = { list, index: Math.max(0, index) }
 }
@@ -374,6 +450,7 @@ onMounted(() => {
   window.addEventListener("resize", onResize)
   void loadGroups()
   void load()
+  void nextTick(measureViewport)
 })
 
 onBeforeUnmount(() => {
@@ -404,7 +481,6 @@ onBeforeUnmount(() => {
         <select
           v-model="timeframe"
           class="mt-1 block w-28 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option v-for="t in TIMEFRAMES" :key="t.value" :value="t.value">{{ t.label }}</option>
         </select>
@@ -414,7 +490,6 @@ onBeforeUnmount(() => {
         <select
           v-model="target"
           class="mt-1 block w-28 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option v-for="t in TARGETS" :key="t.value" :value="t.value">{{ t.label }}</option>
         </select>
@@ -424,7 +499,6 @@ onBeforeUnmount(() => {
         <select
           v-model="side"
           class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option v-for="s in SIDES" :key="s.value" :value="s.value">{{ s.label }}</option>
         </select>
@@ -434,7 +508,6 @@ onBeforeUnmount(() => {
         <select
           v-model="order"
           class="mt-1 block w-32 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         >
           <option value="asc">偏离最小优先</option>
           <option value="desc">偏离最大优先</option>
@@ -448,7 +521,6 @@ onBeforeUnmount(() => {
           step="0.1"
           placeholder="不限(%)"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <label class="block text-sm">
@@ -458,7 +530,6 @@ onBeforeUnmount(() => {
           type="number"
           placeholder="不限(bar)"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <label class="block text-sm">
@@ -469,7 +540,6 @@ onBeforeUnmount(() => {
           step="0.1"
           placeholder="不限(°)"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <label class="block text-sm">
@@ -480,7 +550,6 @@ onBeforeUnmount(() => {
           step="0.1"
           placeholder="不限(°)"
           class="mt-1 block w-24 rounded border border-gray-300 px-3 py-2 text-sm"
-          @change="load"
         />
       </label>
       <button
@@ -493,7 +562,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="rounded border border-blue-600 px-3 py-2 text-sm font-medium text-blue-600 enabled:hover:bg-blue-50 disabled:opacity-40"
-        :disabled="items.length === 0"
+        :disabled="displayItems.length === 0"
         @click="showWall = true"
       >
         图片墙{{ selectedKeys.size > 0 ? `（${selectedKeys.size}）` : "" }}
@@ -506,7 +575,7 @@ onBeforeUnmount(() => {
       >
         批量入组（{{ selectedItems.length }}）
       </button>
-      <span class="ml-auto text-xs text-gray-400">共 {{ items.length }} 条</span>
+      <span class="ml-auto text-xs text-gray-400">共 {{ displayItems.length }} 条</span>
     </section>
 
     <p v-if="groupLoadError" class="mb-4 rounded bg-amber-50 px-3 py-2 text-sm text-amber-700">
@@ -544,9 +613,14 @@ onBeforeUnmount(() => {
     <p v-else-if="items.length === 0" class="text-sm text-gray-500">
       暂无数据。请确认 ma_proximity_scan 任务已运行。
     </p>
-    <div v-else class="overflow-x-auto rounded-lg border border-gray-200">
+    <div
+      v-else
+      ref="scrollBox"
+      class="max-h-[70vh] overflow-auto rounded-lg border border-gray-200"
+      @scroll="onTableScroll"
+    >
       <table class="w-full text-left text-sm">
-        <thead class="bg-gray-50 text-xs text-gray-500">
+        <thead class="sticky top-0 z-10 bg-gray-50 text-xs text-gray-500">
           <tr>
             <th class="w-10 px-3 py-2 text-center">
               <input
@@ -581,11 +655,15 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody>
+          <tr v-if="padTop > 0" :style="{ height: padTop + 'px' }">
+            <td colspan="7"></td>
+          </tr>
           <tr
-            v-for="item in items"
+            v-for="item in visibleRows"
             :key="`${item.type}-${item.code}`"
             class="cursor-pointer border-t border-gray-100 hover:bg-gray-50"
             :class="isSelected(item) ? 'bg-blue-50/40' : ''"
+            :style="{ height: ROW_HEIGHT + 'px' }"
             @click="openKline(item)"
           >
             <td class="w-10 px-3 py-2 text-center" @click.stop>
@@ -609,6 +687,9 @@ onBeforeUnmount(() => {
             <td class="px-3 py-2 text-right font-mono" :class="numColor(angleValue(item))">
               {{ fmt(angleValue(item)) }}°
             </td>
+          </tr>
+          <tr v-if="padBottom > 0" :style="{ height: padBottom + 'px' }">
+            <td colspan="7"></td>
           </tr>
         </tbody>
       </table>

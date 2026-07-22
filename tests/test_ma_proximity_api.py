@@ -85,80 +85,28 @@ def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
-def test_list_orders_by_abs_dist_and_enriches_name(seed):
+def test_list_returns_full_set_and_enriches_name(seed):
+    # No target/band/side/angle/order params: the endpoint returns the full set
+    # for one (type, timeframe); the hit definition is applied client-side now.
     resp = client.get("/api/v1/ma-proximity-states?timeframe=1d", headers=auth_headers())
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["timeframe"] == "1d"
-    assert body["target"] == "ma20"
-    codes = [r["code"] for r in body["results"]]
-    # |0.5| < |-0.8| < |3.0|  -> closest to the MA first.
-    assert codes == ["000001", "300001", "600519"]
+    assert "target" not in body
+    codes = {r["code"] for r in body["results"]}
+    assert codes == {"000001", "300001", "600519"}
     by_code = {r["code"]: r for r in body["results"]}
     assert by_code["000001"]["name"] == "平安银行"
     assert by_code["600519"]["name"] == "600519"  # untracked -> code fallback
-
-
-def test_filter_band(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&band=1.0", headers=auth_headers()
-    )
-    assert resp.status_code == 200, resp.text
-    assert {r["code"] for r in resp.json()["results"]} == {"000001", "300001"}
-
-
-def test_filter_side_above(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&side=above", headers=auth_headers()
-    )
-    assert resp.status_code == 200, resp.text
-    assert {r["code"] for r in resp.json()["results"]} == {"000001", "600519"}
-
-
-def test_filter_min_angle_rising(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&min_angle=5", headers=auth_headers()
-    )
-    assert resp.status_code == 200, resp.text
-    assert {r["code"] for r in resp.json()["results"]} == {"000001", "600519"}
-
-
-def test_filter_max_angle_falling(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&max_angle=-5", headers=auth_headers()
-    )
-    assert resp.status_code == 200, resp.text
-    assert {r["code"] for r in resp.json()["results"]} == {"300001"}
-
-
-def test_filter_combined_pullback_buy_setup(seed):
-    # 顺势回踩买点:在 MA 上方 + 贴近 + MA 向上 + 持续收敛。
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&side=above&band=1&min_angle=5&min_conv=2",
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    assert {r["code"] for r in resp.json()["results"]} == {"000001"}
-
-
-def test_filter_target_ma60(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?timeframe=1d&target=ma60", headers=auth_headers()
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["target"] == "ma60"
+    # Full row payload preserved (both MA targets' fields kept for client filtering).
+    assert "dist_ma20" in by_code["000001"]
+    assert "dist_ma60" in by_code["000001"]
+    assert "ma60_angle" in by_code["000001"]
 
 
 def test_unknown_timeframe_is_422(seed):
     resp = client.get(
         "/api/v1/ma-proximity-states?timeframe=9d", headers=auth_headers()
-    )
-    assert resp.status_code == 422, resp.text
-
-
-def test_unknown_target_is_422(seed):
-    resp = client.get(
-        "/api/v1/ma-proximity-states?target=ma30", headers=auth_headers()
     )
     assert resp.status_code == 422, resp.text
 
