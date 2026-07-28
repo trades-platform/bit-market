@@ -163,6 +163,9 @@ const ROW_HEIGHT = 56
 const scrollBox = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewportHeight = ref(600)
+// Max height of the scroll box: fill from its top down to near the viewport
+// bottom so the page below isn't left blank. Recomputed on mount/resize/reload.
+const boxMaxHeight = ref(600)
 const { visible: visibleRows, padTop, padBottom } = useVirtualRows(
   displayItems,
   scrollTop,
@@ -173,7 +176,15 @@ function onTableScroll(e: Event): void {
   scrollTop.value = (e.target as HTMLElement).scrollTop
 }
 function measureViewport(): void {
-  viewportHeight.value = scrollBox.value?.clientHeight ?? 600
+  const el = scrollBox.value
+  const top = el ? el.getBoundingClientRect().top : 160
+  // Fill down to the bottom of the scrollable <main> (its height is the visible
+  // app height, see utils/appHeight.ts), less a margin for its bottom padding,
+  // so the page below the table isn't left blank. visualViewport matches the
+  // truly-visible height on mobile WebViews where innerHeight overcounts.
+  const appHeight = window.visualViewport?.height ?? window.innerHeight
+  boxMaxHeight.value = Math.max(280, Math.round(appHeight - top - 24))
+  viewportHeight.value = boxMaxHeight.value
 }
 
 const selectedItems = computed(() => displayItems.value.filter(isSelected))
@@ -409,6 +420,10 @@ watch(
     scrollTop.value = 0
   },
 )
+
+// Banners above the table (errors / batch-assign result) shift its top, so
+// re-measure the fill height when they toggle to keep it flush with the page.
+watch([error, groupLoadError, batchAssignResult], () => void nextTick(measureViewport))
 
 function keyOf(item: TrendStateItem): string {
   return `${item.type}-${item.code}`
@@ -675,7 +690,8 @@ onBeforeUnmount(() => {
     <div
       v-else
       ref="scrollBox"
-      class="max-h-[70vh] overflow-auto rounded-lg border border-gray-200"
+      class="overflow-auto rounded-lg border border-gray-200"
+      :style="{ maxHeight: boxMaxHeight + 'px' }"
       @scroll="onTableScroll"
     >
       <table class="w-full text-left text-sm">
