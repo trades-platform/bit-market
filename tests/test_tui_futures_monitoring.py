@@ -3,9 +3,11 @@
 These exercise the futures-specific seams without a TTY or a live gateway:
 
 * :func:`tui.realtime_nanhua._normalize` maps a raw push onto the common quote
-  shape, always preferring ``rt.last`` over the unreliable top-level ``close``
-  and never surfacing ``preClose`` (futures change references the previous
-  settlement).
+  shape, always preferring the realtime ``last`` over the unreliable top-level
+  ``close`` and never surfacing ``preClose`` (futures change references the
+  previous settlement).
+* :func:`tui.realtime_nanhua._merge_rt_fields` lifts the realtime price fields
+  the SDK strips (``last`` / ``updown`` / ``updownRate``) back into the push.
 * :meth:`NanhuaRealtimeFeed.set_symbols` reconciles the subscription set with a
   minimal subscribe/unsubscribe diff.
 * Selection resolves futures with their identity code.
@@ -26,7 +28,7 @@ import tui.app as appmod
 from tui.app import PortfolioApp
 from tui.config import TuiConfig
 from tui.realtime import RealtimeFeed
-from tui.realtime_nanhua import NanhuaRealtimeFeed, _normalize
+from tui.realtime_nanhua import NanhuaRealtimeFeed, _merge_rt_fields, _normalize
 from tui.selection import WatchItem, realtime_code, supported_items
 from tui.models import Instrument
 
@@ -35,12 +37,23 @@ from tui.models import Instrument
 # _normalize
 # --------------------------------------------------------------------------- #
 def _push(code="au2608", *, last=4749.158, updown=26.458, rate=0.56, close=0.0):
-    """A raw nanhua push mirroring the live gateway shape."""
-    rt = SimpleNamespace(last=last, updown=updown, updownRate=rate)
-    return {"code": code, "close": close, "preClose": 4716.695, "rt": rt}
+    """A raw nanhua push after :func:`_merge_rt_fields` lifts the ``rt`` fields.
+
+    The live gateway pushes ``last`` / ``updown`` / ``updownRate`` inside a
+    stripped ``rt`` submessage; the patched SDK re-exposes them as flat keys,
+    which is the shape ``_normalize`` consumes.
+    """
+    return {
+        "code": code,
+        "close": close,
+        "preClose": 4716.695,
+        "last": last,
+        "updown": updown,
+        "updownRate": rate,
+    }
 
 
-def test_normalize_uses_rt_last_not_close():
+def test_normalize_uses_last_not_close():
     quote = _normalize(_push())
     assert quote == {
         "symbol": "au2608",
@@ -60,19 +73,101 @@ def test_normalize_omits_prev_close():
 
 
 def test_normalize_missing_code_returns_none():
-    assert _normalize({"close": 1.0, "rt": SimpleNamespace(last=1.0)}) is None
-    assert _normalize({"code": "", "rt": None}) is None
+    assert _normalize({"close": 1.0, "last": 1.0}) is None
+    assert _normalize({"code": "", "last": 1.0}) is None
 
 
 def test_normalize_missing_fields_blank():
-    # A push with no rt payload yields blanks rather than crashing the stream.
-    quote = _normalize({"code": "IF8888", "rt": None})
+    # A push with no rt-derived fields yields blanks rather than crashing.
+    quote = _normalize({"code": "IF8888"})
     assert quote == {
         "symbol": "IF8888",
         "last_price": None,
         "change": None,
         "change_pct": None,
     }
+
+
+def test_normalize_falls_back_to_close_when_rt_absent():
+    # When the push has no realtime ``last`` (rt genuinely absent, e.g. a settled
+    # off-hours snapshot), the last price is sourced from the top-level ``close``.
+    quote = _normalize({"code": "rb2610", "close": 3125.0, "preClose": 3100.0})
+    assert quote["symbol"] == "rb2610"
+    assert quote["last_price"] == 3125.0
+    # No ``rt`` means no settlement-referenced delta is recoverable -> blanks.
+    assert quote["change"] is None
+    assert quote["change_pct"] is None
+
+
+def test_normalize_treats_zero_close_as_blank():
+    # Off-hours ``close`` is 0.0; that must not surface as a bogus zero last.
+    quote = _normalize({"code": "rb2610", "close": 0.0})
+    assert quote["last_price"] is None
+
+
+def test_normalize_treats_zero_last_as_blank_falls_back_to_close():
+    # Pre-open ``last`` can be 0.0; treat it as no reading and use ``close``.
+    quote = _normalize({"code": "rb2610", "last": 0.0, "close": 3100.0})
+    assert quote["last_price"] == 3100.0
+
+
+# --------------------------------------------------------------------------- #
+# _merge_rt_fields (restores what the SDK strips)
+# --------------------------------------------------------------------------- #
+def _field(**rt):
+    """A fake QuotationField exposing a populated ``rt`` submessage."""
+    return SimpleNamespace(
+        HasField=lambda name: name == "rt" and bool(rt),
+        rt=SimpleNamespace(**rt),
+    )
+
+
+def test_merge_rt_fields_lifts_last_and_change():
+    # rt also carries ``average`` (VWAP), but only the consumed fields are lifted.
+    field = _field(last=3080.0, updown=7.0, updownRate=0.227, average=3080.7)
+    data = _merge_rt_fields({"code": "rb2610", "close": 0.0}, field)
+    assert data["last"] == 3080.0
+    assert data["updown"] == 7.0
+    assert data["updownRate"] == 0.227
+    assert "average" not in data
+
+
+def test_merge_rt_fields_noop_without_rt():
+    # Historical K-line bars carry no ``rt`` -> nothing added, no crash.
+    field = SimpleNamespace(HasField=lambda name: False)
+    data = _merge_rt_fields({"code": "rb2610", "close": 3100.0}, field)
+    assert "last" not in data
+    assert data == {"code": "rb2610", "close": 3100.0}
+
+
+def test_merge_rt_fields_tolerates_plain_dict():
+    # A field object without ``HasField`` must not break dispatch.
+    data = _merge_rt_fields({"code": "rb2610"}, object())
+    assert data == {"code": "rb2610"}
+
+
+def test_patch_quotation_dict_wraps_both_modules_idempotently():
+    # The wrapper must land on both the queries source and the client namespace
+    # (``_dispatch`` resolves the name it imported), and reapplying is a no-op.
+    from nanhua import client as nclient
+    from nanhua import queries as nqueries
+
+    from tui.realtime_nanhua import _patch_quotation_dict
+
+    saved_q = nqueries.quotation_field_to_dict
+    saved_c = nclient.quotation_field_to_dict
+    try:
+        _patch_quotation_dict()
+        wrapped = nqueries.quotation_field_to_dict
+        assert wrapped is nclient.quotation_field_to_dict
+        assert getattr(wrapped, "_bitmarket_rt_merged", False) is True
+
+        _patch_quotation_dict()  # idempotent: does not double-wrap
+        assert nqueries.quotation_field_to_dict is wrapped
+    finally:
+        # Keep the test hermetic: don't leave the SDK module globals mutated.
+        nqueries.quotation_field_to_dict = saved_q
+        nclient.quotation_field_to_dict = saved_c
 
 
 # --------------------------------------------------------------------------- #
@@ -83,7 +178,7 @@ class _FakeNanhuaClient:
         self.subscribed: list[str] = []
         self.unsubscribed: list[str] = []
 
-    def subscribe(self, codes, freq, cb):  # noqa: ARG002 - signature parity
+    def subscribe(self, codes, cb):  # noqa: ARG002 - signature parity
         self.subscribed.append(list(codes))
 
     def unsubscribe(self, codes):
@@ -95,7 +190,6 @@ async def test_set_symbols_reconciles_with_diff():
     feed = NanhuaRealtimeFeed(on_quote=lambda q: None)
     client = _FakeNanhuaClient()
     feed._client = client
-    feed._freq = 0
 
     await feed.set_symbols(["au2608", "IF8888"])
     assert client.subscribed == [["IF8888", "au2608"]]  # sorted add
