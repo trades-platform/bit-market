@@ -343,7 +343,9 @@ async def test_agent_runs_tool_then_streams(monkeypatch):
 
     fake = FakeModel()
     monkeypatch.setattr(
-        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: fake
+        graph_mod,
+        "make_chat_model",
+        lambda provider, *, max_tokens, tools=None, stream_usage=False, max_retries=6: fake,
     )
 
     cache = MarketDataCache.__new__(MarketDataCache)

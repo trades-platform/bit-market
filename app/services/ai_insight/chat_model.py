@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 OPENAI = "openai"
 ANTHROPIC = "anthropic"
 
+#: Retries for transient provider failures (HTTP 429 rate limits, 5xx, dropped
+#: connections). The OpenAI/Anthropic SDKs back off exponentially and honor any
+#: ``Retry-After`` header, so a higher ceiling lets a burst of tool-calling rounds
+#: ride out a per-minute rate limit instead of surfacing ``RateLimitError`` to the
+#: user. The SDK defaults (2) are too few for the graph's multi-call analysis.
+_MAX_RETRIES = 6
+
 #: Scope tools are only relevant when the question is about the user's own
 #: holdings / groups; the planner drops them otherwise.
 _SCOPE_TOOLS = {"list_groups", "list_holdings"}
@@ -38,12 +45,15 @@ def make_chat_model(
     max_tokens: int,
     tools: list[dict] | None = None,
     stream_usage: bool = False,
+    max_retries: int = _MAX_RETRIES,
 ) -> Any:
     """Build a LangChain chat model for ``provider``; bind ``tools`` when given.
 
     ``stream_usage`` asks OpenAI-compatible providers to include token usage in
-    streamed responses (ChatAnthropic already reports it). Raises ``ValueError``
-    for an unsupported protocol so the caller can surface a clear error.
+    streamed responses (ChatAnthropic already reports it). ``max_retries`` bounds
+    the SDK's automatic backoff on transient failures (rate limits / 5xx). Raises
+    ``ValueError`` for an unsupported protocol so the caller can surface a clear
+    error.
     """
     common = dict(
         model=provider.model,
@@ -51,6 +61,7 @@ def make_chat_model(
         api_key=provider.api_key,
         temperature=provider.temperature,
         max_tokens=max_tokens,
+        max_retries=max_retries,
     )
     if provider.protocol == ANTHROPIC:
         model: Any = ChatAnthropic(**common)

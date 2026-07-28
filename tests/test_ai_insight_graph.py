@@ -65,6 +65,16 @@ def test_factory_unsupported_protocol_raises():
         make_chat_model(_provider("gemini"), max_tokens=512)
 
 
+def test_factory_sets_max_retries_for_rate_limit_resilience():
+    # Both protocols must retry transient 429s with backoff rather than surfacing
+    # RateLimitError on the first throttle during the graph's multi-call analysis.
+    from app.services.ai_insight.chat_model import _MAX_RETRIES
+
+    assert _MAX_RETRIES > 2
+    assert make_chat_model(_provider("openai"), max_tokens=512).max_retries == _MAX_RETRIES
+    assert make_chat_model(_provider("anthropic"), max_tokens=512).max_retries == _MAX_RETRIES
+
+
 def test_planner_subsets_scope_tools():
     all_names = {s.name for s in tool_specs()}
     generic = {s.name for s in select_tools("分析下这几只票的趋势", tool_specs())}
@@ -96,7 +106,9 @@ class _RoutingModel:
 
 async def _run(monkeypatch, *, mode, model):
     monkeypatch.setattr(
-        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: model
+        graph_mod,
+        "make_chat_model",
+        lambda provider, *, max_tokens, tools=None, stream_usage=False, max_retries=6: model,
     )
     return [
         e
@@ -131,7 +143,9 @@ async def test_missing_mode_defaults_quick(monkeypatch):
     # run_agent's mode default is quick; omit it entirely.
     model = _RoutingModel()
     monkeypatch.setattr(
-        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: model
+        graph_mod,
+        "make_chat_model",
+        lambda provider, *, max_tokens, tools=None, stream_usage=False, max_retries=6: model,
     )
     events = [
         e
@@ -147,6 +161,34 @@ async def test_missing_mode_defaults_quick(monkeypatch):
     ]
     phases = [e["data"].get("phase") for e in events if e["event"] == "status"]
     assert "reviewing" not in phases
+
+
+async def test_run_agent_threads_max_retries_to_model(monkeypatch):
+    # A custom max_retries must flow run_agent -> build_graph -> make_chat_model.
+    captured: dict = {}
+
+    def fake_make_chat_model(
+        provider, *, max_tokens, tools=None, stream_usage=False, max_retries=6
+    ):
+        captured["max_retries"] = max_retries
+        return _RoutingModel()
+
+    monkeypatch.setattr(graph_mod, "make_chat_model", fake_make_chat_model)
+    events = [
+        e
+        async for e in agent_mod.run_agent(
+            provider=_provider("openai"),
+            owned={"510300": "沪深300"},
+            cache=_cache(),
+            messages=[{"role": "user", "content": "分析"}],
+            max_tool_rounds=2,
+            tool_timeout=5.0,
+            max_tokens=512,
+            max_retries=9,
+        )
+    ]
+    assert captured["max_retries"] == 9
+    assert events[-1]["event"] == "done"
 
 
 # --- SSE mapping ----------------------------------------------------------
@@ -257,6 +299,47 @@ async def test_runtime_error_yields_error_event(monkeypatch):
 
     events = await _run(monkeypatch, mode="quick", model=Boom())
     assert any(e["event"] == "error" for e in events)
+    assert all(e["event"] != "done" for e in events)
+
+
+def test_error_event_message_maps_rate_limit_to_friendly_text():
+    # Detected by class name...
+    class RateLimitError(Exception):
+        pass
+
+    msg = agent_mod._error_event_message(RateLimitError("429 Too Many Requests"))
+    assert "频率超限" in msg
+    assert "RateLimitError" not in msg
+
+    # ...and by status_code 429 even under a different name and wrapped in a cause.
+    class ProviderError(Exception):
+        status_code = 429
+
+    wrapped = RuntimeError("boom")
+    wrapped.__cause__ = ProviderError("rate limited")
+    assert "频率超限" in agent_mod._error_event_message(wrapped)
+
+    # A generic error keeps its class name so unrelated failures stay diagnosable.
+    assert agent_mod._error_event_message(RuntimeError("down")) == "分析失败: RuntimeError"
+
+
+async def test_rate_limit_error_yields_friendly_event(monkeypatch):
+    class RateLimitError(Exception):
+        status_code = 429
+
+    class Throttled:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RateLimitError("429 Too Many Requests")
+
+        async def astream(self, messages):
+            yield AIMessageChunk(content="")
+
+    events = await _run(monkeypatch, mode="quick", model=Throttled())
+    error = next(e for e in events if e["event"] == "error")
+    assert "频率超限" in error["data"]["message"]
     assert all(e["event"] != "done" for e in events)
 
 

@@ -27,6 +27,13 @@ class AiSettings(Base):
     max_tokens: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("4096")
     )
+    # Retries for transient provider failures (HTTP 429 rate limits, 5xx, dropped
+    # connections). The provider SDKs back off exponentially and honor any
+    # Retry-After header, so a higher value rides out per-minute rate limits
+    # instead of surfacing RateLimitError during the multi-call analysis.
+    max_retries: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("6")
+    )
     # Per-request tool budgets (applied across the whole analysis request, in
     # addition to per-call limits). When any is exhausted the agent stops calling
     # tools and answers from the data already gathered.

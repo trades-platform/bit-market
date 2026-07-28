@@ -126,6 +126,7 @@ async def ai_analysis(
             max_codes_across_calls=settings.max_codes_across_calls,
             tool_wall_clock_seconds=float(settings.tool_wall_clock_seconds),
             mode=conversation.mode,
+            max_retries=settings.max_retries,
         ):
             if event["event"] == "token":
                 answer_parts.append(str(event["data"].get("text", "")))

@@ -283,6 +283,7 @@ const settingsForm = reactive<AiSettings>({
   tool_timeout_seconds: 20,
   max_instruments: 25,
   max_tokens: 4096,
+  max_retries: 6,
   updated_at: null,
 })
 const settingsLoading = ref(false)
@@ -314,6 +315,7 @@ async function saveSettings(): Promise<void> {
         tool_timeout_seconds: settingsForm.tool_timeout_seconds,
         max_instruments: settingsForm.max_instruments,
         max_tokens: settingsForm.max_tokens,
+        max_retries: settingsForm.max_retries,
       }),
     )
     settingsSaved.value = true
@@ -690,6 +692,17 @@ onMounted(() => {
             class="rounded border border-gray-300 px-2 py-1"
           />
           <span class="mt-1 text-xs text-gray-400">256–32768</span>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="mb-1 text-gray-700">provider 限流重试次数</span>
+          <input
+            v-model.number="settingsForm.max_retries"
+            type="number"
+            min="0"
+            max="10"
+            class="rounded border border-gray-300 px-2 py-1"
+          />
+          <span class="mt-1 text-xs text-gray-400">0–10（遇 429 退避重试）</span>
         </label>
         <div class="flex items-center gap-3 sm:col-span-3">
           <button

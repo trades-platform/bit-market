@@ -22,6 +22,7 @@ class AiSettingsResponse(BaseModel):
     max_total_tool_calls: int
     max_codes_across_calls: int
     tool_wall_clock_seconds: int
+    max_retries: int
     updated_at: datetime | None = None
 
     model_config = {"from_attributes": True}
@@ -35,6 +36,7 @@ class AiSettingsUpdate(BaseModel):
     max_total_tool_calls: int | None = Field(default=None, ge=1, le=500)
     max_codes_across_calls: int | None = Field(default=None, ge=1, le=20000)
     tool_wall_clock_seconds: int | None = Field(default=None, ge=1, le=1800)
+    max_retries: int | None = Field(default=None, ge=0, le=10)
 
 
 @router.get("", response_model=AiSettingsResponse)
@@ -65,5 +67,6 @@ async def write_ai_settings(
         max_total_tool_calls=payload.max_total_tool_calls,
         max_codes_across_calls=payload.max_codes_across_calls,
         tool_wall_clock_seconds=payload.tool_wall_clock_seconds,
+        max_retries=payload.max_retries,
     )
     return AiSettingsResponse.model_validate(settings)

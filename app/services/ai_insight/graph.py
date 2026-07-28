@@ -29,7 +29,12 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
-from app.services.ai_insight.chat_model import make_chat_model, select_tools, tool_schemas
+from app.services.ai_insight.chat_model import (
+    _MAX_RETRIES,
+    make_chat_model,
+    select_tools,
+    tool_schemas,
+)
 from app.services.ai_insight.tools import REGISTRY, ToolContext, ToolError, tool_specs
 
 #: Bounds graph step transitions as a last-resort guard against runaway configs.
@@ -183,13 +188,16 @@ def build_graph(
     max_total_tool_calls: int,
     max_codes_across_calls: int,
     tool_wall_clock_seconds: float,
+    max_retries: int = _MAX_RETRIES,
 ) -> Any:
     """Compile the plan/fetch/synthesize/review/finalize graph for one request."""
     specs = select_tools(question, tool_specs())
     bound_model = make_chat_model(
-        provider, max_tokens=max_tokens, tools=tool_schemas(specs)
+        provider, max_tokens=max_tokens, tools=tool_schemas(specs), max_retries=max_retries
     )
-    plain_model = make_chat_model(provider, max_tokens=max_tokens, stream_usage=True)
+    plain_model = make_chat_model(
+        provider, max_tokens=max_tokens, stream_usage=True, max_retries=max_retries
+    )
     started_at = time.monotonic()
 
     async def _run_tool_calls(

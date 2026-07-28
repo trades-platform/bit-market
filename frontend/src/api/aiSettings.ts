@@ -5,6 +5,7 @@ export interface AiSettings {
   tool_timeout_seconds: number
   max_instruments: number
   max_tokens: number
+  max_retries: number
   updated_at: string | null
 }
 
@@ -13,6 +14,7 @@ export interface AiSettingsUpdate {
   tool_timeout_seconds?: number
   max_instruments?: number
   max_tokens?: number
+  max_retries?: number
 }
 
 export async function getAiSettings(): Promise<AiSettings> {

@@ -372,7 +372,9 @@ async def _run_budget(monkeypatch, *, codes, **budget):
             yield AIMessageChunk(content="结论")
 
     monkeypatch.setattr(
-        graph_mod, "make_chat_model", lambda provider, *, max_tokens, tools=None, stream_usage=False: FakeModel()
+        graph_mod,
+        "make_chat_model",
+        lambda provider, *, max_tokens, tools=None, stream_usage=False, max_retries=6: FakeModel(),
     )
 
     events = [

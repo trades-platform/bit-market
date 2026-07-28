@@ -16,6 +16,7 @@ from langgraph.errors import GraphRecursionError
 
 from app.crud.llm_provider import ResolvedProvider
 from app.services.ai_insight.cache import MarketDataCache
+from app.services.ai_insight.chat_model import _MAX_RETRIES
 from app.services.ai_insight.graph import (
     RECURSION_LIMIT,
     GraphState,
@@ -33,6 +34,25 @@ def _last_user_text(messages: list[dict]) -> str:
     return ""
 
 
+def _error_event_message(exc: BaseException) -> str:
+    """User-facing SSE error text for an unexpected agent failure.
+
+    A provider rate limit (HTTP 429 / ``RateLimitError``) is common and
+    self-correcting, so it gets a clear, actionable Chinese message instead of a
+    raw exception class name. The provider SDKs already retry with backoff, so
+    this only fires once even those retries are exhausted. Walks a short
+    cause/context chain because LangChain may wrap the SDK error.
+    """
+    seen: BaseException | None = exc
+    for _ in range(5):
+        if seen is None:
+            break
+        if type(seen).__name__ == "RateLimitError" or getattr(seen, "status_code", None) == 429:
+            return "请求频率超限（provider 限流），请稍后重试。"
+        seen = seen.__cause__ or seen.__context__
+    return f"分析失败: {type(exc).__name__}"
+
+
 async def run_agent(
     *,
     provider: ResolvedProvider,
@@ -48,6 +68,7 @@ async def run_agent(
     max_codes_across_calls: int = 1_000_000,
     tool_wall_clock_seconds: float = 1e12,
     mode: str = "quick",
+    max_retries: int = _MAX_RETRIES,
 ) -> AsyncIterator[dict]:
     """Drive the analysis graph, yielding structured SSE events.
 
@@ -68,6 +89,7 @@ async def run_agent(
             max_total_tool_calls=max_total_tool_calls,
             max_codes_across_calls=max_codes_across_calls,
             tool_wall_clock_seconds=tool_wall_clock_seconds,
+            max_retries=max_retries,
         )
     except ValueError as exc:
         yield {"event": "error", "data": {"message": str(exc)}}
@@ -105,7 +127,7 @@ async def run_agent(
         # rather than erroring the stream.
         pass
     except Exception as exc:  # defensive: surface as an error event, not a 500.
-        yield {"event": "error", "data": {"message": f"分析失败: {type(exc).__name__}"}}
+        yield {"event": "error", "data": {"message": _error_event_message(exc)}}
         return
 
     yield {

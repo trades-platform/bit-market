@@ -19,6 +19,7 @@ DEFAULT_MAX_TOKENS = 4096
 DEFAULT_MAX_TOTAL_TOOL_CALLS = 40
 DEFAULT_MAX_CODES_ACROSS_CALLS = 500
 DEFAULT_TOOL_WALL_CLOCK_SECONDS = 150
+DEFAULT_MAX_RETRIES = 6
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class AiSettingsValues:
     max_total_tool_calls: int = DEFAULT_MAX_TOTAL_TOOL_CALLS
     max_codes_across_calls: int = DEFAULT_MAX_CODES_ACROSS_CALLS
     tool_wall_clock_seconds: int = DEFAULT_TOOL_WALL_CLOCK_SECONDS
+    max_retries: int = DEFAULT_MAX_RETRIES
 
 
 async def get_ai_settings(session: AsyncSession) -> AiSettings | AiSettingsValues:
@@ -55,6 +57,7 @@ async def update_ai_settings(
     max_total_tool_calls: int | None = None,
     max_codes_across_calls: int | None = None,
     tool_wall_clock_seconds: int | None = None,
+    max_retries: int | None = None,
 ) -> AiSettings:
     """Upsert the singleton settings row, applying any provided fields."""
     row = await session.get(AiSettings, SETTINGS_ID)
@@ -68,6 +71,7 @@ async def update_ai_settings(
             max_total_tool_calls=DEFAULT_MAX_TOTAL_TOOL_CALLS,
             max_codes_across_calls=DEFAULT_MAX_CODES_ACROSS_CALLS,
             tool_wall_clock_seconds=DEFAULT_TOOL_WALL_CLOCK_SECONDS,
+            max_retries=DEFAULT_MAX_RETRIES,
         )
         session.add(row)
 
@@ -85,6 +89,8 @@ async def update_ai_settings(
         row.max_codes_across_calls = max_codes_across_calls
     if tool_wall_clock_seconds is not None:
         row.tool_wall_clock_seconds = tool_wall_clock_seconds
+    if max_retries is not None:
+        row.max_retries = max_retries
 
     await session.commit()
     await session.refresh(row)
