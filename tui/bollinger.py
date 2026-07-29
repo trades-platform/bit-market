@@ -156,25 +156,27 @@ def position_tag(p: float | None) -> str:
 #: %B band colors (discrete bands, not a gradient). Tuned for >=4.5:1 contrast
 #: on Textual's default dark ``$panel`` (#1e1e2e). Semantics mirror the web
 #: screening cells: below the lower band is green, the band's lower half blue,
-#: its upper half orange, and near/over the upper band red. ``_PB_RED_HI`` /
+#: its upper half amber, and near/over the upper band red. The upper-half amber
+#: is a muted dark gold — distinct from the pink-red near the upper band, but
+#: dimmed so it doesn't glare on the dark panel. ``_PB_RED_HI`` /
 #: ``_PB_GREEN_HI`` double as the 扩张↑/↓ band-state arrow colors.
 _PB_GREEN_HI = "#5fd070"  # %B < 0     (broke the lower band)
-_PB_BLUE = "#6cb6ff"      # 0   <= %B < 0.5 (lower half)
-_PB_ORANGE = "#ffa94d"    # 0.5 <= %B < 0.8 (upper half)
-_PB_RED_HI = "#ff6b6b"    # %B >= 0.8  (near/over the upper band)
+_PB_BLUE = "#6cb6ff"      # 0   <= %B < 0.5  (lower half)
+_PB_AMBER = "#c9971b"     # 0.5 <= %B < 0.95 (upper half)
+_PB_RED_HI = "#ff6b6b"    # %B >= 0.95 (near/over the upper band)
 
 
 def percent_b_color(pb: float) -> str:
     """Discrete band color for a Bollinger %B value.
 
-    ``< 0`` (broke the lower band) green, ``0–0.5`` blue, ``0.5–0.8`` orange,
-    ``>= 0.8`` (near/over the upper band) red. Callers render a dim ``-`` for
+    ``< 0`` (broke the lower band) green, ``0–0.5`` blue, ``0.5–0.95`` amber,
+    ``>= 0.95`` (near/over the upper band) red. Callers render a dim ``-`` for
     the not-warmed case themselves.
     """
     if pb < 0.0:
         return _PB_GREEN_HI
     if pb < 0.5:
         return _PB_BLUE
-    if pb < 0.8:
-        return _PB_ORANGE
+    if pb < 0.95:
+        return _PB_AMBER
     return _PB_RED_HI

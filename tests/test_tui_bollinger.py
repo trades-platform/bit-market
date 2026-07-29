@@ -137,16 +137,17 @@ def _rgb(h: str) -> tuple[int, int, int]:
 
 
 def test_percent_b_color_bands():
-    # <0 green, 0–0.5 blue, 0.5–0.8 orange, >=0.8 red — boundaries inclusive on
+    # <0 green, 0–0.5 blue, 0.5–0.95 amber, >=0.95 red — boundaries inclusive on
     # the lower edge of each band.
     assert B.percent_b_color(-0.5) == B._PB_GREEN_HI  # broke the lower band
     assert B.percent_b_color(-0.01) == B._PB_GREEN_HI
     assert B.percent_b_color(0.0) == B._PB_BLUE       # lower half starts at 0
     assert B.percent_b_color(0.25) == B._PB_BLUE
     assert B.percent_b_color(0.49) == B._PB_BLUE
-    assert B.percent_b_color(0.5) == B._PB_ORANGE     # upper half starts at 0.5
-    assert B.percent_b_color(0.79) == B._PB_ORANGE
-    assert B.percent_b_color(0.8) == B._PB_RED_HI     # near the upper band
+    assert B.percent_b_color(0.5) == B._PB_AMBER      # upper half starts at 0.5
+    assert B.percent_b_color(0.79) == B._PB_AMBER
+    assert B.percent_b_color(0.94) == B._PB_AMBER     # still amber below 0.95
+    assert B.percent_b_color(0.95) == B._PB_RED_HI    # near the upper band
     assert B.percent_b_color(1.5) == B._PB_RED_HI     # over the upper band
 
 
