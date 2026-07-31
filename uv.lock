@@ -347,7 +347,7 @@ wheels = [
 [[package]]
 name = "core-data"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#f3328bc5db621c974850a50d06d71f0a2b18f488" }
+source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#8c993b1b5a4f0bf8ba9a743f117245ef70e5e204" }
 dependencies = [
     { name = "baidu-finance", marker = "sys_platform == 'linux'" },
     { name = "diskcache-rs", marker = "sys_platform == 'linux'" },
@@ -954,7 +954,7 @@ wheels = [
 [[package]]
 name = "nanhua"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/nanhua.git#f65c94b4ee09621f138b9e3731cf0bdc849dc2b6" }
+source = { git = "ssh://git@github.com/trades-platform/nanhua.git#5a55b1a5552f7a4dd3182caaa598a13304a99f42" }
 dependencies = [
     { name = "pandas", marker = "sys_platform == 'linux'" },
     { name = "protobuf", marker = "sys_platform == 'linux'" },

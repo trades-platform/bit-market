@@ -3,6 +3,7 @@ import type { ScreenerDescriptor, FrequencyOption, ScreenerParamSpec } from "../
 import type { ScreenPreset } from "../../api/screeningPresets"
 import type { Condition } from "../../composables/useConditionBuilder"
 import ScreenPresetBar from "./ScreenPresetBar.vue"
+import { useLiveQuoteToggle } from "../../composables/useLiveQuoteToggle"
 
 // The shared screening conditions dialog used by every 指标筛选 page
 // (A股/港股/美股, 期货, ETF, 板块) and the 成分股 explorer. The scope picker
@@ -21,6 +22,8 @@ const props = withDefaults(
     presetWarnings?: string[]
     presetFullyInvalid?: boolean
     enablePresets?: boolean
+    // When true, show the shared "latest price" toggle at the bottom of the dialog.
+    showLiveQuotes?: boolean
     // Builder helpers, supplied by the page's useConditionBuilder instance.
     screenerParams: (name: string) => ScreenerParamSpec[]
     isMultiFreq: (name: string) => boolean
@@ -38,6 +41,7 @@ const props = withDefaults(
     presetWarnings: () => [],
     presetFullyInvalid: false,
     enablePresets: true,
+    showLiveQuotes: false,
   },
 )
 
@@ -47,6 +51,10 @@ defineEmits<{
   remove: [id: number]
   dismiss: []
 }>()
+
+// Shared live-quote toggle (module singleton). Rendered inside the dialog only
+// when `showLiveQuotes` is set (equities/futures, not sector).
+const { enabled: liveQuotes } = useLiveQuoteToggle()
 
 function frequencyOptions(screener: string): FrequencyOption[] {
   const supported = props.screeners.find((item) => item.name === screener)?.supported_frequencies
@@ -186,5 +194,13 @@ function frequencyOptions(screener: string): FrequencyOption[] {
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Shared display option: show latest price / 涨跌幅 columns in the results. -->
+  <div v-if="showLiveQuotes" class="mt-4 border-t border-gray-100 pt-3">
+    <label class="flex cursor-pointer items-center gap-2 text-sm text-gray-700">
+      <input v-model="liveQuotes" type="checkbox" class="cursor-pointer" />
+      在结果中显示最新价与涨跌幅
+    </label>
   </div>
 </template>

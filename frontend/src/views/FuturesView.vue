@@ -19,6 +19,8 @@ import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
+import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
+import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { percentBColorClass } from "../utils/percentB"
 import {
   compareScreenScores,
@@ -125,6 +127,9 @@ interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
+  // Latest quote, folded in when the live-quote toggle is on.
+  changePct?: number | null
+  price?: number | null
 }
 interface LeafColumn {
   key: string
@@ -191,6 +196,17 @@ const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value
   if (!key) return rows.value
   const sign = sortDir.value === "desc" ? 1 : -1
+  // Quote columns (涨跌幅/价格) sort by their own row fields, not the score grid.
+  if (key === "__chg" || key === "__price") {
+    const pick = (r: ScoreRow) => (key === "__chg" ? r.changePct : r.price)
+    return [...rows.value].sort((a, b) => {
+      const av = pick(a)
+      const bv = pick(b)
+      if (av == null) return bv == null ? 0 : 1
+      if (bv == null) return -1
+      return (bv - av) * sign
+    })
+  }
   return [...rows.value].sort((a, b) => {
     const av = a.scores[key]
     const bv = b.scores[key]
@@ -221,6 +237,12 @@ const tier = useViewportTier()
 const showBatch = computed(() => tier.value !== "phone")
 const { isSelected, toggle, allSelected, toggleAll, clear: clearSelection, selectedItems } =
   useRowSelection(sortedRows)
+
+// Shared live-quote toggle (default on, persisted). When on, screened results get
+// 涨跌幅/价格 columns fetched per-code (futures route to their cn_future_* domain);
+// when off, no columns and no quote requests.
+const { enabled: liveQuotes } = useLiveQuoteToggle()
+const { loadQuotes } = useLiveQuotes()
 
 const canRun = computed(
   () =>
@@ -487,6 +509,8 @@ async function run() {
       columnGroups.value = []
       hasRun.value = true
       showDialog.value = false
+      // Enrich with the latest 涨跌幅/价格 snapshot when the toggle is on.
+      if (liveQuotes.value) await loadQuotes(rows, futuresMarket)
     } catch {
       screenError.value = "加载标的列表失败"
     } finally {
@@ -618,11 +642,23 @@ async function run() {
         }),
     ),
   )
+  // When the toggle is on, enrich the screened results with the latest price.
+  if (liveQuotes.value) await loadQuotes(rows, futuresMarket)
   screening.value = false
 }
 
 function formatScore(v: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
+}
+
+function formatPct(v: number): string {
+  // The server reports change_pct as a fraction (0.05 = 5%); scale to percent.
+  const pct = v * 100
+  return `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`
+}
+
+function formatPrice(v: number): string {
+  return v.toFixed(v >= 100 ? 2 : 3)
 }
 
 function scoreColor(v: number): string {
@@ -807,6 +843,20 @@ function cellColor(leaf: LeafColumn, v: number): string {
             </th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
+            <template v-if="liveQuotes">
+              <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+                <button type="button" @click="toggleSort('__chg')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
+                  涨跌幅
+                  <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                </button>
+              </th>
+              <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+                <button type="button" @click="toggleSort('__price')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
+                  价格
+                  <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                </button>
+              </th>
+            </template>
             <th
               v-for="g in columnGroups"
               :key="g.screener"
@@ -846,6 +896,16 @@ function cellColor(leaf: LeafColumn, v: number): string {
             <td class="px-4 py-2">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
             </td>
+            <template v-if="liveQuotes">
+              <td class="px-4 py-2 text-right font-medium">
+                <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
+                <span v-else class="text-gray-300">—</span>
+              </td>
+              <td class="px-4 py-2 text-right tabular-nums text-gray-900">
+                <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
+                <span v-else class="text-gray-300">—</span>
+              </td>
+            </template>
             <td
               v-for="l in leafColumns"
               :key="l.key"
@@ -861,7 +921,7 @@ function cellColor(leaf: LeafColumn, v: number): string {
           </tr>
           <tr v-if="!rows.length">
             <td
-              :colspan="leafColumns.length + 2"
+              :colspan="leafColumns.length + 2 + (liveQuotes ? 2 : 0)"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               {{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的期货。" }}
@@ -1171,6 +1231,7 @@ function cellColor(leaf: LeafColumn, v: number): string {
             :can-run="canRun"
             :preset-warnings="presetWarnings"
             :preset-fully-invalid="presetFullyInvalid"
+            :show-live-quotes="true"
             :screener-params="screenerParams"
             :is-multi-freq="isMultiFreq"
             :multi-freq-label="multiFreqLabel"

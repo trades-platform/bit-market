@@ -23,6 +23,8 @@ import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
+import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
+import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { percentBColorClass } from "../utils/percentB"
 import {
   compareScreenScores,
@@ -32,7 +34,6 @@ import {
   screenColumnLabel,
 } from "../utils/screenScore"
 import { listInstruments, listInstrumentPage } from "../api/instruments"
-import { fetchQuote } from "../api/quote"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
 import ScreenConditionDialog from "../components/screening/ScreenConditionDialog.vue"
@@ -431,43 +432,11 @@ function openDialog() {
   showDialog.value = true
 }
 
-// Fetch the latest quote for every listed row in chunks (keeps each GET's
-// query string bounded) and fold 涨跌幅/价格 back onto the matching rows.
-async function loadQuotes() {
-  const codes = rows.value.map((r) => r.code)
-  if (codes.length === 0) return
-  // Skip quote enrichment for large universes (>500): the parallel fan-out would
-  // burst against the provider's rate limit for little benefit.
-  if (codes.length > 500) return
-  const byCode = new Map(rows.value.map((r) => [r.code, r]))
-  const CHUNK = 100
-  const slices: string[][] = []
-  for (let i = 0; i < codes.length; i += CHUNK) slices.push(codes.slice(i, i + CHUNK))
-  // Fetch chunks with a bounded number of in-flight requests so the fan-out
-  // never bursts past the provider's rate limit; fold results in as each lands.
-  let cursor = 0
-  const worker = async () => {
-    while (cursor < slices.length) {
-      const slice = slices[cursor++]
-      try {
-        const { quotes } = await fetchQuote(slice, market.value)
-        for (const [code, snap] of Object.entries(quotes)) {
-          const row = byCode.get(code)
-          if (row) {
-            row.changePct = snap.change_pct
-            row.price = snap.price
-          }
-        }
-        // Reassign to trigger reactivity as each chunk lands.
-        rows.value = [...rows.value]
-      } catch {
-        // Best-effort: leave un-fetched rows without a quote.
-      }
-    }
-  }
-  const MAX_CONCURRENT = 4
-  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT, slices.length) }, worker))
-}
+// Shared live-quote toggle (default on, persisted). When on, the latest-price /
+// 涨跌幅 columns are shown and fetched for screened results and the no-conditions
+// listing; when off, no columns and no quote requests.
+const { enabled: liveQuotes } = useLiveQuoteToggle()
+const { loadQuotes } = useLiveQuotes()
 
 async function run() {
   if (!canRun.value) return
@@ -494,9 +463,9 @@ async function run() {
         instruments = await listInstruments(market.value)
       }
       rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
-      // Enrich with the latest 涨跌幅/价格 snapshot (best-effort; chunked so a
-      // large universe doesn't blow the query-string length).
-      await loadQuotes()
+      // Enrich with the latest 涨跌幅/价格 snapshot when the toggle is on
+      // (best-effort; chunked so a large universe doesn't blow the query string).
+      if (liveQuotes.value) await loadQuotes(rows, market.value)
     } catch {
       error.value = "加载标的列表失败"
     } finally {
@@ -597,6 +566,10 @@ async function run() {
           }),
       ),
     )
+    // When the toggle is on, enrich the screened results with the latest price.
+    if (liveQuotes.value && reqId === screenReqId) {
+      await loadQuotes(rows, market.value)
+    }
   } finally {
     if (reqId === screenReqId) {
       loadingKeys.value = []
@@ -849,7 +822,7 @@ function formatMomentum(v: number | null): string {
               <span class="hidden sm:inline">代码</span><span class="sm:hidden">代码/名称</span>
             </th>
             <th class="hidden px-4 py-3 font-medium sm:table-cell" rowspan="2">名称</th>
-            <template v-if="quoteMode">
+            <template v-if="liveQuotes">
               <th class="px-2 py-3 text-right font-medium sm:px-4" rowspan="2">
                 <button
                   type="button"
@@ -917,7 +890,7 @@ function formatMomentum(v: number | null): string {
             <td class="hidden px-4 py-2 sm:table-cell">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
             </td>
-            <template v-if="quoteMode">
+            <template v-if="liveQuotes">
               <td class="px-2 py-2 text-right font-medium sm:px-4">
                 <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
                 <span v-else class="text-gray-300">—</span>
@@ -1249,6 +1222,7 @@ function formatMomentum(v: number | null): string {
             :can-run="canRun"
             :preset-warnings="presetWarnings"
             :preset-fully-invalid="presetFullyInvalid"
+            :show-live-quotes="true"
             :screener-params="screenerParams"
             :is-multi-freq="isMultiFreq"
             :multi-freq-label="multiFreqLabel"
