@@ -505,6 +505,10 @@ async function run() {
       } else {
         instruments = await listInstruments("futures")
       }
+      // Narrow to the selected 合约类型 (default 指数), matching the screening
+      // scope's futures_category so the listing isn't every contract type.
+      const cat = futuresCategory.value
+      if (cat) instruments = instruments.filter((i) => classifyFutures(i.code) === cat)
       rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
       columnGroups.value = []
       hasRun.value = true
