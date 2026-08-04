@@ -20,7 +20,7 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
-from app.services.indicators import MIN_BARS, get_engine, indicator_column
+from app.services.indicators import get_engine, indicator_column, min_bars_for
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit, bars_to_days
 
@@ -48,7 +48,7 @@ class MaAngleStreakScreener:
         "（向上为正、向下为负），按天数从大到小排序。可填写数值区间进行筛选，不填则列出全部。"
     )
     params_model: ClassVar[type[BaseModel]] = MaAngleStreakParams
-    min_bars: ClassVar[int] = MIN_BARS
+    min_bars: ClassVar[int] = min_bars_for(Frequency.DAILY.value, [_MA_LONG])
     param_ui: ClassVar[dict] = {
         "period": {
             "label": "均线",
@@ -61,8 +61,10 @@ class MaAngleStreakScreener:
         "max_value": {"label": "上限 (天)", "help": "向上为正、向下为负，留空不限制"},
     }
 
-    def required_bars(self, params: MaAngleStreakParams) -> int:
-        return MIN_BARS
+    def required_bars(
+        self, params: MaAngleStreakParams, freq: str = Frequency.DAILY.value
+    ) -> int:
+        return min_bars_for(freq, [params.period])
 
     def prewarm_indicators(self, params: MaAngleStreakParams) -> list[tuple[str, dict]]:
         """Shared columns to compute once per frame for batch dedup."""
@@ -72,7 +74,7 @@ class MaAngleStreakScreener:
         self, df: pd.DataFrame, params: MaAngleStreakParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:
         period = params.period
-        if len(df) < MIN_BARS:
+        if len(df) < self.required_bars(params, freq):
             return None
 
         frame = df.copy()

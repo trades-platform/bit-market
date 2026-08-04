@@ -24,13 +24,16 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
-from app.services.analysis.scoring import MIN_BARS, blend, classify, ma_angles
+from app.services.analysis.scoring import blend, classify, ma_angles
+from app.services.indicators import min_bars_for
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit
 
 #: Frequencies blended into every score (intraday first, then daily).
 _INTRADAY_FREQUENCY = Frequency.HOUR_2.value
 _DAILY_FREQUENCY = Frequency.DAILY.value
+#: Longest MA window blended into the score (see ``ma_angles``).
+_MA_LONG = 60
 
 
 class TrendQuadrantParams(BaseModel):
@@ -45,12 +48,14 @@ class TrendQuadrantScreener:
         "得出短期、长期两个趋势分，并按符号划入四象限。按长期趋势分从大到小排序。"
     )
     params_model: ClassVar[type[BaseModel]] = TrendQuadrantParams
-    min_bars: ClassVar[int] = MIN_BARS
+    min_bars: ClassVar[int] = min_bars_for(_DAILY_FREQUENCY, [_MA_LONG])
     #: Multi-frequency: the service fetches both and passes them together.
     frequencies: ClassVar[tuple[str, ...]] = (_INTRADAY_FREQUENCY, _DAILY_FREQUENCY)
 
-    def required_bars(self, params: TrendQuadrantParams) -> int:
-        return MIN_BARS
+    def required_bars(
+        self, params: TrendQuadrantParams, freq: str = _DAILY_FREQUENCY
+    ) -> int:
+        return min_bars_for(freq, [_MA_LONG])
 
     def prewarm_indicators(self, params: TrendQuadrantParams) -> list[tuple[str, dict]]:
         """Shared columns to compute once per frame (both frequencies) for dedup."""

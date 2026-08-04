@@ -19,16 +19,20 @@ from core_data import Frequency
 from core_ti.schema import resolve_output_names
 from pydantic import BaseModel
 
-from app.services.indicators import MIN_BARS, get_engine
+from app.services.indicators import get_engine, min_bars_for
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit
+
+#: Selectable middle-band periods; the longest drives the declared ``min_bars``.
+_PERIOD_SHORT = 20
+_PERIOD_LONG = 60
 
 
 class BollPercentBParams(BaseModel):
     model_config = {"frozen": True}
 
     # Middle-band moving-average period.
-    period: Literal[20, 60] = 20
+    period: Literal[20, 60] = _PERIOD_SHORT
     # Standard-deviation multiplier for the band half-width.
     std: Literal[1.5, 2.0, 2.5] = 2.0
     # Optional inclusive %B bounds. ``None`` means unbounded on that side, so
@@ -46,13 +50,13 @@ class BollPercentBScreener:
         "筛选，不填则列出全部。"
     )
     params_model: ClassVar[type[BaseModel]] = BollPercentBParams
-    min_bars: ClassVar[int] = MIN_BARS
+    min_bars: ClassVar[int] = min_bars_for(Frequency.DAILY.value, [_PERIOD_LONG])
     param_ui: ClassVar[dict] = {
         "period": {
             "label": "周期",
             "options": [
-                {"value": 20, "label": "20"},
-                {"value": 60, "label": "60"},
+                {"value": _PERIOD_SHORT, "label": "20"},
+                {"value": _PERIOD_LONG, "label": "60"},
             ],
         },
         "std": {
@@ -67,8 +71,8 @@ class BollPercentBScreener:
         "max_value": {"label": "上限 (%B)", "help": "%B 上限，如 0.05 找贴下轨，留空不限制"},
     }
 
-    def required_bars(self, params: BollPercentBParams) -> int:
-        return MIN_BARS
+    def required_bars(self, params: BollPercentBParams, freq: str = Frequency.DAILY.value) -> int:
+        return min_bars_for(freq, [params.period])
 
     def prewarm_indicators(self, params: BollPercentBParams) -> list[tuple[str, dict]]:
         """Shared columns to compute once per frame for batch dedup."""
@@ -77,7 +81,7 @@ class BollPercentBScreener:
     def evaluate(
         self, df: pd.DataFrame, params: BollPercentBParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:
-        if len(df) < MIN_BARS:
+        if len(df) < self.required_bars(params, freq):
             return None
 
         frame = df.copy()

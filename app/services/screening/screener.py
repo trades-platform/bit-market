@@ -57,8 +57,13 @@ class Screener(Protocol):
     params_model: ClassVar[type[BaseModel]]
     min_bars: ClassVar[int]
 
-    def required_bars(self, params: BaseModel) -> int:
-        """Minimum bars needed to evaluate ``params`` (defaults to ``min_bars``)."""
+    def required_bars(self, params: BaseModel, freq: str = Frequency.DAILY.value) -> int:
+        """Minimum bars needed to evaluate ``params`` at ``freq``.
+
+        Frequency-aware because a threshold expressed in bars means a different
+        span of history per frequency: 250 weekly bars is ~4.8 years of listing
+        history while 250 daily bars is ~1 year.
+        """
         ...
 
     def evaluate(
@@ -84,8 +89,8 @@ class MultiFrequencyScreener(Protocol):
     #: The frequencies this screener needs, fetched together for each instrument.
     frequencies: ClassVar[tuple[str, ...]]
 
-    def required_bars(self, params: BaseModel) -> int:
-        """Minimum bars needed per frequency to evaluate ``params``."""
+    def required_bars(self, params: BaseModel, freq: str = Frequency.DAILY.value) -> int:
+        """Minimum bars needed in ``freq``'s frame to evaluate ``params``."""
         ...
 
     def evaluate_multi(

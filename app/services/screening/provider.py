@@ -52,6 +52,12 @@ SUPPORTED_FREQUENCIES: tuple[str, ...] = (
     Frequency.MONTHLY.value,
 )
 _MIN_LOOKBACK_DAYS = 30
+#: Multiplier on the computed lookback span. ``_CALENDAR_DAYS_PER_BAR`` sizes the
+#: window to *exactly* ``min_bars``, which leaves no room for holidays or a data
+#: gap: a weekly request for 250 bars came back with 263, only 5% clear of the
+#: threshold, so one suspended week would drop a long-listed instrument. The
+#: slack costs nothing on a cache hit and little on a miss.
+_LOOKBACK_SLACK = 1.5
 #: Backend serving futures (cn_future*) market domains.
 _FUTURES_SOURCE = "nanhua"
 #: Backend serving A-share 板块 (sector) domains (cn_industry … cn_sw_l3).
@@ -133,7 +139,7 @@ class MarketDataProvider:
 
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
-        days = max(_MIN_LOOKBACK_DAYS, math.ceil(min_bars * per_bar))
+        days = max(_MIN_LOOKBACK_DAYS, math.ceil(min_bars * per_bar * _LOOKBACK_SLACK))
         return datetime.now() - timedelta(days=days)
 
     def _source_for_market(self, market: str | None) -> str | None:

@@ -116,8 +116,14 @@ class MomentumScreener:
         "abs_window": {"label": "绝对动量窗口 (天)", "help": "绝对动量回看天数"},
     }
 
-    def required_bars(self, params: MomentumParams) -> int:  # type: ignore[override]
-        """Dynamic min_bars: max(max(periods), abs_window if enabled)."""
+    def required_bars(
+        self, params: MomentumParams, freq: str = Frequency.DAILY.value
+    ) -> int:  # type: ignore[override]
+        """Dynamic min_bars: max(max(periods), abs_window if enabled).
+
+        Already expressed in the user's own windows, so no frequency floor is
+        applied on top; the screener is daily-only anyway.
+        """
         max_period = max(params.periods)
         if params.abs_filter:
             return max(max_period, params.abs_window)
@@ -131,7 +137,7 @@ class MomentumScreener:
     ) -> ScreenHit | None:
         """Always returns a ScreenHit for evaluable instruments (never None)."""
         close = df["close"].values.astype(np.float64)
-        min_bars = self.required_bars(params)
+        min_bars = self.required_bars(params, freq)
         if len(close) < min_bars:
             return None
 

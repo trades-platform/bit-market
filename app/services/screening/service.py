@@ -25,9 +25,15 @@ from app.services.screening.screener import (
     is_multi_frequency,
 )
 from app.core.timing import log_timing
-from app.services.indicators import MIN_BARS, get_engine
+from app.services.indicators import get_engine, min_bars_for
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
+
+#: Longest indicator window any built-in screener can be configured with
+#: (MA60 / BB60). Used only to size the *fetch* window, so every batch stores a
+#: uniformly-deep entry in the shared kline cache regardless of which screeners
+#: it happens to run. Raise this if a screener gains a longer window.
+_DEEPEST_SCREENER_WINDOW = 60
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,7 @@ class _PreparedJob:
     multi: bool
     frequencies: list[str]
     run_frequency: str
-    min_bars: int
+    min_bars_by_freq: dict[str, int]
 
 
 def _eval_single(
@@ -124,7 +130,7 @@ def _eval_single(
 def _eval_multi(
     screener: MultiFrequencyScreener,
     parsed: Any,
-    min_bars: int,
+    min_bars_by_freq: dict[str, int],
     frequencies: list[str],
     data_by_freq: dict[str, dict[str, pd.DataFrame]],
     screen_codes: list[str],
@@ -139,7 +145,7 @@ def _eval_multi(
         ok = True
         for f in frequencies:
             df = data_by_freq[f].get(code)
-            if df is None or len(df) < min_bars:
+            if df is None or len(df) < min_bars_by_freq[f]:
                 ok = False
                 break
             frames[f] = df
@@ -179,6 +185,10 @@ def _prewarm_frames(
     read), so mutating them in place is local to this batch.
     """
     wanted: dict[str, set[tuple[str, tuple[tuple[str, Any], ...]]]] = {}
+    # Lowest warm-up threshold among the jobs prewarming each frequency: a frame
+    # shorter than that is skipped by every one of them, so prewarming it would
+    # be wasted work.
+    floors: dict[str, int] = {}
     for job in jobs:
         screener = registry.get(job.screener_name)
         prewarm = getattr(screener, "prewarm_indicators", None)
@@ -189,6 +199,8 @@ def _prewarm_frames(
             item = (name, tuple(sorted(kwargs.items())))
             for f in job.frequencies:
                 wanted.setdefault(f, set()).add(item)
+                need = job.min_bars_by_freq[f]
+                floors[f] = min(floors.get(f, need), need)
     if not wanted:
         return
     engine = get_engine()
@@ -196,11 +208,13 @@ def _prewarm_frames(
         frames = data_by_freq.get(f)
         if not frames:
             continue
+        floor = floors[f]
         for df in frames.values():
-            # Mirror the screeners' own warm-up gate: a frame too short to
-            # evaluate is skipped (the screener returns ``None`` for it anyway),
-            # which also keeps the indicator math off barely-warmed windows.
-            if len(df) < MIN_BARS:
+            # Mirror the screeners' own warm-up gate: a frame too short for any
+            # of them to evaluate is skipped (they return ``None`` for it
+            # anyway), which also keeps the indicator math off barely-warmed
+            # windows.
+            if len(df) < floor:
                 continue
             for name, kwitems in items:
                 getattr(engine, name)(df, **dict(kwitems))
@@ -276,7 +290,9 @@ class ScreeningService:
                     multi=multi,
                     frequencies=frequencies,
                     run_frequency=run_frequency,
-                    min_bars=screener.required_bars(parsed),
+                    min_bars_by_freq={
+                        f: screener.required_bars(parsed, f) for f in frequencies
+                    },
                 )
             )
 
@@ -298,13 +314,21 @@ class ScreeningService:
                 )
 
                 # Fetch each distinct frequency once, at the largest bar
-                # requirement across the jobs that use it. Cache hits return the
-                # full stored history regardless, so the per-job ``min_bars`` skip
-                # check inside compute stays correct for jobs needing fewer bars.
+                # requirement across the jobs that use it, floored at the depth
+                # the deepest possible screener would need. The floor matters
+                # because the kline disk cache keys on (source, market, code,
+                # freq, adjust) — NOT on the window — and serves a fresh entry
+                # as-is regardless of its bar count. Letting the window follow
+                # whichever jobs happen to be in this batch would let a shallow
+                # batch (weekly %B, 52 bars) seed the shared entry and starve a
+                # later deeper one (weekly MA60, 120 bars) for the whole TTL.
                 freq_bars: dict[str, int] = {}
                 for job in prepared:
-                    need = max(job.min_bars, MIN_BARS)
                     for f in job.frequencies:
+                        need = max(
+                            job.min_bars_by_freq[f],
+                            min_bars_for(f, [_DEEPEST_SCREENER_WINDOW]),
+                        )
                         freq_bars[f] = max(freq_bars.get(f, 0), need)
 
                 freqs = list(freq_bars)
@@ -330,7 +354,7 @@ class ScreeningService:
                         params=job.params,
                         multi=job.multi,
                         frequencies=tuple(job.frequencies),
-                        min_bars=job.min_bars,
+                        min_bars_by_freq=dict(job.min_bars_by_freq),
                     )
                     for job in prepared
                 ]

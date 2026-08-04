@@ -17,7 +17,7 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
-from app.services.indicators import MIN_BARS, get_engine, indicator_column
+from app.services.indicators import get_engine, indicator_column, min_bars_for
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit, bars_to_days
 
@@ -43,14 +43,14 @@ class MaCrossScreener:
         "（金叉为正、死叉为负），按天数从大到小排序。可填写数值区间进行筛选，不填则列出全部。"
     )
     params_model: ClassVar[type[BaseModel]] = MaCrossParams
-    min_bars: ClassVar[int] = MIN_BARS
+    min_bars: ClassVar[int] = min_bars_for(Frequency.DAILY.value, [_SLOW])
     param_ui: ClassVar[dict] = {
         "min_value": {"label": "下限 (天)", "help": "金叉为正、死叉为负，留空不限制"},
         "max_value": {"label": "上限 (天)", "help": "金叉为正、死叉为负，留空不限制"},
     }
 
-    def required_bars(self, params: MaCrossParams) -> int:
-        return MIN_BARS
+    def required_bars(self, params: MaCrossParams, freq: str = Frequency.DAILY.value) -> int:
+        return min_bars_for(freq, [_SLOW])
 
     def prewarm_indicators(self, params: MaCrossParams) -> list[tuple[str, dict]]:
         """Shared columns to compute once per frame for batch dedup."""
@@ -59,7 +59,7 @@ class MaCrossScreener:
     def evaluate(
         self, df: pd.DataFrame, params: MaCrossParams, freq: str = Frequency.DAILY.value
     ) -> ScreenHit | None:
-        if len(df) < self.required_bars(params):
+        if len(df) < self.required_bars(params, freq):
             return None
 
         frame = df.copy()

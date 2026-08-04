@@ -40,7 +40,10 @@ class ShardJob:
     params: dict[str, Any]
     multi: bool
     frequencies: tuple[str, ...]
-    min_bars: int
+    #: Warm-up threshold per frequency. Frequency-keyed because the same bar
+    #: count means a different span of history per frequency (see
+    #: ``app.services.indicators.min_bars_for``).
+    min_bars_by_freq: dict[str, int]
 
 
 # The forkserver pool, worker-count resolution, and shutdown live in
@@ -78,7 +81,7 @@ def evaluate_shard(
             out[job.index] = _eval_multi(
                 screener,
                 parsed,
-                job.min_bars,
+                job.min_bars_by_freq,
                 list(job.frequencies),
                 data_by_freq,
                 screen_codes,
@@ -87,7 +90,12 @@ def evaluate_shard(
         else:
             freq = job.frequencies[0]
             out[job.index] = _eval_single(
-                screener, parsed, freq, job.min_bars, data_by_freq[freq], name_by_code
+                screener,
+                parsed,
+                freq,
+                job.min_bars_by_freq[freq],
+                data_by_freq[freq],
+                name_by_code,
             )
     return out
 

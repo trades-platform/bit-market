@@ -110,7 +110,7 @@ class SwingScreener:
         "max_value": {"label": "上限 (%)", "help": "所选方向幅度的上限，留空不限制"},
     }
 
-    def required_bars(self, params: SwingParams) -> int:
+    def required_bars(self, params: SwingParams, freq: str = Frequency.DAILY.value) -> int:
         return params.days
 
     def has_usable_data(self, df: pd.DataFrame, params: SwingParams) -> bool:

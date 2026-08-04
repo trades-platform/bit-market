@@ -1,8 +1,14 @@
+from datetime import datetime
+from typing import cast
+
 import pandas as pd
 import pytest
+from core_data import Frequency
 from sqlalchemy import delete
 
+from app.services.indicators import _WARMUP_FLOOR_BY_FREQ
 from app.services.screening import MarketDataProvider, ScreeningService, registry
+from app.services.screening.provider import SUPPORTED_FREQUENCIES
 from app.services.screening.service import ScreenJobSpec
 from app.services.screening.screeners.ma_angle import MaAngleParams, MaAngleScreener
 from app.services.screening.screeners.ma_angle_streak import (
@@ -37,6 +43,29 @@ def test_provider_reports_skipped_codes():
 def test_provider_empty_codes():
     provider = MarketDataProvider(fetch=lambda *a, **k: {})
     assert provider.fetch([], min_bars=10) == ({}, [])
+
+
+def test_provider_lookback_window_carries_slack():
+    # Sizing the window to exactly min_bars left no room for holidays or a data
+    # gap, so a long-listed instrument could land just under the threshold.
+    captured: dict[str, object] = {}
+
+    def fake_fetch(codes, *, freq, start, adjust, source, market=None):
+        captured["start"] = start
+        return {c: _df([1, 2, 3]) for c in codes}
+
+    provider = MarketDataProvider(fetch=fake_fetch)
+    provider.fetch(["588000"], min_bars=52, freq="1w")
+    span = (datetime.now() - cast(datetime, captured["start"])).days
+    # 52 weekly bars span ~390 calendar days; the slack lifts it above that.
+    assert span > 52 * 7.5
+
+
+def test_warmup_floor_covers_every_supported_frequency():
+    # A key that drifts out of core-data's Frequency enum would silently fall
+    # back to the daily figure, restoring the "250 weekly bars" over-filtering.
+    assert set(_WARMUP_FLOOR_BY_FREQ) == set(SUPPORTED_FREQUENCIES)
+    assert set(_WARMUP_FLOOR_BY_FREQ) == {f.value for f in Frequency}
 
 
 def test_provider_splits_by_market_and_merges():
@@ -564,6 +593,49 @@ async def test_run_batch_fetches_each_frequency_once(_seed):
     assert all(o.run is not None and o.error is None for o in outcomes)
     # 1d fetched once (shared by two jobs) + 1w fetched once == 2 fetches total.
     assert sorted(provider.fetch_calls) == ["1d", "1w"]
+
+
+class _DepthProvider:
+    """Records the ``min_bars`` each frequency was fetched with."""
+
+    def __init__(self, data: dict[str, pd.DataFrame]):
+        self._data = data
+        self.depth_by_freq: dict[str, int] = {}
+
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        self.depth_by_freq[freq] = min_bars
+        data = {c: df for c, df in self._data.items() if c in codes}
+        return data, [c for c in codes if c not in data]
+
+
+async def test_run_batch_fetch_depth_is_job_independent(_seed):
+    """A shallow job must still fetch deep enough for the deepest screener.
+
+    The kline disk cache keys on (source, market, code, freq, adjust) — not on
+    the window — and serves a fresh entry as-is regardless of its bar count. If
+    the fetch window followed whichever jobs are in the batch, a weekly %B run
+    (52 bars) would seed the shared entry and starve a later weekly MA60 run
+    (120 bars) for the whole TTL.
+    """
+    from app.core.database import async_session
+
+    shallow = _DepthProvider({"588000": _df(_RISING)})
+    deep = _DepthProvider({"588000": _df(_RISING)})
+    async with async_session() as session:
+        await ScreeningService(provider=shallow).run_batch(
+            session,
+            _seed["user_id"],
+            _seed["group_ids"],
+            [ScreenJobSpec("boll_percent_b", "1w", {"period": 20})],
+        )
+        await ScreeningService(provider=deep).run_batch(
+            session,
+            _seed["user_id"],
+            _seed["group_ids"],
+            [ScreenJobSpec("boll_percent_b", "1w", {"period": 60})],
+        )
+
+    assert shallow.depth_by_freq["1w"] == deep.depth_by_freq["1w"]
 
 
 async def test_run_batch_reports_per_job_errors(_seed):

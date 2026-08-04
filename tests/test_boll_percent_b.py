@@ -109,6 +109,33 @@ def test_insufficient_bars_skipped():
     assert BollPercentBScreener().evaluate(_df([1, 2, 3]), BollPercentBParams()) is None
 
 
+def test_required_bars_scales_with_frequency():
+    screener = BollPercentBScreener()
+    params = BollPercentBParams()
+    # Daily keeps the historical ~1-trading-year warm-up.
+    assert screener.required_bars(params, "1d") == 250
+    # Coarser bars express the same calendar span, not the same bar count: 250
+    # weekly bars would demand ~4.8 years of listing history.
+    assert screener.required_bars(params, "1w") == 52
+    assert screener.required_bars(params, "1M") == 40
+
+
+def test_weekly_evaluates_young_instrument():
+    # ~2.5 years of weekly bars: far short of the old flat 250-bar gate, but
+    # ample for a 20-period band.
+    df = _df(_RISING[:130])
+    assert BollPercentBScreener().evaluate(df, BollPercentBParams(), "1w") is not None
+    assert BollPercentBScreener().evaluate(df, BollPercentBParams(), "1d") is None
+
+
+def test_longer_period_needs_more_bars():
+    params = BollPercentBParams(period=60)
+    screener = BollPercentBScreener()
+    assert screener.required_bars(params, "1w") == 120
+    assert screener.evaluate(_df(_RISING[:100]), params, "1w") is None
+    assert screener.evaluate(_df(_RISING[:130]), params, "1w") is not None
+
+
 def test_boll_percent_b_in_descriptors():
     by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
     assert "boll_percent_b" in by_name
