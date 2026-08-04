@@ -15,6 +15,7 @@ import { useResponsiveTable } from "../../composables/useResponsiveTable"
 import { useConditionBuilder } from "../../composables/useConditionBuilder"
 import { useScreenPresets } from "../../composables/useScreenPresets"
 import { useScreenPresetActions } from "../../composables/useScreenPresetActions"
+import { andFilterLeafHits, type LeafOutcome } from "../../utils/screenRows"
 import {
   compareScreenScores,
   defaultScreenSortDirection,
@@ -303,28 +304,19 @@ async function run() {
   showFilter.value = false
 
   const codes = members.value.map((m) => m.code)
-  // Per-leaf hit maps (key -> code -> score); visible rows are the intersection
-  // of codes that hit in EVERY completed leaf (AND filter).
-  const hits = new Map<string, Map<string, number>>()
+  // Per-leaf outcomes (key -> hits + skipped codes); the visible rows are the
+  // AND of every completed leaf, with skipped codes excused (see andFilterLeafHits).
+  const outcomes = new Map<string, LeafOutcome<number>>()
 
   function rebuild() {
-    const completed = leaves.filter((l) => hits.has(l.key))
-    if (!completed.length) {
-      rows.value = []
-      return
-    }
-    let inter: string[] | null = null
-    for (const l of completed) {
-      const m = hits.get(l.key)!
-      inter = inter === null ? [...m.keys()] : inter.filter((c) => m.has(c))
-    }
-    const out: ScoreRow[] = []
-    for (const code of inter ?? []) {
-      const scores: Record<string, number> = {}
-      for (const l of completed) scores[l.key] = hits.get(l.key)!.get(code)!
-      out.push({ code, name: memberName.value.get(code) ?? code, scores })
-    }
-    rows.value = out
+    rows.value = andFilterLeafHits(
+      leaves.map((l) => l.key),
+      outcomes,
+    ).map(({ code, hits }) => ({
+      code,
+      name: memberName.value.get(code) ?? code,
+      scores: hits,
+    }))
   }
 
   // Group leaves by frequency: one runScreenBatch per frequency group so the
@@ -356,7 +348,7 @@ async function run() {
             if (item.run) {
               const m = new Map<string, number>()
               for (const r of item.run.results) m.set(r.code, r.score)
-              hits.set(leaf.key, m)
+              outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
             } else if (item.error) {
               runError.value = runError.value || item.error || "部分条件筛选失败"
             }

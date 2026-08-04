@@ -20,6 +20,7 @@ import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { percentBColorClass } from "../utils/percentB"
+import { andFilterLeafHits, type LeafOutcome } from "../utils/screenRows"
 import {
   compareScreenScores,
   defaultScreenSortDirection,
@@ -426,8 +427,9 @@ async function run() {
   }
 
   // Flatten the condition builder into one leaf per indicator × period. Each
-  // leaf is a separate screen request; the visible rows are the intersection
-  // (AND) of codes that hit in every leaf.
+  // leaf is a separate screen request; the visible rows are the AND of codes
+  // that hit in every leaf, excusing leaves where the code could not be
+  // evaluated at all (see andFilterLeafHits).
   interface Leaf {
     key: string
     screener: string
@@ -483,33 +485,23 @@ async function run() {
     ? defaultScreenSortDirection(leaves[0].screener, leaves[0].params)
     : "desc"
 
-  // Per-leaf hit maps (key -> code -> {name, score}); the visible rows are the
-  // intersection of codes that hit in EVERY completed leaf (AND filter).
-  const hits = new Map<string, Map<string, { name: string; score: number }>>()
+  // Per-leaf outcomes (key -> hits + skipped codes); the visible rows are the
+  // AND of every completed leaf, with skipped codes excused (see andFilterLeafHits).
+  const outcomes = new Map<string, LeafOutcome<{ name: string; score: number }>>()
 
   function rebuild() {
-    const completed = leaves.filter((l) => hits.has(l.key))
-    if (!completed.length) {
-      rows.value = []
-      return
-    }
-    let codes: string[] | null = null
-    for (const l of completed) {
-      const m = hits.get(l.key)!
-      codes = codes === null ? [...m.keys()] : codes.filter((c) => m.has(c))
-    }
-    const out: ScoreRow[] = []
-    for (const code of codes ?? []) {
+    rows.value = andFilterLeafHits(
+      leaves.map((l) => l.key),
+      outcomes,
+    ).map(({ code, hits }) => {
       const scores: Record<string, number> = {}
       let name = code
-      for (const l of completed) {
-        const hit = hits.get(l.key)!.get(code)!
-        scores[l.key] = hit.score
+      for (const [key, hit] of Object.entries(hits)) {
+        scores[key] = hit.score
         name = hit.name
       }
-      out.push({ code, name, scores })
-    }
-    rows.value = out
+      return { code, name, scores }
+    })
   }
 
   // Group leaves by frequency: one runScreenBatch per frequency group so the
@@ -542,7 +534,7 @@ async function run() {
               if (item.run) {
                 const m = new Map<string, { name: string; score: number }>()
                 for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
-                hits.set(leaf.key, m)
+                outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
               } else if (item.error) {
                 error.value = error.value || item.error || "部分条件筛选失败"
               }
