@@ -20,6 +20,7 @@ import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { percentBColorClass } from "../utils/percentB"
+import { shortFundName } from "../utils/fundName"
 import { andFilterLeafHits, type LeafOutcome } from "../utils/screenRows"
 import {
   compareScreenScores,
@@ -873,7 +874,7 @@ function formatMomentum(v: number | null): string {
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" title="查看成分股" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
             </td>
             <td class="px-4 py-2">
-              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+              <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="row.name" @click="openKline(row.code, row.name)">{{ shortFundName(row.name) }}</button>
             </td>
             <template v-if="liveQuotes">
               <td class="px-4 py-2 text-right font-medium">
@@ -1014,7 +1015,7 @@ function formatMomentum(v: number | null): string {
                   <tr class="border-b border-gray-100 last:border-0">
                     <td class="px-4 py-2 font-mono text-gray-900">{{ row.code }}</td>
                     <td class="px-4 py-2">
-                      <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+                      <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="row.name" @click="openKline(row.code, row.name)">{{ shortFundName(row.name) }}</button>
                     </td>
                     <td class="px-4 py-2 font-medium" :class="scoreColor(row.short_score)">
                       {{ formatScore(row.short_score) }}
@@ -1146,7 +1147,7 @@ function formatMomentum(v: number | null): string {
                     <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openConstituents(row.code, row.name)">{{ row.code }}</button>
                   </td>
                   <td class="px-4 py-2">
-                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
+                    <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="row.name" @click="openKline(row.code, row.name)">{{ shortFundName(row.name) }}</button>
                   </td>
                   <td class="px-4 py-2 font-medium" :class="scoreColor(row.score)">
                     {{ row.score.toFixed(2) }}
