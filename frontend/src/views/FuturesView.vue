@@ -21,6 +21,7 @@ import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
+import { useQuoteSortGuard } from "../composables/useQuoteSortGuard"
 import { percentBColorClass } from "../utils/percentB"
 import { andFilterLeafHits, type LeafOutcome } from "../utils/screenRows"
 import {
@@ -192,6 +193,7 @@ function openCatalogKline(code: string): void {
 const loadingKeys = ref<string[]>([])
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
+useQuoteSortGuard(sortKey, sortDir, leafColumns)
 
 const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value

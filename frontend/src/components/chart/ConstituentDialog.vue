@@ -15,6 +15,7 @@ import { useResponsiveTable } from "../../composables/useResponsiveTable"
 import { useConditionBuilder } from "../../composables/useConditionBuilder"
 import { useLiveQuoteToggle } from "../../composables/useLiveQuoteToggle"
 import { useLiveQuotes } from "../../composables/useLiveQuotes"
+import { useQuoteSortGuard } from "../../composables/useQuoteSortGuard"
 import { useScreenPresets } from "../../composables/useScreenPresets"
 import { useScreenPresetActions } from "../../composables/useScreenPresetActions"
 import { andFilterLeafHits, type LeafOutcome } from "../../utils/screenRows"
@@ -211,6 +212,7 @@ const { enabled: liveQuotes } = useLiveQuoteToggle()
 const { loadQuotes } = useLiveQuotes()
 const sortKey = ref("")
 const sortDir = ref<"desc" | "asc">("desc")
+useQuoteSortGuard(sortKey, sortDir, leafColumns)
 const { tableClass, firstColHeadClass, firstColCellClass, cellPadClass } = useResponsiveTable(
   computed(() => leafColumns.value.length),
 )

@@ -25,6 +25,7 @@ import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
+import { useQuoteSortGuard } from "../composables/useQuoteSortGuard"
 import { percentBColorClass } from "../utils/percentB"
 import {
   compareScreenScores,
@@ -306,6 +307,7 @@ const loadingKeys = ref<string[]>([])
 let screenReqId = 0
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
+useQuoteSortGuard(sortKey, sortDir, leafColumns)
 
 const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value
