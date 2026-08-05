@@ -52,9 +52,9 @@ defineEmits<{
   dismiss: []
 }>()
 
-// Shared live-quote toggle (module singleton). Rendered inside the dialog only
-// when `showLiveQuotes` is set (equities/futures, not sector).
-const { enabled: liveQuotes } = useLiveQuoteToggle()
+// Shared live-quote column choices (module singletons). Rendered inside the
+// dialog only when `showLiveQuotes` is set (equities/futures, not sector).
+const { showChange, showPrice } = useLiveQuoteToggle()
 
 function frequencyOptions(screener: string): FrequencyOption[] {
   const supported = props.screeners.find((item) => item.name === screener)?.supported_frequencies
@@ -196,11 +196,19 @@ function frequencyOptions(screener: string): FrequencyOption[] {
     </div>
   </div>
 
-  <!-- Shared display option: show latest price / 涨跌幅 columns in the results. -->
+  <!-- Shared display options: which quote columns the results table shows. One
+       request carries both fields, so these only control rendering. -->
   <div v-if="showLiveQuotes" class="mt-4 border-t border-gray-100 pt-3">
-    <label class="flex cursor-pointer items-center gap-2 text-sm text-gray-700">
-      <input v-model="liveQuotes" type="checkbox" class="cursor-pointer" />
-      在结果中显示最新价与涨跌幅
-    </label>
+    <p class="mb-2 text-xs text-gray-400">在结果中显示</p>
+    <div class="flex items-center gap-5">
+      <label class="flex cursor-pointer items-center gap-2 text-sm text-gray-700">
+        <input v-model="showChange" type="checkbox" class="cursor-pointer" />
+        涨跌幅
+      </label>
+      <label class="flex cursor-pointer items-center gap-2 text-sm text-gray-700">
+        <input v-model="showPrice" type="checkbox" class="cursor-pointer" />
+        价格
+      </label>
+    </div>
   </div>
 </template>

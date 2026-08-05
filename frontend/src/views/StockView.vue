@@ -24,6 +24,7 @@ import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
+import { useLiveQuoteRefetch } from "../composables/useLiveQuoteRefetch"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { useQuoteSortGuard } from "../composables/useQuoteSortGuard"
 import { percentBColorClass } from "../utils/percentB"
@@ -308,6 +309,7 @@ let screenReqId = 0
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
 useQuoteSortGuard(sortKey, sortDir, leafColumns)
+useLiveQuoteRefetch(rows, () => market.value, loading)
 
 const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value
@@ -437,7 +439,7 @@ function openDialog() {
 // Shared live-quote toggle (default on, persisted). When on, the latest-price /
 // 涨跌幅 columns are shown and fetched for screened results and the no-conditions
 // listing; when off, no columns and no quote requests.
-const { enabled: liveQuotes } = useLiveQuoteToggle()
+const { enabled: liveQuotes, showChange, showPrice } = useLiveQuoteToggle()
 const { loadQuotes } = useLiveQuotes()
 
 async function run() {
@@ -824,28 +826,26 @@ function formatMomentum(v: number | null): string {
               <span class="hidden sm:inline">代码</span><span class="sm:hidden">代码/名称</span>
             </th>
             <th class="hidden px-4 py-3 font-medium sm:table-cell" rowspan="2">名称</th>
-            <template v-if="liveQuotes">
-              <th class="px-2 py-3 text-right font-medium sm:px-4" rowspan="2">
-                <button
-                  type="button"
-                  @click="toggleSort('__chg')"
-                  class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
-                >
-                  涨跌幅
-                  <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
-                </button>
-              </th>
-              <th class="px-2 py-3 text-right font-medium sm:px-4" rowspan="2">
-                <button
-                  type="button"
-                  @click="toggleSort('__price')"
-                  class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
-                >
-                  价格
-                  <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
-                </button>
-              </th>
-            </template>
+            <th v-if="showChange" class="px-2 py-3 text-right font-medium sm:px-4" rowspan="2">
+              <button
+                type="button"
+                @click="toggleSort('__chg')"
+                class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+              >
+                涨跌幅
+                <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+              </button>
+            </th>
+            <th v-if="showPrice" class="px-2 py-3 text-right font-medium sm:px-4" rowspan="2">
+              <button
+                type="button"
+                @click="toggleSort('__price')"
+                class="inline-flex items-center gap-1 uppercase hover:text-gray-700"
+              >
+                价格
+                <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+              </button>
+            </th>
             <th
               v-for="grp in columnGroups"
               :key="grp.screener"
@@ -892,16 +892,14 @@ function formatMomentum(v: number | null): string {
             <td class="hidden px-4 py-2 sm:table-cell">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code, row.name)">{{ row.name }}</button>
             </td>
-            <template v-if="liveQuotes">
-              <td class="px-2 py-2 text-right font-medium sm:px-4">
-                <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
-                <span v-else class="text-gray-300">—</span>
-              </td>
-              <td class="px-2 py-2 text-right tabular-nums text-gray-900 sm:px-4">
-                <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
-                <span v-else class="text-gray-300">—</span>
-              </td>
-            </template>
+            <td v-if="showChange" class="px-2 py-2 text-right font-medium sm:px-4">
+              <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
+              <span v-else class="text-gray-300">—</span>
+            </td>
+            <td v-if="showPrice" class="px-2 py-2 text-right tabular-nums text-gray-900 sm:px-4">
+              <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
+              <span v-else class="text-gray-300">—</span>
+            </td>
             <template v-for="leaf in leafColumns" :key="leaf.key">
               <td class="px-2 py-2 text-center text-gray-900 sm:px-4 sm:text-left" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="cellColor(leaf, row.scores[leaf.key])" class="font-medium">

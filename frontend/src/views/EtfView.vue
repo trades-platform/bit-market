@@ -18,6 +18,7 @@ import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
 import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
+import { useLiveQuoteRefetch } from "../composables/useLiveQuoteRefetch"
 import { useLiveQuotes } from "../composables/useLiveQuotes"
 import { useQuoteSortGuard } from "../composables/useQuoteSortGuard"
 import { percentBColorClass } from "../utils/percentB"
@@ -264,7 +265,7 @@ const quoteMode = computed(() => hasRun.value && columnGroups.value.length === 0
 // Shared live-quote toggle (default on, persisted). When on, the latest-price /
 // 涨跌幅 columns are shown and fetched for both screened results and the
 // no-conditions listing; when off, no columns and no quote requests.
-const { enabled: liveQuotes } = useLiveQuoteToggle()
+const { enabled: liveQuotes, showChange, showPrice } = useLiveQuoteToggle()
 const { loadQuotes } = useLiveQuotes()
 const wallItems = computed(() =>
   filteredRows.value.map((r) => ({ code: r.code, name: r.name })),
@@ -309,6 +310,7 @@ let screenReqId = 0
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
 useQuoteSortGuard(sortKey, sortDir, leafColumns)
+useLiveQuoteRefetch(rows, () => "cn_etf", loading)
 
 const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value
@@ -823,20 +825,18 @@ function formatMomentum(v: number | null): string {
             </th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
             <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
-            <template v-if="liveQuotes">
-              <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
-                <button type="button" @click="toggleSort('__chg')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
-                  涨跌幅
-                  <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "\u2193" : "\u2191" }}</span>
-                </button>
-              </th>
-              <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
-                <button type="button" @click="toggleSort('__price')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
-                  价格
-                  <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "\u2193" : "\u2191" }}</span>
-                </button>
-              </th>
-            </template>
+            <th v-if="showChange" rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+              <button type="button" @click="toggleSort('__chg')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
+                涨跌幅
+                <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+              </button>
+            </th>
+            <th v-if="showPrice" rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+              <button type="button" @click="toggleSort('__price')" class="inline-flex items-center gap-1 uppercase hover:text-gray-700">
+                价格
+                <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "\u2193" : "\u2191" }}</span>
+              </button>
+            </th>
             <th
               v-for="g in columnGroups"
               :key="g.screener"
@@ -878,16 +878,14 @@ function formatMomentum(v: number | null): string {
             <td class="px-4 py-2">
               <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" :title="row.name" @click="openKline(row.code, row.name)">{{ shortFundName(row.name) }}</button>
             </td>
-            <template v-if="liveQuotes">
-              <td class="px-4 py-2 text-right font-medium">
-                <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
-                <span v-else class="text-gray-300">—</span>
-              </td>
-              <td class="px-4 py-2 text-right tabular-nums text-gray-900">
-                <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
-                <span v-else class="text-gray-300">—</span>
-              </td>
-            </template>
+            <td v-if="showChange" class="px-4 py-2 text-right font-medium">
+              <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
+              <span v-else class="text-gray-300">—</span>
+            </td>
+            <td v-if="showPrice" class="px-4 py-2 text-right tabular-nums text-gray-900">
+              <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
+              <span v-else class="text-gray-300">—</span>
+            </td>
             <td
               v-for="l in leafColumns"
               :key="l.key"
@@ -903,7 +901,7 @@ function formatMomentum(v: number | null): string {
           </tr>
           <tr v-if="!rows.length">
             <td
-              :colspan="leafColumns.length + 2 + (quoteMode ? 2 : 0)"
+              :colspan="leafColumns.length + 2 + (showChange ? 1 : 0) + (showPrice ? 1 : 0)"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               {{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的 ETF。" }}
@@ -911,7 +909,7 @@ function formatMomentum(v: number | null): string {
           </tr>
           <tr v-else-if="!filteredRows.length">
             <td
-              :colspan="leafColumns.length + 2 + (quoteMode ? 2 : 0)"
+              :colspan="leafColumns.length + 2 + (showChange ? 1 : 0) + (showPrice ? 1 : 0)"
               class="px-4 py-10 text-center text-sm text-gray-400"
             >
               没有匹配「{{ searchQuery }}」的 ETF。

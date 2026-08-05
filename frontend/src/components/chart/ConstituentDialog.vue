@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue"
+import { computed, onMounted, onBeforeUnmount, ref } from "vue"
 import { getMembers, type MemberItem } from "../../api/members"
 import {
   getScreeners,
@@ -14,6 +14,7 @@ import KlineGridModal from "./KlineGridModal.vue"
 import { useResponsiveTable } from "../../composables/useResponsiveTable"
 import { useConditionBuilder } from "../../composables/useConditionBuilder"
 import { useLiveQuoteToggle } from "../../composables/useLiveQuoteToggle"
+import { useLiveQuoteRefetch } from "../../composables/useLiveQuoteRefetch"
 import { useLiveQuotes } from "../../composables/useLiveQuotes"
 import { useQuoteSortGuard } from "../../composables/useQuoteSortGuard"
 import { useScreenPresets } from "../../composables/useScreenPresets"
@@ -208,11 +209,12 @@ const leafColumns = computed<LeafColumn[]>(() => columnGroups.value.flatMap((g) 
 const rows = ref<ScoreRow[]>([])
 const loadingKeys = ref<string[]>([])
 // Shared with the screening pages: one persisted toggle drives all of them.
-const { enabled: liveQuotes } = useLiveQuoteToggle()
+const { enabled: liveQuotes, showChange, showPrice } = useLiveQuoteToggle()
 const { loadQuotes } = useLiveQuotes()
 const sortKey = ref("")
 const sortDir = ref<"desc" | "asc">("desc")
 useQuoteSortGuard(sortKey, sortDir, leafColumns)
+useLiveQuoteRefetch(rows, () => constituentMarket.value, running)
 const { tableClass, firstColHeadClass, firstColCellClass, cellPadClass } = useResponsiveTable(
   computed(() => leafColumns.value.length),
 )
@@ -400,16 +402,6 @@ async function run() {
   running.value = false
 }
 
-// Quotes are folded in at the end of run(), so switching the toggle on *after*
-// a screen has finished would otherwise reveal two permanently empty columns
-// until the user re-ran the whole screen. The toggle lives inside this dialog's
-// own filter panel, so that sequence is the natural one to hit.
-watch(liveQuotes, (on) => {
-  if (on && !running.value && rows.value.length) {
-    void loadQuotes(rows, constituentMarket.value)
-  }
-})
-
 function clearResults() {
   view.value = "list"
   rows.value = []
@@ -577,20 +569,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
               <tr>
                 <th rowspan="2" class="px-4 py-3 align-bottom font-medium" :class="firstColHeadClass">代码</th>
                 <th rowspan="2" class="px-4 py-3 align-bottom font-medium">名称</th>
-                <template v-if="liveQuotes">
-                  <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
-                    <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__chg')">
-                      涨跌幅
-                      <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
-                    </button>
-                  </th>
-                  <th rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
-                    <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__price')">
-                      价格
-                      <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
-                    </button>
-                  </th>
-                </template>
+                <th v-if="showChange" rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+                  <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__chg')">
+                    涨跌幅
+                    <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
+                <th v-if="showPrice" rowspan="2" class="px-4 py-3 text-right align-bottom font-medium">
+                  <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__price')">
+                    价格
+                    <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                  </button>
+                </th>
                 <th v-for="g in columnGroups" :key="g.screener" :colspan="g.leaves.length" class="border-l border-gray-200 px-4 py-2 text-center font-semibold normal-case text-gray-600">{{ g.label }}</th>
               </tr>
               <tr>
@@ -611,16 +601,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
                 <td class="px-4 py-2">
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openKline(row.code)">{{ row.name }}</button>
                 </td>
-                <template v-if="liveQuotes">
-                  <td class="px-4 py-2 text-right font-medium">
-                    <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
-                    <span v-else class="text-gray-300">—</span>
-                  </td>
-                  <td class="px-4 py-2 text-right tabular-nums text-gray-900">
-                    <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
-                    <span v-else class="text-gray-300">—</span>
-                  </td>
-                </template>
+                <td v-if="showChange" class="px-4 py-2 text-right font-medium">
+                  <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
+                  <span v-else class="text-gray-300">—</span>
+                </td>
+                <td v-if="showPrice" class="px-4 py-2 text-right tabular-nums text-gray-900">
+                  <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
+                  <span v-else class="text-gray-300">—</span>
+                </td>
                 <td v-for="l in leafColumns" :key="l.key" class="px-4 py-2 text-gray-900" :class="groupStartKeys.has(l.key) ? 'border-l border-gray-200' : ''">
                   <span v-if="row.scores[l.key] !== undefined" :class="scoreColor(displayScore(l, row.scores[l.key]))" class="font-medium">{{ formatScore(displayScore(l, row.scores[l.key])) }}</span>
                   <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
@@ -628,7 +616,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
                 </td>
               </tr>
               <tr v-if="!rows.length">
-                <td :colspan="leafColumns.length + 2 + (liveQuotes ? 2 : 0)" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的成分股。" }}</td>
+                <td :colspan="leafColumns.length + 2 + (showChange ? 1 : 0) + (showPrice ? 1 : 0)" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有同时满足所有条件的成分股。" }}</td>
               </tr>
             </tbody>
           </table>

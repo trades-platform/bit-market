@@ -11,7 +11,7 @@ export interface QuotableRow {
 
 // Resolve a row's market domain: a constant for equities, or per-code (futures
 // contracts route to different cn_future_* domains).
-type MarketResolver = string | ((code: string) => string)
+export type MarketResolver = string | ((code: string) => string)
 
 // Keep each GET's query string bounded, cap the parallel fan-out, and skip very
 // large universes so the batch never bursts past the provider's rate limit.
