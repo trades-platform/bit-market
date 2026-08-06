@@ -36,6 +36,7 @@ import {
   screenColumnLabel,
 } from "../utils/screenScore"
 import { listInstruments, listInstrumentPage } from "../api/instruments"
+import { getSectorBoards } from "../api/sectorSync"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
 import ScreenConditionDialog from "../components/screening/ScreenConditionDialog.vue"
@@ -62,7 +63,20 @@ const groups = ref<Group[]>([])
 const groupSelection = ref<string>("all")
 // A "持仓" (holdings) group, if present, is surfaced first in the dropdown.
 const holdingGroup = computed(() => groups.value.find((g) => g.name === "持仓"))
-const otherGroups = computed(() => groups.value.filter((g) => g.name !== "持仓"))
+
+// 申万二级 board names. Importing a board's constituents lands each board as a
+// cn_stock group named after it, and there are hundreds of them — listed inline
+// they bury the user's own groups (持仓, 科创50, …). AdminInstrumentView hides
+// them outright; here they are still selectable, just sunk to the end under
+// their own label. Best-effort: no sync yet (or a failed fetch) leaves the set
+// empty, which keeps the original flat ordering.
+const sectorBoardNames = ref<Set<string>>(new Set())
+const ownGroups = computed(() =>
+  groups.value.filter((g) => g.name !== "持仓" && !sectorBoardNames.value.has(g.name)),
+)
+const boardGroups = computed(() =>
+  groups.value.filter((g) => g.name !== "持仓" && sectorBoardNames.value.has(g.name)),
+)
 const screenScope = computed<{ group_ids: number[]; instrument_type?: string }>(() => {
   if (groupSelection.value === "all") return { group_ids: [], instrument_type: market.value }
   const id = Number(groupSelection.value)
@@ -363,7 +377,31 @@ const canRun = computed(
     !loading.value,
 )
 
+// In-flight guard: loadGroups runs again on every market switch, and this
+// request can hang for tens of seconds when its backend is unreachable, so
+// without it the switches would pile up concurrent requests. A failure still
+// leaves the door open to retry on the next switch.
+let loadingBoardNames = false
+
+async function loadSectorBoardNames() {
+  if (loadingBoardNames || market.value !== "cn_stock" || sectorBoardNames.value.size) return
+  loadingBoardNames = true
+  try {
+    const { boards } = await getSectorBoards("cn_sw_l2")
+    sectorBoardNames.value = new Set(boards.map((b) => b.name))
+  } catch {
+    // Boards not synced yet, or that backend is unreachable: keep the ordering
+    // flat rather than blocking the group list on it.
+  } finally {
+    loadingBoardNames = false
+  }
+}
+
 async function loadGroups() {
+  // Deliberately not awaited: the board list routes through tdx, which can take
+  // tens of seconds to time out when unreachable. The dropdown renders in its
+  // original order and re-sorts itself once (if) the names arrive.
+  void loadSectorBoardNames()
   try {
     const [groupList, page, mem] = await Promise.all([
       listGroups(market.value),
@@ -1251,9 +1289,16 @@ function formatMomentum(v: number | null): string {
                   {{ holdingGroup.name }}
                 </option>
                 <option value="all">全部分组</option>
-                <option v-for="g in otherGroups" :key="g.id" :value="String(g.id)">
+                <option v-for="g in ownGroups" :key="g.id" :value="String(g.id)">
                   {{ g.name }}
                 </option>
+                <!-- Auto-generated per-board groups, kept selectable but out of
+                     the way of the user's own groups. -->
+                <optgroup v-if="boardGroups.length" label="行业分类">
+                  <option v-for="g in boardGroups" :key="g.id" :value="String(g.id)">
+                    {{ g.name }}
+                  </option>
+                </optgroup>
               </select>
             </div>
           </ScreenConditionDialog>
