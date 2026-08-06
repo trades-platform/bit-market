@@ -2037,6 +2037,11 @@ class PortfolioApp(App):
         # global tui_state.json when not overridden (--state / BITMARKET_TUI_STATE).
         self._state_path = state_path if state_path is not None else default_state_path()
         self._groups: list[Group] = []
+        # 申万二级 board names, loaded in the background. Importing a board's
+        # constituents lands each board as a same-named group; there are hundreds
+        # of them, so they are kept out of the source picker. Empty until (and
+        # unless) the fetch succeeds, which simply lists every group.
+        self._sector_board_names: set[str] = set()
         self._items: list[WatchItem] = []
         # the active watch selection (e.g. "hold:etf" or "group:3"), persisted
         # across runs so the previous monitoring list is restored on startup
@@ -2384,6 +2389,28 @@ class PortfolioApp(App):
             return
         self._set_status("")
         await self._restore_selection()
+        self._load_sector_board_names()
+
+    @work(exclusive=True, group="sector-boards")
+    async def _load_sector_board_names(self) -> None:
+        """Fetch board names in the background so the picker can drop those groups.
+
+        Deliberately fire-and-forget: this request routes through tdx and can
+        take a long time (or fail outright), while the picker is only opened on
+        demand. Until it lands the picker just lists every group.
+
+        Any failure is swallowed on purpose. This is a cosmetic refinement of a
+        list the user can still use unfiltered, so it must never surface an
+        error or take the app down with it.
+        """
+        try:
+            names = await self._client.sector_board_names("cn_sw_l2")
+        except Exception as exc:  # noqa: BLE001 - optional refinement, never fatal
+            # Logged rather than swallowed outright: a silent no-op would hide a
+            # broken call site (wrong path, changed signature) indefinitely.
+            self.log(f"sector board names unavailable: {exc!r}")
+            return
+        self._sector_board_names = set(names)
 
     def _source_options(self) -> list[tuple[str, str]]:
         """Return (label, selection-value) pairs for label/selection lookup."""
@@ -2425,14 +2452,27 @@ class PortfolioApp(App):
         a category with no groups shows no lone header. Within a category, 持仓 /
         精选 / 观察* groups are pinned to the front in that order (others keep
         their original order via a stable sort).
+
+        Auto-generated per-board groups (行业板块) are omitted entirely — there
+        are hundreds and they bury the user's own groups. An already-selected
+        one keeps working; only the list hides them.
         """
         sections: list[tuple[str, list[tuple[str, str]]]] = []
         for title, type_, all_value in self._PICKER_TYPES:
             items: list[tuple[str, str]] = []
             if all_value is not None:
                 items.append((f"全部 {title}", all_value))
+            # Board imports only ever create cn_stock groups, so the name-based
+            # filter is scoped to that type: an ETF group the user happened to
+            # name 半导体 must not disappear from the picker.
+            hide_boards = type_ == "cn_stock"
             groups = sorted(
-                (g for g in self._groups if g.type == type_),
+                (
+                    g
+                    for g in self._groups
+                    if g.type == type_
+                    and not (hide_boards and g.name in self._sector_board_names)
+                ),
                 key=lambda g: self._group_rank(g.name),
             )
             items.extend((_clean_name(g.name), f"group:{g.id}") for g in groups)

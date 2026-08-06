@@ -92,6 +92,17 @@ class BitMarketClient:
         data = await self._get(f"/groups/{group_id}/instruments")
         return [_instrument(row) for row in data]  # type: ignore[union-attr]
 
+    async def sector_board_names(self, category: str) -> list[str]:
+        """Return the board names of one sector category (e.g. ``cn_sw_l2``).
+
+        Importing a board's constituents creates a group named after the board,
+        so this is what tells those auto-generated groups apart from the user's
+        own. Served via tdx, which may be slow or unavailable — callers treat a
+        failure as "no boards known".
+        """
+        data = await self._get("/sector/boards", params={"category": category})
+        return [row["name"] for row in data["boards"]]  # type: ignore[index]
+
     async def quotes(
         self, symbols: list[str], *, market: str | None = None
     ) -> dict[str, QuoteSnapshot]:

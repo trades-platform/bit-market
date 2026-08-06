@@ -31,6 +31,9 @@ class _StubClient:
     async def list_groups(self):
         return []
 
+    async def sector_board_names(self, category: str) -> list[str]:
+        return []
+
     async def aclose(self) -> None:
         pass
 

@@ -13,10 +13,14 @@ from textual.widgets import OptionList
 import tui.app as appmod
 from tui.app import PortfolioApp, SourcePicker
 from tui.config import TuiConfig
+from tui.models import Group
 
 
 class _StubClient:
     async def list_groups(self):
+        return []
+
+    async def sector_board_names(self, category: str) -> list[str]:
         return []
 
     async def aclose(self) -> None:
@@ -120,4 +124,38 @@ async def test_stock_section_also_folds(app):
         picker._rebuild()
         await pilot.pause()
         assert olist.option_count == 2
+
+
+def test_board_groups_are_hidden_only_under_cn_stock(app):
+    """Board-named groups drop out of A股 but a same-named ETF group survives.
+
+    Importing a board's constituents only ever creates cn_stock groups, so the
+    name-based filter must be scoped to that type — otherwise an ETF group the
+    user happened to name after a board (半导体) would silently vanish from the
+    picker with no way to get it back.
+    """
+    app._groups = [
+        Group(id=1, type="etf", name="半导体"),  # user's own, must stay
+        Group(id=2, type="cn_stock", name="半导体"),  # board import, hidden
+        Group(id=3, type="cn_stock", name="持仓"),  # user's own, must stay
+    ]
+    app._sector_board_names = {"半导体"}
+
+    sections = dict(app._picker_sections())
+
+    assert ("半导体", "group:1") in sections["ETF"]
+    assert [label for label, _ in sections["A股"]] == ["持仓"]
+
+
+def test_board_groups_all_listed_until_names_load(app):
+    """With no board names yet (not synced, or the fetch failed) nothing is hidden."""
+    app._groups = [
+        Group(id=1, type="cn_stock", name="半导体"),
+        Group(id=2, type="cn_stock", name="持仓"),
+    ]
+    app._sector_board_names = set()
+
+    sections = dict(app._picker_sections())
+
+    assert sorted(label for label, _ in sections["A股"]) == ["半导体", "持仓"]
 
