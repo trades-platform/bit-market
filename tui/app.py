@@ -2900,6 +2900,35 @@ class PortfolioApp(App):
         self._set_status(f"监控 {len(self._items)} 个标的")
 
     def action_refresh(self) -> None:
+        self._refresh_source()
+
+    @work(exclusive=True, group="refresh")
+    async def _refresh_source(self) -> None:
+        """Re-read the current source's members, then refresh quotes.
+
+        Membership is otherwise resolved only when a source is picked (or
+        restored at startup), so a code added to a group elsewhere never showed
+        up until the TUI was restarted or the source re-picked.
+
+        A rebuild is skipped when the membership is unchanged — the common case.
+        Reapplying a selection drops every cached indicator, re-seeds klines and
+        re-subscribes, which is far too heavy for a plain refresh. Names are part
+        of the comparison, not just codes, so renaming an instrument elsewhere
+        still takes effect.
+        """
+        if self._selection:
+            try:
+                items = await self._resolve_items(self._selection)
+            except AuthError as exc:
+                self._set_status(f"认证失败：{exc}")
+                return
+            except CloudError as exc:
+                self._set_status(f"刷新失败：{exc}")
+                return
+            current = {(i.code, i.name) for i in self._items_base}
+            if {(i.code, i.name) for i in items} != current:
+                await self._apply_selection(self._selection, items=items)
+                return
         if self._items:
             self._refresh_quotes()
 
@@ -2937,16 +2966,23 @@ class PortfolioApp(App):
         self._render_table()
         self._render_status()
 
-    async def _apply_selection(self, value: str) -> None:
-        """Resolve the chosen source into watch items and (re)populate."""
-        try:
-            items = await self._resolve_items(value)
-        except AuthError as exc:
-            self._set_status(f"认证失败：{exc}")
-            return
-        except CloudError as exc:
-            self._set_status(f"加载失败：{exc}")
-            return
+    async def _apply_selection(
+        self, value: str, *, items: list[WatchItem] | None = None
+    ) -> None:
+        """Resolve the chosen source into watch items and (re)populate.
+
+        *items* lets a caller that has already resolved the source pass them in
+        rather than paying for a second round trip.
+        """
+        if items is None:
+            try:
+                items = await self._resolve_items(value)
+            except AuthError as exc:
+                self._set_status(f"认证失败：{exc}")
+                return
+            except CloudError as exc:
+                self._set_status(f"加载失败：{exc}")
+                return
 
         if len(items) > _MAX_WATCH_ITEMS:
             self._set_status(
@@ -2982,12 +3018,16 @@ class PortfolioApp(App):
         self._sync_base_columns()
         self._render_table()
 
-        if not items:
-            self._set_status("该选择下没有可监控的标的（仅支持 A股/ETF/期货）")
-            return
+        # Recorded before the empty check: an empty group is still a valid
+        # choice, and forgetting it meant a later refresh had no source to
+        # re-read — members added to it afterwards could never show up.
         self._selection = value
         self._update_picker_label()
         save_last_selection(value, self._state_path)
+
+        if not items:
+            self._set_status("该选择下没有可监控的标的（仅支持 A股/ETF/期货）")
+            return
         self._set_status(f"监控 {len(items)} 个标的")
         self._refresh_quotes()
         await self._resubscribe()
