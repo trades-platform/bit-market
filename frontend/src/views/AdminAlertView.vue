@@ -158,23 +158,109 @@ const HANDLED_KEYS = new Set([
   "job_display_name",
 ])
 
-/** The label/value pairs to show for one matched target.
+/**
+ * %B tinted by where price sits relative to the bands, on the four ranges
+ * `tui/bollinger.py::percent_b_color` defines: broke the lower band, lower half,
+ * upper half, at or over the upper band. The ranges are shared deliberately —
+ * the same number meaning different things in two clients would be worse than
+ * no colour at all.
  *
- * Fields come from the job's own declaration. When none is available — the job
- * is no longer registered, never declared one, or the declarations have not
- * loaded yet — the target's recorded values are listed instead, so an alert that
- * outlives its job stays readable.
+ * The TUI's hex values are not reused: they are tuned for a dark panel and its
+ * green and blue sit near a 2:1 contrast ratio on this view's white background.
+ * These are the palette's 600-level equivalents, same hues and same ordering.
  */
-function targetFields(a: Alert, t: AlertTarget): { label: string; value: string }[] {
+function percentBClass(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return ""
+  if (value < 0) return "text-emerald-600"
+  if (value < 0.5) return "text-blue-600"
+  if (value < 0.95) return "text-amber-600"
+  return "text-red-600"
+}
+
+interface TargetCell {
+  text: string
+  class: string
+}
+
+interface TargetTable {
+  /** Fields identical across every target, lifted out of the rows. */
+  shared: { label: string; value: string }[]
+  columns: JobHitField[]
+  rows: { target: AlertTarget; cells: TargetCell[] }[]
+}
+
+/** The columns an alert's targets are rendered under.
+ *
+ * A declared field becomes a column when at least one target recorded it, so
+ * the column set is a property of the alert rather than of each target and the
+ * values stay under their own headers. This is the rule the email renderer's
+ * `_columns` applies; the two reading one declaration but disagreeing on the
+ * columns it yields would re-create the duplication that declaration removed.
+ *
+ * When no declaration is available — the job is no longer registered, never
+ * declared one, or the declarations have not loaded yet — the keys the targets
+ * recorded are used instead, so an alert that outlives its job stays readable.
+ * A derived column is a declaration with no template, which `fieldValue` already
+ * renders as the bare value, so both paths need only one branch here.
+ */
+function columnsFor(a: Alert, targets: AlertTarget[]): JobHitField[] {
   const declared = hitFields.value[a.job_name ?? ""]
   if (declared?.length) {
-    return declared
-      .filter((f) => t[f.name] !== undefined)
-      .map((f) => ({ label: f.label, value: fieldValue(f, t) }))
+    return declared.filter((f) => targets.some((t) => t[f.name] !== undefined))
   }
-  return Object.entries(t)
-    .filter(([k]) => !HANDLED_KEYS.has(k))
-    .map(([k, v]) => ({ label: k, value: formatValue(k, v) }))
+  const keys: string[] = []
+  for (const t of targets) {
+    for (const k of Object.keys(t)) {
+      if (!HANDLED_KEYS.has(k) && !keys.includes(k)) keys.push(k)
+    }
+  }
+  return keys.map((k) => ({ name: k, label: k, template: "" }))
+}
+
+/** The whole per-target table for one alert.
+ *
+ * Built in one pass so the columns are derived once: deriving them inside the
+ * row loop would repeat the work per instrument and leave the template holding
+ * several calls that have to agree.
+ *
+ * A field whose value is the same on every row carries no per-instrument
+ * information, so it is shown once above the table instead. Rendered strings are
+ * compared rather than raw values because that is what the reader sees. With a
+ * single target every field is trivially constant, so hoisting is skipped —
+ * otherwise the table would be emptied of exactly the alert it was showing.
+ */
+function targetTable(a: Alert): TargetTable {
+  const targets = targetsOf(a)
+  const all = columnsFor(a, targets)
+  const rendered = new Map(
+    all.map((f) => [f.name, targets.map((t) => fieldValue(f, t))]),
+  )
+
+  const constant = (name: string) => {
+    const values = rendered.get(name) ?? []
+    return values.every((v) => v === values[0])
+  }
+  const hoist = targets.length > 1
+  const shared = hoist
+    ? all
+        .filter((f) => constant(f.name))
+        .map((f) => ({ label: f.label, value: rendered.get(f.name)![0] }))
+    : []
+  const columns = hoist ? all.filter((f) => !constant(f.name)) : all
+
+  return {
+    shared,
+    columns,
+    rows: targets.map((t, i) => ({
+      target: t,
+      cells: columns.map((f) => ({
+        // A target that did not record the field leaves the cell empty rather
+        // than sliding the rest of its values under the wrong headers.
+        text: t[f.name] === undefined ? "" : rendered.get(f.name)![i],
+        class: f.name === "percent_b" ? percentBClass(t[f.name]) : "",
+      })),
+    })),
+  }
 }
 
 function targetsOf(a: Alert): AlertTarget[] {
@@ -481,30 +567,61 @@ onMounted(() => {
             </tr>
             <tr v-if="isExpanded(a)" :class="a.read_at === null ? 'bg-blue-50/20' : 'bg-gray-50/60'">
               <td colspan="5" class="px-4 py-2">
-                <ul class="divide-y divide-gray-200/70">
-                  <li
-                    v-for="t in targetsOf(a)"
-                    :key="`${t.type ?? ''}:${t.code}`"
-                    class="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-1.5"
+                <template v-for="tbl in [targetTable(a)]" :key="a.id">
+                  <!-- Fields identical on every row: shown once, not per instrument. -->
+                  <p
+                    v-if="tbl.shared.length"
+                    class="mb-1.5 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs"
                   >
-                    <button
-                      type="button"
-                      class="font-mono text-sm font-medium text-blue-700 hover:underline"
-                      @click="chartTarget = t"
-                    >
-                      {{ t.code }}
-                    </button>
-                    <span v-if="t.name" class="text-sm text-gray-700">{{ t.name }}</span>
-                    <span
-                      v-for="f in targetFields(a, t)"
-                      :key="f.label"
-                      class="text-xs text-gray-600"
-                    >
+                    <span v-for="f in tbl.shared" :key="f.label">
                       <span class="text-gray-400">{{ f.label }}</span>
-                      <span class="ml-1 font-medium text-gray-800">{{ f.value }}</span>
+                      <span class="ml-1 font-medium text-gray-700">{{ f.value }}</span>
                     </span>
-                  </li>
-                </ul>
+                  </p>
+                  <div class="overflow-x-auto">
+                    <!-- Sized to its content, not stretched: spreading six numeric
+                         columns across the full width puts a gap between a code and
+                         its own values that is wider than the values themselves. -->
+                    <table class="w-auto text-xs">
+                      <thead>
+                        <tr class="border-b border-gray-200/70 text-gray-400">
+                          <th class="py-1 pr-6 text-left font-normal">代码</th>
+                          <th
+                            v-for="c in tbl.columns"
+                            :key="c.name"
+                            class="py-1 pl-6 text-right font-normal"
+                          >
+                            {{ c.label }}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-gray-200/70">
+                        <tr v-for="row in tbl.rows" :key="`${row.target.type ?? ''}:${row.target.code}`">
+                          <td class="whitespace-nowrap py-1.5 pr-6">
+                            <button
+                              type="button"
+                              class="font-mono text-sm font-medium text-blue-700 hover:underline"
+                              @click="chartTarget = row.target"
+                            >
+                              {{ row.target.code }}
+                            </button>
+                            <span v-if="row.target.name" class="ml-2 text-sm text-gray-700">
+                              {{ row.target.name }}
+                            </span>
+                          </td>
+                          <td
+                            v-for="(cell, i) in row.cells"
+                            :key="tbl.columns[i].name"
+                            class="whitespace-nowrap py-1.5 pl-6 text-right font-medium tabular-nums"
+                            :class="cell.class || 'text-gray-800'"
+                          >
+                            {{ cell.text }}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </template>
               </td>
             </tr>
           </template>
