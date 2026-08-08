@@ -13,6 +13,7 @@ import {
   markAllAlertsRead,
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
+import { type JobHitField, getSchedulerMeta } from "../api/scheduledJobs"
 import KlineModal from "../components/chart/KlineModal.vue"
 import { ALL_INTERVALS } from "../components/chart/intervals"
 import { formatLocalDateTime } from "../utils/datetime"
@@ -23,6 +24,10 @@ const loading = ref(false)
 const error = ref("")
 const unreadOnly = ref(false)
 const busy = ref(false)
+
+// Per-job field declarations, keyed by job_name. Empty until the scheduler meta
+// resolves, which the feed does not wait for -- see loadHitFields.
+const hitFields = ref<Record<string, JobHitField[]>>({})
 
 // Alerts expanded to their per-target breakdown. Collapsed by default: the feed
 // is for triaging across alerts, and a 15-member scan expanded inline would push
@@ -118,55 +123,29 @@ function formatValue(key: string, value: unknown): string {
   return String(value)
 }
 
-interface TargetField {
-  key: string
-  label: string
-  /** Composes the cell from several payload keys; defaults to formatting `key`. */
-  value?: (t: AlertTarget) => string
-}
+const PLACEHOLDER = /\{(\w+)\}/g
 
 /**
- * Which payload keys to show per target, in order, per job.
+ * One declared field as it renders for one target.
  *
- * Job-specific because the keys are: rendering every key generically would
- * present settings (`period`, `std`) as findings. A job with no description here
- * falls back to listing whatever it recorded, so a new job's alerts stay
- * readable without touching this view.
+ * A template is only used when every key it references was recorded: filling a
+ * missing key with nothing would strand the literal text around it, so
+ * `"MA{ma_period} {ma}"` would render a bare `MA`. An incomplete template falls
+ * back to the field's own key, which is what the column is named after anyway.
+ * This mirrors the email renderer so both present a declaration identically.
  */
-const TARGET_FIELDS: Record<string, TargetField[]> = {
-  boll_band_touch: [
-    // The timeframe rides along with the band: "上轨" says nothing about whether
-    // it was reached on a 15-minute bar or a daily one, and that distinction is
-    // the difference between noise and a signal.
-    {
-      key: "band",
-      label: "轨道",
-      value: (t) => `${freqLabel(t.frequency)} ${formatValue("band", t.band)}`.trim(),
-    },
-    { key: "percent_b", label: "%B" },
-    { key: "price", label: "价格" },
-    { key: "lower", label: "下轨" },
-    { key: "mid", label: "中轨" },
-    { key: "upper", label: "上轨" },
-  ],
-  below_ma_streak: [
-    // Same idea: a run of bars means nothing without knowing how long a bar is.
-    {
-      key: "streak",
-      label: "连续",
-      value: (t) => `${formatValue("streak", t.streak)} 根${freqLabel(t.frequency)}`.trim(),
-    },
-    { key: "close", label: "收盘" },
-    // The MA period belongs to the MA it describes, not to a column of its own.
-    {
-      key: "ma",
-      label: "均线",
-      value: (t) =>
-        t.ma_period === undefined
-          ? formatValue("ma", t.ma)
-          : `MA${t.ma_period} ${formatValue("ma", t.ma)}`,
-    },
-  ],
+function fieldValue(field: JobHitField, t: AlertTarget): string {
+  if (!field.template) return formatValue(field.name, t[field.name])
+
+  const keys = [...field.template.matchAll(PLACEHOLDER)].map((m) => m[1])
+  if (!keys.every((k) => t[k] !== undefined)) {
+    return formatValue(field.name, t[field.name])
+  }
+  return field.template
+    .replace(PLACEHOLDER, (_m, key: string) =>
+      key === "frequency" ? freqLabel(String(t[key])) : formatValue(key, t[key]),
+    )
+    .trim()
 }
 
 // Shown elsewhere on the row, so never repeated inside a target's fields.
@@ -179,18 +158,20 @@ const HANDLED_KEYS = new Set([
   "job_display_name",
 ])
 
-/** The label/value pairs to show for one matched target. */
+/** The label/value pairs to show for one matched target.
+ *
+ * Fields come from the job's own declaration. When none is available — the job
+ * is no longer registered, never declared one, or the declarations have not
+ * loaded yet — the target's recorded values are listed instead, so an alert that
+ * outlives its job stays readable.
+ */
 function targetFields(a: Alert, t: AlertTarget): { label: string; value: string }[] {
-  const described = TARGET_FIELDS[a.job_name ?? ""]
-  if (described) {
-    return described
-      .filter((f) => t[f.key] !== undefined)
-      .map((f) => ({
-        label: f.label,
-        value: f.value ? f.value(t) : formatValue(f.key, t[f.key]),
-      }))
+  const declared = hitFields.value[a.job_name ?? ""]
+  if (declared?.length) {
+    return declared
+      .filter((f) => t[f.name] !== undefined)
+      .map((f) => ({ label: f.label, value: fieldValue(f, t) }))
   }
-  // Unknown job: list what it did record rather than hiding the payload.
   return Object.entries(t)
     .filter(([k]) => !HANDLED_KEYS.has(k))
     .map(([k, v]) => ({ label: k, value: formatValue(k, v) }))
@@ -304,8 +285,29 @@ function toggleUnreadOnly(): void {
   void load()
 }
 
+/**
+ * Load each job's field declaration.
+ *
+ * Deliberately not awaited by `load`: the alert list does not need it, and
+ * blocking the common case -- scanning the feed, expanding nothing -- on a
+ * second request would be a poor trade. Until it resolves, expanded targets use
+ * the same fallback an unregistered job takes, then re-render when it lands.
+ * A failure is swallowed for the same reason: it costs detail, not the feed.
+ */
+async function loadHitFields(): Promise<void> {
+  try {
+    const meta = await getSchedulerMeta()
+    hitFields.value = Object.fromEntries(
+      meta.job_names.map((j) => [j.name, j.hit_fields]),
+    )
+  } catch {
+    hitFields.value = {}
+  }
+}
+
 onMounted(() => {
   void load()
+  void loadHitFields()
 })
 </script>
 

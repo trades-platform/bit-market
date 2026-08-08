@@ -87,9 +87,11 @@ uv run ruff check .          # Lint
   falls back to its recorded keys, so a new job's mail is never blank.
 - **`JobSpec.hit_fields`** declares how one matched instrument is presented
   (label + optional `{key}` template composing several payload keys, e.g.
-  `"{frequency} {band}"` → `日K 上轨`). Served by `/scheduler/meta`. The web feed
-  still carries its own copy in `AdminAlertView.vue`; migrating it onto this
-  declaration is the outstanding follow-up.
+  `"{frequency} {band}"` → `日K 上轨`). Served by `/scheduler/meta` and read by
+  **both** consumers — the email renderer and the web feed
+  (`AdminAlertView.vue`), so adding a job means declaring its presentation once,
+  in Python. Value *formatting* (band/timeframe labels, decimals) still lives in
+  each renderer; only the field list is shared.
 - **Built-in jobs** register on import under `app/services/scheduler/jobs/`
   (referenced by `job_name` in a `scheduled_jobs` row):
   - `trend_streak_scan` — upsert multi-timeframe trend streaks for a universe.

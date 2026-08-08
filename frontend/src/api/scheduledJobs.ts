@@ -58,12 +58,31 @@ export interface JobParamField {
   help: string
 }
 
+/**
+ * How a job presents one matched instrument.
+ *
+ * Declared by the job so the presentation lives with the code that produces the
+ * payload; the alert feed and the email renderer both read this rather than each
+ * keeping their own list, which would drift silently.
+ *
+ * `name` is the payload key that decides whether the field renders at all.
+ * `template` optionally composes the cell from several keys as `{key}`
+ * placeholders — a finding usually needs its qualifier beside it ("上轨" says
+ * nothing about the timeframe it was reached on).
+ */
+export interface JobHitField {
+  name: string
+  label: string
+  template: string
+}
+
 export interface JobNameChoice {
   name: string
   description: string
   requires_code: boolean
   supports_group: boolean
   params: JobParamField[]
+  hit_fields: JobHitField[]
 }
 
 export interface SchedulerMeta {
