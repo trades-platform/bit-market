@@ -136,6 +136,34 @@ async def test_single_code_flat_payload_unchanged():
     assert payload["code"] == "600000"
     assert payload["streak"] == 3
     assert "matched" not in payload
+    # Uncatalogued here (nothing seeded): reported, with the type unspecified.
+    assert payload["type"] == ""
+
+
+async def test_hits_carry_the_instrument_type():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        gid = await _seed_group(db, ["600000"])
+        group_result = await below_ma_streak(
+            _ctx(db, {"600000": _closes_with_streak(3)}),
+            None,
+            frequency="1d",
+            ma_period=5,
+            hit_range=(1, 10),
+            group_id=gid,
+        )
+        single_result = await below_ma_streak(
+            _ctx(db, {"600000": _closes_with_streak(3)}),
+            None,
+            code="600000",
+            frequency="1d",
+            ma_period=5,
+            hit_range=(1, 10),
+        )
+
+    assert group_result["payload"]["matched"][0]["type"] == InstrumentType.CN_STOCK.value
+    assert single_result["payload"]["type"] == InstrumentType.CN_STOCK.value
 
 
 async def test_no_target_raises_validation():

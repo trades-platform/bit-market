@@ -280,15 +280,23 @@ async def test_any_band_with_extreme_compares_high_to_upper_and_low_to_lower():
 # --- repeat ----------------------------------------------------------------
 
 
+async def test_default_repeat_alerts_on_a_held_band():
+    """The default is `every`: a band held from the previous bar still alerts."""
+    frame = _at_percent_b_pair(1.0, 1.0)
+    result = await _run({"600000": frame}, code="600000", band="upper")
+    assert result["payload"] is not None
+
+
 async def test_new_touch_alerts_on_the_first_bar_to_reach_the_band():
     frame = _at_percent_b_pair(0.5, 1.0)  # preceding bar mid-band, latest at the top
-    result = await _run({"600000": frame}, code="600000", band="upper")
+    result = await _run({"600000": frame}, code="600000", band="upper", repeat="new_touch")
     assert result["payload"] is not None
 
 
 async def test_new_touch_stays_quiet_while_the_band_is_held():
     frame = _at_percent_b_pair(1.0, 1.0)  # both bars on the upper band
-    assert (await _run({"600000": frame}, code="600000", band="upper"))["payload"] is None
+    result = await _run({"600000": frame}, code="600000", band="upper", repeat="new_touch")
+    assert result["payload"] is None
 
 
 async def test_every_mode_alerts_even_when_the_band_was_already_held():
@@ -299,7 +307,7 @@ async def test_every_mode_alerts_even_when_the_band_was_already_held():
 
 async def test_flip_from_lower_to_upper_counts_as_a_new_touch():
     frame = _at_percent_b_pair(0.0, 1.0)  # was on the lower band, now on the upper
-    result = await _run({"600000": frame}, code="600000", band="any")
+    result = await _run({"600000": frame}, code="600000", band="any", repeat="new_touch")
     assert result["payload"]["band"] == "upper"
 
 
@@ -408,6 +416,8 @@ async def test_payload_carries_the_full_band_context():
     payload = result["payload"]
     assert set(payload) == {
         "code",
+        "type",
+        "name",
         "frequency",
         "band",
         "period",
@@ -420,6 +430,50 @@ async def test_payload_carries_the_full_band_context():
     }
     assert payload["frequency"] == "1d"
     assert payload["lower"] < payload["mid"] < payload["upper"]
+
+
+async def test_group_hits_carry_the_instrument_type():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        gid = await _seed_group(db, ["600000"])
+        result = await boll_band_touch(
+            _ctx(db, {"600000": _at_percent_b(1.0)}),
+            None,
+            frequency="1d",
+            band="upper",
+            group_id=gid,
+        )
+
+    hit = result["payload"]["matched"][0]
+    assert hit["type"] == InstrumentType.CN_STOCK.value
+    # _seed_group names each instrument after its own code.
+    assert hit["name"] == "600000"
+
+
+async def test_single_code_hit_carries_the_catalogued_type():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        await _seed_group(db, ["600000"])  # catalogues 600000 as cn_stock
+        result = await boll_band_touch(
+            _ctx(db, {"600000": _at_percent_b(1.0)}),
+            None,
+            frequency="1d",
+            band="upper",
+            code="600000",
+        )
+
+    assert result["payload"]["type"] == InstrumentType.CN_STOCK.value
+    assert result["payload"]["name"] == "600000"
+
+
+async def test_uncatalogued_code_still_produces_a_hit():
+    # Nothing seeded: the code is not in the instruments table at all.
+    result = await _run({"600000": _at_percent_b(1.0)}, code="600000", band="upper")
+    assert result["payload"]["code"] == "600000"
+    assert result["payload"]["type"] == ""  # unspecified, not a failure
+    assert result["payload"]["name"] == ""
 
 
 async def test_any_band_never_reports_any_as_the_matched_band():

@@ -18,13 +18,28 @@ validate that themselves before calling.
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 from sqlalchemy import select
 
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.futures import classify_future_category
 from app.services.scheduler.context import JobContext
+
+
+class UniverseMember(NamedTuple):
+    """One resolved instrument: its type, code and display name.
+
+    A named record rather than a bare tuple so call sites read by field instead
+    of by position -- the catalogue already fetches all three, and a job that
+    reports a hit should be able to describe the instrument without a second
+    lookup. ``type`` and ``name`` are empty strings for a code that is not in the
+    catalogue.
+    """
+
+    type: str
+    code: str
+    name: str
 
 
 def keep_pair(type_value: str, code: str, name: str = "") -> bool:
@@ -56,6 +71,29 @@ def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
     return out
 
 
+async def _names_for(
+    ctx: JobContext, pairs: list[tuple[str, str]]
+) -> dict[tuple[str, str], str]:
+    """Display names for explicit ``(type, code)`` pairs, empty where uncatalogued.
+
+    Best-effort enrichment: the explicit-``codes`` path exists so a caller can
+    target instruments that are *not* catalogued, and an unknown pair simply has
+    no name. Matching on the type as well as the code matters -- the same code can
+    exist under two types, and keying on the code alone would borrow the other
+    instrument's name.
+    """
+    if not pairs:
+        return {}
+    rows = (
+        await ctx.db.execute(
+            select(Instrument.type, Instrument.code, Instrument.name).where(
+                Instrument.code.in_([c for _, c in pairs])
+            )
+        )
+    ).all()
+    return {(str(t), str(c)): str(name or "") for t, c, name in rows}
+
+
 async def resolve_universe(
     ctx: JobContext,
     *,
@@ -63,24 +101,29 @@ async def resolve_universe(
     scope_type: str | None = None,
     group_id: int | None = None,
     codes: list[Any] | None = None,
-) -> list[tuple[str, str]]:
-    """Resolve the ``(type, code)`` universe from a job's targeting params.
+) -> list[UniverseMember]:
+    """Resolve the universe from a job's targeting params.
 
-    A single ``code`` takes precedence and is returned as-is (best-effort type
-    looked up from the catalogue, empty when uncatalogued), without keep/skip
+    A single ``code`` takes precedence and is returned as-is (best-effort type and
+    name looked up from the catalogue, empty when uncatalogued), without keep/skip
     filtering. The ``codes`` / ``group_id`` / ``scope_type`` paths read the
     catalogue and apply :func:`keep_pair`.
     """
     if code:
         row = (
             await ctx.db.execute(
-                select(Instrument.type).where(Instrument.code == str(code)).limit(1)
+                select(Instrument.type, Instrument.name)
+                .where(Instrument.code == str(code))
+                .limit(1)
             )
-        ).scalar_one_or_none()
-        return [(str(row) if row else "", str(code))]
+        ).first()
+        type_value, name = (row[0], row[1]) if row else ("", "")
+        return [UniverseMember(str(type_value or ""), str(code), str(name or ""))]
 
     if codes:
-        return [(t, c) for t, c in _normalise_codes(codes) if keep_pair(t, c)]
+        pairs = [(t, c) for t, c in _normalise_codes(codes) if keep_pair(t, c)]
+        names = await _names_for(ctx, pairs)
+        return [UniverseMember(t, c, names.get((t, c), "")) for t, c in pairs]
 
     stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
     if group_id is not None:
@@ -93,19 +136,19 @@ async def resolve_universe(
 
     rows = (await ctx.db.execute(stmt)).all()
     return [
-        (str(type_value), str(code_value))
+        UniverseMember(str(type_value), str(code_value), str(name or ""))
         for type_value, code_value, name in rows
         if keep_pair(str(type_value), str(code_value), str(name or ""))
     ]
 
 
-#: A per-instrument analysis: given ``(type, code)`` it returns a "hit" dict when
+#: A per-instrument analysis: given a resolved member it returns a "hit" dict when
 #: the instrument matches the job's condition, else ``None``.
-PerCode = Callable[[str, str], Awaitable[dict[str, Any] | None]]
+PerCode = Callable[[UniverseMember], Awaitable[dict[str, Any] | None]]
 
 
 async def run_per_instrument(
-    universe: list[tuple[str, str]], per_code: PerCode
+    universe: list[UniverseMember], per_code: PerCode
 ) -> dict[str, Any] | None:
     """Run ``per_code`` over every member and aggregate the hits into one payload.
 
@@ -115,8 +158,8 @@ async def run_per_instrument(
     while letting any per-instrument job fan out over a universe.
     """
     matched: list[dict[str, Any]] = []
-    for type_value, code in universe:
-        hit = await per_code(type_value, code)
+    for member in universe:
+        hit = await per_code(member)
         if hit is not None:
             matched.append(hit)
     if not matched:

@@ -45,7 +45,7 @@ from app.services.kline.cache import (
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.jobs._workers import compute_trend_shard
 from app.services.scheduler.registry import ParamField, job_registry
-from app.services.scheduler.universe import resolve_universe
+from app.services.scheduler.universe import UniverseMember, resolve_universe
 from app.services.screening.provider import MarketDataProvider
 
 #: Timeframes computed per instrument, in ``compute_trend_streak`` argument order.
@@ -68,7 +68,7 @@ logger = structlog.get_logger(__name__)
 
 
 def _read_batch(
-    provider: MarketDataProvider, pairs: list[tuple[str, str]]
+    provider: MarketDataProvider, pairs: list[UniverseMember]
 ) -> dict[str, list[Any]]:
     """Read every code's four analysis frames in batched provider calls.
 
@@ -81,11 +81,11 @@ def _read_batch(
     ``code -> [frame_2h, frame_daily, frame_1w, frame_1M]``. Blocking (disk +
     possible network), so the caller runs it off the event loop.
     """
-    codes = [code for _, code in pairs]
+    codes = [m.code for m in pairs]
     markets = {
-        code: future_domain_for_code(code)
-        for type_value, code in pairs
-        if type_value == InstrumentType.FUTURES.value
+        m.code: future_domain_for_code(m.code)
+        for m in pairs
+        if m.type == InstrumentType.FUTURES.value
     }
     per_freq: list[dict[str, Any]] = []
     for freq in _FREQUENCIES:
@@ -153,7 +153,7 @@ async def trend_streak_scan(
         frames_by_code = await asyncio.to_thread(_read_batch, provider, batch)
         # Compute every code's streak across CPU cores (the compute is
         # GIL-bound, so a process pool), then one bulk upsert + one commit.
-        items = [(type_value, code, frames_by_code[code]) for type_value, code in batch]
+        items = [(m.type, m.code, frames_by_code[m.code]) for m in batch]
         computed = await asyncio.to_thread(map_shards, items, compute_trend_shard, workers)
         pending: list[tuple[str, str, TrendStreak]] = []
         for type_value, code, streak in computed:

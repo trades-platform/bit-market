@@ -35,7 +35,11 @@ from core_ti.schema import resolve_output_names
 from app.services.indicators import get_engine
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.registry import ParamField, job_registry
-from app.services.scheduler.universe import resolve_universe, run_per_instrument
+from app.services.scheduler.universe import (
+    UniverseMember,
+    resolve_universe,
+    run_per_instrument,
+)
 
 #: Selectable bands. ``any`` matches whichever edge the bar reached.
 _BANDS = ("upper", "lower", "any")
@@ -162,7 +166,7 @@ def _evaluate_bar(
 
 
 def _hit(
-    code: str,
+    member: UniverseMember,
     freq: str,
     period: int,
     std: float,
@@ -171,10 +175,17 @@ def _hit(
     mid: float,
     lower: float,
 ) -> dict[str, Any]:
-    """One matched instrument, carrying enough context to act on without a lookup."""
+    """One matched instrument, carrying enough context to act on without a lookup.
+
+    ``type`` and ``name`` are part of that: routing the instrument (a futures
+    chart needs its own market) and naming it must not require a second lookup,
+    which would also fail once the instrument itself has been deleted.
+    """
     band, price, pct_b = touch
     return {
-        "code": code,
+        "code": member.code,
+        "type": member.type,
+        "name": member.name,
         "frequency": freq,
         "band": band,
         "period": period,
@@ -189,7 +200,7 @@ def _hit(
 
 async def _scan_touch(
     ctx: JobContext,
-    code: str,
+    member: UniverseMember,
     freq: str,
     *,
     band: str,
@@ -206,7 +217,7 @@ async def _scan_touch(
     is skipped rather than reported or raised, so one bad instrument never aborts
     a universe scan.
     """
-    df = await ctx.kline.fetch(code, freq, bars=period + _BARS_PAD)
+    df = await ctx.kline.fetch(member.code, freq, bars=period + _BARS_PAD)
     if df is None or len(df) < period + _MIN_BARS_PAD:
         return None
 
@@ -225,7 +236,7 @@ async def _scan_touch(
             return None
 
     return _hit(
-        code,
+        member,
         freq,
         period,
         std,
@@ -248,8 +259,8 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
     name="boll_band_touch",
     description=(
         "当标的(单个或某分组)价格触及布林带上轨/下轨(或任一轨)时告警。"
-        "触碰以 %B 衡量,容差对两条轨对称。默认只在首次触碰时告警;"
-        "若调度频率远高于 K 线周期,同一根 bar 内仍会重复,建议让运行节奏与周期对齐。"
+        "触碰以 %B 衡量,容差对两条轨对称。默认每次运行只要触碰就告警;"
+        "贴轨行情会持续告警,改用 repeat=new_touch 只在首次触碰时提醒。"
         "最新一根 bar 按取回的原样评估,不判断是否走完——要等收线请用 windowed 触发器的正 offset。"
     ),
     requires_code=False,
@@ -299,9 +310,9 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
             name="repeat",
             label="重复告警",
             type="enum",
-            default="new_touch",
+            default="every",
             options=_REPEATS,
-            help="new_touch=仅在上一根未触碰时告警(默认,抑制刷屏);every=每次运行只要触碰就告警。",
+            help="every=每次运行只要触碰就告警(默认)；new_touch=仅在上一根未触碰时告警，可抑制贴轨行情的刷屏。",
         ),
         ParamField(
             name="group_id",
@@ -328,7 +339,7 @@ async def boll_band_touch(
     std: float = 2.0,
     tolerance: float = 0.0,
     price_ref: str = "close",
-    repeat: str = "new_touch",
+    repeat: str = "every",
     group_id: int | None = None,
     scope_type: str | None = None,
     codes: list[Any] | None = None,
@@ -370,7 +381,10 @@ async def boll_band_touch(
 
     # --- single-code path (flat payload, mirroring below_ma_streak) ---
     if has_single:
-        hit = await _scan_touch(ctx, str(code), freq, **scan_kwargs)
+        # Resolved rather than assumed: the same lookup the universe path uses,
+        # yielding empty type/name for an uncatalogued code instead of failing.
+        (member,) = await resolve_universe(ctx, code=str(code))
+        hit = await _scan_touch(ctx, member, freq, **scan_kwargs)
         return {"state": {"matched": hit is not None}, "payload": hit}
 
     # --- universe path (aggregated payload over the members) ---
@@ -378,7 +392,7 @@ async def boll_band_touch(
         ctx, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
-    async def _per_code(_type: str, member: str) -> dict[str, Any] | None:
+    async def _per_code(member: UniverseMember) -> dict[str, Any] | None:
         return await _scan_touch(ctx, member, freq, **scan_kwargs)
 
     payload = await run_per_instrument(universe, _per_code)

@@ -89,9 +89,12 @@ uv run ruff check .          # Lint
     `upper` / `lower` / `any`; the touch is measured in **%B** with one symmetric
     `tolerance` (0–0.5, default 0 = a literal touch), so it can never disagree
     with the `boll_percent_b` screener. `price_ref` chooses the close or the bar
-    extreme (high vs upper, low vs lower). `repeat=new_touch` (default) suppresses
-    a held band by re-evaluating the **preceding bar** — the edge is derived from
-    the kline series, never from stored run state, so the job stays idempotent.
+    extreme (high vs upper, low vs lower). `repeat=every` (default) alerts on
+    every run while price sits at the band; `repeat=new_touch` suppresses a held
+    band by re-evaluating the **preceding bar** — the edge is derived from the
+    kline series, never from stored run state, so the job stays idempotent.
+    Each hit records `code`/`type`/`name`, so a consumer can route and label the
+    instrument without a second lookup (and after it is deleted).
     The last bar is used as fetched, complete or not; wait for a closed bar with a
     positive `windowed` `offset` instead. **Futures universes do not work yet**:
     `KlineCache.fetch_many` passes no `markets` routing, so futures members come

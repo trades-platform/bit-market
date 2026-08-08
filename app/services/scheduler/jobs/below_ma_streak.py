@@ -20,7 +20,11 @@ from core_data import Frequency
 from app.services.indicators import get_engine, indicator_column
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.registry import ParamField, job_registry
-from app.services.scheduler.universe import resolve_universe, run_per_instrument
+from app.services.scheduler.universe import (
+    UniverseMember,
+    resolve_universe,
+    run_per_instrument,
+)
 
 _MIN_BARS_PAD = 2
 
@@ -53,9 +57,22 @@ async def _scan_streak(
     return streak, round(float(close_series.iloc[-1]), 4), round(float(ma_series.iloc[-1]), 4)
 
 
-def _hit(code: str, freq: str, period: int, streak: int, close: float, ma: float) -> dict[str, Any]:
+def _hit(
+    member: UniverseMember,
+    freq: str,
+    period: int,
+    streak: int,
+    close: float,
+    ma: float,
+) -> dict[str, Any]:
+    # ``type`` and ``name`` let a consumer route and label the instrument (a
+    # futures chart needs its own market) without looking it up again -- and they
+    # still work once the instrument itself has been deleted, which is why the
+    # payload self-describes.
     return {
-        "code": code,
+        "code": member.code,
+        "type": member.type,
+        "name": member.name,
         "frequency": freq,
         "ma_period": period,
         "streak": streak,
@@ -131,11 +148,17 @@ async def below_ma_streak(
 
     # --- single-code path (backward compatible flat payload) ---
     if has_single:
-        scan = await _scan_streak(ctx, str(code), freq, period)
+        # Resolved rather than assumed: this is the same lookup the universe path
+        # uses, and it yields empty type/name for an uncatalogued code instead of
+        # failing.
+        (member,) = await resolve_universe(ctx, code=str(code))
+        scan = await _scan_streak(ctx, member.code, freq, period)
         if scan is None:
             return {"state": {"streak": 0}, "payload": None}
         streak, close, ma = scan
-        payload = _hit(str(code), freq, period, streak, close, ma) if lo <= streak <= hi else None
+        payload = (
+            _hit(member, freq, period, streak, close, ma) if lo <= streak <= hi else None
+        )
         return {"state": {"streak": streak}, "payload": payload}
 
     # --- universe path (aggregated payload over the group's members) ---
@@ -143,8 +166,8 @@ async def below_ma_streak(
         ctx, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
-    async def _per_code(_type: str, member: str) -> dict[str, Any] | None:
-        scan = await _scan_streak(ctx, member, freq, period)
+    async def _per_code(member: UniverseMember) -> dict[str, Any] | None:
+        scan = await _scan_streak(ctx, member.code, freq, period)
         if scan is None:
             return None
         streak, close, ma = scan
