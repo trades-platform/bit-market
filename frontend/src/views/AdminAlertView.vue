@@ -14,6 +14,7 @@ import {
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
 import { type JobHitField, getSchedulerMeta } from "../api/scheduledJobs"
+import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import KlineModal from "../components/chart/KlineModal.vue"
 import { ALL_INTERVALS } from "../components/chart/intervals"
 import { formatLocalDateTime } from "../utils/datetime"
@@ -36,6 +37,10 @@ const expanded = ref(new Set<number>())
 // The target whose chart dialog is open, or null. The feed never renders a chart
 // itself -- the overlay layers above it and closing returns to this same list.
 const chartTarget = ref<AlertTarget | null>(null)
+// The alert whose chart wall is open, or null. Reading an alert is about the
+// shapes, and stepping through one dialog at a time makes them impossible to
+// compare; the wall shows every match at once.
+const wallAlert = ref<Alert | null>(null)
 
 // Format a Date as a `datetime-local` value ("YYYY-MM-DDTHH:mm") in local time.
 function toLocalInput(d: Date): string {
@@ -299,6 +304,31 @@ function chartType(t: AlertTarget): InstrumentType | undefined {
 function targetLabel(t: AlertTarget): string {
   return t.name ? `${t.code} ${t.name}` : t.code
 }
+
+/** The instrument type shared by every match, or undefined if they disagree.
+ *
+ * The wall applies this to the whole grid, so a wrong value would offer 加入分组
+ * or 成分股 for instruments of another type. Every universe a job can target is
+ * in practice one type -- a group is constrained to its own type in the CRUD
+ * layer, `scope_type` filters on it, a single `code` is one instrument -- but
+ * these targets come from a *stored* payload rather than from the group as it
+ * stands now, a hand-written `codes` list is unconstrained, and targets recorded
+ * before the type was carried have none. Withholding the type costs nothing: the
+ * charts still render, only the type-specific controls stay hidden.
+ */
+function wallType(targets: AlertTarget[]): InstrumentType | undefined {
+  const types = new Set(targets.map((t) => t.type))
+  return types.size === 1 ? chartType(targets[0]) : undefined
+}
+
+const wallTargets = computed(() => (wallAlert.value ? targetsOf(wallAlert.value) : []))
+const wallItems = computed(() =>
+  wallTargets.value.map((t) => ({
+    code: t.code,
+    name: t.name ?? "",
+    market: marketFor(t),
+  })),
+)
 
 /** One-line human summary of an alert payload. */
 function summarize(a: Alert): string {
@@ -569,15 +599,25 @@ onMounted(() => {
               <td colspan="5" class="px-4 py-2">
                 <template v-for="tbl in [targetTable(a)]" :key="a.id">
                   <!-- Fields identical on every row: shown once, not per instrument. -->
-                  <p
-                    v-if="tbl.shared.length"
-                    class="mb-1.5 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs"
-                  >
+                  <div class="mb-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
                     <span v-for="f in tbl.shared" :key="f.label">
                       <span class="text-gray-400">{{ f.label }}</span>
                       <span class="ml-1 font-medium text-gray-700">{{ f.value }}</span>
                     </span>
-                  </p>
+                    <!-- Only worth offering for a comparison: with one match the
+                         code in the table already opens that same chart. -->
+                    <button
+                      v-if="tbl.rows.length > 1"
+                      type="button"
+                      class="inline-flex items-center gap-1.5 rounded-md border border-gray-300 bg-white px-2 py-1 font-medium text-gray-700 transition hover:bg-gray-50"
+                      @click="wallAlert = a"
+                    >
+                      <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z" />
+                      </svg>
+                      图片墙
+                    </button>
+                  </div>
                   <div class="overflow-x-auto">
                     <!-- Sized to its content, not stretched: spreading six numeric
                          columns across the full width puts a gap between a code and
@@ -636,6 +676,18 @@ onMounted(() => {
       :market="marketFor(chartTarget)"
       :type="chartType(chartTarget)"
       @close="chartTarget = null"
+    />
+
+    <!-- `show-constituents` is deliberately not set: the wall only *emits* that
+         request, so the button is dead unless the parent also owns a
+         ConstituentDialog and its Escape layering. Browsing constituents belongs
+         to the screening views, not to triaging an alert. -->
+    <KlineGridModal
+      v-if="wallAlert"
+      :title="`${jobLabel(wallAlert)} · ${formatLocalDateTime(wallAlert.created_at)}`"
+      :items="wallItems"
+      :type="wallType(wallTargets)"
+      @close="wallAlert = null"
     />
   </section>
 </template>
