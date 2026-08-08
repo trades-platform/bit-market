@@ -796,7 +796,30 @@ def _pct_b_part(value: float | None) -> str:
     return f"[{color}]{value:5.2f}[/{color}]"
 
 
-_MaSignals = tuple[int | None, int | None, float | None, float | None, float | None]
+def _bands_part(lower: float | None, upper: float | None) -> str:
+    """The Bollinger band prices the neighbouring %B was measured against.
+
+    Kept in its own column (rather than appended to the %B cell) so both the
+    ratio and the prices stay aligned when a timeframe is too short to warm the
+    bands or a price crosses a digit boundary.
+    """
+    if lower is None or upper is None:
+        return "[dim]-[/dim]"
+    return f"[dim]{lower:.3f}~{upper:.3f}[/dim]"
+
+
+#: ``(ma60_streak, cross_streak, ma20_angle, ma60_angle, pct_b, bb_lower, bb_upper)``
+_MaSignals = tuple[
+    int | None,
+    int | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+]
+#: All-``None`` :data:`_MaSignals` placeholder for a timeframe with no data yet.
+_NO_MA_SIGNALS: _MaSignals = (None,) * 7
 
 
 def _ma_signals(
@@ -804,17 +827,18 @@ def _ma_signals(
 ) -> _MaSignals:
     """Fetch one kline series and derive every MA signal from it.
 
-    Returns ``(ma60_streak, cross_streak, ma20_angle, ma60_angle, pct_b)``: the
-    close vs MA60 side run, the signed MA20/MA60 golden/dead cross day count, the
-    MA20/MA60 slope angles (degrees), and the latest Bollinger %B. The kline is
-    fetched once and reused across all signals.
+    Returns ``(ma60_streak, cross_streak, ma20_angle, ma60_angle, pct_b,
+    bb_lower, bb_upper)``: the close vs MA60 side run, the signed MA20/MA60
+    golden/dead cross day count, the MA20/MA60 slope angles (degrees), the
+    latest Bollinger %B and the band prices it was measured against. The kline
+    is fetched once and reused across all signals.
     """
     try:
         df = get_kline(web_code, freq, start=start, **_market_kw(market))
     except Exception:
-        return None, None, None, None, None
+        return _NO_MA_SIGNALS
     if df is None or df.empty or "close" not in df.columns:
-        return None, None, None, None, None
+        return _NO_MA_SIGNALS
 
     frame = df.copy()
     engine = get_engine()
@@ -840,13 +864,16 @@ def _ma_signals(
         angle60 = _last_angle(frame, _CROSS_SLOW)
 
     pct_b: float | None = None
+    bb_low: float | None = None
+    bb_up: float | None = None
     if len(frame) >= _BB_PERIOD + 2:
         engine.bb(frame, period=_BB_PERIOD, std=_BB_STD)
         upper = frame[f"bb_{_BB_PERIOD}_upper"].tolist()
         lower = frame[f"bb_{_BB_PERIOD}_lower"].tolist()
         pct_b = boll.percent_b(close, upper, lower)
+        bb_low, bb_up = boll.latest_bands(upper, lower)
 
-    return ma60, cross, angle20, angle60, pct_b
+    return ma60, cross, angle20, angle60, pct_b, bb_low, bb_up
 
 
 def _compute_ma_streaks(
@@ -1311,10 +1338,9 @@ class DetailScreen(ModalScreen[None]):
     def __init__(self, item: WatchItem) -> None:
         super().__init__()
         self._item = item
-        # extended indicators computed from klines: ma*, open/high/low/close,
-        # prev_close, week52_high/low, volume
+        # latest daily bar + prev close: open/high/low/volume/prev_close
         self._stats: dict[str, float | None] = {}
-        # per timeframe: (MA60 streak, cross streak, MA20 angle, MA60 angle)
+        # per timeframe: (MA60 streak, cross streak, MA20/MA60 angle, %B, bands)
         self._streaks: dict[str, _MaSignals] = {}
 
     def compose(self) -> ComposeResult:
@@ -1392,7 +1418,6 @@ class DetailScreen(ModalScreen[None]):
             f"最低 {_fmt(s.get('low'), 3)}  量 {_fmt_int(s.get('volume'))}"
         )
         st = self._streaks
-        none5: _MaSignals = (None, None, None, None, None)
 
         table = Table(
             box=SIMPLE_HEAD,
@@ -1408,8 +1433,11 @@ class DetailScreen(ModalScreen[None]):
         table.add_column("MA20角度", justify="right")
         table.add_column("MA60角度", justify="right")
         table.add_column("%B", justify="right")
+        table.add_column("下轨~上轨", justify="right")
         for label, freq, _ in _MA60_STREAK_FREQS:
-            ma60, cross, angle20, angle60, pct_b = st.get(label) or none5
+            ma60, cross, angle20, angle60, pct_b, bb_low, bb_up = (
+                st.get(label) or _NO_MA_SIGNALS
+            )
             table.add_row(
                 label,
                 _streak_md(ma60, freq),
@@ -1417,6 +1445,7 @@ class DetailScreen(ModalScreen[None]):
                 _angle_part(angle20),
                 _angle_part(angle60),
                 _pct_b_part(pct_b),
+                _bands_part(bb_low, bb_up),
             )
 
         body = RenderGroup(
@@ -1428,13 +1457,22 @@ class DetailScreen(ModalScreen[None]):
 
 
 
+#: Daily window for the detail popup's latest OHLC/volume + prev close. Only the
+#: last two bars are used, but a longer holiday (春节/国庆 9+ calendar days, plus
+#: the flanking weekends) can empty a very short window, so 30 calendar days
+#: (~21 trading bars) keeps a safe margin without fetching a year of history.
+_DETAIL_STATS_START = "-30d"
+
+
 def _compute_detail_stats(
     web_code: str, market: str | None = None
 ) -> dict[str, float | None]:
     """Compute the latest OHLC/volume and prev close from daily klines."""
     keys = ("open", "high", "low", "prev_close", "volume")
     try:
-        df = get_kline(web_code, "1d", start="-1y", **_market_kw(market))
+        df = get_kline(
+            web_code, "1d", start=_DETAIL_STATS_START, **_market_kw(market)
+        )
     except Exception:
         return {k: None for k in keys}
     if df is None or df.empty or "close" not in df.columns:

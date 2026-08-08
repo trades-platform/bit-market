@@ -46,6 +46,17 @@ def percent_b(
     return (c - low) / width
 
 
+def latest_bands(
+    upper: Sequence[float], lower: Sequence[float]
+) -> tuple[float | None, float | None]:
+    """Latest ``(lower, upper)`` band prices, or ``None`` where unavailable.
+
+    Uses the same trailing-NaN skip as :func:`percent_b`, so the returned prices
+    are the very bands that %B was measured against.
+    """
+    return _last(lower), _last(upper)
+
+
 def bandwidth(
     upper: Sequence[float], lower: Sequence[float], mid: Sequence[float]
 ) -> float | None:

@@ -472,10 +472,12 @@ def test_ma_signals_returns_percent_b(monkeypatch):
     )
     monkeypatch.setattr(appmod, "get_kline", lambda code, freq, start=None: df)
     res = appmod._ma_signals("600519", "1d", "-2y")
-    assert len(res) == 5
-    _ma60, _cross, _a20, _a60, pct_b = res
+    assert len(res) == 7
+    _ma60, _cross, _a20, _a60, pct_b, bb_low, bb_up = res
     assert pct_b is not None
     assert -1.0 <= pct_b <= 3.0  # a steady rise lands high in/above the band
+    assert bb_low is not None and bb_up is not None
+    assert bb_low < bb_up  # the %B was measured against these prices
 
 
 def test_ma_signals_empty_returns_none_percent_b(monkeypatch):
@@ -485,7 +487,7 @@ def test_ma_signals_empty_returns_none_percent_b(monkeypatch):
         appmod, "get_kline", lambda code, freq, start=None: pd.DataFrame({"close": []})
     )
     res = appmod._ma_signals("600519", "1d", "-2y")
-    assert res[4] is None  # pct_b
+    assert res[4:] == (None, None, None)  # pct_b + both band prices
 
 
 def test_pct_b_part_uses_shaded_color():
@@ -495,3 +497,9 @@ def test_pct_b_part_uses_shaded_color():
     assert boll.percent_b_color(0.8) in part  # the shaded hex is applied
     assert "0.80" in part
     assert appmod._pct_b_part(None) == "[dim]  -  [/dim]"
+
+
+def test_bands_part_renders_band_prices():
+    assert "9.500~11.250" in appmod._bands_part(9.5, 11.25)
+    # an unwarmed timeframe has no bands to show
+    assert appmod._bands_part(None, None) == "[dim]-[/dim]"
