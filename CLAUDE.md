@@ -85,6 +85,17 @@ uv run ruff check .          # Lint
     default 50/2, leaving the shared tickflow budget for live screens) and
     re-fetches dropped codes up to `max_retries` (2) times so coverage converges
     in one run.
+  - `boll_band_touch` — alert when price reaches a Bollinger band. `band` picks
+    `upper` / `lower` / `any`; the touch is measured in **%B** with one symmetric
+    `tolerance` (0–0.5, default 0 = a literal touch), so it can never disagree
+    with the `boll_percent_b` screener. `price_ref` chooses the close or the bar
+    extreme (high vs upper, low vs lower). `repeat=new_touch` (default) suppresses
+    a held band by re-evaluating the **preceding bar** — the edge is derived from
+    the kline series, never from stored run state, so the job stays idempotent.
+    The last bar is used as fetched, complete or not; wait for a closed bar with a
+    positive `windowed` `offset` instead. **Futures universes do not work yet**:
+    `KlineCache.fetch_many` passes no `markets` routing, so futures members come
+    back empty and are silently skipped (same hole as `below_ma_streak`).
 - **tickflow rate limit (load-bearing).** tickflow enforces a hard **120
   requests/minute** sliding-window limit per API key and serves each batch
   request **in parallel** (~5 ms/code, NOT serial). The screening provider paces
