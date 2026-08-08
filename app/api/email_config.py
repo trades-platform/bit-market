@@ -218,7 +218,7 @@ async def test_email_config(
         await send_email(
             smtp,
             recipients,
-            "[bit-market] 邮件通道测试",
+            "邮件通道测试",
             "这是一封来自 bit-market 的测试邮件，用于验证 SMTP 配置连通性。",
         )
     except Exception as exc:  # noqa: BLE001 - surface any SMTP error to the admin

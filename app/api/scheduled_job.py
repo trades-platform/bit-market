@@ -89,12 +89,19 @@ class JobParamField(BaseModel):
     help: str
 
 
+class JobHitField(BaseModel):
+    name: str
+    label: str
+    template: str
+
+
 class JobNameChoice(BaseModel):
     name: str
     description: str
     requires_code: bool
     supports_group: bool
     params: list[JobParamField]
+    hit_fields: list[JobHitField]
 
 
 class SchedulerMetaResponse(BaseModel):
@@ -126,6 +133,10 @@ async def get_meta(user: User = Depends(get_current_user)):
                         help=field.help,
                     )
                     for field in spec.params
+                ],
+                hit_fields=[
+                    JobHitField(name=f.key, label=f.label, template=f.template)
+                    for f in spec.hit_fields
                 ],
             )
             for spec in job_registry.specs()

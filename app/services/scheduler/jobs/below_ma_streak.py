@@ -19,7 +19,7 @@ from core_data import Frequency
 
 from app.services.indicators import get_engine, indicator_column
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import ParamField, job_registry
+from app.services.scheduler.registry import HitField, ParamField, job_registry
 from app.services.scheduler.universe import (
     UniverseMember,
     resolve_universe,
@@ -113,6 +113,14 @@ def _hit(
             type="string",
             help="监控某一类标的（如 cn_stock）；留空表示不按类型过滤。",
         ),
+    ),
+    hit_fields=(
+        # A run of bars means nothing without knowing how long a bar is, and the
+        # MA period belongs to the MA it describes rather than to a column of its
+        # own -- a bare 周期 column would read as a finding.
+        HitField(key="streak", label="连续", template="{streak} 根{frequency}"),
+        HitField(key="close", label="收盘"),
+        HitField(key="ma", label="均线", template="MA{ma_period} {ma}"),
     ),
 )
 async def below_ma_streak(

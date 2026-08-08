@@ -34,7 +34,7 @@ from core_ti.schema import resolve_output_names
 
 from app.services.indicators import get_engine
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import ParamField, job_registry
+from app.services.scheduler.registry import HitField, ParamField, job_registry
 from app.services.scheduler.universe import (
     UniverseMember,
     resolve_universe,
@@ -326,6 +326,17 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
             type="string",
             help="监控某一类标的(如 cn_stock);留空表示不按类型过滤。",
         ),
+    ),
+    hit_fields=(
+        # The timeframe rides with the band: "上轨" alone does not say whether it
+        # was reached on a 5-minute bar or a daily one, which is the difference
+        # between noise and a signal.
+        HitField(key="band", label="轨道", template="{frequency} {band}"),
+        HitField(key="percent_b", label="%B"),
+        HitField(key="price", label="价格"),
+        HitField(key="lower", label="下轨"),
+        HitField(key="mid", label="中轨"),
+        HitField(key="upper", label="上轨"),
     ),
 )
 async def boll_band_touch(

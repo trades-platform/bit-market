@@ -10,14 +10,16 @@ logs, so other channels still deliver. Recipients come from the job's
 from __future__ import annotations
 
 import asyncio
-import json
 import smtplib
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any
 
 from app.crud.email_config import SmtpConfig, resolve_smtp_config
 from app.services.scheduler.channels.base import ChannelContext
 from app.services.scheduler.channels.registry import channel_registry
+from app.services.scheduler.channels.render import render_alert
+from app.services.scheduler.registry import HitField, job_registry
 
 
 def _recipients(ctx: ChannelContext, config: SmtpConfig) -> list[str]:
@@ -29,8 +31,33 @@ def _recipients(ctx: ChannelContext, config: SmtpConfig) -> list[str]:
     return list(config.recipients)
 
 
-def _send_sync(config: SmtpConfig, recipients: list[str], subject: str, body: str) -> None:
-    message = MIMEText(body, "plain", "utf-8")
+def _hit_fields(job_name: str) -> tuple[HitField, ...]:
+    """The job's declared presentation, or none if it is no longer registered.
+
+    An alert outlives the job row, and could outlive the job function itself, so a
+    missing registration degrades to the generic rendering rather than raising
+    inside a notification channel.
+    """
+    if not job_registry.has(job_name):
+        return ()
+    return job_registry.get(job_name).hit_fields
+
+
+def _send_sync(
+    config: SmtpConfig,
+    recipients: list[str],
+    subject: str,
+    body: str,
+    html_body: str | None = None,
+) -> None:
+    if html_body:
+        # multipart/alternative with plain first, as the spec requires: a client
+        # that shows only text still gets the alert instead of a blank message.
+        message: MIMEText | MIMEMultipart = MIMEMultipart("alternative")
+        message.attach(MIMEText(body, "plain", "utf-8"))
+        message.attach(MIMEText(html_body, "html", "utf-8"))
+    else:
+        message = MIMEText(body, "plain", "utf-8")
     message["Subject"] = subject
     message["From"] = config.smtp_from or config.smtp_username
     message["To"] = ", ".join(recipients)
@@ -47,11 +74,18 @@ def _send_sync(config: SmtpConfig, recipients: list[str], subject: str, body: st
 
 
 async def send_email(
-    config: SmtpConfig, recipients: list[str], subject: str, body: str
+    config: SmtpConfig,
+    recipients: list[str],
+    subject: str,
+    body: str,
+    html_body: str | None = None,
 ) -> None:
     """Send one email over SMTP off the event loop. Shared by the ``email``
-    channel and the admin connectivity-test endpoint."""
-    await asyncio.to_thread(_send_sync, config, recipients, subject, body)
+    channel and the admin connectivity-test endpoint.
+
+    ``html_body`` is opt-in so the connectivity test stays plain text: it checks
+    that mail can be delivered, not how an alert renders."""
+    await asyncio.to_thread(_send_sync, config, recipients, subject, body, html_body)
 
 
 class EmailChannel:
@@ -66,9 +100,8 @@ class EmailChannel:
         if not recipients:
             raise RuntimeError("email channel has no recipients (configure default recipients or params.email_to)")
 
-        subject = f"[bit-market] {ctx.job_display_name}"
-        body = json.dumps(payload, ensure_ascii=False, indent=2)
-        await send_email(config, recipients, subject, body)
+        subject, body, html_body = render_alert(payload, _hit_fields(ctx.job_name))
+        await send_email(config, recipients, subject, body, html_body)
 
 
 channel_registry.register(EmailChannel())

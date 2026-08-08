@@ -72,6 +72,24 @@ uv run ruff check .          # Lint
   - Composes into chains (A→B→C) and fans out 1→N (many children per parent).
   - Each job writes its own `job_runs` audit row (no pipeline-level record).
   - A depth guard (`MAX_CHAIN_DEPTH`, runner.py) bounds cyclic/runaway configs.
+- **Notification channels** (`app/services/scheduler/channels/`): `db` appends to
+  the in-app alert feed, `log` writes a structured line, `email` sends over SMTP.
+  Dispatch only happens when a run returns a **non-null payload**, so a job that
+  matched nothing is completely silent (`job_runs` still records the run).
+- **Alert email rendering** (`channels/render.py`, pure/testable): subject is
+  `<任务名> · 命中 M/N` — **no `[bit-market]` prefix**, so the inbox list can tell
+  two alerts from one job apart. The body is `multipart/alternative`: an HTML
+  table with one row per matched instrument, plus a plain-text part carrying the
+  same values (an HTML-only mail arrives blank for plain-text readers). Every
+  interpolated value is `html.escape`d — instrument/job names are operator-edited
+  and reach the payload verbatim. Styles are inline only (clients strip `<style>`).
+  Columns come from the job's declared `hit_fields`; a job that declares none
+  falls back to its recorded keys, so a new job's mail is never blank.
+- **`JobSpec.hit_fields`** declares how one matched instrument is presented
+  (label + optional `{key}` template composing several payload keys, e.g.
+  `"{frequency} {band}"` → `日K 上轨`). Served by `/scheduler/meta`. The web feed
+  still carries its own copy in `AdminAlertView.vue`; migrating it onto this
+  declaration is the outstanding follow-up.
 - **Built-in jobs** register on import under `app/services/scheduler/jobs/`
   (referenced by `job_name` in a `scheduled_jobs` row):
   - `trend_streak_scan` — upsert multi-timeframe trend streaks for a universe.

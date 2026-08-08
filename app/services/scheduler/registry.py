@@ -37,6 +37,28 @@ class ParamField:
 
 
 @dataclass(frozen=True)
+class HitField:
+    """One column of a matched instrument's presentation.
+
+    Declared by the job so the presentation lives with the code that produces the
+    payload, instead of being restated by every consumer (the email renderer, the
+    web feed) and drifting between them.
+
+    ``key`` decides whether the column renders at all: a payload recorded before a
+    field existed simply drops that column rather than showing a blank.
+    ``template`` optionally composes the cell from several payload keys, written
+    as ``{key}`` placeholders. Composition matters because a finding usually needs
+    its qualifier beside it -- "上轨" says nothing about whether it was reached on
+    a 5-minute bar or a daily one -- while a separate column for the qualifier
+    would read as a finding of its own.
+    """
+
+    key: str
+    label: str
+    template: str = ""
+
+
+@dataclass(frozen=True)
 class JobSpec:
     """A named, registered job function.
 
@@ -46,7 +68,9 @@ class JobSpec:
     targeted at a self-selected group (via ``params["group_id"]``) in addition to
     an optional single ``code``, so the admin form offers a group picker.
     ``params`` declares the job's operator-editable extras so the UI can render a
-    structured form for them.
+    structured form for them. ``hit_fields`` declares how one matched instrument
+    is presented; an empty tuple leaves consumers to fall back to whatever the
+    payload recorded.
     """
 
     name: str
@@ -55,6 +79,7 @@ class JobSpec:
     requires_code: bool = True
     supports_group: bool = False
     params: tuple[ParamField, ...] = ()
+    hit_fields: tuple[HitField, ...] = ()
 
 
 class JobRegistry:
@@ -75,6 +100,7 @@ class JobRegistry:
         requires_code: bool = True,
         supports_group: bool = False,
         params: tuple[ParamField, ...] = (),
+        hit_fields: tuple[HitField, ...] = (),
     ) -> Callable[[JobFn], JobFn]:
         """Decorator form: register ``fn`` under ``name``."""
 
@@ -87,6 +113,7 @@ class JobRegistry:
                     requires_code=requires_code,
                     supports_group=supports_group,
                     params=tuple(params),
+                    hit_fields=tuple(hit_fields),
                 )
             )
             return fn
