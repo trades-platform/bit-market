@@ -19,6 +19,11 @@ if _is_sqlite:
 
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - driver glue
+        # Every pragma here is CONNECTION-SCOPED and resets on each new connection,
+        # which is why they belong on ``connect`` rather than in a session or a
+        # request scope: connections taken straight from the engine (init_db, the
+        # scheduler's own sessions) must get them too.
+        #
         # WAL improves read/write concurrency across the web + scheduler processes.
         # synchronous=NORMAL (with WAL) skips the per-commit fsync of the WAL, so
         # the scheduler's write-heavy scan jobs (thousands of upserts/run) don't
@@ -29,11 +34,18 @@ if _is_sqlite:
         # app/OS crash — may drop the last un-checkpointed transaction; the DB
         # stays consistent (WAL autocheckpoint bounds the window), and only power
         # loss (never a crash) loses data.
+        #
+        # foreign_keys defaults to OFF in SQLite, so without this every
+        # ``ondelete=`` in the models is decorative: a parent delete would leave
+        # orphaned children (job_runs) and dangling references (alerts.job_id).
+        # Associations whose parents declare an ORM ``cascade="all, delete-orphan"``
+        # relationship were incidentally safe; the ones without it were not.
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA foreign_keys=ON")
         finally:
             cursor.close()
 
