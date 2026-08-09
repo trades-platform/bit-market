@@ -96,6 +96,7 @@ def _read_batch(
 
 @job_registry.job(
     name="trend_streak_scan",
+    label="趋势连涨跌扫描",
     description="扫描指定(类型、代码)范围,计算并入库多周期趋势连涨/连跌 bar 数。",
     requires_code=False,
     params=(

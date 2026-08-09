@@ -205,6 +205,7 @@ async def _cn_stock_codes(ctx: JobContext) -> list[str]:
 
 @job_registry.job(
     name="cache_a_share_klines",
+    label="A股K线预热",
     description="预热磁盘缓存,拉取所跟踪 A 股在 2h/日线/周线/月线上的 K 线。",
     requires_code=False,
     params=(

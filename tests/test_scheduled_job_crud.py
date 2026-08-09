@@ -65,7 +65,7 @@ async def test_per_code_job_requires_code():
     from app.core.database import async_session
 
     # A job declaring requires_code=True must reject a blank code at creation.
-    @job_registry.job(name="_test_requires_code", requires_code=True)
+    @job_registry.job(name="_test_requires_code", label="测试用", requires_code=True)
     async def _needs_code(ctx, state, **_):  # pragma: no cover - not executed here
         return {"state": {}, "payload": None}
 

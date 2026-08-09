@@ -166,6 +166,11 @@ def _hit(
     # aliased: `JobRegistry.list_names()` feeds the admin form's job picker, so an
     # alias would keep offering the deprecated name for new rows forever.
     name="ma_streak",
+    # Not 上穿/跌破MA: this counts bars that have *closed* on one side of the
+    # average -- a state -- and detects no crossing at all. A label is read
+    # instead of the description, so an inaccurate one is believed and nothing
+    # later contradicts it.
+    label="均线上下方连续",
     description="当标的(单个或某分组)连续 [lo, hi] 根 bar 收在 SMA 均线下方/上方时告警。",
     requires_code=False,
     supports_group=True,

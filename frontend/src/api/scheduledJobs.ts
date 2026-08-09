@@ -78,6 +78,8 @@ export interface JobHitField {
 
 export interface JobNameChoice {
   name: string
+  /** The job in a few characters, for a list. `description` explains it in full. */
+  label: string
   description: string
   requires_code: boolean
   supports_group: boolean

@@ -17,7 +17,7 @@ from app.crud.exceptions import ValidationError
 from app.models.scheduled_job import ScheduledJob
 from app.models.user import User
 from app.services.scheduler.channels import channel_registry
-from app.services.scheduler.registry import job_registry
+from app.services.scheduler.registry import JobSpec, job_registry
 
 router = APIRouter(prefix="/scheduled-jobs", tags=["scheduled-jobs"])
 
@@ -97,6 +97,7 @@ class JobHitField(BaseModel):
 
 class JobNameChoice(BaseModel):
     name: str
+    label: str
     description: str
     requires_code: bool
     supports_group: bool
@@ -111,6 +112,22 @@ class SchedulerMetaResponse(BaseModel):
     trigger_kinds: list[str]
 
 
+def _pickable_jobs() -> list[JobSpec]:
+    """Registered jobs in the order the picker should offer them.
+
+    Jobs that report matched instruments come first: those are the ones an
+    operator configures routinely, and alphabetical order buried them mid-list by
+    accident of spelling. The grouping is not a hand-kept ordering value -- it
+    reads `hit_fields`, which an alerting job must declare anyway to have its
+    hits presented, so a new one lands in the right group without anyone
+    remembering to say so.
+
+    Sorted here rather than in `list_names()`, which also answers "what is
+    available?" in validation errors, where alphabetical is what you want.
+    """
+    return sorted(job_registry.specs(), key=lambda s: (not s.hit_fields, s.name))
+
+
 @router.get("/meta", response_model=SchedulerMetaResponse)
 async def get_meta(user: User = Depends(get_current_user)):
     """Expose registry choices so the UI can populate its dropdowns."""
@@ -118,6 +135,7 @@ async def get_meta(user: User = Depends(get_current_user)):
         job_names=[
             JobNameChoice(
                 name=spec.name,
+                label=spec.label,
                 description=spec.description,
                 requires_code=spec.requires_code,
                 supports_group=spec.supports_group,
@@ -139,7 +157,7 @@ async def get_meta(user: User = Depends(get_current_user)):
                     for f in spec.hit_fields
                 ],
             )
-            for spec in job_registry.specs()
+            for spec in _pickable_jobs()
         ],
         channels=channel_registry.list_names(),
         frequencies=[f.value for f in Frequency],

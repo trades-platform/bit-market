@@ -97,6 +97,13 @@ class JobSpec:
 
     name: str
     fn: JobFn
+    #: The job in a few characters, for a list. `description` explains it in
+    #: full. One string cannot do both -- naming and explaining want opposite
+    #: lengths, and these descriptions run to 160 characters, which is right in a
+    #: help text and unusable inside a `<select>`. The same split `ParamField`
+    #: already makes between its own `label` and `help`. Required in practice:
+    #: `JobRegistry.register` refuses an empty one.
+    label: str = ""
     description: str = ""
     requires_code: bool = True
     supports_group: bool = False
@@ -139,12 +146,19 @@ class JobRegistry:
         self._jobs: dict[str, JobSpec] = {}
 
     def register(self, spec: JobSpec) -> JobSpec:
+        # Refused rather than defaulted to `spec.name`: a job that silently
+        # showed its identifier is the exact thing the label exists to stop, and
+        # nobody would notice it had happened. Import time is where the person
+        # who forgot it is one line away.
+        if not spec.label.strip():
+            raise ValueError(f"job '{spec.name}' must declare a short `label`")
         self._jobs[spec.name] = spec
         return spec
 
     def job(
         self,
         name: str,
+        label: str,
         description: str = "",
         *,
         requires_code: bool = True,
@@ -160,6 +174,7 @@ class JobRegistry:
                 JobSpec(
                     name=name,
                     fn=fn,
+                    label=label,
                     description=description,
                     requires_code=requires_code,
                     supports_group=supports_group,

@@ -254,6 +254,19 @@ function jobSpec(jobName: string): JobNameChoice | undefined {
   return meta.value?.job_names.find((j) => j.name === jobName)
 }
 
+const createJobDescription = computed(() => jobSpec(createForm.job_name)?.description ?? "")
+
+/** A job's short label, falling back to its identifier.
+ *
+ * The fallback is for a row whose job is no longer registered -- the identifier
+ * is all that alert and run records keep, and showing it beats showing nothing.
+ * A registered job always has a label; `JobRegistry.register` refuses one
+ * without.
+ */
+function jobLabel(jobName: string): string {
+  return jobSpec(jobName)?.label || jobName
+}
+
 /** Seed `params` from the selected job's declared defaults. */
 function defaultParams(jobName: string): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -622,9 +635,15 @@ onMounted(() => {
             @change="onCreateJobNameChange"
           >
             <option v-for="j in meta?.job_names ?? []" :key="j.name" :value="j.name">
-              {{ j.name }}{{ j.description ? ` — ${j.description}` : "" }}
+              {{ j.label }}
             </option>
           </select>
+          <!-- Below the control, not inside the option: a description runs to 160
+               characters, which a `<select>` cannot wrap and the operator needs
+               before configuring the job, not after. -->
+          <span v-if="createJobDescription" class="mt-1 block text-xs text-gray-500">
+            {{ createJobDescription }}
+          </span>
         </label>
         <template v-if="createSupportsGroup">
           <label class="block text-sm">
@@ -774,7 +793,7 @@ onMounted(() => {
           class="rounded border border-gray-300 px-3 py-2 text-sm"
         >
           <option value="">全部类型</option>
-          <option v-for="j in meta?.job_names ?? []" :key="j.name" :value="j.name">{{ j.name }}</option>
+          <option v-for="j in meta?.job_names ?? []" :key="j.name" :value="j.name">{{ j.label }}</option>
         </select>
         <select
           v-model="frequencyFilter"
@@ -830,9 +849,13 @@ onMounted(() => {
                 ↳ 接在「{{ jobParentName(job.id) }}」完成后运行
               </div>
               <div class="mt-1 text-xs text-gray-500">
-                {{ job.job_name }} · {{ job.code ?? "批量" }} · {{ job.frequency }} ·
+                {{ jobLabel(job.job_name) }} · {{ job.code ?? "批量" }} · {{ job.frequency }} ·
                 {{ triggerKindLabel(job.trigger_kind) }} · 渠道：{{ job.channels.join(", ") || "无" }}
               </div>
+              <!-- The identifier stays on the row: it is what `job_runs`, the
+                   logs and every error message name, so an operator holding one
+                   must still be able to find the job here. -->
+              <div class="mt-0.5 font-mono text-[11px] text-gray-400">{{ job.job_name }}</div>
               <div class="mt-1 text-xs text-gray-400">上次运行：{{ formatTime(job.last_run_at) }}</div>
             </div>
             <div class="flex flex-wrap gap-2">
@@ -918,7 +941,7 @@ onMounted(() => {
                   class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
                 >
                   <option v-for="j in meta?.job_names ?? []" :key="j.name" :value="j.name">
-                    {{ j.name }}
+                    {{ j.label }}
                   </option>
                 </select>
               </label>

@@ -123,7 +123,7 @@ async def test_no_payload_no_alert():
 async def test_failure_is_isolated_and_audited():
     from app.core.database import async_session
 
-    @job_registry.job(name="_test_boom")
+    @job_registry.job(name="_test_boom", label="测试用")
     async def _boom(ctx, state, **_):
         raise RuntimeError("kaboom")
 
@@ -221,7 +221,7 @@ async def test_child_started_on_parent_success():
 
 
 async def test_child_started_on_parent_failure():
-    @job_registry.job(name="_test_boom_chain")
+    @job_registry.job(name="_test_boom_chain", label="测试用")
     async def _boom(ctx, state, **_):
         raise RuntimeError("kaboom")
 

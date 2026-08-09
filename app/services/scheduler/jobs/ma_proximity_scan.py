@@ -163,6 +163,7 @@ async def _resolve_universe(
 
 @job_registry.job(
     name="ma_proximity_scan",
+    label="均线靠近度扫描",
     description="扫全市场,在 2h/日线/周线/月线上算 MA20/MA60 偏离度、收敛 bar 数、角度并入库。",
     requires_code=False,
     params=(

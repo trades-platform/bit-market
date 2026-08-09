@@ -322,6 +322,9 @@ def validate(
 
 @job_registry.job(
     name="boll_band_touch",
+    # 触碰, not 突破: reaching the band is the event, and price may sit there
+    # without breaking out.
+    label="布林轨触碰",
     description=(
         "当标的(单个或某分组)价格触及布林带上轨/下轨(或任一轨)时告警。"
         "触碰以 %B 衡量,容差对两条轨对称。默认每次运行只要触碰就告警;"
