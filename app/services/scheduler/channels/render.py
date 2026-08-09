@@ -40,6 +40,9 @@ _FREQ_LABELS = {
     "1M": "月K",
 }
 _BAND_LABELS = {"upper": "上轨", "lower": "下轨"}
+#: Which side of a moving average a streak was counted on. Stored as the job's
+#: parameter value, which is not what a reader wants to see.
+_SIDE_LABELS = {"below": "下方", "above": "上方"}
 
 #: Payload keys shown by the row's own columns (code/name) or by the header, so
 #: the generic fallback never repeats them.
@@ -63,6 +66,8 @@ def _format(key: str, value: Any) -> str:
         return "-"
     if key == "band":
         return _BAND_LABELS.get(str(value), str(value))
+    if key == "side":
+        return _SIDE_LABELS.get(str(value), str(value))
     if key == "frequency":
         return _FREQ_LABELS.get(str(value), str(value))
     if isinstance(value, bool):

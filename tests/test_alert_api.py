@@ -67,7 +67,7 @@ async def test_db_channel_stores_job_identity_in_payload():
             db=db,
             settings=get_settings(),
             job_id=None,
-            job_name="below_ma_streak",
+            job_name="ma_streak",
             job_display_name="我的均线告警",
             job_params={},
         )
@@ -77,7 +77,7 @@ async def test_db_channel_stores_job_identity_in_payload():
 
     assert len(rows) == 1
     payload = rows[0].payload
-    assert payload["job_name"] == "below_ma_streak"
+    assert payload["job_name"] == "ma_streak"
     assert payload["job_display_name"] == "我的均线告警"
     # The original payload keys are preserved.
     assert payload["code"] == "600000"
@@ -112,8 +112,8 @@ def test_list_requires_auth():
 
 
 async def test_list_newest_first_with_job_identity():
-    await _add_alert({"job_name": "below_ma_streak", "job_display_name": "A", "code": "1"})
-    await _add_alert({"job_name": "below_ma_streak", "job_display_name": "B", "code": "2"})
+    await _add_alert({"job_name": "ma_streak", "job_display_name": "A", "code": "1"})
+    await _add_alert({"job_name": "ma_streak", "job_display_name": "B", "code": "2"})
 
     resp = client.get("/api/v1/alerts", headers=auth_headers())
     assert resp.status_code == 200
@@ -121,7 +121,7 @@ async def test_list_newest_first_with_job_identity():
     assert len(body) == 2
     # Newest first (higher id / later created_at).
     assert body[0]["job_display_name"] == "B"
-    assert body[0]["job_name"] == "below_ma_streak"
+    assert body[0]["job_name"] == "ma_streak"
     assert body[0]["payload"]["code"] == "2"
 
 

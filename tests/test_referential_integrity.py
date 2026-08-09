@@ -43,7 +43,7 @@ async def _setup():
 async def _make_job(db) -> ScheduledJob:
     job = ScheduledJob(
         name="ref-integrity",
-        job_name="below_ma_streak",
+        job_name="ma_streak",
         frequency="1d",
         trigger_kind="fixed_time",
         trigger_params={"time": "03:00"},
@@ -101,7 +101,7 @@ async def test_deleting_a_job_nulls_its_alerts_and_keeps_them():
             Alert(
                 job_id=job.id,
                 payload={
-                    "job_name": "below_ma_streak",
+                    "job_name": "ma_streak",
                     "job_display_name": "ref-integrity",
                     "code": "600519",
                 },

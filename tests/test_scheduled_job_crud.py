@@ -1,6 +1,6 @@
 """CRUD tests for optional `code` on scheduled jobs.
 
-Universe jobs (e.g. ``trend_streak_scan``, and ``below_ma_streak`` in group mode)
+Universe jobs (e.g. ``trend_streak_scan``, and ``ma_streak`` in group mode)
 resolve their own targets from ``params`` and must be creatable without a
 ``code``; a job declaring ``requires_code`` must still reject a blank one.
 """
@@ -83,15 +83,15 @@ async def test_per_code_job_requires_code():
             )
 
 
-async def test_below_ma_streak_creates_without_code_for_group():
+async def test_ma_streak_creates_without_code_for_group():
     from app.core.database import async_session
 
-    # below_ma_streak is now universe-capable: a group-targeted row needs no code.
+    # ma_streak is now universe-capable: a group-targeted row needs no code.
     async with async_session() as db:
         job = await create_job(
             db,
             name="ma-group",
-            job_name="below_ma_streak",
+            job_name="ma_streak",
             frequency="1d",
             trigger_kind="fixed_time",
             trigger_params={"time": "15:00"},

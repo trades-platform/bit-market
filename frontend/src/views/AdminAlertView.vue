@@ -111,6 +111,9 @@ function jobLabel(a: Alert): string {
 }
 
 const BAND_LABELS: Record<string, string> = { upper: "上轨", lower: "下轨" }
+// Which side of a moving average a streak was counted on. Stored as the job's
+// parameter value, which is not what a reader wants to see.
+const SIDE_LABELS: Record<string, string> = { below: "下方", above: "上方" }
 
 // Reuses the chart's interval table so a timeframe reads the same everywhere
 // ("1d" -> "日K") instead of this view inventing a second mapping.
@@ -126,6 +129,7 @@ function freqLabel(freq: string | undefined): string {
 function formatValue(key: string, value: unknown): string {
   if (value === null || value === undefined) return "-"
   if (key === "band") return BAND_LABELS[String(value)] ?? String(value)
+  if (key === "side") return SIDE_LABELS[String(value)] ?? String(value)
   if (typeof value === "number") {
     if (Number.isInteger(value)) return String(value)
     return value.toFixed(Math.abs(value) < 10 ? 4 : 2)

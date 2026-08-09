@@ -40,7 +40,7 @@ async def _add(**overrides) -> None:
 
     defaults = dict(
         name="T",
-        job_name="below_ma_streak",
+        job_name="ma_streak",
         code="AAA",
         frequency="1d",
         trigger_kind="fixed_time",

@@ -47,7 +47,7 @@ def _group_payload(n: int = 2, scanned: int = 15) -> dict:
 
 def _flat_payload() -> dict:
     return {
-        "job_name": "below_ma_streak",
+        "job_name": "ma_streak",
         "job_display_name": "588000",
         "code": "588000",
         "type": "etf",
@@ -251,7 +251,7 @@ def test_with_an_html_part_the_message_is_multipart_with_plain_first():
 
 def test_registered_jobs_declare_their_hit_fields():
     assert job_registry.get("boll_band_touch").hit_fields
-    assert job_registry.get("below_ma_streak").hit_fields
+    assert job_registry.get("ma_streak").hit_fields
     # A job that reports no per-instrument hits declares none.
     assert job_registry.get("cache_a_share_klines").hit_fields == ()
 

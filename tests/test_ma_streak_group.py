@@ -1,4 +1,4 @@
-"""Tests for below_ma_streak universe (group) monitoring and single-code parity."""
+"""Tests for ma_streak universe (group) monitoring and single-code parity."""
 
 import pandas as pd
 import pytest
@@ -11,7 +11,7 @@ from app.crud.user import create_user
 from app.models.instrument import Group, Instrument, InstrumentGroupLink, InstrumentType
 from app.models.user import User
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.jobs.below_ma_streak import below_ma_streak
+from app.services.scheduler.jobs.ma_streak import ma_streak
 
 
 def _closes_with_streak(streak: int, *, lead: int = 20) -> list[float]:
@@ -75,7 +75,7 @@ async def test_group_members_within_range_alerted_together():
             "600519": _closes_with_streak(5),   # within [2, 10]
             "000001": _closes_with_streak(0),   # not below MA -> excluded
         }
-        result = await below_ma_streak(
+        result = await ma_streak(
             _ctx(db, series),
             None,
             frequency="1d",
@@ -104,7 +104,7 @@ async def test_group_no_member_matches_emits_no_payload():
             "600000": _closes_with_streak(1),  # below range [5, 10]
             "600519": _closes_with_streak(0),  # not below MA
         }
-        result = await below_ma_streak(
+        result = await ma_streak(
             _ctx(db, series),
             None,
             frequency="1d",
@@ -121,7 +121,7 @@ async def test_single_code_flat_payload_unchanged():
     from app.core.database import async_session
 
     async with async_session() as db:
-        result = await below_ma_streak(
+        result = await ma_streak(
             _ctx(db, {"600000": _closes_with_streak(3)}),
             None,
             code="600000",
@@ -145,7 +145,7 @@ async def test_hits_carry_the_instrument_type():
 
     async with async_session() as db:
         gid = await _seed_group(db, ["600000"])
-        group_result = await below_ma_streak(
+        group_result = await ma_streak(
             _ctx(db, {"600000": _closes_with_streak(3)}),
             None,
             frequency="1d",
@@ -153,7 +153,7 @@ async def test_hits_carry_the_instrument_type():
             hit_range=(1, 10),
             group_id=gid,
         )
-        single_result = await below_ma_streak(
+        single_result = await ma_streak(
             _ctx(db, {"600000": _closes_with_streak(3)}),
             None,
             code="600000",
@@ -171,7 +171,7 @@ async def test_no_target_raises_validation():
 
     async with async_session() as db:
         with pytest.raises(ValueError, match="requires a `code` or a group/scope/codes target"):
-            await below_ma_streak(_ctx(db, {}), None, frequency="1d", ma_period=5)
+            await ma_streak(_ctx(db, {}), None, frequency="1d", ma_period=5)
 
 
 async def test_both_code_and_group_raises():
@@ -180,7 +180,7 @@ async def test_both_code_and_group_raises():
     async with async_session() as db:
         gid = await _seed_group(db, ["600000"])
         with pytest.raises(ValueError, match="not both"):
-            await below_ma_streak(
+            await ma_streak(
                 _ctx(db, {"600000": _closes_with_streak(3)}),
                 None,
                 code="600000",
@@ -188,3 +188,137 @@ async def test_both_code_and_group_raises():
                 ma_period=5,
                 group_id=gid,
             )
+
+
+# --- side selection -----------------------------------------------------------
+#
+# The two sides share one implementation differing by a single comparison, so
+# these check that the comparison is actually selected -- not that two code paths
+# agree.
+
+
+def _closes_with_above_streak(streak: int, *, lead: int = 20) -> list[float]:
+    """Close series whose trailing above-SMA streak is exactly ``streak``."""
+    falling = [100.0 - i for i in range(lead)]
+    high = [500.0] * streak
+    return falling + high
+
+
+async def test_above_counts_closes_over_the_average():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        result = await ma_streak(
+            _ctx(db, {"600000": _closes_with_above_streak(4)}),
+            None,
+            code="600000",
+            frequency="1d",
+            side="above",
+            ma_period=5,
+            hit_range=(1, 10),
+        )
+
+    assert result["payload"]["streak"] == 4
+    assert result["payload"]["side"] == "above"
+
+
+async def test_below_is_unchanged_by_the_side_parameter():
+    """The recorded pre-change behaviour, asserted rather than assumed."""
+    from app.core.database import async_session
+
+    closes = _closes_with_streak(4)
+    async with async_session() as db:
+        explicit = await ma_streak(
+            _ctx(db, {"600000": closes}), None, code="600000", frequency="1d",
+            side="below", ma_period=5, hit_range=(1, 10),
+        )
+        omitted = await ma_streak(
+            _ctx(db, {"600000": closes}), None, code="600000", frequency="1d",
+            ma_period=5, hit_range=(1, 10),
+        )
+
+    # Omitting `side` must behave as `below`, so a row configured before the
+    # parameter existed keeps working untouched.
+    assert explicit["payload"]["streak"] == omitted["payload"]["streak"] == 4
+    assert omitted["payload"]["side"] == "below"
+
+
+async def test_a_close_exactly_on_the_average_counts_toward_either_side():
+    """A flat series sits exactly on its own SMA, so every bar is a touch.
+
+    This is the edge the comparison must stay strict for: `below` has always
+    broken on `close > ma` rather than `>=`, so an equal bar extends the run.
+    `above` mirrors it. The same bar therefore counts for both sides -- which is
+    fine, because only one side is evaluated per run.
+    """
+    from app.core.database import async_session
+
+    flat = [10.0] * 25  # SMA of a flat series equals the close on every bar
+    async with async_session() as db:
+        below = await ma_streak(
+            _ctx(db, {"600000": flat}), None, code="600000", frequency="1d",
+            side="below", ma_period=5, hit_range=(1, 100),
+        )
+        above = await ma_streak(
+            _ctx(db, {"600000": flat}), None, code="600000", frequency="1d",
+            side="above", ma_period=5, hit_range=(1, 100),
+        )
+
+    assert below["payload"]["streak"] == above["payload"]["streak"] > 0
+
+
+async def test_unknown_side_raises_naming_the_accepted_values():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        with pytest.raises(ValueError, match="`side` must be one of below/above"):
+            await ma_streak(
+                _ctx(db, {"600000": _closes_with_streak(3)}),
+                None,
+                code="600000",
+                frequency="1d",
+                side="sideways",
+                ma_period=5,
+            )
+
+
+async def test_group_scan_with_above_side_aggregates_only_in_range():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        gid = await _seed_group(db, ["600000", "600001", "600002"])
+        series = {
+            "600000": _closes_with_above_streak(3),   # in range
+            "600001": _closes_with_above_streak(9),   # above hi
+            "600002": _closes_with_above_streak(2),   # in range
+        }
+        result = await ma_streak(
+            _ctx(db, series), None, frequency="1d", side="above",
+            ma_period=5, hit_range=(1, 5), group_id=gid,
+        )
+
+    matched = {m["code"] for m in result["payload"]["matched"]}
+    assert matched == {"600000", "600002"}
+    assert result["payload"]["scanned"] == 3
+    assert all(m["side"] == "above" for m in result["payload"]["matched"])
+
+
+async def test_side_normalisation_treats_unset_forms_alike():
+    """`params` is free-form JSON: the form drops a blank key, but the API can
+    send an explicit null. Both mean "unset", and casing/whitespace should not
+    decide whether a job runs."""
+    from app.core.database import async_session
+
+    flat = [10.0] * 25
+    async with async_session() as db:
+        async def run(**kw):
+            r = await ma_streak(
+                _ctx(db, {"600000": flat}), None, code="600000", frequency="1d",
+                ma_period=5, hit_range=(1, 100), **kw,
+            )
+            return r["payload"]["side"]
+
+        assert await run() == "below"                # key absent
+        assert await run(side="") == "below"         # blank string
+        assert await run(side=None) == "below"       # explicit null
+        assert await run(side=" ABOVE ") == "above"  # padded / upper case

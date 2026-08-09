@@ -18,7 +18,7 @@ consulting what an earlier run stored. A missed, duplicated or manually triggere
 run therefore cannot skew the result.
 
 The last bar of the series is evaluated exactly as fetched, complete or not (as
-``below_ma_streak`` and the screeners do). Waiting for a closed bar is a
+``ma_streak`` and the screeners do). Waiting for a closed bar is a
 scheduling concern, not a job param: a ``windowed`` trigger's signed ``offset``
 already shifts every fire point, so a positive offset lands after the bar closes
 and a negative one lands before it.
@@ -49,11 +49,11 @@ _PRICE_REFS = ("close", "extreme")
 _REPEATS = ("new_touch", "every")
 
 #: Bars fetched beyond the band period, so the band is warm well before the
-#: evaluated tail (mirrors ``below_ma_streak``).
+#: evaluated tail (mirrors ``ma_streak``).
 _BARS_PAD = 60
 #: Bars required beyond the band period. ``period + 1`` is the strict minimum for
 #: a defined band on both the latest and the preceding bar; one extra keeps the
-#: threshold identical to ``below_ma_streak``'s.
+#: threshold identical to ``ma_streak``'s.
 _MIN_BARS_PAD = 2
 #: Above this the upper and lower conditions would overlap and "touch" would stop
 #: meaning anything (see the change's design doc).
@@ -390,7 +390,7 @@ async def boll_band_touch(
         "repeat": repeat,
     }
 
-    # --- single-code path (flat payload, mirroring below_ma_streak) ---
+    # --- single-code path (flat payload, mirroring ma_streak) ---
     if has_single:
         # Resolved rather than assumed: the same lookup the universe path uses,
         # yielding empty type/name for an uncatalogued code instead of failing.

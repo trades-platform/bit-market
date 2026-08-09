@@ -1,13 +1,14 @@
-"""Built-in job: consecutive close-at/below-MA detector with a hit range.
+"""Built-in job: consecutive close-on-one-side-of-MA detector with a hit range.
 
 Targets either a single ``code`` or a *universe* (a ``group_id`` / ``scope_type``
 / explicit ``codes`` list) via the shared universe resolver. For a single code it
 emits today's flat single-instrument payload; for a universe it fans out over the
-members and emits one aggregated payload listing every member whose below-MA
-streak falls within ``[lo, hi]``. The streak is the number of most-recent
-consecutive bars whose close sits at/below the SMA, computed directly from the
-kline series on every run -- it does not depend on prior runs, so missed or extra
-runs cannot skew it.
+members and emits one aggregated payload listing every member whose streak falls
+within ``[lo, hi]``. The streak is the number of most-recent consecutive bars
+whose close sits on the watched side of the SMA -- ``side="below"`` (the default,
+and the job's original and only behaviour) or ``side="above"``. It is computed
+directly from the kline series on every run, so it does not depend on prior runs
+and missed or extra runs cannot skew it.
 """
 
 from __future__ import annotations
@@ -28,11 +29,28 @@ from app.services.scheduler.universe import (
 
 _MIN_BARS_PAD = 2
 
+#: Which side of the moving average the streak counts.
+_SIDES = ("below", "above")
+
+
+def _breaks_streak(close: float, ma: float, side: str) -> bool:
+    """Whether this bar ends the run.
+
+    A close exactly *on* the average does not break either side: the comparison
+    is strict, so an equal bar counts toward whichever side is being watched.
+    That looks like an inconsistency -- the same bar counts for both -- but only
+    one side is evaluated per run. It is deliberate rather than incidental:
+    ``below`` has always broken on ``close > ma`` rather than ``>=``, and
+    tightening it now would silently change the behaviour of every job already
+    configured. ``above`` is its exact mirror.
+    """
+    return close < ma if side == "above" else close > ma
+
 
 async def _scan_streak(
-    ctx: JobContext, code: str, freq: str, period: int
+    ctx: JobContext, code: str, freq: str, period: int, side: str
 ) -> tuple[int, float, float] | None:
-    """Compute the trailing below-SMA streak for one code.
+    """Compute the trailing on-side SMA streak for one code.
 
     Returns ``(streak, close, ma)`` from the latest bar, or ``None`` when there
     are not enough bars to evaluate.
@@ -51,7 +69,7 @@ async def _scan_streak(
     for close_value, ma_value in zip(
         reversed(close_series.tolist()), reversed(ma_series.tolist()), strict=False
     ):
-        if pd.isna(ma_value) or float(close_value) > float(ma_value):
+        if pd.isna(ma_value) or _breaks_streak(float(close_value), float(ma_value), side):
             break
         streak += 1
     return streak, round(float(close_series.iloc[-1]), 4), round(float(ma_series.iloc[-1]), 4)
@@ -61,6 +79,7 @@ def _hit(
     member: UniverseMember,
     freq: str,
     period: int,
+    side: str,
     streak: int,
     close: float,
     ma: float,
@@ -68,13 +87,16 @@ def _hit(
     # ``type`` and ``name`` let a consumer route and label the instrument (a
     # futures chart needs its own market) without looking it up again -- and they
     # still work once the instrument itself has been deleted, which is why the
-    # payload self-describes.
+    # payload self-describes. ``side`` is recorded for the same reason: without it
+    # "连续 6 根" does not say which side of the average, and a reader would have
+    # to open the job definition to find out.
     return {
         "code": member.code,
         "type": member.type,
         "name": member.name,
         "frequency": freq,
         "ma_period": period,
+        "side": side,
         "streak": streak,
         "close": close,
         "ma": ma,
@@ -82,11 +104,22 @@ def _hit(
 
 
 @job_registry.job(
-    name="below_ma_streak",
-    description="当标的(单个或某分组)连续 [lo, hi] 根 bar 收在 SMA 均线上/下方时告警。",
+    # Registered as `ma_streak`, with the old `ma_streak` deliberately not
+    # aliased: `JobRegistry.list_names()` feeds the admin form's job picker, so an
+    # alias would keep offering the deprecated name for new rows forever.
+    name="ma_streak",
+    description="当标的(单个或某分组)连续 [lo, hi] 根 bar 收在 SMA 均线下方/上方时告警。",
     requires_code=False,
     supports_group=True,
     params=(
+        ParamField(
+            name="side",
+            label="方向",
+            type="enum",
+            default="below",
+            options=_SIDES,
+            help="below=连续收在均线下方；above=连续收在均线上方。",
+        ),
         ParamField(
             name="ma_period",
             label="均线周期",
@@ -99,7 +132,7 @@ def _hit(
             label="连续区间 [lo, hi]",
             type="int_pair",
             default=(2, 10),
-            help="连续收于均线下方的根数落在该闭区间时才告警。",
+            help="连续收于均线同一侧的根数落在该闭区间时才告警。",
         ),
         ParamField(
             name="group_id",
@@ -115,6 +148,17 @@ def _hit(
         ),
     ),
     hit_fields=(
+        # `side` is its own field rather than being folded into the streak's
+        # template. Composing it in would reference a key that alerts recorded
+        # before this parameter existed do not carry, and an incomplete template
+        # falls back to the bare value -- so every historical alert would lose its
+        # "根5分" and read as a naked number. As its own field it simply does not
+        # appear for those alerts, because a column is only rendered when at least
+        # one target recorded it.
+        #
+        # No `{frequency}` here: the streak below already carries it, and naming
+        # the timeframe twice on one row reads as two separate findings.
+        HitField(key="side", label="方向"),
         # A run of bars means nothing without knowing how long a bar is, and the
         # MA period belongs to the MA it describes rather than to a column of its
         # own -- a bare 周期 column would read as a finding.
@@ -123,12 +167,13 @@ def _hit(
         HitField(key="ma", label="均线", template="MA{ma_period} {ma}"),
     ),
 )
-async def below_ma_streak(
+async def ma_streak(
     ctx: JobContext,
     _state: dict[str, Any] | None,
     *,
     code: str | None = None,
     frequency: str,
+    side: str = "below",
     ma_period: int = 20,
     hit_range: list[int] | tuple[int, int] = (2, 10),
     group_id: int | None = None,
@@ -138,6 +183,13 @@ async def below_ma_streak(
 ) -> dict[str, Any]:
     # --- runtime self-validation (no declarative schema) ---
     freq = Frequency(frequency).value
+    # `params` is a free-form JSON column, so an unset side arrives as a missing
+    # key from the admin form but can be an explicit null from the API or a
+    # script. Both mean "unset"; without the falsy check `str(None)` would become
+    # the string "none" and be rejected as an unknown side.
+    watched = str(side or "below").strip().lower()
+    if watched not in _SIDES:
+        raise ValueError(f"`side` must be one of {'/'.join(_SIDES)} (got '{side}')")
     period = int(ma_period)
     if period < 1:
         raise ValueError("`ma_period` must be >= 1")
@@ -149,10 +201,10 @@ async def below_ma_streak(
     has_universe = group_id is not None or scope_type is not None or bool(codes)
     if has_single and has_universe:
         raise ValueError(
-            "below_ma_streak takes either a `code` or a group/scope/codes target, not both"
+            "ma_streak takes either a `code` or a group/scope/codes target, not both"
         )
     if not has_single and not has_universe:
-        raise ValueError("below_ma_streak requires a `code` or a group/scope/codes target")
+        raise ValueError("ma_streak requires a `code` or a group/scope/codes target")
 
     # --- single-code path (backward compatible flat payload) ---
     if has_single:
@@ -160,12 +212,14 @@ async def below_ma_streak(
         # uses, and it yields empty type/name for an uncatalogued code instead of
         # failing.
         (member,) = await resolve_universe(ctx, code=str(code))
-        scan = await _scan_streak(ctx, member.code, freq, period)
+        scan = await _scan_streak(ctx, member.code, freq, period, watched)
         if scan is None:
             return {"state": {"streak": 0}, "payload": None}
         streak, close, ma = scan
         payload = (
-            _hit(member, freq, period, streak, close, ma) if lo <= streak <= hi else None
+            _hit(member, freq, period, watched, streak, close, ma)
+            if lo <= streak <= hi
+            else None
         )
         return {"state": {"streak": streak}, "payload": payload}
 
@@ -175,13 +229,13 @@ async def below_ma_streak(
     )
 
     async def _per_code(member: UniverseMember) -> dict[str, Any] | None:
-        scan = await _scan_streak(ctx, member.code, freq, period)
+        scan = await _scan_streak(ctx, member.code, freq, period, watched)
         if scan is None:
             return None
         streak, close, ma = scan
         if not (lo <= streak <= hi):
             return None
-        return _hit(member, freq, period, streak, close, ma)
+        return _hit(member, freq, period, watched, streak, close, ma)
 
     payload = await run_per_instrument(universe, _per_code)
     matched = payload["matched_count"] if payload else 0

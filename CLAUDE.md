@@ -101,7 +101,9 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
 - **Built-in jobs** register on import under `app/services/scheduler/jobs/`
   (referenced by `job_name` in a `scheduled_jobs` row):
   - `trend_streak_scan` — upsert multi-timeframe trend streaks for a universe.
-  - `below_ma_streak` — alert on instruments below their MA.
+  - `ma_streak` — alert on instruments whose closes have run on one side of their
+    MA. `side` picks `below` (default, the job's original behaviour) or `above`;
+    a close exactly *on* the MA counts toward the watched side either way.
   - `cache_a_share_klines` — warm the persistent K-line disk cache for tracked
     `cn_stock` codes at 2h/1d/1w/1M. Writes the same cache keys the screening
     provider reads. Per key it fetches incrementally: absent keys get a full
@@ -124,7 +126,7 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     The last bar is used as fetched, complete or not; wait for a closed bar with a
     positive `windowed` `offset` instead. **Futures universes do not work yet**:
     `KlineCache.fetch_many` passes no `markets` routing, so futures members come
-    back empty and are silently skipped (same hole as `below_ma_streak`).
+    back empty and are silently skipped (same hole as `ma_streak`).
 - **tickflow rate limit (load-bearing).** tickflow enforces a hard **120
   requests/minute** sliding-window limit per API key and serves each batch
   request **in parallel** (~5 ms/code, NOT serial). The screening provider paces
