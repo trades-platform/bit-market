@@ -47,13 +47,19 @@ export interface JobRun {
 /** One operator-editable `params` field, used to render a structured input. */
 export type JobParamType = "string" | "int" | "float" | "bool" | "enum" | "int_pair"
 
+/** One choice of an `enum` param: the value stored, and how it reads. */
+export interface JobParamOption {
+  value: string
+  label: string
+}
+
 export interface JobParamField {
   name: string
   label: string
   type: JobParamType
   required: boolean
   default: unknown
-  options: string[]
+  options: JobParamOption[]
   placeholder: string
   help: string
 }
@@ -81,6 +87,11 @@ export interface JobNameChoice {
   /** The job in a few characters, for a list. `description` explains it in full. */
   label: string
   description: string
+  /**
+   * How a new job of this kind names itself, over its own params, written as
+   * `{param}` placeholders. Empty means the label alone names it.
+   */
+  name_template: string
   requires_code: boolean
   supports_group: boolean
   params: JobParamField[]

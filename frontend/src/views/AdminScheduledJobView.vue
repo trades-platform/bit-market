@@ -342,6 +342,55 @@ function groupTypeOf(groupId: number | ""): GroupType | "" {
   return groups.value.find((g) => g.id === groupId)?.type ?? ""
 }
 
+/** A param as it reads: an enum by its label, anything else by its value. */
+function paramText(spec: JobNameChoice, name: string, value: unknown): string {
+  const field = spec.params.find((f) => f.name === name)
+  // An unset param is not an absent one: the job falls back to its declared
+  // default, so a name built from it has to say the same thing or it describes
+  // a job that does not exist. Clearing 均线周期 still runs MA20, and the name
+  // outlives the form that produced it.
+  const set = value !== null && value !== undefined && value !== ""
+  const effective = set ? value : field?.default
+  if (effective === null || effective === undefined) return ""
+  const raw = String(effective)
+  return field?.options.find((o) => o.value === raw)?.label ?? raw
+}
+
+/**
+ * The name we propose for a new job: what it watches, and what it does to it.
+ *
+ * This follows the convention the operator already writes by hand ("科技ETF 布林
+ * 上轨触碰"), so a proposed name sits in the list beside the older ones without
+ * looking machine-made. The two halves come from different places: the target
+ * is on the form, the rest is the job's own `name_template` -- only the job
+ * knows which of its params say what it watches (`band`) and which merely tune
+ * it (`tolerance`). A job with no template is named by its label alone.
+ *
+ * Empty when no job is selected yet; the caller then shows nothing rather than
+ * a half-formed name.
+ */
+const suggestedCreateName = computed(() => {
+  const spec = jobSpec(createForm.job_name)
+  if (!spec) return ""
+
+  const groupName = groups.value.find((g) => g.id === selectedGroupId(createForm))?.name
+  const scopeType = createForm.params.scope_type
+  // Narrowest target first: a group-capable job offers a code *or* a universe,
+  // and a code is the more specific of the two. `code` is only a target where
+  // the form actually offers the field -- a scan-only job renders a note there
+  // instead, and any leftover value is not something the operator can see.
+  const code = createSupportsGroup.value || createRequiresCode.value ? createForm.code.trim() : ""
+  const target =
+    code || groupName || (scopeType ? paramText(spec, "scope_type", scopeType) : "")
+
+  const what = spec.name_template
+    ? spec.name_template.replace(/\{(\w+)\}/g, (_m, key: string) =>
+        paramText(spec, key, createForm.params[key]),
+      )
+    : spec.label
+  return target ? `${target} ${what}` : what
+})
+
 // Switching the type invalidates any previously chosen group of another type.
 function onGroupTypeChange(form: JobForm, typeRef: "create" | "edit", raw: string): void {
   const type = raw as GroupType | ""
@@ -445,6 +494,12 @@ function toggleChannel(form: JobForm, channel: string): void {
 async function submitCreate(): Promise<void> {
   error.value = ""
   const payload = buildPayload(createForm, createRequiresCode.value, createSupportsGroup.value)
+  // Submitting an empty name accepts the one shown as the placeholder. It is a
+  // placeholder and not a pre-filled value on purpose: pre-filling has to know
+  // whether the field is "still untouched" to keep following the form, and that
+  // flag is wrong in both directions -- it overwrites a name the operator typed
+  // and then cleared, or freezes on a target they since changed.
+  if (!payload.name) payload.name = suggestedCreateName.value
   if (!payload.name || !payload.job_name) {
     error.value = "请填写任务名称并选择任务类型"
     return
@@ -623,7 +678,7 @@ onMounted(() => {
           <input
             v-model="createForm.name"
             type="text"
-            placeholder="例如：沪深300 跌破 MA20 监控"
+            :placeholder="suggestedCreateName || '例如：沪深300 MA20下方连续'"
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
           />
         </label>

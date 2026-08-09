@@ -50,6 +50,7 @@ from app.services.kline.cache import (
 )
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.jobs._workers import compute_proximity_shard
+from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
 from app.services.scheduler.registry import ParamField, job_registry
 from app.services.screening.provider import MarketDataProvider
 
@@ -171,7 +172,7 @@ async def _resolve_universe(
             name="scope_type",
             label="标的类型",
             type="enum",
-            options=tuple(t.value for t in InstrumentType),
+            options=SCOPE_TYPE_OPTIONS,
             help="只扫某一类标的;留空表示全部已收录标的。",
         ),
         ParamField(

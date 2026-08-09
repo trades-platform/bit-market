@@ -18,10 +18,10 @@ from typing import Any
 import pandas as pd
 from core_data import Frequency
 
-from app.models.instrument import InstrumentType
 from app.services.indicators import get_engine, indicator_column
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import HitField, ParamField, job_registry
+from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
+from app.services.scheduler.registry import HitField, ParamField, ParamOption, job_registry
 from app.services.scheduler.universe import (
     UniverseMember,
     resolve_universe,
@@ -30,8 +30,12 @@ from app.services.scheduler.universe import (
 
 _MIN_BARS_PAD = 2
 
-#: Which side of the moving average the streak counts.
-_SIDES = ("below", "above")
+#: Which side of the moving average the streak counts, as an operator picks it.
+_SIDE_OPTIONS = (
+    ParamOption(value="below", label="下方"),
+    ParamOption(value="above", label="上方"),
+)
+_SIDES = tuple(o.value for o in _SIDE_OPTIONS)
 
 
 def _breaks_streak(close: float, ma: float, side: str) -> bool:
@@ -180,7 +184,7 @@ def _hit(
             label="方向",
             type="enum",
             default="below",
-            options=_SIDES,
+            options=_SIDE_OPTIONS,
             help="below=连续收在均线下方；above=连续收在均线上方。",
         ),
         ParamField(
@@ -207,7 +211,7 @@ def _hit(
             name="scope_type",
             label="标的类型",
             type="enum",
-            options=tuple(t.value for t in InstrumentType),
+            options=SCOPE_TYPE_OPTIONS,
             help="监控某一类标的；留空表示不按类型过滤。",
         ),
     ),
@@ -230,6 +234,9 @@ def _hit(
         HitField(key="close", label="收盘"),
         HitField(key="ma", label="均线", template="MA{ma_period} {ma}"),
     ),
+    # 上方/下方, not 突破/跌破: this counts closes on one side of the average, and
+    # detects no crossing. A name is read instead of the definition.
+    name_template="MA{ma_period}{side}连续",
     validate_params=validate,
 )
 async def ma_streak(

@@ -72,7 +72,9 @@ function parseNumber(raw: string, type: string): number {
         @change="setValue(field.name, ($event.target as HTMLSelectElement).value || undefined)"
       >
         <option value="">{{ field.required ? "请选择" : "（不限）" }}</option>
-        <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
+        <option v-for="opt in field.options" :key="opt.value" :value="opt.value">
+          {{ opt.label }}
+        </option>
       </select>
 
       <!-- bool -->

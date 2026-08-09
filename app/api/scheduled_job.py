@@ -78,13 +78,18 @@ class JobRunResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class JobParamOption(BaseModel):
+    value: str
+    label: str
+
+
 class JobParamField(BaseModel):
     name: str
     label: str
     type: str
     required: bool
     default: Any = None
-    options: list[str]
+    options: list[JobParamOption]
     placeholder: str
     help: str
 
@@ -99,6 +104,7 @@ class JobNameChoice(BaseModel):
     name: str
     label: str
     description: str
+    name_template: str
     requires_code: bool
     supports_group: bool
     params: list[JobParamField]
@@ -137,6 +143,7 @@ async def get_meta(user: User = Depends(get_current_user)):
                 name=spec.name,
                 label=spec.label,
                 description=spec.description,
+                name_template=spec.name_template,
                 requires_code=spec.requires_code,
                 supports_group=spec.supports_group,
                 params=[
@@ -146,7 +153,10 @@ async def get_meta(user: User = Depends(get_current_user)):
                         type=field.type,
                         required=field.required,
                         default=field.default,
-                        options=list(field.options),
+                        options=[
+                            JobParamOption(value=o.value, label=o.label)
+                            for o in field.options
+                        ],
                         placeholder=field.placeholder,
                         help=field.help,
                     )

@@ -32,22 +32,37 @@ import pandas as pd
 from core_data import Frequency
 from core_ti.schema import resolve_output_names
 
-from app.models.instrument import InstrumentType
 from app.services.indicators import get_engine
 from app.services.scheduler.context import JobContext
-from app.services.scheduler.registry import HitField, ParamField, job_registry
+from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
+from app.services.scheduler.registry import HitField, ParamField, ParamOption, job_registry
 from app.services.scheduler.universe import (
     UniverseMember,
     resolve_universe,
     run_per_instrument,
 )
 
-#: Selectable bands. ``any`` matches whichever edge the bar reached.
-_BANDS = ("upper", "lower", "any")
+#: Selectable bands, as an operator picks them. ``any`` matches whichever edge
+#: the bar reached.
+_BAND_OPTIONS = (
+    ParamOption(value="upper", label="上轨"),
+    ParamOption(value="lower", label="下轨"),
+    ParamOption(value="any", label="任一轨"),
+)
 #: Which of the bar's prices is compared to the band.
-_PRICE_REFS = ("close", "extreme")
+_PRICE_REF_OPTIONS = (
+    ParamOption(value="close", label="收盘价"),
+    ParamOption(value="extreme", label="最高/最低价"),
+)
 #: Whether a held band keeps alerting.
-_REPEATS = ("new_touch", "every")
+_REPEAT_OPTIONS = (
+    ParamOption(value="new_touch", label="仅首次触碰"),
+    ParamOption(value="every", label="每次运行"),
+)
+
+_BANDS = tuple(o.value for o in _BAND_OPTIONS)
+_PRICE_REFS = tuple(o.value for o in _PRICE_REF_OPTIONS)
+_REPEATS = tuple(o.value for o in _REPEAT_OPTIONS)
 
 #: Bars fetched beyond the band period, so the band is warm well before the
 #: evaluated tail (mirrors ``ma_streak``).
@@ -339,7 +354,7 @@ def validate(
             label="监控轨道",
             type="enum",
             default="upper",
-            options=_BANDS,
+            options=_BAND_OPTIONS,
             help="upper=上轨(突破/超买),lower=下轨(超卖/支撑),any=任一轨触及即告警。",
         ),
         ParamField(
@@ -371,7 +386,7 @@ def validate(
             label="比较价格",
             type="enum",
             default="close",
-            options=_PRICE_REFS,
+            options=_PRICE_REF_OPTIONS,
             help="close=用收盘价(是否收在轨外);extreme=上轨比最高价、下轨比最低价(是否摸到过)。",
         ),
         ParamField(
@@ -379,7 +394,7 @@ def validate(
             label="重复告警",
             type="enum",
             default="every",
-            options=_REPEATS,
+            options=_REPEAT_OPTIONS,
             help="every=每次运行只要触碰就告警(默认)；new_touch=仅在上一根未触碰时告警，可抑制贴轨行情的刷屏。",
         ),
         ParamField(
@@ -392,7 +407,7 @@ def validate(
             name="scope_type",
             label="标的类型",
             type="enum",
-            options=tuple(t.value for t in InstrumentType),
+            options=SCOPE_TYPE_OPTIONS,
             help="监控某一类标的;留空表示不按类型过滤。",
         ),
     ),
@@ -407,6 +422,7 @@ def validate(
         HitField(key="mid", label="中轨"),
         HitField(key="upper", label="上轨"),
     ),
+    name_template="布林{band}触碰",
     validate_params=validate,
 )
 async def boll_band_touch(

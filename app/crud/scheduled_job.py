@@ -90,9 +90,9 @@ def _validate(
         value = (params or {}).get(field.name)
         if value in (None, ""):  # unset; the job falls back to its own default
             continue
-        if str(value) not in field.options:
+        if str(value) not in field.option_values():
             raise ValidationError(
-                f"`{field.name}` must be one of {'/'.join(field.options)} "
+                f"`{field.name}` must be one of {'/'.join(field.option_values())} "
                 f"(got '{value}')"
             )
 

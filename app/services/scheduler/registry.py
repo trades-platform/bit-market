@@ -23,6 +23,23 @@ ParamValidator = Callable[..., dict[str, Any]]
 
 
 @dataclass(frozen=True)
+class ParamOption:
+    """One choice of an ``"enum"`` param: the value stored, and how it reads.
+
+    A bare tuple of values was not enough. There was nowhere to say that ``upper``
+    means 上轨, so the form's ``<select>`` offered ``upper / lower / any`` in an
+    otherwise Chinese page, and anything composed from the value -- a suggested
+    job name, say -- read ``布林upper触碰``.
+
+    Value and label are one object rather than two parallel structures so they
+    cannot come to disagree about which choices exist.
+    """
+
+    value: str
+    label: str
+
+
+@dataclass(frozen=True)
 class ParamField:
     """One operator-editable ``params`` entry, used to render the admin form.
 
@@ -38,9 +55,13 @@ class ParamField:
     type: str = "string"
     required: bool = False
     default: Any = None
-    options: tuple[str, ...] = ()
+    options: tuple[ParamOption, ...] = ()
     placeholder: str = ""
     help: str = ""
+
+    def option_values(self) -> tuple[str, ...]:
+        """The stored values this param accepts, for validation."""
+        return tuple(o.value for o in self.options)
 
 
 @dataclass(frozen=True)
@@ -109,6 +130,19 @@ class JobSpec:
     supports_group: bool = False
     params: tuple[ParamField, ...] = ()
     hit_fields: tuple[HitField, ...] = ()
+    #: How a new job of this kind names itself, over its own params, written as
+    #: ``{param}`` placeholders -- `HitField.template` in a different place.
+    #:
+    #: The label alone is too coarse to name a configured job: `布林轨触碰` is the
+    #: same whether the job watches the upper band or the lower, and those are
+    #: opposite signals. The params that decide *what is watched* belong in the
+    #: name; the ones that tune it -- tolerance, repeat -- do not, or the name
+    #: becomes a serialised form. Which is which only the job knows, so the job
+    #: says it.
+    #:
+    #: Empty means "named by the label alone", which is right for a job whose
+    #: params filter a scope rather than describe what it watches.
+    name_template: str = ""
     validate_params: ParamValidator | None = None
 
     def accepted_param_names(self) -> frozenset[str]:
@@ -165,6 +199,7 @@ class JobRegistry:
         supports_group: bool = False,
         params: tuple[ParamField, ...] = (),
         hit_fields: tuple[HitField, ...] = (),
+        name_template: str = "",
         validate_params: ParamValidator | None = None,
     ) -> Callable[[JobFn], JobFn]:
         """Decorator form: register ``fn`` under ``name``."""
@@ -180,6 +215,7 @@ class JobRegistry:
                     supports_group=supports_group,
                     params=tuple(params),
                     hit_fields=tuple(hit_fields),
+                    name_template=name_template,
                     validate_params=validate_params,
                 )
             )
