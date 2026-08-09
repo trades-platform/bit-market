@@ -14,6 +14,7 @@ import {
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
 import { type JobHitField, getSchedulerMeta } from "../api/scheduledJobs"
+import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import KlineModal from "../components/chart/KlineModal.vue"
 import { ALL_INTERVALS } from "../components/chart/intervals"
@@ -41,6 +42,10 @@ const chartTarget = ref<AlertTarget | null>(null)
 // shapes, and stepping through one dialog at a time makes them impossible to
 // compare; the wall shows every match at once.
 const wallAlert = ref<Alert | null>(null)
+// The ETF whose holdings are being browsed, or null. This dialog stacks above
+// both the wall and the single chart, so whichever is underneath is told via
+// `overlay-open` to leave Escape alone -- one press then peels only this.
+const constituentOf = ref<{ code: string; name: string } | null>(null)
 
 // Format a Date as a `datetime-local` value ("YYYY-MM-DDTHH:mm") in local time.
 function toLocalInput(d: Date): string {
@@ -675,19 +680,30 @@ onMounted(() => {
       :name="chartTarget.name"
       :market="marketFor(chartTarget)"
       :type="chartType(chartTarget)"
+      :show-constituents="chartType(chartTarget) === 'etf'"
+      :overlay-open="constituentOf !== null"
       @close="chartTarget = null"
+      @constituents="constituentOf = { code: chartTarget.code, name: chartTarget.name ?? '' }"
     />
 
-    <!-- `show-constituents` is deliberately not set: the wall only *emits* that
-         request, so the button is dead unless the parent also owns a
-         ConstituentDialog and its Escape layering. Browsing constituents belongs
-         to the screening views, not to triaging an alert. -->
     <KlineGridModal
       v-if="wallAlert"
       :title="`${jobLabel(wallAlert)} · ${formatLocalDateTime(wallAlert.created_at)}`"
       :items="wallItems"
       :type="wallType(wallTargets)"
+      :show-constituents="wallType(wallTargets) === 'etf'"
+      :overlay-open="constituentOf !== null"
       @close="wallAlert = null"
+      @constituents="(it) => (constituentOf = { code: it.code, name: it.name })"
+    />
+
+    <!-- Stacks above the wall and the chart; both are told via `overlay-open` to
+         yield Escape while it is up, so one press peels only this layer. -->
+    <ConstituentDialog
+      v-if="constituentOf"
+      :code="constituentOf.code"
+      :name="constituentOf.name"
+      @close="constituentOf = null"
     />
   </section>
 </template>
