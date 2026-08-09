@@ -27,10 +27,16 @@ pyproject.toml
 
 ```bash
 uv sync                      # Install dependencies (includes dev group)
-uv run pytest -v             # Run tests
+uv run pytest -v             # Run tests (parallel by default)
+uv run pytest -v -n0         # Run single-process — use when debugging
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload  # Dev server
 uv run ruff check .          # Lint
 ```
+
+Tests run under `pytest-xdist` (`-n auto`, capped at 8). Pass `-n0` when debugging: output stops
+interleaving, `-x` stops predictably, and for a single file the per-worker import cost makes parallel
+slower (3.7s against 8.0s for one file). Tests also refuse outbound network and hash passwords at
+bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why at each site.
 
 ## API
 

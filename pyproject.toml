@@ -38,11 +38,25 @@ dev = [
     "httpx>=0.28.0",
     "ruff>=0.8.0",
     "pytest-asyncio>=1.4.0",
+    "pytest-xdist>=3.6.0",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
+# Run in parallel: the suite is CPU-bound and independent, and a full serial run
+# took long enough that it stopped being run. Each worker re-imports the whole
+# application at ~0.36s, so the worker count is a trade-off rather than free
+# parallelism -- measured here at 14.3s with 4 workers, 12.3s with 6, 12.4s with
+# 8 and 15.8s with an uncapped 12. Hence `auto` capped at 8: `auto` so a 2-core
+# runner does not spawn eight processes, the cap so a 32-core one does not spawn
+# thirty-two.
+#
+# Pass `-n0` to run single-process. Worth doing when debugging: output no longer
+# interleaves, `-x` stops predictably, and for a single file the per-worker
+# import cost dominates (tests/test_health.py takes 3.7s serial against 8.0s
+# under an uncapped `auto`).
+addopts = "-n auto --maxprocesses 8"
 
 [tool.ruff]
 target-version = "py312"
