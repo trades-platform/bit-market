@@ -8,11 +8,18 @@ of names so the admin UI can offer them and the scheduler can validate rows.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 #: A job function: ``async def fn(ctx, state, **params) -> {"state", "payload"}``.
 JobFn = Callable[..., Awaitable[dict[str, Any]]]
+
+#: A job's parameter rules: ``fn(code, frequency, **params) -> normalised``.
+#: Raises :class:`ValueError` naming the offending field. Synchronous and pure --
+#: it reads only its arguments, so the save path can call it without a database
+#: session and the job can call it before touching one.
+ParamValidator = Callable[..., dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -71,6 +78,21 @@ class JobSpec:
     structured form for them. ``hit_fields`` declares how one matched instrument
     is presented; an empty tuple leaves consumers to fall back to whatever the
     payload recorded.
+
+    ``validate_params`` is the job's own rules about its parameters, lifted out of
+    the job body so they can also run when a row is *saved*. Without it a bad
+    value is stored happily and only surfaces at the next fire, as one ``error``
+    row in ``job_runs`` that nobody reads.
+
+    It both checks and normalises, returning the values the job goes on to use --
+    the rules and the conversions are the same pass, and splitting them would
+    mean parsing twice with two chances to disagree. ``None`` means the job
+    states no rules, which is left alone rather than guessed at.
+
+    Several jobs legitimately have none today: their params are plain counts and
+    batch sizes with no rule anyone has written down. Inventing constraints for
+    them during a refactor would be asserting things nobody checked, so they keep
+    a ``None`` until someone has a reason to say otherwise.
     """
 
     name: str
@@ -80,6 +102,34 @@ class JobSpec:
     supports_group: bool = False
     params: tuple[ParamField, ...] = ()
     hit_fields: tuple[HitField, ...] = ()
+    validate_params: ParamValidator | None = None
+
+    def accepted_param_names(self) -> frozenset[str]:
+        """The ``params`` keys this job understands, or empty if it says nothing.
+
+        Taken from the validator's signature rather than from ``params``
+        (the :class:`ParamField` declarations), because the two disagree: the
+        declarations describe the admin *form*, and several jobs accept a
+        hand-written ``codes`` list that deliberately has no widget. The
+        signature is what the job actually reads, and it cannot drift from the
+        job because it *is* the job.
+
+        ``code`` and ``frequency`` are excluded: they are row columns with their
+        own inputs, and a ``params`` entry of either name would collide with the
+        argument rather than configure anything.
+
+        Empty for a job with no validator, which leaves such jobs accepting what
+        they accept today rather than having a key list invented for them.
+        """
+        if self.validate_params is None:
+            return frozenset()
+        parameters = inspect.signature(self.validate_params).parameters
+        named = {
+            name
+            for name, p in parameters.items()
+            if p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD)
+        }
+        return frozenset(named - {"code", "frequency"})
 
 
 class JobRegistry:
@@ -101,6 +151,7 @@ class JobRegistry:
         supports_group: bool = False,
         params: tuple[ParamField, ...] = (),
         hit_fields: tuple[HitField, ...] = (),
+        validate_params: ParamValidator | None = None,
     ) -> Callable[[JobFn], JobFn]:
         """Decorator form: register ``fn`` under ``name``."""
 
@@ -114,6 +165,7 @@ class JobRegistry:
                     supports_group=supports_group,
                     params=tuple(params),
                     hit_fields=tuple(hit_fields),
+                    validate_params=validate_params,
                 )
             )
             return fn

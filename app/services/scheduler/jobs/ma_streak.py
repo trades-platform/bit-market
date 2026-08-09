@@ -18,6 +18,7 @@ from typing import Any
 import pandas as pd
 from core_data import Frequency
 
+from app.models.instrument import InstrumentType
 from app.services.indicators import get_engine, indicator_column
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.registry import HitField, ParamField, job_registry
@@ -45,6 +46,63 @@ def _breaks_streak(close: float, ma: float, side: str) -> bool:
     configured. ``above`` is its exact mirror.
     """
     return close < ma if side == "above" else close > ma
+
+
+def validate(
+    *,
+    code: str | None = None,
+    frequency: str,
+    side: str = "below",
+    ma_period: int = 20,
+    hit_range: list[int] | tuple[int, int] = (2, 10),
+    group_id: int | None = None,
+    scope_type: str | None = None,
+    codes: list[Any] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Check and normalise this job's parameters, raising on anything invalid.
+
+    Called twice per configured job: once when the row is saved, so a mistake is
+    refused where it is made rather than a trigger cycle later, and once when the
+    job runs, because a row can be edited straight into the database and must not
+    be trusted to have come through the save path.
+
+    It returns the normalised values rather than only raising -- the checks and
+    the conversions are one pass, and having the job redo ``int(ma_period)`` and
+    the side normalisation afterwards would be two passes that can disagree.
+    """
+    freq = Frequency(frequency).value
+    # `params` is a free-form JSON column, so an unset side arrives as a missing
+    # key from the admin form but can be an explicit null from the API or a
+    # script. Both mean "unset"; without the falsy check `str(None)` would become
+    # the string "none" and be rejected as an unknown side.
+    watched = str(side or "below").strip().lower()
+    if watched not in _SIDES:
+        raise ValueError(f"`side` must be one of {'/'.join(_SIDES)} (got '{side}')")
+    period = int(ma_period)
+    if period < 1:
+        raise ValueError("`ma_period` must be >= 1")
+    lo, hi = int(hit_range[0]), int(hit_range[1])
+    if lo < 1 or hi < lo:
+        raise ValueError("`hit_range` must satisfy 1 <= lo <= hi")
+
+    has_single = bool(code)
+    has_universe = group_id is not None or scope_type is not None or bool(codes)
+    if has_single and has_universe:
+        raise ValueError(
+            "ma_streak takes either a `code` or a group/scope/codes target, not both"
+        )
+    if not has_single and not has_universe:
+        raise ValueError("ma_streak requires a `code` or a group/scope/codes target")
+
+    return {
+        "freq": freq,
+        "side": watched,
+        "period": period,
+        "lo": lo,
+        "hi": hi,
+        "has_single": has_single,
+    }
 
 
 async def _scan_streak(
@@ -143,8 +201,9 @@ def _hit(
         ParamField(
             name="scope_type",
             label="标的类型",
-            type="string",
-            help="监控某一类标的（如 cn_stock）；留空表示不按类型过滤。",
+            type="enum",
+            options=tuple(t.value for t in InstrumentType),
+            help="监控某一类标的；留空表示不按类型过滤。",
         ),
     ),
     hit_fields=(
@@ -166,6 +225,7 @@ def _hit(
         HitField(key="close", label="收盘"),
         HitField(key="ma", label="均线", template="MA{ma_period} {ma}"),
     ),
+    validate_params=validate,
 )
 async def ma_streak(
     ctx: JobContext,
@@ -181,33 +241,23 @@ async def ma_streak(
     codes: list[Any] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
-    # --- runtime self-validation (no declarative schema) ---
-    freq = Frequency(frequency).value
-    # `params` is a free-form JSON column, so an unset side arrives as a missing
-    # key from the admin form but can be an explicit null from the API or a
-    # script. Both mean "unset"; without the falsy check `str(None)` would become
-    # the string "none" and be rejected as an unknown side.
-    watched = str(side or "below").strip().lower()
-    if watched not in _SIDES:
-        raise ValueError(f"`side` must be one of {'/'.join(_SIDES)} (got '{side}')")
-    period = int(ma_period)
-    if period < 1:
-        raise ValueError("`ma_period` must be >= 1")
-    lo, hi = int(hit_range[0]), int(hit_range[1])
-    if lo < 1 or hi < lo:
-        raise ValueError("`hit_range` must satisfy 1 <= lo <= hi")
-
-    has_single = bool(code)
-    has_universe = group_id is not None or scope_type is not None or bool(codes)
-    if has_single and has_universe:
-        raise ValueError(
-            "ma_streak takes either a `code` or a group/scope/codes target, not both"
-        )
-    if not has_single and not has_universe:
-        raise ValueError("ma_streak requires a `code` or a group/scope/codes target")
+    checked = validate(
+        code=code,
+        frequency=frequency,
+        side=side,
+        ma_period=ma_period,
+        hit_range=hit_range,
+        group_id=group_id,
+        scope_type=scope_type,
+        codes=codes,
+    )
+    freq = checked["freq"]
+    watched = checked["side"]
+    period = checked["period"]
+    lo, hi = checked["lo"], checked["hi"]
 
     # --- single-code path (backward compatible flat payload) ---
-    if has_single:
+    if checked["has_single"]:
         # Resolved rather than assumed: this is the same lookup the universe path
         # uses, and it yields empty type/name for an uncatalogued code instead of
         # failing.

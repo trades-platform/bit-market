@@ -26,6 +26,7 @@ def _validate(
     trigger_kind: str,
     trigger_params: dict[str, Any],
     channels: list[str],
+    params: dict[str, Any] | None = None,
 ) -> None:
     """Validate a job definition; raise :class:`ValidationError` on bad input."""
     if not job_registry.has(job_name):
@@ -62,6 +63,69 @@ def _validate(
             raise ValidationError(
                 f"unknown channel '{channel}' (available: {available})"
             )
+    # The job's own rules about its params, run here as well as at execution
+    # time. Without this a bad value is stored happily and only surfaces at the
+    # next fire, as one `error` row in `job_runs` that nobody reads -- while the
+    # admin page shows a healthy job. A job that declares no rules has nothing to
+    # call, and none are invented on its behalf.
+    spec = job_registry.get(job_name)
+    if params is not None and not isinstance(params, dict):
+        # `params` is a free-form JSON column, so it need not even be an object.
+        # Checked before anything iterates it, which would otherwise walk a list
+        # or a string and report its elements or characters as parameter names.
+        raise ValidationError(f"params must be an object, got {type(params).__name__}")
+
+    # Declared enums, enforced. `ParamField(type="enum", options=...)` already
+    # states the allowed values -- it is what draws the form's `<select>` -- but
+    # nothing checked it, so a value that never came from the form went straight
+    # through. That is the quietest failure of the three: `scope_type: "stock"`
+    # (for "cn_stock") becomes `WHERE type = 'stock'`, matches nothing, and the
+    # job reports `ok` forever without even an error row to find.
+    #
+    # Applied to every job, including those with no validator: enforcing a
+    # declaration the job already makes is not inventing a rule for it.
+    for field in spec.params:
+        if field.type != "enum" or not field.options:
+            continue
+        value = (params or {}).get(field.name)
+        if value in (None, ""):  # unset; the job falls back to its own default
+            continue
+        if str(value) not in field.options:
+            raise ValidationError(
+                f"`{field.name}` must be one of {'/'.join(field.options)} "
+                f"(got '{value}')"
+            )
+
+    validator = spec.validate_params
+    if validator is not None:
+        # A misspelt *key* is the same failure as a bad value, and quieter: the
+        # job's `**_` swallows it, the declared default is used, and the operator
+        # sees a healthy row configured with something they did not choose. The
+        # accepted names come from the validator's own signature -- see
+        # `JobSpec.accepted_param_names` for why not from the form declarations.
+        accepted = spec.accepted_param_names()
+        unknown = sorted(set(params or {}) - accepted)
+        if unknown:
+            raise ValidationError(
+                f"unknown params for '{job_name}': {', '.join(unknown)} "
+                f"(accepted: {', '.join(sorted(accepted))})"
+            )
+        try:
+            validator(code=code, frequency=frequency, **(params or {}))
+        except ValueError as exc:
+            # The job's own words: it names the offending field and states what
+            # it expected, which is more use than a generic complaint.
+            raise ValidationError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - surface as a 422 to the client
+            # Deliberately broad, for the same reason the trigger params above
+            # are: `params` is a free-form JSON column, so it reaches the
+            # validator as whatever the client sent, and a validator written
+            # against sane input raises whatever Python raises. `ma_period: null`
+            # gives TypeError from `int()`, `hit_range: [1]` gives IndexError,
+            # and a stray `code` key collides with the argument of that name.
+            # All mean the same thing to the operator -- these params cannot be
+            # used -- and none should reach the client as a 500.
+            raise ValidationError(f"invalid params: {exc}") from exc
 
 
 async def _validate_parent(
@@ -102,6 +166,7 @@ async def create_job(
         trigger_kind=trigger_kind,
         trigger_params=trigger_params,
         channels=channels,
+        params=params,
     )
     if trigger_kind == AFTER_JOB_KIND:
         await _validate_parent(session, trigger_params)
@@ -152,6 +217,7 @@ async def update_job(
         "trigger_kind": job.trigger_kind,
         "trigger_params": job.trigger_params,
         "channels": job.channels,
+        "params": job.params,
         **applied,
     }
     _validate(
@@ -161,6 +227,7 @@ async def update_job(
         trigger_kind=merged["trigger_kind"],
         trigger_params=merged["trigger_params"],
         channels=merged["channels"],
+        params=merged["params"],
     )
     if merged["trigger_kind"] == AFTER_JOB_KIND:
         await _validate_parent(session, merged["trigger_params"], self_id=job.id)

@@ -32,6 +32,7 @@ import pandas as pd
 from core_data import Frequency
 from core_ti.schema import resolve_output_names
 
+from app.models.instrument import InstrumentType
 from app.services.indicators import get_engine
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.registry import HitField, ParamField, job_registry
@@ -255,6 +256,70 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
     return text
 
 
+def validate(
+    *,
+    code: str | None = None,
+    frequency: str,
+    band: str = "upper",
+    period: int = 20,
+    std: float = 2.0,
+    tolerance: float = 0.0,
+    price_ref: str = "close",
+    repeat: str = "every",
+    group_id: int | None = None,
+    scope_type: str | None = None,
+    codes: list[Any] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Check and normalise this job's parameters, raising on anything invalid.
+
+    Called twice per configured job: once when the row is saved, so a mistake is
+    refused where it is made rather than a trigger cycle later, and once when the
+    job runs, because a row can be edited straight into the database and must not
+    be trusted to have come through the save path.
+
+    It returns the normalised values rather than only raising -- the checks and
+    the conversions are one pass, and having the job redo ``int(period)`` and the
+    enum coercions afterwards would be two passes that can disagree.
+    """
+    freq = Frequency(frequency).value
+    band = _choice("band", band, _BANDS)
+    price_ref = _choice("price_ref", price_ref, _PRICE_REFS)
+    repeat = _choice("repeat", repeat, _REPEATS)
+
+    period_i = int(period)
+    if period_i < 2:
+        raise ValueError("`period` must be >= 2")
+    std_f = float(std)
+    if std_f <= 0:
+        raise ValueError("`std` must be > 0")
+    tolerance_f = float(tolerance)
+    if not 0.0 <= tolerance_f <= _MAX_TOLERANCE:
+        raise ValueError(f"`tolerance` must be within [0, {_MAX_TOLERANCE}]")
+
+    has_single = bool(code)
+    has_universe = group_id is not None or scope_type is not None or bool(codes)
+    if has_single and has_universe:
+        raise ValueError(
+            "boll_band_touch takes either a `code` or a group/scope/codes target, not both"
+        )
+    if not has_single and not has_universe:
+        raise ValueError("boll_band_touch requires a `code` or a group/scope/codes target")
+
+    return {
+        "freq": freq,
+        "has_single": has_single,
+        "scan_kwargs": {
+            "band": band,
+            "period": period_i,
+            "std": std_f,
+            "tolerance": tolerance_f,
+            "price_ref": price_ref,
+            "repeat": repeat,
+        },
+    }
+
+
 @job_registry.job(
     name="boll_band_touch",
     description=(
@@ -323,8 +388,9 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
         ParamField(
             name="scope_type",
             label="标的类型",
-            type="string",
-            help="监控某一类标的(如 cn_stock);留空表示不按类型过滤。",
+            type="enum",
+            options=tuple(t.value for t in InstrumentType),
+            help="监控某一类标的;留空表示不按类型过滤。",
         ),
     ),
     hit_fields=(
@@ -338,6 +404,7 @@ def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
         HitField(key="mid", label="中轨"),
         HitField(key="upper", label="上轨"),
     ),
+    validate_params=validate,
 )
 async def boll_band_touch(
     ctx: JobContext,
@@ -356,42 +423,24 @@ async def boll_band_touch(
     codes: list[Any] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
-    # --- runtime self-validation (no declarative schema) ---
-    freq = Frequency(frequency).value
-    band = _choice("band", band, _BANDS)
-    price_ref = _choice("price_ref", price_ref, _PRICE_REFS)
-    repeat = _choice("repeat", repeat, _REPEATS)
-
-    period_i = int(period)
-    if period_i < 2:
-        raise ValueError("`period` must be >= 2")
-    std_f = float(std)
-    if std_f <= 0:
-        raise ValueError("`std` must be > 0")
-    tolerance_f = float(tolerance)
-    if not 0.0 <= tolerance_f <= _MAX_TOLERANCE:
-        raise ValueError(f"`tolerance` must be within [0, {_MAX_TOLERANCE}]")
-
-    has_single = bool(code)
-    has_universe = group_id is not None or scope_type is not None or bool(codes)
-    if has_single and has_universe:
-        raise ValueError(
-            "boll_band_touch takes either a `code` or a group/scope/codes target, not both"
-        )
-    if not has_single and not has_universe:
-        raise ValueError("boll_band_touch requires a `code` or a group/scope/codes target")
-
-    scan_kwargs = {
-        "band": band,
-        "period": period_i,
-        "std": std_f,
-        "tolerance": tolerance_f,
-        "price_ref": price_ref,
-        "repeat": repeat,
-    }
+    checked = validate(
+        code=code,
+        frequency=frequency,
+        band=band,
+        period=period,
+        std=std,
+        tolerance=tolerance,
+        price_ref=price_ref,
+        repeat=repeat,
+        group_id=group_id,
+        scope_type=scope_type,
+        codes=codes,
+    )
+    freq = checked["freq"]
+    scan_kwargs = checked["scan_kwargs"]
 
     # --- single-code path (flat payload, mirroring ma_streak) ---
-    if has_single:
+    if checked["has_single"]:
         # Resolved rather than assumed: the same lookup the universe path uses,
         # yielding empty type/name for an uncatalogued code instead of failing.
         (member,) = await resolve_universe(ctx, code=str(code))
