@@ -110,14 +110,16 @@ def validate(
 
 
 async def _scan_streak(
-    ctx: JobContext, code: str, freq: str, period: int, side: str
+    ctx: JobContext, member: UniverseMember, freq: str, period: int, side: str
 ) -> tuple[int, float, float] | None:
     """Compute the trailing on-side SMA streak for one code.
 
     Returns ``(streak, close, ma)`` from the latest bar, or ``None`` when there
     are not enough bars to evaluate.
     """
-    df = await ctx.kline.fetch(code, freq, bars=period + 60)
+    df = await ctx.kline.fetch(
+        member.code, freq, bars=period + 60, market=member.market
+    )
     if df is None or len(df) < period + _MIN_BARS_PAD:
         return None
 
@@ -274,7 +276,7 @@ async def ma_streak(
         # uses, and it yields empty type/name for an uncatalogued code instead of
         # failing.
         (member,) = await resolve_universe(ctx.db, code=str(code))
-        scan = await _scan_streak(ctx, member.code, freq, period, watched)
+        scan = await _scan_streak(ctx, member, freq, period, watched)
         if scan is None:
             return {"state": {"streak": 0}, "payload": None}
         streak, close, ma = scan
@@ -291,7 +293,7 @@ async def ma_streak(
     )
 
     async def _per_code(member: UniverseMember) -> dict[str, Any] | None:
-        scan = await _scan_streak(ctx, member.code, freq, period, watched)
+        scan = await _scan_streak(ctx, member, freq, period, watched)
         if scan is None:
             return None
         streak, close, ma = scan

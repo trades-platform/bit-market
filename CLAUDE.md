@@ -124,9 +124,17 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     Each hit records `code`/`type`/`name`, so a consumer can route and label the
     instrument without a second lookup (and after it is deleted).
     The last bar is used as fetched, complete or not; wait for a closed bar with a
-    positive `windowed` `offset` instead. **Futures universes do not work yet**:
-    `KlineCache.fetch_many` passes no `markets` routing, so futures members come
-    back empty and are silently skipped (same hole as `ma_streak`).
+    positive `windowed` `offset` instead.
+- **Market routing (why a futures alert used to report nothing).** A kline read
+  reaches the right backend only if it carries a `markets` hint: `cn_future*` →
+  nanhua, 板块 domains → tdx, `hk_stock`/`us_stock` → no pinned source (let
+  core-data route it), everything else → the default. `resolve_universe` answers
+  it once — it is the only step that reads the instrument row — and hands it down
+  as `UniverseMember.market`; jobs pass that to `ctx.kline.fetch(..., market=)`.
+  Derive it from `(type, code)` where possible; a 板块 board's domain cannot be,
+  so `sync_sectors` records it in `instruments.market` and `market_for` prefers
+  the stored value. The scheduler cache keys entries on `(code, market, freq)`,
+  so a frame fetched under one routing never satisfies a read for another.
 - **tickflow rate limit (load-bearing).** tickflow enforces a hard **120
   requests/minute** sliding-window limit per API key and serves each batch
   request **in parallel** (~5 ms/code, NOT serial). The screening provider paces

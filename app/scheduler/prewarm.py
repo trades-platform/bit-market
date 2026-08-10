@@ -86,12 +86,23 @@ class KlinePrewarmer:
         self._bars = bars
         self._tz = ZoneInfo(tz)
 
-    async def upcoming(self, now: datetime | None = None) -> dict[str, set[str]]:
-        """Return ``{frequency: {codes}}`` for jobs firing within the horizon."""
+    async def upcoming(
+        self, now: datetime | None = None
+    ) -> dict[str, set[tuple[str, str | None]]]:
+        """Return ``{frequency: {(code, market)}}`` for jobs firing within the horizon.
+
+        The market rides along because it selects the backend: warming a code
+        without it would fetch from somewhere that does not serve it, and the
+        job's later read -- routed correctly -- would miss the entry anyway.
+        """
         now = now or datetime.now(self._tz)
         horizon = now + self._lookahead
 
-        by_freq: dict[str, set[str]] = defaultdict(set)
+        # Keyed on the pair, not the code: two jobs reading one code the same
+        # way warm it once, while two reading it under *different* routings each
+        # get their own entry. Keying on the code alone would let the second
+        # silently replace the first, leaving one of the jobs unwarmed.
+        by_freq: dict[str, set[tuple[str, str | None]]] = defaultdict(set)
         async with async_session() as db:
             rows = (
                 await db.execute(
@@ -121,23 +132,36 @@ class KlinePrewarmer:
                 except Exception:  # noqa: BLE001 - one bad row must not sink the tick
                     logger.warning("scheduler.prewarm.resolve_failed", job_id=job.id)
                     continue
-                by_freq[job.frequency].update(m.code for m in universe)
+                by_freq[job.frequency].update((m.code, m.market) for m in universe)
         return {freq: codes for freq, codes in by_freq.items() if codes}
 
     async def run(self, now: datetime | None = None) -> None:
         """Pre-warm all frequencies whose codes are about to be analyzed."""
         by_freq = await self.upcoming(now)
         warmed = 0
-        for freq, codes in by_freq.items():
-            try:
-                warmed += await self._kline.warm(sorted(codes), freq, self._bars)
-            except Exception as exc:  # noqa: BLE001 - isolate per-frequency failures
-                logger.error(
-                    "scheduler.prewarm.failed",
-                    frequency=freq,
-                    count=len(codes),
-                    error=str(exc),
-                )
+        total = 0
+        for freq, pairs in by_freq.items():
+            # One warm per routing: a `markets` mapping is keyed by code, so a
+            # code appearing under two markets cannot ride in one call. The
+            # backend cost is the same either way -- the provider already splits
+            # a batch by market before issuing requests.
+            by_market: dict[str | None, list[str]] = defaultdict(list)
+            for code, market in pairs:
+                by_market[market].append(code)
+            for market, codes in by_market.items():
+                total += len(codes)
+                try:
+                    warmed += await self._kline.warm(
+                        sorted(codes), freq, self._bars, dict.fromkeys(codes, market)
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate per-market failures
+                    logger.error(
+                        "scheduler.prewarm.failed",
+                        frequency=freq,
+                        market=market,
+                        count=len(codes),
+                        error=str(exc),
+                    )
         # Info, and whenever a warm was attempted. This ran at debug while the
         # default level is INFO, so it never printed -- and since the pre-warmer
         # writes no `job_runs` row either, a tick that warmed nothing looked
@@ -154,6 +178,6 @@ class KlinePrewarmer:
             logger.info(
                 "scheduler.prewarm.done",
                 frequencies=len(by_freq),
-                codes=sum(len(c) for c in by_freq.values()),
+                codes=total,
                 warmed=warmed,
             )

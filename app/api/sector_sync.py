@@ -11,18 +11,17 @@ from app.core.database import get_db
 from app.crud import group as group_crud
 from app.models.instrument import InstrumentType
 from app.models.user import User
-from app.services.sector_sync import SectorSyncResult, sync_sectors
+from app.services.sector_sync import LABEL_TO_DOMAIN, SectorSyncResult, sync_sectors
 
 router = APIRouter(prefix="/sector", tags=["sector"])
 
 #: Sector domain → the category-group label used at sync time.
+#:
+#: Reversed from the sync's own mapping so the two cannot drift: the sync records
+#: the domain on each board, and this endpoint looks a category's group back up
+#: by the same label the sync named it with.
 _DOMAIN_TO_LABEL: dict[str, str] = {
-    "cn_industry": "行业",
-    "cn_concept": "概念",
-    "cn_strategy": "策略",
-    "cn_sw_l1": "申万一级",
-    "cn_sw_l2": "申万二级",
-    "cn_sw_l3": "申万三级",
+    domain: label for label, domain in LABEL_TO_DOMAIN.items()
 }
 
 

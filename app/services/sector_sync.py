@@ -25,6 +25,22 @@ logger = structlog.get_logger(__name__)
 
 _TYPE = InstrumentType.SECTOR
 
+#: Category label -> the backend market domain that serves those boards.
+#:
+#: The label is what the auto-created group is named, and a group's name is
+#: operator-editable; the domain is what a fetch has to send. Keeping the pair
+#: here means the sync can record the domain on each board while it still knows
+#: which category it came from -- afterwards only the label survives, and only
+#: for as long as nobody renames the group.
+LABEL_TO_DOMAIN: dict[str, str] = {
+    "行业": "cn_industry",
+    "概念": "cn_concept",
+    "策略": "cn_strategy",
+    "申万一级": "cn_sw_l1",
+    "申万二级": "cn_sw_l2",
+    "申万三级": "cn_sw_l3",
+}
+
 #: tdx board_type → category label (used as the auto-group name).
 _BOARD_CATEGORIES = {
     0: "行业",
@@ -107,11 +123,17 @@ async def sync_sectors(db: AsyncSession, user_id: int) -> SectorSyncResult:
         total += len(codes)
 
         group, _ = await group_crud.get_or_create_group(db, user_id, _TYPE, label)
+        domain = LABEL_TO_DOMAIN[label]
 
         existing = await instrument_crud.get_instruments_by_codes(
             db, user_id, _TYPE, codes
         )
         pre_existing = set(existing)
+        # Boards synced before the column existed have no domain; fill them in
+        # here rather than leaving them permanently unroutable.
+        for instrument in existing.values():
+            if instrument.market != domain:
+                instrument.market = domain
         missing = [c for c in codes if c not in existing]
         if missing:
             try:
@@ -123,6 +145,7 @@ async def sync_sectors(db: AsyncSession, user_id: int) -> SectorSyncResult:
                                 type=_TYPE,
                                 code=code,
                                 name=name_by_code[code],
+                                market=domain,
                             )
                         )
                     await db.flush()
@@ -142,6 +165,7 @@ async def sync_sectors(db: AsyncSession, user_id: int) -> SectorSyncResult:
                             type=_TYPE,
                             code=code,
                             name=name_by_code[code],
+                            market=domain,
                         )
                     )
                 if still_missing:

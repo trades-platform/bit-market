@@ -25,21 +25,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.futures import classify_future_category
+from app.services.market_routing import market_for
 
 
 class UniverseMember(NamedTuple):
-    """One resolved instrument: its type, code and display name.
+    """One resolved instrument: its type, code, display name and market routing.
 
     A named record rather than a bare tuple so call sites read by field instead
-    of by position -- the catalogue already fetches all three, and a job that
+    of by position -- the catalogue already fetches all of them, and a job that
     reports a hit should be able to describe the instrument without a second
     lookup. ``type`` and ``name`` are empty strings for a code that is not in the
     catalogue.
+
+    ``market`` is the backend domain the code's klines must be fetched under, or
+    ``None`` for the default backend. It is answered here because this is the
+    only step that reads the instrument row, and a 板块 board's domain lives
+    there -- deriving it downstream would need a second query, or a guess.
     """
 
     type: str
     code: str
     name: str
+    market: str | None = None
 
 
 def keep_pair(type_value: str, code: str, name: str = "") -> bool:
@@ -71,10 +78,11 @@ def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
     return out
 
 
-async def _names_for(
+async def _rows_for(
     db: AsyncSession, pairs: list[tuple[str, str]]
-) -> dict[tuple[str, str], str]:
-    """Display names for explicit ``(type, code)`` pairs, empty where uncatalogued.
+) -> dict[tuple[str, str], tuple[str, str | None]]:
+    """Name and stored market for explicit ``(type, code)`` pairs, empty where
+    uncatalogued.
 
     Best-effort enrichment: the explicit-``codes`` path exists so a caller can
     target instruments that are *not* catalogued, and an unknown pair simply has
@@ -86,12 +94,12 @@ async def _names_for(
         return {}
     rows = (
         await db.execute(
-            select(Instrument.type, Instrument.code, Instrument.name).where(
-                Instrument.code.in_([c for _, c in pairs])
-            )
+            select(
+                Instrument.type, Instrument.code, Instrument.name, Instrument.market
+            ).where(Instrument.code.in_([c for _, c in pairs]))
         )
     ).all()
-    return {(str(t), str(c)): str(name or "") for t, c, name in rows}
+    return {(str(t), str(c)): (str(name or ""), market) for t, c, name, market in rows}
 
 
 async def resolve_universe(
@@ -116,20 +124,40 @@ async def resolve_universe(
     if code:
         row = (
             await db.execute(
-                select(Instrument.type, Instrument.name)
+                select(Instrument.type, Instrument.name, Instrument.market)
                 .where(Instrument.code == str(code))
                 .limit(1)
             )
         ).first()
-        type_value, name = (row[0], row[1]) if row else ("", "")
-        return [UniverseMember(str(type_value or ""), str(code), str(name or ""))]
+        type_value, name, stored = (row[0], row[1], row[2]) if row else ("", "", None)
+        return [
+            UniverseMember(
+                str(type_value or ""),
+                str(code),
+                str(name or ""),
+                market_for(str(type_value or ""), str(code), stored),
+            )
+        ]
 
     if codes:
         pairs = [(t, c) for t, c in _normalise_codes(codes) if keep_pair(t, c)]
-        names = await _names_for(db, pairs)
-        return [UniverseMember(t, c, names.get((t, c), "")) for t, c in pairs]
+        rows = await _rows_for(db, pairs)
+        universe = []
+        for type_value, code_value in pairs:
+            name, stored = rows.get((type_value, code_value), ("", None))
+            universe.append(
+                UniverseMember(
+                    type_value,
+                    code_value,
+                    name,
+                    market_for(type_value, code_value, stored),
+                )
+            )
+        return universe
 
-    stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
+    stmt = select(
+        Instrument.type, Instrument.code, Instrument.name, Instrument.market
+    ).distinct()
     if group_id is not None:
         stmt = stmt.join(
             InstrumentGroupLink,
@@ -140,8 +168,13 @@ async def resolve_universe(
 
     rows = (await db.execute(stmt)).all()
     return [
-        UniverseMember(str(type_value), str(code_value), str(name or ""))
-        for type_value, code_value, name in rows
+        UniverseMember(
+            str(type_value),
+            str(code_value),
+            str(name or ""),
+            market_for(str(type_value), str(code_value), market),
+        )
+        for type_value, code_value, name, market in rows
         if keep_pair(str(type_value), str(code_value), str(name or ""))
     ]
 

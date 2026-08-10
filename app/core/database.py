@@ -78,6 +78,7 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
     """
     additions = {
         "scheduled_jobs": {"run_requested_at": "DATETIME"},
+        "instruments": {"market": "VARCHAR(32)"},
         "ai_settings": {
             "max_tokens": "INTEGER NOT NULL DEFAULT 4096",
             "max_total_tool_calls": "INTEGER NOT NULL DEFAULT 40",

@@ -233,7 +233,9 @@ async def _scan_touch(
     is skipped rather than reported or raised, so one bad instrument never aborts
     a universe scan.
     """
-    df = await ctx.kline.fetch(member.code, freq, bars=period + _BARS_PAD)
+    df = await ctx.kline.fetch(
+        member.code, freq, bars=period + _BARS_PAD, market=member.market
+    )
     if df is None or len(df) < period + _MIN_BARS_PAD:
         return None
 

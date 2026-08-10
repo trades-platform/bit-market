@@ -21,10 +21,10 @@ class _FakeKline:
     def __init__(self, closes: list[float] | None = None) -> None:
         self._closes = closes if closes is not None else [1.0] * 30
 
-    async def fetch(self, code, freq, bars=300):
+    async def fetch(self, code, freq, bars=300, market=None):
         return pd.DataFrame({"close": self._closes})
 
-    async def fetch_many(self, codes, freq, bars=300):
+    async def fetch_many(self, codes, freq, bars=300, markets=None):
         return {c: await self.fetch(c, freq, bars) for c in codes}
 
 

@@ -26,15 +26,19 @@ class _FakeKline:
 
     def __init__(self, series: dict[str, list[float]]) -> None:
         self._series = series
+        #: The market each read was routed with, so a test can assert on routing.
+        self.markets: list[str | None] = []
 
-    async def fetch(self, code, freq, bars=300):
+    async def fetch(self, code, freq, bars=300, market=None):
+        self.markets.append(market)
         closes = self._series.get(code)
         if closes is None:
             return None
         return pd.DataFrame({"close": closes})
 
-    async def fetch_many(self, codes, freq, bars=300):
-        return {c: await self.fetch(c, freq, bars) for c in codes}
+    async def fetch_many(self, codes, freq, bars=300, markets=None):
+        markets = markets or {}
+        return {c: await self.fetch(c, freq, bars, markets.get(c)) for c in codes}
 
 
 @pytest.fixture(autouse=True)

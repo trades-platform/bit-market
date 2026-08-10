@@ -25,9 +25,12 @@ class _FakeCache:
 
     def __init__(self) -> None:
         self.calls: list[tuple[list[str], str, int]] = []
+        #: The routing each warm carried, so a test can assert on it.
+        self.markets: list[dict[str, str | None]] = []
 
-    async def warm(self, codes: list[str], freq: str, bars: int) -> int:
+    async def warm(self, codes, freq, bars, markets=None) -> int:
         self.calls.append((codes, freq, bars))
+        self.markets.append(dict(markets or {}))
         return len(codes)
 
 
@@ -106,7 +109,7 @@ async def test_upcoming_groups_codes_by_frequency():
     prewarmer = KlinePrewarmer(_FakeCache())
     by_freq = await prewarmer.upcoming(now=NOW)
 
-    assert by_freq == {"1d": {"AAA", "CCC"}, "5m": {"BBB"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in by_freq.items()} == {"1d": {"AAA", "CCC"}, "5m": {"BBB"}}
 
 
 async def test_run_warms_each_frequency_once():
@@ -133,7 +136,7 @@ async def test_bad_trigger_skipped():
     await _add(code="AAA", frequency="1d", trigger_params={"time": "99:99"})
     await _add(code="BBB", frequency="1d", trigger_params={"time": "09:00:20"})
     prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {"1d": {"BBB"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"BBB"}}
 
 
 # --- universes beyond a single code ------------------------------------------
@@ -150,7 +153,7 @@ async def test_group_job_warms_its_members():
         params={"group_id": gid},
     )
     prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {"1d": {"600000", "600519"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"600000", "600519"}}
 
 
 async def test_explicit_codes_job_warms_its_list():
@@ -159,7 +162,7 @@ async def test_explicit_codes_job_warms_its_list():
         params={"codes": [{"type": "cn_stock", "code": "600000"}]},
     )
     prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {"2h": {"600000"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"2h": {"600000"}}
 
 
 async def test_scope_type_job_warms_nothing():
@@ -193,7 +196,7 @@ async def test_group_wins_over_scope_type():
         params={"group_id": gid, "scope_type": "cn_stock"},
     )
     prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {"1d": {"600000"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"600000"}}
 
 
 async def test_overlapping_universes_on_one_frequency_are_fetched_once():
@@ -220,7 +223,7 @@ async def test_empty_group_warms_nothing_and_leaves_the_tick_intact():
     )
     await _add(code="AAA", frequency="1d", trigger_params={"time": "09:00:25"})
     prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {"1d": {"AAA"}}
+    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"AAA"}}
 
 
 async def test_a_frequency_whose_only_job_resolves_to_nothing_is_dropped():
@@ -276,10 +279,31 @@ async def test_a_warm_that_resolved_codes_but_got_no_data_is_reported():
     )
 
     class _NoDataCache:
-        async def warm(self, codes, freq, bars):
+        async def warm(self, codes, freq, bars, markets=None):
             return 0
 
     with structlog.testing.capture_logs() as cap:
         await KlinePrewarmer(_NoDataCache()).run(now=NOW)
     (done,) = [e for e in cap if e["event"] == "scheduler.prewarm.done"]
     assert (done["codes"], done["warmed"]) == (2, 0)
+
+
+async def test_one_code_under_two_routings_is_warmed_under_each():
+    """Two jobs can resolve one code to different backends -- an explicit `codes`
+    list names the type, and the same code can exist under two. De-duplicating on
+    the code alone would let one job's routing replace the other's, leaving that
+    job's read unwarmed."""
+    await _add(
+        code=None, frequency="1d", trigger_params={"time": "09:00:20"},
+        params={"codes": [{"type": "us_stock", "code": "AAPL"}]},
+    )
+    await _add(
+        code=None, frequency="1d", trigger_params={"time": "09:00:25"},
+        params={"codes": [{"type": "cn_stock", "code": "AAPL"}]},
+    )
+
+    cache = _FakeCache()
+    await KlinePrewarmer(cache).run(now=NOW)
+
+    routings = {m for call in cache.markets for m in call.values()}
+    assert routings == {None, "us_stock"}

@@ -6,22 +6,35 @@ passed in explicitly rather than reached for, which keeps job functions testable
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
 import pandas as pd
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.core.config import Settings
 
 
 class KlineAccessor(Protocol):
-    """Read-through kline access (backed by the scheduler's process cache)."""
+    """Read-through kline access (backed by the scheduler's process cache).
 
-    async def fetch(self, code: str, freq: str, bars: int = ...) -> pd.DataFrame | None: ...
+    ``market`` / ``markets`` route a code to the backend that serves it, named and
+    shaped like ``MarketDataProvider.fetch``'s own parameter. ``None`` means the
+    default backend, which is right for A-shares and ETFs and wrong for futures
+    and overseas listings -- those come back empty, indistinguishably from an
+    instrument that simply did not match.
+    """
+
+    async def fetch(
+        self, code: str, freq: str, bars: int = ..., market: str | None = ...
+    ) -> pd.DataFrame | None: ...
 
     async def fetch_many(
-        self, codes: list[str], freq: str, bars: int = ...
+        self,
+        codes: list[str],
+        freq: str,
+        bars: int = ...,
+        markets: Mapping[str, str | None] | None = ...,
     ) -> dict[str, pd.DataFrame | None]: ...
 
 

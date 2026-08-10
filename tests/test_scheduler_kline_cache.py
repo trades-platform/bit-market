@@ -26,9 +26,11 @@ class _Backend:
         self.drop = drop or set()
         self.fail_times = fail_times
         self.calls: list[list[str]] = []
+        self.markets: list[dict[str, str] | None] = []
 
-    def fetch(self, codes, bars, freq):
+    def fetch(self, codes, bars, freq, *, markets=None):
         self.calls.append(list(codes))
+        self.markets.append(markets)
         dropped = self.drop if len(self.calls) <= self.fail_times else set()
         data = {c: _frame() for c in codes if c not in dropped}
         return data, [c for c in codes if c not in data]

@@ -22,7 +22,8 @@ The universe is resolved from the instruments table (distinct across users) and
 narrowed by optional params: ``scope_type`` (one instrument type), ``group_id``
 (members of a group), or an explicit ``codes`` list of ``{"type", "code"}``.
 Futures are further restricted to their **index** contract (``XX8888``); the
-continuous and dated main contracts are skipped (see :func:`_keep_pair`).
+continuous and dated main contracts are skipped (see
+:func:`app.services.scheduler.universe.keep_pair`).
 """
 
 from __future__ import annotations
@@ -32,13 +33,10 @@ from typing import Any
 
 import structlog
 from core_data import Frequency
-from sqlalchemy import select
 
 from app.core.parallel import auto_workers, map_shards
 from app.crud.ma_proximity_state import upsert_ma_proximity_state_many
-from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.analysis.ma_proximity import MaProximity
-from app.services.futures import classify_future_category, future_domain_for_code
 from app.services.indicators import MIN_BARS
 # Scheduler jobs share a dedicated K-line cache, fully isolated from the
 # interactive screening cache (see get_scheduler_kline_cache); bound to the
@@ -52,6 +50,7 @@ from app.services.scheduler.context import JobContext
 from app.services.scheduler.jobs._workers import compute_proximity_shard
 from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
 from app.services.scheduler.registry import ParamField, job_registry
+from app.services.scheduler.universe import UniverseMember, resolve_universe
 from app.services.screening.provider import MarketDataProvider
 
 #: Timeframes computed per instrument (2h, daily, weekly, monthly) — identical to
@@ -74,92 +73,28 @@ logger = structlog.get_logger(__name__)
 
 
 def _read_batch(
-    provider: MarketDataProvider, pairs: list[tuple[str, str]]
+    provider: MarketDataProvider, pairs: list[UniverseMember]
 ) -> dict[str, list[Any]]:
     """Read every code's four frames in batched provider calls.
 
     One ``fetch`` per frequency for the whole *pairs* batch (rather than per
     code), so the provider's chunked concurrency does the parallel work. Each
     timeframe is served from the disk cache when fresh and fetched from the
-    backend (then stored) on a miss, with futures routed to their nanhua domain
-    via *markets* and equities / ETFs left to the default ``tickflow`` routing.
+    backend (then stored) on a miss, each code routed to the backend that serves
+    its market via *markets* -- codes on the default backend are simply absent
+    from the mapping, which the provider reads as "no routing hint".
     A timeframe the backend has no data for reads as ``None``. Returns
     ``code -> [frame_2h, frame_daily, frame_1w, frame_1M]``. Blocking (disk +
     possible network), so the caller runs it off the event loop.
     """
-    codes = [code for _, code in pairs]
-    markets = {
-        code: future_domain_for_code(code)
-        for type_value, code in pairs
-        if type_value == InstrumentType.FUTURES.value
-    }
+    codes = [m.code for m in pairs]
+    # Routing is answered once, by the resolver that read the instrument rows.
+    markets = {m.code: m.market for m in pairs if m.market}
     per_freq: list[dict[str, Any]] = []
     for freq in _FREQUENCIES:
         data, _ = provider.fetch(codes, _BARS, freq, markets=markets or None)
         per_freq.append(data)
     return {code: [data.get(code) for data in per_freq] for code in codes}
-
-
-def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
-    """Coerce an explicit ``codes`` param into ``(type, code)`` pairs."""
-    out: list[tuple[str, str]] = []
-    for item in codes:
-        if isinstance(item, dict):
-            out.append((str(item["type"]), str(item["code"])))
-        else:
-            type_value, code = item
-            out.append((str(type_value), str(code)))
-    return out
-
-
-def _keep_pair(type_value: str, code: str, name: str = "") -> bool:
-    """Whether a ``(type, code)`` pair belongs in the scan universe.
-
-    Futures are restricted to the **index** contract (``XX8888``): the per-product
-    continuous (``9999``) and dated main contracts share the same trend as their
-    index but churn on rollover, so scanning them adds noise and duplicate work.
-    A-shares whose name contains "ST" (*ST, ST, S*ST …) are excluded — these have
-    limited trading and rarely produce meaningful proximity readings.
-    Every other instrument type is kept as-is.
-    """
-    if type_value == InstrumentType.FUTURES.value:
-        return classify_future_category(code) == "index"
-    if type_value == InstrumentType.CN_STOCK.value and "ST" in (name or "").upper():
-        return False
-    return True
-
-
-async def _resolve_universe(
-    ctx: JobContext,
-    *,
-    scope_type: str | None,
-    group_id: int | None,
-    codes: list[Any] | None,
-) -> list[tuple[str, str]]:
-    """Resolve the ``(type, code)`` universe from params or the instruments table.
-
-    Futures are narrowed to the index contract (see :func:`_keep_pair`) on every
-    resolution path, so the rule holds for an explicit ``codes`` list as well as
-    the instruments-table sweep. A-shares with "ST" in their name are excluded.
-    """
-    if codes:
-        return [(t, c) for t, c in _normalise_codes(codes) if _keep_pair(t, c)]
-
-    stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
-    if group_id is not None:
-        stmt = stmt.join(
-            InstrumentGroupLink,
-            InstrumentGroupLink.instrument_id == Instrument.id,
-        ).where(InstrumentGroupLink.group_id == int(group_id))
-    if scope_type is not None:
-        stmt = stmt.where(Instrument.type == str(scope_type))
-
-    rows = (await ctx.db.execute(stmt)).all()
-    return [
-        (str(type_value), str(code))
-        for type_value, code, name in rows
-        if _keep_pair(str(type_value), str(code), str(name or ""))
-    ]
 
 
 @job_registry.job(
@@ -201,8 +136,8 @@ async def ma_proximity_scan(
             "payload": None,
         }
 
-    universe = await _resolve_universe(
-        ctx, scope_type=scope_type, group_id=group_id, codes=codes
+    universe = await resolve_universe(
+        ctx.db, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
     # The same provider the web / screening path builds: bound to the disk cache,
@@ -223,7 +158,7 @@ async def ma_proximity_scan(
         # Compute every (code, freq) across CPU cores (the compute is GIL-bound,
         # so a process pool), then one bulk upsert + one commit per batch. The
         # worker returns per-frame results in frame order; zip with _FREQUENCIES.
-        items = [(type_value, code, frames_by_code[code]) for type_value, code in batch]
+        items = [(m.type, m.code, frames_by_code[m.code]) for m in batch]
         computed = await asyncio.to_thread(map_shards, items, compute_proximity_shard, workers)
         pending: list[tuple[str, str, str, MaProximity]] = []
         for type_value, code, per_frame in computed:

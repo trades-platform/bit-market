@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 
 import pandas as pd
 
@@ -47,11 +48,16 @@ class KlineCache:
     ) -> None:
         self._provider = provider or MarketDataProvider()
         self._ttl = ttl_seconds
-        # (code, freq) -> (inserted_monotonic, bars_requested, DataFrame|None)
-        self._cache: dict[tuple[str, str], tuple[float, int, pd.DataFrame | None]] = {}
+        # (code, market, freq) -> (inserted_monotonic, bars_requested, DataFrame)
+        #
+        # The market is part of the key because it selects the backend: the same
+        # code fetched under one routing must not satisfy a read for another, or
+        # whichever caller arrives first decides where the second one's data came
+        # from.
+        self._cache: dict[tuple[str, str | None, str], tuple[float, int, pd.DataFrame]] = {}
         self._lock = asyncio.Lock()
 
-    def _is_fresh(self, key: tuple[str, str], bars: int, now: float) -> bool:
+    def _is_fresh(self, key: tuple[str, str | None, str], bars: int, now: float) -> bool:
         entry = self._cache.get(key)
         if entry is None:
             return False
@@ -59,21 +65,28 @@ class KlineCache:
         return (now - inserted) <= self._ttl and cached_bars >= bars
 
     async def fetch(
-        self, code: str, freq: str, bars: int = DEFAULT_BARS
+        self, code: str, freq: str, bars: int = DEFAULT_BARS, market: str | None = None
     ) -> pd.DataFrame | None:
-        result = await self.fetch_many([code], freq, bars)
+        result = await self.fetch_many([code], freq, bars, {code: market})
         return result.get(code)
 
     async def fetch_many(
-        self, codes: list[str], freq: str, bars: int = DEFAULT_BARS
+        self,
+        codes: list[str],
+        freq: str,
+        bars: int = DEFAULT_BARS,
+        markets: Mapping[str, str | None] | None = None,
     ) -> dict[str, pd.DataFrame | None]:
         if not codes:
             return {}
+        markets = markets or {}
         async with self._lock:
             now = time.monotonic()
-            missing = [c for c in codes if not self._is_fresh((c, freq), bars, now)]
+            missing = [
+                c for c in codes if not self._is_fresh((c, markets.get(c), freq), bars, now)
+            ]
             if missing:
-                fetched = await self._fetch_with_retries(missing, freq, bars)
+                fetched = await self._fetch_with_retries(missing, freq, bars, markets)
                 stamp = time.monotonic()
                 # Only what resolved. A code the backend omitted is *not* recorded
                 # as "no data": the backend does not say whether it dropped the
@@ -84,18 +97,22 @@ class KlineCache:
                 # dataless code costs a request per reader inside one 30s window;
                 # a suppressed instrument costs an alert, and says nothing.
                 for code, df in fetched.items():
-                    self._cache[(code, freq)] = (stamp, bars, df)
+                    self._cache[(code, markets.get(code), freq)] = (stamp, bars, df)
             # A requested code may have no entry at all now, so this cannot index
             # the cache: doing so would turn a missing quote into a KeyError in
             # the middle of a job run.
             out: dict[str, pd.DataFrame | None] = {}
             for code in codes:
-                entry = self._cache.get((code, freq))
+                entry = self._cache.get((code, markets.get(code), freq))
                 out[code] = entry[2] if entry is not None else None
             return out
 
     async def _fetch_with_retries(
-        self, codes: list[str], freq: str, bars: int
+        self,
+        codes: list[str],
+        freq: str,
+        bars: int,
+        markets: Mapping[str, str | None],
     ) -> dict[str, pd.DataFrame]:
         """Fetch *codes*, re-asking for the ones a response omitted.
 
@@ -115,7 +132,11 @@ class KlineCache:
         pending = list(codes)
         for attempt in range(MAX_STRAGGLER_RETRIES + 1):
             data, skipped = await asyncio.to_thread(
-                self._provider.fetch, pending, bars, freq
+                self._provider.fetch,
+                pending,
+                bars,
+                freq,
+                markets={c: m for c, m in markets.items() if m} or None,
             )
             resolved.update(data)
             if not skipped or attempt >= MAX_STRAGGLER_RETRIES:
@@ -124,8 +145,12 @@ class KlineCache:
         return resolved
 
     async def warm(
-        self, codes: list[str], freq: str, bars: int = DEFAULT_BARS
+        self,
+        codes: list[str],
+        freq: str,
+        bars: int = DEFAULT_BARS,
+        markets: Mapping[str, str | None] | None = None,
     ) -> int:
         """Bulk-load ``codes`` into the cache; return how many resolved with data."""
-        data = await self.fetch_many(codes, freq, bars)
+        data = await self.fetch_many(codes, freq, bars, markets)
         return sum(1 for df in data.values() if df is not None)

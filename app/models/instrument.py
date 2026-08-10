@@ -29,6 +29,19 @@ class Instrument(Base):
     type: Mapped[InstrumentType] = mapped_column(String(16), nullable=False)
     code: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    #: Backend market domain routing this instrument's klines, where it cannot be
+    #: worked out from ``type`` and ``code``.
+    #:
+    #: Set only for 板块 boards, whose domain (``cn_industry`` … ``cn_sw_l3``)
+    #: appears nowhere else on the row -- it survives only as the name of the
+    #: category group the sync put the board in, and that name is operator-
+    #: editable. A fetch path must not depend on a display label, so the domain
+    #: is recorded here at the moment the sync knows it.
+    #:
+    #: NULL for every other type, deliberately: a futures domain follows from the
+    #: code's suffix and an overseas one from the type, and storing a derivable
+    #: value only invites the stored and the derived to disagree.
+    market: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     group_links: Mapped[list["InstrumentGroupLink"]] = relationship(

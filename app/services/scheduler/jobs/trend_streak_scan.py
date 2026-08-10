@@ -4,9 +4,10 @@ Reads go through the **same market-data provider the web / screening path uses**
 (:class:`MarketDataProvider` bound to the disk cache): a fresh timeframe is
 served from the cache without a backend round-trip, while a missing or stale one
 is fetched from the backend and stored under the same key. Each instrument is
-routed by type exactly as the interactive app routes it — equities and ETFs use
-``source="tickflow"`` with no market hint; futures route to their nanhua market
-domain — so the scan reads, and on a miss writes, the very entries the web and
+routed by type exactly as the interactive app routes it — A-shares and ETFs use
+``source="tickflow"`` with no market hint; futures, 板块 and overseas listings each
+carry their own market domain — so the scan reads, and on a miss writes, the very
+entries the web and
 the ``cache_a_share_klines`` warm job use. An instrument whose daily frame cannot
 be obtained (no cache, no data) is skipped. The job is idempotent: streaks are
 recomputed from the (re)fetched klines each run, so a missed or extra run cannot
@@ -30,9 +31,7 @@ from core_data import Frequency
 
 from app.core.parallel import auto_workers, map_shards
 from app.crud.trend_state import upsert_trend_state_many
-from app.models.instrument import InstrumentType
 from app.services.analysis.trend_streak import TrendStreak
-from app.services.futures import future_domain_for_code
 from app.services.indicators import MIN_BARS
 # Scheduler jobs share a dedicated K-line cache, fully isolated from the
 # interactive screening cache (see get_scheduler_kline_cache); bound to the
@@ -76,18 +75,16 @@ def _read_batch(
     One ``fetch`` per frequency for the whole *pairs* batch (rather than per
     code), so the provider's chunked concurrency does the parallel work. Each
     timeframe is served from the disk cache when fresh and fetched from the
-    backend (then stored) on a miss, with futures routed to their nanhua domain
-    via *markets* and equities / ETFs left to the default ``tickflow`` routing. A
+    backend (then stored) on a miss, each code routed to the backend that serves
+    its market via *markets* -- codes on the default backend are simply absent
+    from the mapping, which the provider reads as "no routing hint". A
     timeframe the backend has no data for reads as ``None``. Returns
     ``code -> [frame_2h, frame_daily, frame_1w, frame_1M]``. Blocking (disk +
     possible network), so the caller runs it off the event loop.
     """
     codes = [m.code for m in pairs]
-    markets = {
-        m.code: future_domain_for_code(m.code)
-        for m in pairs
-        if m.type == InstrumentType.FUTURES.value
-    }
+    # Routing is answered once, by the resolver that read the instrument rows.
+    markets = {m.code: m.market for m in pairs if m.market}
     per_freq: list[dict[str, Any]] = []
     for freq in _FREQUENCIES:
         data, _ = provider.fetch(codes, _BARS, freq, markets=markets or None)

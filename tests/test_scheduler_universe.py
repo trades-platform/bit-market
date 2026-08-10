@@ -110,7 +110,9 @@ async def test_explicit_codes_do_not_borrow_a_name_from_another_type():
             db, codes=[{"type": "us_stock", "code": "AAPL"}]
         )
     # Same code, different type -> honoured as targeted, with no name attached.
-    assert universe == [UniverseMember("us_stock", "AAPL", "")]
+    # The market still follows from the *targeted* type, so an uncatalogued US
+    # code is not routed as the A-share that happens to share its code.
+    assert universe == [UniverseMember("us_stock", "AAPL", "", "us_stock")]
 
 
 async def test_no_target_returns_whole_catalogue():
