@@ -17,6 +17,7 @@ import pandas as pd
 from core_data import Frequency
 from pydantic import BaseModel
 
+from app.services.analysis.ma_cross_streak import cross_state_streak
 from app.services.indicators import get_engine, indicator_column, min_bars_for
 from app.services.screening.registry import registry
 from app.services.screening.screener import ScreenHit, bars_to_days
@@ -70,20 +71,13 @@ class MaCrossScreener:
         state_col = indicator_column("ma_cross", fast=_FAST, slow=_SLOW)
         state = frame[state_col]
 
-        latest = state.iloc[-1]
-        if pd.isna(latest):
+        streak = cross_state_streak(state)
+        if streak is None:
             return None
 
-        # Count consecutive most-recent bars in the same state: that is the
-        # number of bars since the cross that started the current state.
-        streak = 0
-        for value in reversed(state.tolist()):
-            if pd.isna(value) or value != latest:
-                break
-            streak += 1
-        # ``latest`` is exactly +1 (golden) or -1 (dead); sign the day count.
-        # Intraday bars are scaled to fractional trading days.
-        days = int(latest) * bars_to_days(streak, freq)
+        # ``streak`` is already signed by the state; scale its magnitude to
+        # fractional trading days and keep the sign.
+        days = (1 if streak > 0 else -1) * bars_to_days(abs(streak), freq)
 
         if params.min_value is not None and days < params.min_value:
             return None
@@ -91,7 +85,7 @@ class MaCrossScreener:
             return None
 
         snapshot = {
-            "state": "golden" if latest > 0 else "dead",
+            "state": "golden" if streak > 0 else "dead",
             "days": days,
             "close": round(float(frame["close"].iloc[-1]), 4),
         }

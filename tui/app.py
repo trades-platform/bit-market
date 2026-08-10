@@ -46,6 +46,7 @@ from app.services.analysis.intraday_extreme import (
     IntradayExtreme,
     SessionExtreme,
 )
+from app.services.analysis.ma_cross_streak import cross_state_streak
 from app.services.indicators import get_engine, indicator_column
 from app.services.screening.screener import bars_to_days
 from core_data import batch_klines, get_kline
@@ -763,25 +764,6 @@ def _close_side_streak(close: list[float], ma: list[float]) -> int | None:
     return side * streak if streak else None
 
 
-def _state_streak(state: list[float]) -> int | None:
-    """Signed count of consecutive most-recent bars in the same cross state.
-
-    Positive = bars since the latest golden cross (state +1); negative = bars
-    since the latest dead cross (state -1). ``None`` if the latest bar is NaN.
-    """
-    if not state:
-        return None
-    latest = state[-1]
-    if pd.isna(latest):
-        return None
-    streak = 0
-    for value in reversed(state):
-        if pd.isna(value) or value != latest:
-            break
-        streak += 1
-    return int(latest) * streak
-
-
 def _last_angle(frame: pd.DataFrame, period: int) -> float | None:
     """Latest ATR-normalized MA angle in degrees, or ``None`` if NaN."""
     val = frame[indicator_column("ma_angle", ma_period=period)].iloc[-1]
@@ -857,7 +839,7 @@ def _ma_signals(
         # ma_cross/ma_angle reuse SMA(20)/SMA(60); SMA(60) is already on the frame.
         engine.ma_cross(frame, fast=_CROSS_FAST, slow=_CROSS_SLOW)
         state = frame[indicator_column("ma_cross", fast=_CROSS_FAST, slow=_CROSS_SLOW)]
-        cross = _state_streak(state.tolist())
+        cross = cross_state_streak(state)
         engine.ma_angle(frame, ma_period=_CROSS_FAST)
         engine.ma_angle(frame, ma_period=_CROSS_SLOW)
         angle20 = _last_angle(frame, _CROSS_FAST)
