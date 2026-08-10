@@ -3,13 +3,11 @@
 import pytest
 from sqlalchemy import delete
 
-from app.core.config import get_settings
 from app.crud import group as group_crud
 from app.crud import instrument as instrument_crud
 from app.crud.user import create_user
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.models.user import User
-from app.services.scheduler.context import JobContext
 from app.services.scheduler.universe import (
     UniverseMember,
     keep_pair,
@@ -30,10 +28,6 @@ async def _setup():
         await db.commit()
 
 
-def _ctx(db) -> JobContext:
-    return JobContext(db=db, kline=None, settings=get_settings())
-
-
 async def _seed_user(db) -> int:
     user = await create_user(db, "universe_user", "pw12345678")
     return user.id
@@ -45,7 +39,7 @@ async def test_single_code_resolves_to_one_pair_with_looked_up_type():
     async with async_session() as db:
         uid = await _seed_user(db)
         await instrument_crud.create_instrument(db, uid, InstrumentType.ETF, "510300", "沪深300ETF")
-        universe = await resolve_universe(_ctx(db), code="510300")
+        universe = await resolve_universe(db, code="510300")
     assert universe == [UniverseMember("etf", "510300", "沪深300ETF")]
 
 
@@ -54,7 +48,7 @@ async def test_single_uncatalogued_code_still_resolves():
 
     async with async_session() as db:
         await _seed_user(db)
-        universe = await resolve_universe(_ctx(db), code="999999")
+        universe = await resolve_universe(db, code="999999")
     # Honoured as-is with an empty best-effort type and name; never filtered out.
     assert universe == [UniverseMember("", "999999", "")]
 
@@ -70,7 +64,7 @@ async def test_group_resolves_to_members():
         group = await group_crud.create_group(db, uid, "观察池", InstrumentType.CN_STOCK)
         await group_crud.add_instrument_to_group(db, uid, group, a.id)
         await group_crud.add_instrument_to_group(db, uid, group, b.id)
-        universe = await resolve_universe(_ctx(db), group_id=group.id)
+        universe = await resolve_universe(db, group_id=group.id)
     assert set(universe) == {
         UniverseMember("cn_stock", "600000", "浦发"),
         UniverseMember("cn_stock", "600519", "茅台"),
@@ -84,7 +78,7 @@ async def test_scope_type_filters_by_type():
         uid = await _seed_user(db)
         await instrument_crud.create_instrument(db, uid, InstrumentType.ETF, "510300", "沪深300ETF")
         await instrument_crud.create_instrument(db, uid, InstrumentType.CN_STOCK, "600000", "浦发")
-        universe = await resolve_universe(_ctx(db), scope_type="etf")
+        universe = await resolve_universe(db, scope_type="etf")
     assert universe == [UniverseMember("etf", "510300", "沪深300ETF")]
 
 
@@ -95,7 +89,7 @@ async def test_explicit_codes_resolve_and_filter_st():
         uid = await _seed_user(db)
         await instrument_crud.create_instrument(db, uid, InstrumentType.CN_STOCK, "600000", "浦发")
         universe = await resolve_universe(
-            _ctx(db),
+            db,
             codes=[{"type": "cn_stock", "code": "600000"}, {"type": "etf", "code": "510300"}],
         )
     # Names are filled in from the catalogue where known, left empty otherwise.
@@ -113,7 +107,7 @@ async def test_explicit_codes_do_not_borrow_a_name_from_another_type():
         uid = await _seed_user(db)
         await instrument_crud.create_instrument(db, uid, InstrumentType.CN_STOCK, "AAPL", "某A股")
         universe = await resolve_universe(
-            _ctx(db), codes=[{"type": "us_stock", "code": "AAPL"}]
+            db, codes=[{"type": "us_stock", "code": "AAPL"}]
         )
     # Same code, different type -> honoured as targeted, with no name attached.
     assert universe == [UniverseMember("us_stock", "AAPL", "")]
@@ -126,7 +120,7 @@ async def test_no_target_returns_whole_catalogue():
         uid = await _seed_user(db)
         await instrument_crud.create_instrument(db, uid, InstrumentType.ETF, "510300", "沪深300ETF")
         await instrument_crud.create_instrument(db, uid, InstrumentType.CN_STOCK, "600000", "浦发")
-        universe = await resolve_universe(_ctx(db))
+        universe = await resolve_universe(db)
     assert set(universe) == {
         UniverseMember("etf", "510300", "沪深300ETF"),
         UniverseMember("cn_stock", "600000", "浦发"),

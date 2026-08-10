@@ -2,20 +2,26 @@
 
 This is **not** a user-facing registry job and is invisible to the admin UI. The
 scheduler process runs it on a short interval; on each tick it looks a short
-horizon ahead, finds every enabled, coded job whose trigger fires within that
-horizon, groups their codes by ``frequency``, and bulk-loads each frequency's
-code set into the shared kline cache. When those analysis jobs fire moments later
-they read from cache instead of each issuing its own fetch.
+horizon ahead, finds every enabled job whose trigger fires within that horizon,
+resolves each one's instrument universe the same way the job itself will, groups
+the resulting codes by ``frequency``, and bulk-loads each frequency's code set
+into the shared kline cache. When those analysis jobs fire moments later they
+read from cache instead of each issuing its own fetch.
+
+A job's universe may be a single ``code``, an explicit ``codes`` list or a
+``group_id``; see :func:`_bounded_target` for why a ``scope_type`` job is left
+alone.
 
 It takes no parameters: the set of ``(code, frequency)`` to warm is derived from
-the schedule itself. A row with an invalid trigger or a warm that fails is logged
-and skipped so pre-warming never disturbs the schedule.
+the schedule itself. A row with an invalid trigger, an unresolvable universe or
+no bounded target is skipped so pre-warming never disturbs the schedule.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -25,6 +31,7 @@ from app.core.database import async_session
 from app.models.scheduled_job import ScheduledJob
 from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.triggers import DEFAULT_TZ, build_trigger
+from app.services.scheduler.universe import resolve_universe
 
 logger = structlog.get_logger(__name__)
 
@@ -33,6 +40,34 @@ logger = structlog.get_logger(__name__)
 LOOKAHEAD_SECONDS = 35
 #: Bars to bulk-load per ``(code, frequency)`` (generous so most indicators fit).
 PREWARM_BARS = 300
+
+
+def _bounded_target(job: ScheduledJob) -> dict[str, Any] | None:
+    """The job's universe as ``resolve_universe`` kwargs, or ``None`` to skip it.
+
+    Only targets an operator sized by hand qualify: a single ``code``, an explicit
+    ``codes`` list, or a ``group_id`` — someone chose each member. ``scope_type``
+    is deliberately excluded. It means "however many instruments of this type the
+    catalogue holds", which grows on its own as instruments are imported, and
+    pre-warming it would put the whole type (641 A-shares today) through the
+    shared request budget on every tick, starving the live screens that budget
+    exists to protect. A job scoped by type is analysed on its own fetches.
+
+    Returning ``None`` for an untargeted row is load-bearing, not tidiness:
+    ``resolve_universe`` with no targeting argument resolves to the *entire*
+    catalogue by design, so handing it an untargeted row would warm every
+    instrument known to the system every ``LOOKAHEAD_SECONDS``.
+    """
+    if job.code:
+        return {"code": str(job.code)}
+    params = job.params or {}
+    codes = params.get("codes")
+    if codes:
+        return {"codes": codes}
+    group_id = params.get("group_id")
+    if group_id is not None:
+        return {"group_id": group_id}
+    return None
 
 
 class KlinePrewarmer:
@@ -52,34 +87,42 @@ class KlinePrewarmer:
         self._tz = ZoneInfo(tz)
 
     async def upcoming(self, now: datetime | None = None) -> dict[str, set[str]]:
-        """Return ``{frequency: {codes}}`` for coded jobs firing within the horizon."""
+        """Return ``{frequency: {codes}}`` for jobs firing within the horizon."""
         now = now or datetime.now(self._tz)
         horizon = now + self._lookahead
 
+        by_freq: dict[str, set[str]] = defaultdict(set)
         async with async_session() as db:
             rows = (
                 await db.execute(
-                    select(ScheduledJob).where(
-                        ScheduledJob.enabled.is_(True),
-                        ScheduledJob.code.is_not(None),
-                    )
+                    select(ScheduledJob).where(ScheduledJob.enabled.is_(True))
                 )
             ).scalars().all()
 
-        by_freq: dict[str, set[str]] = defaultdict(set)
-        for job in rows:
-            if job.code is None:
-                continue
-            try:
-                trigger = build_trigger(
-                    job.trigger_kind, job.trigger_params or {}, frequency=job.frequency
-                )
-            except Exception:  # noqa: BLE001 - a bad row must not block pre-warm
-                continue
-            next_fire = trigger.get_next_fire_time(None, now)
-            if next_fire is not None and next_fire <= horizon:
-                by_freq[job.frequency].add(job.code)
-        return dict(by_freq)
+            for job in rows:
+                target = _bounded_target(job)
+                if target is None:
+                    continue
+                try:
+                    trigger = build_trigger(
+                        job.trigger_kind, job.trigger_params or {}, frequency=job.frequency
+                    )
+                except Exception:  # noqa: BLE001 - a bad row must not block pre-warm
+                    continue
+                next_fire = trigger.get_next_fire_time(None, now)
+                if next_fire is None or next_fire > horizon:
+                    continue
+                # Resolved only for a job actually about to fire, and with the
+                # same function the job will use -- a pre-warm that loaded a
+                # different universe than the job reads would pay the fetch and
+                # still miss.
+                try:
+                    universe = await resolve_universe(db, **target)
+                except Exception:  # noqa: BLE001 - one bad row must not sink the tick
+                    logger.warning("scheduler.prewarm.resolve_failed", job_id=job.id)
+                    continue
+                by_freq[job.frequency].update(m.code for m in universe)
+        return {freq: codes for freq, codes in by_freq.items() if codes}
 
     async def run(self, now: datetime | None = None) -> None:
         """Pre-warm all frequencies whose codes are about to be analyzed."""
@@ -95,7 +138,22 @@ class KlinePrewarmer:
                     count=len(codes),
                     error=str(exc),
                 )
+        # Info, and whenever a warm was attempted. This ran at debug while the
+        # default level is INFO, so it never printed -- and since the pre-warmer
+        # writes no `job_runs` row either, a tick that warmed nothing looked
+        # exactly like one that warmed everything. That is how it went unnoticed
+        # that it had stopped matching any job at all.
+        #
+        # Gated on `by_freq`, not on `warmed`: a warm that resolved codes and got
+        # nothing back is the most newsworthy outcome there is (it is what a
+        # futures universe does today), and gating on success would hide exactly
+        # that. `by_freq` is already empty when nothing resolved, which is the
+        # case that genuinely has no news. Reporting `codes` beside `warmed`
+        # makes the shortfall readable without a second line.
         if by_freq:
-            logger.debug(
-                "scheduler.prewarm.done", frequencies=len(by_freq), warmed=warmed
+            logger.info(
+                "scheduler.prewarm.done",
+                frequencies=len(by_freq),
+                codes=sum(len(c) for c in by_freq.values()),
+                warmed=warmed,
             )

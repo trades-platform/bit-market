@@ -462,13 +462,13 @@ async def boll_band_touch(
     if checked["has_single"]:
         # Resolved rather than assumed: the same lookup the universe path uses,
         # yielding empty type/name for an uncatalogued code instead of failing.
-        (member,) = await resolve_universe(ctx, code=str(code))
+        (member,) = await resolve_universe(ctx.db, code=str(code))
         hit = await _scan_touch(ctx, member, freq, **scan_kwargs)
         return {"state": {"matched": hit is not None}, "payload": hit}
 
     # --- universe path (aggregated payload over the members) ---
     universe = await resolve_universe(
-        ctx, scope_type=scope_type, group_id=group_id, codes=codes
+        ctx.db, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
     async def _per_code(member: UniverseMember) -> dict[str, Any] | None:

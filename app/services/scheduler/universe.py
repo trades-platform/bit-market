@@ -21,10 +21,10 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instrument import Instrument, InstrumentGroupLink, InstrumentType
 from app.services.futures import classify_future_category
-from app.services.scheduler.context import JobContext
 
 
 class UniverseMember(NamedTuple):
@@ -72,7 +72,7 @@ def _normalise_codes(codes: list[Any]) -> list[tuple[str, str]]:
 
 
 async def _names_for(
-    ctx: JobContext, pairs: list[tuple[str, str]]
+    db: AsyncSession, pairs: list[tuple[str, str]]
 ) -> dict[tuple[str, str], str]:
     """Display names for explicit ``(type, code)`` pairs, empty where uncatalogued.
 
@@ -85,7 +85,7 @@ async def _names_for(
     if not pairs:
         return {}
     rows = (
-        await ctx.db.execute(
+        await db.execute(
             select(Instrument.type, Instrument.code, Instrument.name).where(
                 Instrument.code.in_([c for _, c in pairs])
             )
@@ -95,7 +95,7 @@ async def _names_for(
 
 
 async def resolve_universe(
-    ctx: JobContext,
+    db: AsyncSession,
     *,
     code: str | None = None,
     scope_type: str | None = None,
@@ -108,10 +108,14 @@ async def resolve_universe(
     name looked up from the catalogue, empty when uncatalogued), without keep/skip
     filtering. The ``codes`` / ``group_id`` / ``scope_type`` paths read the
     catalogue and apply :func:`keep_pair`.
+
+    Takes the session rather than a ``JobContext`` because the catalogue is all it
+    reads: the scheduler's pre-warmer resolves a job's universe without running
+    the job, and has no ``kline`` or ``settings`` to put in a context.
     """
     if code:
         row = (
-            await ctx.db.execute(
+            await db.execute(
                 select(Instrument.type, Instrument.name)
                 .where(Instrument.code == str(code))
                 .limit(1)
@@ -122,7 +126,7 @@ async def resolve_universe(
 
     if codes:
         pairs = [(t, c) for t, c in _normalise_codes(codes) if keep_pair(t, c)]
-        names = await _names_for(ctx, pairs)
+        names = await _names_for(db, pairs)
         return [UniverseMember(t, c, names.get((t, c), "")) for t, c in pairs]
 
     stmt = select(Instrument.type, Instrument.code, Instrument.name).distinct()
@@ -134,7 +138,7 @@ async def resolve_universe(
     if scope_type is not None:
         stmt = stmt.where(Instrument.type == str(scope_type))
 
-    rows = (await ctx.db.execute(stmt)).all()
+    rows = (await db.execute(stmt)).all()
     return [
         UniverseMember(str(type_value), str(code_value), str(name or ""))
         for type_value, code_value, name in rows

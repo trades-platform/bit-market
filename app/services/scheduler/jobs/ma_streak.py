@@ -273,7 +273,7 @@ async def ma_streak(
         # Resolved rather than assumed: this is the same lookup the universe path
         # uses, and it yields empty type/name for an uncatalogued code instead of
         # failing.
-        (member,) = await resolve_universe(ctx, code=str(code))
+        (member,) = await resolve_universe(ctx.db, code=str(code))
         scan = await _scan_streak(ctx, member.code, freq, period, watched)
         if scan is None:
             return {"state": {"streak": 0}, "payload": None}
@@ -287,7 +287,7 @@ async def ma_streak(
 
     # --- universe path (aggregated payload over the group's members) ---
     universe = await resolve_universe(
-        ctx, scope_type=scope_type, group_id=group_id, codes=codes
+        ctx.db, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
     async def _per_code(member: UniverseMember) -> dict[str, Any] | None:

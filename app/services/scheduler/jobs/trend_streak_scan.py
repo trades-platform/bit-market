@@ -135,7 +135,7 @@ async def trend_streak_scan(
         }
 
     universe = await resolve_universe(
-        ctx, scope_type=scope_type, group_id=group_id, codes=codes
+        ctx.db, scope_type=scope_type, group_id=group_id, codes=codes
     )
 
     # The same provider the web / screening path builds: bound to the disk cache,
