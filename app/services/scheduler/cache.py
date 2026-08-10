@@ -9,6 +9,10 @@ job is then served from memory.
 
 The cache satisfies the :class:`~app.services.scheduler.context.KlineAccessor`
 protocol, so it is injected directly as ``JobContext.kline``.
+
+It caches only what resolved. A code a backend omitted is re-asked for once and,
+failing that, left out entirely, so the next reader fetches it rather than being
+handed a remembered absence.
 """
 
 from __future__ import annotations
@@ -26,6 +30,11 @@ DEFAULT_BARS = 300
 #: How long a cached frame stays fresh, in seconds. Short by design: the cache
 #: only needs to span one cluster of co-firing jobs, not persist real history.
 DEFAULT_TTL_SECONDS = 30.0
+#: Extra attempts for codes a batch response omitted. One, not the daily sweep's
+#: two: this cache spans one cluster of jobs, so it only has to survive a single
+#: hiccup. A code missing from a second response is structurally missing, and is
+#: then left uncached for the reader to try itself.
+MAX_STRAGGLER_RETRIES = 1
 
 
 class KlineCache:
@@ -64,13 +73,55 @@ class KlineCache:
             now = time.monotonic()
             missing = [c for c in codes if not self._is_fresh((c, freq), bars, now)]
             if missing:
-                data, _ = await asyncio.to_thread(
-                    self._provider.fetch, missing, bars, freq
-                )
+                fetched = await self._fetch_with_retries(missing, freq, bars)
                 stamp = time.monotonic()
-                for code in missing:
-                    self._cache[(code, freq)] = (stamp, bars, data.get(code))
-            return {code: self._cache[(code, freq)][2] for code in codes}
+                # Only what resolved. A code the backend omitted is *not* recorded
+                # as "no data": the backend does not say whether it dropped the
+                # code or has none for it, and remembering the wrong one of those
+                # silently removes a real instrument from the job that reads next
+                # -- the pre-warmer runs seconds before a cluster fires, so that
+                # read is the code's only other chance. Re-fetching a genuinely
+                # dataless code costs a request per reader inside one 30s window;
+                # a suppressed instrument costs an alert, and says nothing.
+                for code, df in fetched.items():
+                    self._cache[(code, freq)] = (stamp, bars, df)
+            # A requested code may have no entry at all now, so this cannot index
+            # the cache: doing so would turn a missing quote into a KeyError in
+            # the middle of a job run.
+            out: dict[str, pd.DataFrame | None] = {}
+            for code in codes:
+                entry = self._cache.get((code, freq))
+                out[code] = entry[2] if entry is not None else None
+            return out
+
+    async def _fetch_with_retries(
+        self, codes: list[str], freq: str, bars: int
+    ) -> dict[str, pd.DataFrame]:
+        """Fetch *codes*, re-asking for the ones a response omitted.
+
+        Backends drop codes from an otherwise-ok response under load. Re-asking
+        for just the shortfall keeps the batch shape -- one extra request for the
+        misses, not one request per code -- and is the same answer
+        ``cache_a_share_klines`` reached for its own sweep.
+
+        No sleep between attempts, deliberately. The provider admits every
+        request through the process-wide sliding-window limiter, so when the
+        budget is why a code was dropped the limiter already delays the retry by
+        exactly as long as the budget requires. A fixed backoff would be a second
+        guess at that -- and this runs under ``fetch_many``'s lock, where a sleep
+        stalls every other job's read during the seconds a cluster is firing.
+        """
+        resolved: dict[str, pd.DataFrame] = {}
+        pending = list(codes)
+        for attempt in range(MAX_STRAGGLER_RETRIES + 1):
+            data, skipped = await asyncio.to_thread(
+                self._provider.fetch, pending, bars, freq
+            )
+            resolved.update(data)
+            if not skipped or attempt >= MAX_STRAGGLER_RETRIES:
+                break
+            pending = skipped
+        return resolved
 
     async def warm(
         self, codes: list[str], freq: str, bars: int = DEFAULT_BARS
