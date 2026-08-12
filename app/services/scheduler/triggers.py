@@ -30,7 +30,13 @@ DEFAULT_WINDOW_OFFSET = "-5s"
 #: refuses them and the manager keeps them dormant instead.
 AFTER_JOB_KIND = "after_job"
 
-_DURATION_RE = re.compile(r"^\s*(-?\d+)\s*([smh])\s*$", re.IGNORECASE)
+# The unit is matched case-sensitively on purpose. `M` is a *month* in
+# `core_data.Frequency`, the period vocabulary these same callers speak, and a
+# month is not a step a session can be walked in -- so "one minute" is the one
+# reading `1M` cannot have. Matching it insensitively made a monthly job fire
+# every minute instead of failing. Uppercase `S`/`H` are lost with it; nothing
+# writes them.
+_DURATION_RE = re.compile(r"^\s*(-?\d+)\s*([smh])\s*$")
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
 # Arbitrary fixed date used only to do clock arithmetic for point generation.
 _BASE = datetime(2001, 1, 1)
@@ -48,7 +54,7 @@ def parse_duration(text: str | int | None) -> timedelta:
     match = _DURATION_RE.match(str(text))
     if not match:
         raise ValueError(f"invalid duration '{text}' (use forms like '5m', '30s', '-30s', '1h')")
-    value, unit = int(match.group(1)), match.group(2).lower()
+    value, unit = int(match.group(1)), match.group(2)
     return timedelta(seconds=value * _UNIT_SECONDS[unit])
 
 

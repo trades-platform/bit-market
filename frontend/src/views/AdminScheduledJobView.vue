@@ -38,6 +38,9 @@ interface JobForm {
   enabled: boolean
 }
 
+/** The period a form starts at, and the one it falls back to when a trigger cannot step on its own. */
+const DEFAULT_FREQUENCY = "5m"
+
 /** Sensible starting `trigger_params` for a kind so the structured editor has data. */
 function defaultTriggerParams(kind: TriggerKind, frequency: string): Record<string, unknown> {
   if (kind === "windowed") {
@@ -71,9 +74,9 @@ function emptyForm(): JobForm {
     name: "",
     job_name: "",
     code: "",
-    frequency: "5m",
+    frequency: DEFAULT_FREQUENCY,
     trigger_kind: "fixed_time",
-    trigger_params: defaultTriggerParams("fixed_time", "5m"),
+    trigger_params: defaultTriggerParams("fixed_time", DEFAULT_FREQUENCY),
     params: {},
     channels: [],
     enabled: true,
@@ -86,11 +89,32 @@ const groups = ref<Group[]>([])
 const loading = ref(false)
 const error = ref("")
 
-// Periods not offered in the UI (windowed `every` can't step on these).
-const HIDDEN_FREQUENCIES = new Set(["1d", "1w", "1M"])
-const frequencyOptions = computed(() =>
-  (meta.value?.frequencies ?? []).filter((f) => !HIDDEN_FREQUENCIES.has(f)),
-)
+// A windowed trigger steps on the job's K-line period, so it can only be offered
+// periods that are step durations. Derived from the grammar the scheduler parses
+// (`parse_duration`: an integer followed by s/m/h) rather than by listing
+// `1d`/`1w`/`1M`: the period list is served by the API from `core_data.Frequency`,
+// so the form does not own it, and a period added there that is not a duration
+// has to exclude itself. `fixed_time` and `after_job` derive no clock from the
+// period and are offered all of them.
+//
+// No sign: `parse_duration` accepts one because an *offset* may be negative
+// (`-5s` fires early), but a period never is, and `windowed_points` refuses a
+// non-positive step anyway. Matching only positives states the rule here.
+const STEPPABLE_PERIOD_RE = /^\d+[smh]$/
+const allFrequencies = computed(() => meta.value?.frequencies ?? [])
+function periodsFor(kind: TriggerKind): string[] {
+  if (kind !== "windowed") return allFrequencies.value
+  return allFrequencies.value.filter((f) => STEPPABLE_PERIOD_RE.test(f))
+}
+
+// Reset a period the new trigger cannot step on rather than refuse the switch:
+// the operator changed the trigger deliberately, and the period is the field
+// with a safe fallback. Callers must apply this *before* `defaultTriggerParams`,
+// which copies the period straight into a windowed `every`.
+function periodAfterKindChange(kind: TriggerKind, current: string): string {
+  if (kind !== "windowed" || STEPPABLE_PERIOD_RE.test(current)) return current
+  return DEFAULT_FREQUENCY
+}
 
 // --- List search & filters ---
 const search = ref("")
@@ -229,6 +253,19 @@ const showCreateForm = ref(false)
 const editingId = ref<number | null>(null)
 const editForm = reactive<JobForm>(emptyForm())
 const savingEdit = ref(false)
+
+// Each form offers what its own trigger kind can use; the two are edited at the
+// same time and need not agree.
+const createFrequencyOptions = computed(() => periodsFor(createForm.trigger_kind))
+const editFrequencyOptions = computed(() => {
+  const offered = periodsFor(editForm.trigger_kind)
+  // A stored row can hold a period its own trigger cannot step on -- only
+  // reachable through the API, never through this form. Keep it in the list so
+  // the operator sees what the row actually says and can change it, rather than
+  // a blank select that saves to a refusal they cannot explain.
+  if (offered.includes(editForm.frequency)) return offered
+  return [...offered, editForm.frequency]
+})
 
 const runsByJob = reactive<Record<number, JobRun[]>>({})
 const expandedJob = ref<number | null>(null)
@@ -504,10 +541,12 @@ function onCreateJobNameChange(): void {
 }
 
 function onCreateTriggerKindChange(): void {
+  createForm.frequency = periodAfterKindChange(createForm.trigger_kind, createForm.frequency)
   createForm.trigger_params = defaultTriggerParams(createForm.trigger_kind, createForm.frequency)
 }
 
 function onEditTriggerKindChange(): void {
+  editForm.frequency = periodAfterKindChange(editForm.trigger_kind, editForm.frequency)
   editForm.trigger_params = defaultTriggerParams(editForm.trigger_kind, editForm.frequency)
 }
 
@@ -780,7 +819,7 @@ onMounted(() => {
             v-model="createForm.frequency"
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
           >
-            <option v-for="f in frequencyOptions" :key="f" :value="f">{{ f }}</option>
+            <option v-for="f in createFrequencyOptions" :key="f" :value="f">{{ f }}</option>
           </select>
         </label>
         <label class="block text-sm">
@@ -881,7 +920,10 @@ onMounted(() => {
           class="rounded border border-gray-300 px-3 py-2 text-sm"
         >
           <option value="">全部周期</option>
-          <option v-for="f in frequencyOptions" :key="f" :value="f">{{ f }}</option>
+          <!-- Every period a stored row can hold, not the ones a form may offer:
+               this filters existing jobs, and a job saved at a period one
+               trigger kind cannot use must still be findable. -->
+          <option v-for="f in allFrequencies" :key="f" :value="f">{{ f }}</option>
         </select>
         <button
           type="button"
@@ -1079,7 +1121,7 @@ onMounted(() => {
                   v-model="editForm.frequency"
                   class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
                 >
-                  <option v-for="f in frequencyOptions" :key="f" :value="f">{{ f }}</option>
+                  <option v-for="f in editFrequencyOptions" :key="f" :value="f">{{ f }}</option>
                 </select>
               </label>
               <label class="block text-sm">

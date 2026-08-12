@@ -40,6 +40,26 @@ def test_parse_duration_invalid():
         parse_duration("5x")
 
 
+def test_a_monthly_period_is_not_a_one_minute_step():
+    """`1M` is a month in the period vocabulary, and no duration at all here.
+
+    It used to match the minute unit case-insensitively, so a monthly job with a
+    windowed trigger stepped every minute of the session instead of being
+    refused. Asserting it raises is the point; asserting it is not 60 seconds
+    says why.
+    """
+    with pytest.raises(ValueError):
+        parse_duration("1M")
+
+
+def test_lowercase_units_are_unchanged_by_the_case_rule():
+    """The flag was there to accept `30S`/`1H`; losing it must cost nothing else."""
+    assert parse_duration("30s").total_seconds() == 30
+    assert parse_duration("5m").total_seconds() == 300
+    assert parse_duration("1h").total_seconds() == 3600
+    assert parse_duration("-30s").total_seconds() == -30
+
+
 def test_negative_offset_crosses_minute():
     pts = windowed_points([["09:30", "09:31"]], "30s", "-30s")
     assert pts[0] == (9, 29, 30)

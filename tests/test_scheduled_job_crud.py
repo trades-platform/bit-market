@@ -199,3 +199,44 @@ async def test_after_job_rejects_self_reference():
                 trigger_params={"parent_id": job.id},
             )
 
+
+async def test_windowed_job_at_a_monthly_period_is_refused():
+    """A windowed row steps on its period, and a month is not a step.
+
+    Driven through `create_job` rather than the parser because the behaviour that
+    matters is the refusal: `1M` used to be read as one minute, so this row was
+    stored and then fired every minute of the session.
+    """
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        with pytest.raises(ValidationError, match="invalid trigger params"):
+            await create_job(
+                db,
+                name="monthly",
+                job_name="trend_streak_scan",
+                frequency="1M",
+                trigger_kind="windowed",
+                trigger_params={"sessions": [["09:30", "11:30"]], "offset": "0s"},
+                params={"scope_type": "cn_stock"},
+                channels=[],
+            )
+
+
+async def test_a_monthly_period_is_fine_on_a_clock_trigger():
+    """Only the windowed step objects to it; `fixed_time` reads no clock from it."""
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        job = await create_job(
+            db,
+            name="monthly",
+            job_name="trend_streak_scan",
+            frequency="1M",
+            trigger_kind="fixed_time",
+            trigger_params={"time": "15:05"},
+            params={"scope_type": "cn_stock"},
+            channels=[],
+        )
+        assert job.frequency == "1M"
+
