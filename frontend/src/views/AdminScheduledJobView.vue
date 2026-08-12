@@ -23,6 +23,7 @@ import JobParamsEditor from "../components/scheduler/JobParamsEditor.vue"
 import TriggerParamsEditor from "../components/scheduler/TriggerParamsEditor.vue"
 import GroupCombobox from "../components/scheduler/GroupCombobox.vue"
 import { type Group, listGroups } from "../api/groups"
+import { ALL_INTERVALS } from "../components/chart/intervals"
 import { formatLocalDateTime } from "../utils/datetime"
 
 interface JobForm {
@@ -342,6 +343,13 @@ function groupTypeOf(groupId: number | ""): GroupType | "" {
   return groups.value.find((g) => g.id === groupId)?.type ?? ""
 }
 
+/** How a timeframe reads. Derived from the shared interval list rather than a
+ * table of its own, so a job's name says `日K` exactly as its alerts and the
+ * chart do -- the alert feed builds its own map from the same source. */
+const FREQ_LABELS: Record<string, string> = Object.fromEntries(
+  ALL_INTERVALS.map((iv) => [iv.value, iv.label]),
+)
+
 /** A param as it reads: an enum by its label, anything else by its value. */
 function paramText(spec: JobNameChoice, name: string, value: unknown): string {
   const field = spec.params.find((f) => f.name === name)
@@ -357,14 +365,16 @@ function paramText(spec: JobNameChoice, name: string, value: unknown): string {
 }
 
 /**
- * The name we propose for a new job: what it watches, and what it does to it.
+ * The name we propose for a new job: what it watches, on what timeframe, and
+ * what it does to it.
  *
  * This follows the convention the operator already writes by hand ("科技ETF 布林
  * 上轨触碰"), so a proposed name sits in the list beside the older ones without
- * looking machine-made. The two halves come from different places: the target
- * is on the form, the rest is the job's own `name_template` -- only the job
- * knows which of its params say what it watches (`band`) and which merely tune
- * it (`tolerance`). A job with no template is named by its label alone.
+ * looking machine-made. The parts come from different places: the target and the
+ * timeframe are on the form, the rest is the job's own `name_template` -- only
+ * the job knows which of its params say what it watches (`band`) and which
+ * merely tune it (`tolerance`). A job with no template is named by its label
+ * alone.
  *
  * Empty when no job is selected yet; the caller then shows nothing rather than
  * a half-formed name.
@@ -388,7 +398,23 @@ const suggestedCreateName = computed(() => {
         paramText(spec, key, createForm.params[key]),
       )
     : spec.label
-  return target ? `${target} ${what}` : what
+
+  // Only for a job that declares a template. Those without one -- the scanning
+  // jobs -- fix their own timeframes in code and read every one of them on each
+  // run, whatever the row says, so the row's frequency is a trigger cadence.
+  // Naming such a row "5分 趋势连涨跌扫描" would state something false, and a
+  // name is read instead of the definition. Both facts follow from the same
+  // distinction, so reusing `name_template` keeps one rule rather than adding a
+  // second flag that could disagree with it.
+  //
+  // Unknown frequencies fall back to the raw value: the list comes from
+  // `core_data.Frequency` through the API, so one added there but not to
+  // `ALL_INTERVALS` would otherwise drop out of the name unnoticed.
+  const timeframe = spec.name_template
+    ? FREQ_LABELS[createForm.frequency] || createForm.frequency
+    : ""
+
+  return [target, timeframe, what].filter(Boolean).join(" ")
 })
 
 // Switching the type invalidates any previously chosen group of another type.
@@ -678,7 +704,7 @@ onMounted(() => {
           <input
             v-model="createForm.name"
             type="text"
-            :placeholder="suggestedCreateName || '例如：沪深300 MA20下方连续'"
+            :placeholder="suggestedCreateName || '例如：沪深300 日K MA20下方连续'"
             class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
           />
         </label>
