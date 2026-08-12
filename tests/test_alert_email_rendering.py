@@ -297,3 +297,14 @@ def test_html_is_a_complete_document():
     assert html_body.startswith("<html>")
     assert html_body.endswith("</html>")
     assert 'charset="utf-8"' in html_body
+
+
+def test_a_payload_with_no_identity_still_renders():
+    """`render_alert` is pure and callable outside the runner; a missing identity
+    must cost a vague subject, not a lost notification."""
+    from app.services.scheduler.channels.render import render_alert
+
+    subject, plain, html = render_alert(
+        {"matched": [{"code": "600000", "frequency": "1d"}], "scanned": 3, "matched_count": 1}
+    )
+    assert subject and plain and html

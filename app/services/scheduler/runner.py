@@ -120,7 +120,22 @@ async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
                 job_display_name=job.name,
                 job_params=job.params or {},
             )
-            await dispatch(job.channels or [], payload, channel_ctx)
+            # Stamped once, here, rather than by each channel. The identity
+            # belongs to the run, and this is the only place that knows it
+            # before any channel sees the payload. One supply route is the
+            # point: while the name reached some channels through the context
+            # and others through the payload, each channel picked one, and the
+            # email subject picked the route nobody filled -- so it read 告警
+            # instead of naming its job. Read off the context rather than off
+            # `job` again, so the two routes cannot drift back apart. The
+            # payload's own values win, so a job that names itself keeps what
+            # it said.
+            stamped = {
+                "job_name": channel_ctx.job_name,
+                "job_display_name": channel_ctx.job_display_name,
+                **payload,
+            }
+            await dispatch(job.channels or [], stamped, channel_ctx)
 
         await db.commit()
 

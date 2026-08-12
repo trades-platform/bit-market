@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
-from app.services.scheduler.registry import job_registry
+from app.services.scheduler.registry import JobSpec, job_registry
 from app.services.scheduler.runner import JobRuntime, run_job
 from app.services.scheduler.runner import MAX_CHAIN_DEPTH
 
@@ -339,3 +339,100 @@ async def test_disabled_parent_starts_no_children():
 
     assert rec.calls == []
 
+
+# --- the job's identity on a dispatched payload -----------------------------
+#
+# It used to be added by whichever channel wanted it: `log` read the context,
+# `db` copied it into a new dict, and `email` looked for it *in the payload* --
+# where only `db` ever put it. A job notifying by email alone therefore got a
+# subject reading 告警 instead of its own name. The runner now stamps it once,
+# so which channels a row enables cannot change what any of them sees.
+
+
+class _Capturing:
+    """A channel that records the payload it was handed."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.seen: list[dict] = []
+
+    async def send(self, payload, ctx) -> None:
+        self.seen.append(payload)
+
+
+async def _dispatch_to(channel_names: list[str], captures: list[_Capturing], **job_kw):
+    from app.services.scheduler.channels.registry import channel_registry
+
+    for c in captures:
+        channel_registry.register(c)
+    jid = await _make_job(
+        params={"ma_period": 5, "hit_range": [1, 10]}, channels=channel_names, **job_kw
+    )
+    await run_job(jid, _runtime(_closes_with_streak(3)))
+    return jid
+
+
+async def test_every_channel_sees_the_job_identity():
+    a, b = _Capturing("cap_a"), _Capturing("cap_b")
+    await _dispatch_to(["cap_a", "cap_b"], [a, b])
+
+    for cap in (a, b):
+        (payload,) = cap.seen
+        assert payload["job_name"] == "ma_streak"
+        assert payload["job_display_name"] == "T"
+
+
+async def test_a_single_channel_sees_it_too():
+    """The broken case: a job notifying by one channel that never enriched."""
+    only = _Capturing("cap_only")
+    await _dispatch_to(["cap_only"], [only])
+
+    (payload,) = only.seen
+    assert payload["job_display_name"] == "T"
+
+
+async def test_channel_order_does_not_change_the_payload():
+    first, second = _Capturing("cap_1"), _Capturing("cap_2")
+    await _dispatch_to(["cap_1", "cap_2"], [first, second])
+    forward = [dict(p) for p in first.seen + second.seen]
+
+    first.seen.clear()
+    second.seen.clear()
+    # Already registered by the first dispatch; re-registering raises.
+    await _dispatch_to(["cap_2", "cap_1"], [])
+    reverse = [dict(p) for p in second.seen + first.seen]
+
+    assert forward == reverse
+
+
+async def test_the_email_subject_names_the_job():
+    """The bug as the operator saw it: `告警 · 命中 2/13`."""
+    from app.services.scheduler.channels.render import render_alert
+
+    cap = _Capturing("cap_mail")
+    await _dispatch_to(["cap_mail"], [cap])
+
+    subject, _plain, _html = render_alert(cap.seen[0])
+    assert subject.startswith("T")
+    assert "告警" not in subject
+
+
+async def test_a_payload_naming_itself_is_not_overwritten():
+    """The stamp must not replace what a job recorded under the same key. Driven
+    through a real dispatch, not by rebuilding the merge in the test -- that
+    would assert my reading of dict order rather than the runner's."""
+    async def _names_itself(ctx, state, **params):
+        return {
+            "state": None,
+            "payload": {"job_display_name": "载荷自己写的名字", "code": "600000"},
+        }
+
+    job_registry.register(
+        JobSpec(name="names_itself", fn=_names_itself, label="测试用")
+    )
+    cap = _Capturing("cap_own")
+    await _dispatch_to(["cap_own"], [cap], job_name="names_itself")
+
+    (payload,) = cap.seen
+    assert payload["job_display_name"] == "载荷自己写的名字"
+    assert payload["job_name"] == "names_itself"

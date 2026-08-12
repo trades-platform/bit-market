@@ -1,4 +1,10 @@
-"""Tests for the in-app alert feed API and the ``db`` channel's enrichment."""
+"""Tests for the in-app alert feed API and the ``db`` channel.
+
+The job's identity is stamped onto the payload by the runner, before any channel
+sees it, so the channel stores what it was given. It used to enrich the payload
+itself, which left the email channel -- the one that never enriched -- rendering
+``告警`` instead of the job's name.
+"""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -58,10 +64,18 @@ async def _add_alert_at(payload: dict, created_at) -> int:
 # --- db channel enrichment ------------------------------------------------
 
 
-async def test_db_channel_stores_job_identity_in_payload():
+async def test_db_channel_stores_the_payload_it_was_given():
+    """Including the identity the runner stamped: a stored alert stays
+    self-describing after its job row is deleted and `job_id` goes NULL."""
     from app.core.database import async_session
     from sqlalchemy import select
 
+    stamped = {
+        "job_name": "ma_streak",
+        "job_display_name": "我的均线告警",
+        "code": "600000",
+        "streak": 3,
+    }
     async with async_session() as db:
         ctx = ChannelContext(
             db=db,
@@ -71,20 +85,16 @@ async def test_db_channel_stores_job_identity_in_payload():
             job_display_name="我的均线告警",
             job_params={},
         )
-        await DbChannel().send({"code": "600000", "streak": 3}, ctx)
+        await DbChannel().send(stamped, ctx)
         await db.commit()
         rows = (await db.execute(select(Alert))).scalars().all()
 
     assert len(rows) == 1
-    payload = rows[0].payload
-    assert payload["job_name"] == "ma_streak"
-    assert payload["job_display_name"] == "我的均线告警"
-    # The original payload keys are preserved.
-    assert payload["code"] == "600000"
-    assert payload["streak"] == 3
+    assert rows[0].payload == stamped
 
 
-async def test_db_channel_does_not_mutate_original_payload():
+async def test_db_channel_does_not_mutate_the_payload():
+    """The same dict goes to every channel; one must not edit it for the rest."""
     from app.core.database import async_session
 
     async with async_session() as db:
@@ -100,7 +110,6 @@ async def test_db_channel_does_not_mutate_original_payload():
         await DbChannel().send(original, ctx)
         await db.commit()
 
-    # The dict handed to other channels must be untouched.
     assert original == {"code": "x"}
 
 

@@ -16,6 +16,10 @@ class LogChannel:
     name = "log"
 
     async def send(self, payload: dict[str, Any], ctx: ChannelContext) -> None:
+        # Read off the context, not out of the payload: these go out as their own
+        # structured fields rather than into the logged payload, so the context
+        # is the direct source. The payload carries the same identity for
+        # consumers that only ever see a payload.
         logger.info(
             "scheduler.alert",
             job=ctx.job_name,
