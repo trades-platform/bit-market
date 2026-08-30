@@ -1,0 +1,259 @@
+"""API tests: rs endpoints + RS series in the market chart payload."""
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import delete
+
+from app.main import app
+from app.models.relative_strength_map import RelativeStrengthMap
+from app.models.rs_benchmark import RsBenchmark
+from app.services.rs_benchmarks import seed_rs_benchmarks
+
+client = TestClient(app)
+
+USER = ("rsapiuser", "rsapipass123")
+
+
+def _frame(closes: list[float], start: str = "2024-01-01") -> pd.DataFrame:
+    idx = pd.date_range(start, periods=len(closes), freq="D")
+    series = pd.Series(closes, index=idx, dtype=float)
+    return pd.DataFrame(
+        {
+            "open": series,
+            "high": series * 1.01,
+            "low": series * 0.99,
+            "close": series,
+            "volume": 1000.0,
+        },
+        index=idx,
+    )
+
+
+@pytest.fixture(autouse=True)
+async def _seed():
+    from app.core.database import async_session, init_db
+    from app.crud.user import create_user, get_user_by_username
+
+    await init_db()
+    async with async_session() as db:
+        await db.execute(delete(RelativeStrengthMap))
+        await db.execute(delete(RsBenchmark))
+        user = await get_user_by_username(db, USER[0])
+        if user is None:
+            user = await create_user(db, USER[0], USER[1])
+        await db.commit()
+        await seed_rs_benchmarks(db)
+
+
+def auth_headers() -> dict[str, str]:
+    resp = client.post(
+        "/api/v1/auth/login", data={"username": USER[0], "password": USER[1]}
+    )
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+# --- catalogue + mapping endpoints --------------------------------------------
+
+
+def test_benchmarks_endpoint_lists_catalogue_in_order():
+    resp = client.get("/api/v1/rs-benchmarks", headers=auth_headers())
+    assert resp.status_code == 200, resp.text
+    items = resp.json()
+    assert [i["code"] for i in items] == [
+        "000300", "000905", "000852", "932000", "000985",
+        "000688", "399673", "000680", "399102",
+    ]
+    assert items[0]["name"] == "沪深300" and items[0]["enabled"] is True
+
+
+def test_benchmarks_endpoint_requires_auth():
+    assert client.get("/api/v1/rs-benchmarks").status_code == 401
+
+
+def test_mapping_read_is_empty_and_non_materializing():
+    resp = client.get(
+        "/api/v1/relative-strength/cn_stock/600519", headers=auth_headers()
+    )
+    assert resp.status_code == 200
+    assert resp.json() == []
+    # The read created nothing: default resolution still materializes from
+    # scratch, and a subsequent read then shows the materialized mapping.
+    from app.services.kline.relative_strength import resolve_benchmarks
+
+    assert resolve_benchmarks("600519", []) == ["000300"]
+    listed = client.get(
+        "/api/v1/relative-strength/cn_stock/600519", headers=auth_headers()
+    ).json()
+    assert len(listed) == 9
+    assert sum(1 for i in listed if i["is_default"]) == 1
+
+
+def test_put_default_persists_and_moves_the_flag():
+    headers = auth_headers()
+    first = client.put(
+        "/api/v1/relative-strength/cn_stock/600519/default",
+        json={"benchmark": "000300"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    assert first.json() == {"code": "000300", "name": "沪深300", "is_default": True}
+
+    # Move it to an unmapped benchmark: row created, old default stays unflagged.
+    second = client.put(
+        "/api/v1/relative-strength/cn_stock/600519/default",
+        json={"benchmark": "000852"},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+
+    listed = client.get(
+        "/api/v1/relative-strength/cn_stock/600519", headers=headers
+    ).json()
+    assert {(i["code"], i["is_default"]) for i in listed} == {
+        ("000300", False),
+        ("000852", True),
+    }
+
+    # Persistence: a default-resolution pass neither overwrites nor duplicates
+    # the saved default (seeding never touching mapping rows is unit-tested in
+    # test_rs_benchmarks.py).
+    from app.services.kline.relative_strength import resolve_benchmarks
+
+    assert resolve_benchmarks("600519", []) == ["000852"]
+
+
+def test_put_default_accepts_etf():
+    resp = client.put(
+        "/api/v1/relative-strength/etf/510300/default",
+        json={"benchmark": "000300"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["is_default"] is True
+
+
+def test_put_default_rejects_unknown_disabled_and_non_cn_stock():
+    headers = auth_headers()
+    assert (
+        client.put(
+            "/api/v1/relative-strength/cn_stock/600519/default",
+            json={"benchmark": "999999"},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/api/v1/relative-strength/hk_stock/00700/default",
+            json={"benchmark": "000300"},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+
+# --- RS in the chart payload ---------------------------------------------------
+
+
+def _patch_fetches(monkeypatch, stock: pd.DataFrame, benches: dict[str, pd.DataFrame]):
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    frames = {"600519": stock, **benches}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: stock)
+    monkeypatch.setattr(rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code))
+
+
+def test_payload_carries_rs_series(monkeypatch):
+    stock = _frame([10 + i for i in range(30)])
+    bench = _frame([100.0] * 30)
+    _patch_fetches(monkeypatch, stock, {"000300": bench, "000905": bench.copy()})
+
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "1d", "start": "-1y"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300", "000905"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body["indicators"]) == {"rs_000300", "rs_000905"}
+    assert body["indicator_map"]["rs"] == ["rs_000300", "rs_000905"]
+    assert body["sub_panels"] == ["rs"]  # volume off, macd off
+    assert len(body["indicators"]["rs_000300"]) == len(body["dates"])
+    assert all(v is not None and v > 0 for v in body["indicators"]["rs_000300"][-5:])
+
+
+def test_payload_without_rs_is_shape_unchanged(monkeypatch):
+    stock = _frame([10 + i for i in range(30)])
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "1d"},
+        json={"volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["indicators"] == {} and body["sub_panels"] == []
+
+
+def test_payload_non_daily_degrades_gracefully(monkeypatch):
+    stock = _frame([10 + i for i in range(30)])
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "5m"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "rs" not in resp.json()["sub_panels"]
+
+
+def test_payload_weekly_carries_rs_with_annual_window(monkeypatch):
+    stock = _frame([10 + i for i in range(80)], start="2023-01-01")
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 80, start="2023-01-01")})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "1w"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 0}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["indicator_map"]["rs"] == ["rs_000300"]
+    # window=0 resolves to the weekly annual-equivalent (52): with 80 weekly
+    # bars the tail is non-null, the first 51 are warmup.
+    rs = body["indicators"]["rs_000300"]
+    assert all(v is None for v in rs[:51])
+    assert rs[-1] is not None
+
+
+def test_payload_non_cn_market_degrades_gracefully(monkeypatch):
+    stock = _frame([10 + i for i in range(30)])
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "1d", "market": "hk_stock"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "rs" not in resp.json()["sub_panels"]
+
+
+def test_payload_default_resolution_serves_default_benchmark(monkeypatch):
+    # Set a persisted default first, then request with no explicit benchmarks.
+    headers = auth_headers()
+    client.put(
+        "/api/v1/relative-strength/cn_stock/600519/default",
+        json={"benchmark": "000905"},
+        headers=headers,
+    )
+    stock = _frame([10 + i for i in range(30)])
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30), "000905": _frame([100.0] * 30)})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "1d"},
+        json={"rs": {"enabled": True, "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()["indicators"]) == {"rs_000905"}

@@ -8,7 +8,13 @@ import {
 import { INTERVAL_VALUES } from "../components/chart/intervals"
 
 const STORAGE_KEY = "bit-market:chart-prefs"
-const SCHEMA_VERSION = 1
+// v2: rs.window changed meaning — from "trading days" to "bars of the chart's
+// interval, 0 = annual-equivalent auto". A stored 260 would read as 260
+// weekly/monthly bars and starve RS to all-null on those intervals.
+// v3: the UI no longer offers a window input at all (a per-interval persisted
+// number was a foot-gun); it always sends 0. Anything older than v3 has its
+// rs.window coerced to the auto default on load.
+const SCHEMA_VERSION = 3
 const VALID_ENGINES: ChartEngine[] = ["echarts", "lightweight"]
 const DEFAULT_INTERVALS = ["1d"]
 const DEFAULT_ENGINE: ChartEngine = "lightweight"
@@ -54,12 +60,16 @@ function removeStorage(): void {
 
 // Merge a stored indicator config over the current defaults so newly added
 // fields are always populated even when reading an older saved blob.
-function mergeConfig(stored: unknown): IndicatorConfig {
+// `legacyRsWindow` (v1 blobs) resets rs.window to the auto default, since the
+// stored number carries the old trading-days semantics.
+function mergeConfig(stored: unknown, coerceRsWindow = false): IndicatorConfig {
   const base = defaultIndicatorConfig()
   if (!stored || typeof stored !== "object") return base
   const s = stored as Partial<IndicatorConfig>
   const obj = (v: unknown): Record<string, unknown> =>
     v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const rs = { ...base.rs, ...obj(s.rs) }
+  if (coerceRsWindow) rs.window = 0
   return {
     ma:
       Array.isArray(s.ma) && s.ma.length
@@ -67,6 +77,7 @@ function mergeConfig(stored: unknown): IndicatorConfig {
         : base.ma,
     boll: { ...base.boll, ...obj(s.boll) },
     macd: { ...base.macd, ...obj(s.macd) },
+    rs,
     volume: typeof s.volume === "boolean" ? s.volume : base.volume,
   }
 }
@@ -87,14 +98,16 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
     if (!parsed || typeof parsed !== "object") return
     const p = parsed as Partial<StoredPrefs>
     // Discard incompatible saved state rather than risk feeding bad data in.
-    if (p.version !== SCHEMA_VERSION) return
+    // v1/v2 are migrated in place: only rs.window's handling changed (see
+    // SCHEMA_VERSION), so their other prefs survive.
+    if (p.version !== SCHEMA_VERSION && p.version !== 1 && p.version !== 2) return
 
     const ivs = Array.isArray(p.intervals)
       ? p.intervals.filter((v) => INTERVAL_VALUES.includes(v))
       : []
     intervals.value = ivs.length ? ivs : [...DEFAULT_INTERVALS]
 
-    Object.assign(config, mergeConfig(p.config))
+    Object.assign(config, mergeConfig(p.config, (p.version ?? 0) < 3))
 
     engine.value =
       typeof p.engine === "string" && VALID_ENGINES.includes(p.engine)

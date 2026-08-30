@@ -4,10 +4,17 @@ import KLineChart from "../components/chart/KLineChart.vue"
 import IndicatorControls from "../components/chart/IndicatorControls.vue"
 import type { ChartEngine, VisibleRange, RangeStats } from "../components/chart/types"
 import { klineImageUrl } from "../api/kline"
+import {
+  getRsMapping,
+  listRsBenchmarks,
+  setDefaultBenchmark,
+  type RsBenchmarkItem,
+} from "../api/relativeStrength"
 import { useKline } from "../composables/useKline"
 import { toDateString } from "../components/chart/types"
 
 const SYMBOL = "588000"
+const SYMBOL_TYPE = "cn_stock"
 
 const { config, payload, loading, error, load } = useKline(SYMBOL)
 const showImage = ref(false)
@@ -17,6 +24,32 @@ const settingsOpen = ref(false)
 const settingsRoot = ref<HTMLElement | null>(null)
 
 const rangeStats = ref<RangeStats | null>(null)
+
+// RS selector state: the catalogue plus the stock's persisted default
+// benchmark (empty until first materialized — the UI then falls back to the
+// server-side default resolution, i.e. no explicit benchmark list).
+const rsBenchmarks = ref<RsBenchmarkItem[]>([])
+const rsDefault = ref<string | null>(null)
+
+async function loadRsContext(): Promise<void> {
+  try {
+    rsBenchmarks.value = await listRsBenchmarks()
+    const mapping = await getRsMapping(SYMBOL_TYPE, SYMBOL)
+    rsDefault.value = mapping.find((m) => m.is_default)?.code ?? null
+  } catch {
+    // The pane still works without the selector metadata; the request simply
+    // runs on server default resolution.
+  }
+}
+
+async function onSetDefault(code: string): Promise<void> {
+  try {
+    await setDefaultBenchmark(SYMBOL_TYPE, SYMBOL, code)
+    rsDefault.value = code
+  } catch {
+    // Non-persistent default is a degradation, not a failure of the chart.
+  }
+}
 
 function computeRangeStats(from: string, to: string): RangeStats | null {
   if (!payload.value) return null
@@ -69,6 +102,7 @@ function onDocClick(event: MouseEvent): void {
 
 onMounted(() => {
   load()
+  loadRsContext()
   document.addEventListener("click", onDocClick)
 })
 
@@ -128,7 +162,12 @@ onBeforeUnmount(() => document.removeEventListener("click", onDocClick))
             </div>
 
             <div class="border-t border-gray-100 pt-3">
-              <IndicatorControls :config="config" />
+              <IndicatorControls
+                :config="config"
+                :benchmarks="rsBenchmarks"
+                :default-benchmark="rsDefault ?? undefined"
+                @set-default="onSetDefault"
+              />
             </div>
           </div>
         </div>

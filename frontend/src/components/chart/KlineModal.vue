@@ -10,6 +10,12 @@ import { useChartPrefsStore } from "../../stores/chartPrefs"
 import { useViewportTier } from "../../composables/useViewportTier"
 import GroupAssignMenu from "./GroupAssignMenu.vue"
 import { type InstrumentType } from "../../api/instruments"
+import {
+  getRsMapping,
+  listRsBenchmarks,
+  setDefaultBenchmark,
+  type RsBenchmarkItem,
+} from "../../api/relativeStrength"
 const props = defineProps<{
   symbol: string
   name?: string
@@ -97,7 +103,9 @@ function onKeydown(e: KeyboardEvent) {
   if (prev && props.hasPrev) emit("prev")
   else if (next && props.hasNext) emit("next")
 }
-onMounted(() => window.addEventListener("keydown", onKeydown))
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown)
+})
 onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown))
 
 // Persisted view preferences (intervals, indicator config, render engine) are
@@ -105,6 +113,45 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown))
 // use, so binding to it both restores prior settings and writes changes back.
 const prefs = useChartPrefsStore()
 const { intervals: selected, config, engine } = storeToRefs(prefs)
+
+// RS selector context: the benchmark catalogue plus this symbol's persisted
+// default benchmark, so the settings panel can show/change what the RS pane
+// runs against (requests otherwise silently reuse whatever benchmark list the
+// shared prefs last stored).
+const rsBenchmarks = ref<RsBenchmarkItem[]>([])
+const rsDefault = ref<string | null>(null)
+
+function rsType(): InstrumentType | null {
+  // The default-benchmark endpoints serve CN-listed instruments only.
+  return props.type === "cn_stock" || props.type === "etf" ? props.type : null
+}
+
+async function loadRsContext(): Promise<void> {
+  try {
+    if (!rsBenchmarks.value.length) rsBenchmarks.value = await listRsBenchmarks()
+  } catch {
+    // Selector metadata only; the pane falls back to server defaults.
+  }
+  const t = rsType()
+  if (!t) return
+  try {
+    const mapping = await getRsMapping(t, props.symbol)
+    rsDefault.value = mapping.find((m) => m.is_default)?.code ?? null
+  } catch {
+    rsDefault.value = null
+  }
+}
+
+async function onSetDefault(code: string): Promise<void> {
+  const t = rsType()
+  if (!t) return
+  try {
+    await setDefaultBenchmark(t, props.symbol, code)
+    rsDefault.value = code
+  } catch {
+    // A non-persistent default degrades the affordance, not the chart.
+  }
+}
 const showSettings = ref(false)
 // On phones the interval / settings controls collapse into a second toolbar
 // row toggled by a single button, instead of wrapping all nine interval chips
@@ -211,8 +258,9 @@ watch(() => props.overlayOpen, (overlay) => {
 })
 
 // Initial load
-watch(() => props.symbol, () => {
+watch(() => props.symbol, (_next, _prev) => {
   payloads.value = {}
+  loadRsContext()
   // Safety: never let the group popover carry over to a new symbol. If it were
   // left open (e.g. the host reuses this instance without a :key remount), its
   // `groupMenuOpen` guard would keep swallowing the A/D navigation keys.
@@ -412,7 +460,12 @@ watch(() => props.symbol, () => {
           </div>
         </div>
 
-        <IndicatorControls :config="config" />
+        <IndicatorControls
+          :config="config"
+          :benchmarks="rsBenchmarks"
+          :default-benchmark="rsDefault ?? undefined"
+          @set-default="onSetDefault"
+        />
 
         <!-- Reset preferences -->
         <button

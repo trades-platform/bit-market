@@ -92,6 +92,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.core.database import init_db
 
     await init_db()
+
+    # Seed the benchmark-index catalogue (insert-missing only, so operator
+    # edits survive restarts) now that init_db has created the table.
+    from app.core.database import async_session
+    from app.services.rs_benchmarks import seed_rs_benchmarks
+
+    async with async_session() as db:
+        await seed_rs_benchmarks(db)
+
     try:
         yield
     finally:

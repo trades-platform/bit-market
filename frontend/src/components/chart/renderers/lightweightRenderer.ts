@@ -3,6 +3,7 @@ import {
   CandlestickSeries,
   HistogramSeries,
   LineSeries,
+  LineStyle,
   type IChartApi,
   type LineWidth,
   type Logical,
@@ -13,6 +14,12 @@ import { currentTier } from "../../../composables/useViewportTier"
 
 const UP_COLOR = "#ef5350"
 const DOWN_COLOR = "#26a69a"
+/** RS lines are comparative (not 涨跌), so they use a distinct palette rather
+ *  than the red/green convention; enough hues for all nine benchmarks. */
+const RS_COLORS = [
+  "#7C3AED", "#0EA5E9", "#F59E0B", "#10B981", "#EF4444",
+  "#6366F1", "#14B8A6", "#EC4899", "#84CC16",
+]
 
 /** Convert a Lightweight Charts `Time` value to a `YYYY-MM-DD` string. */
 function timeToDateString(t: Time | null): string | null {
@@ -392,6 +399,34 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
           paneIndex,
         )
         signalSeries.setData(lineData(signal))
+      } else if (panel === "rs" && payload.indicator_map.rs) {
+        // Relative-strength pane: one line per benchmark against a dashed
+        // zero baseline (RS 0 = the stock's own one-year norm vs the index).
+        let first = true
+        payload.indicator_map.rs.forEach((col, i) => {
+          const rsSeries = chart.addSeries(
+            LineSeries,
+            {
+              lineWidth: 1,
+              color: RS_COLORS[i % RS_COLORS.length],
+              priceLineVisible: false,
+              priceScaleId: "left",
+            },
+            paneIndex,
+          )
+          rsSeries.setData(lineData(col))
+          if (first) {
+            rsSeries.createPriceLine({
+              price: 0,
+              color: "#9CA3AF",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "RS 0",
+            })
+            first = false
+          }
+        })
       }
     })
 

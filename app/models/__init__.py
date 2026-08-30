@@ -11,6 +11,8 @@ from app.models.instrument import (
 from app.models.llm_provider import LlmProvider
 from app.models.ma_proximity_state import MaProximityState
 from app.models.pat import PersonalAccessToken
+from app.models.relative_strength_map import RelativeStrengthMap
+from app.models.rs_benchmark import RsBenchmark
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.models.screen_preset import ScreenPreset
 from app.models.trend_state import TrendState
@@ -32,6 +34,8 @@ __all__ = [
     "Alert",
     "TrendState",
     "MaProximityState",
+    "RsBenchmark",
+    "RelativeStrengthMap",
     "PersonalAccessToken",
     "ScreenPreset",
 ]

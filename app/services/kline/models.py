@@ -38,12 +38,29 @@ class MacdConfig(BaseModel):
     signal: int = Field(default=9, ge=1, le=1000)
 
 
+class RsConfig(BaseModel):
+    """Weinstein relative-strength sub-panel (stock vs benchmark indices).
+
+    ``benchmarks`` empty means default resolution: the stock's persisted
+    default benchmark (materialized on first use). ``window`` is in bars of
+    the chart's interval; ``0`` (the default) picks the annual-equivalent
+    window automatically — 260 daily / 52 weekly / 12 monthly bars, the
+    book's 52-week norm. Values are computed on demand per request — nothing
+    about RS is persisted except the mapping.
+    """
+
+    enabled: bool = False
+    benchmarks: list[str] = Field(default_factory=list)
+    window: int = Field(default=0, ge=0, le=1000)
+
+
 class IndicatorConfig(BaseModel):
     """Engine-neutral indicator configuration consumed by every renderer."""
 
     ma: list[MaConfig] = Field(default_factory=list)
     boll: BollConfig = Field(default_factory=BollConfig)
     macd: MacdConfig = Field(default_factory=MacdConfig)
+    rs: RsConfig = Field(default_factory=RsConfig)
     volume: bool = True
 
 
@@ -76,6 +93,9 @@ class ChartPayload(BaseModel):
     indicator_styles: dict[str, IndicatorStyle] = Field(default_factory=dict)
     # Active sub-panels below the price panel, in display order (e.g. ["volume", "macd"]).
     sub_panels: list[str] = Field(default_factory=list)
+    # Display names for RS series (column key "rs_000300" -> "沪深300"), so the
+    # renderers' legends identify the benchmark without a catalogue lookup.
+    rs_benchmark_names: dict[str, str] = Field(default_factory=dict)
 
 
 class RangeStats(BaseModel):

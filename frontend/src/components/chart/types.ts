@@ -23,8 +23,10 @@ export interface ChartPayload {
   indicator_map: Record<string, string[]>
   /** Visual styles per indicator key. */
   indicator_styles: Record<string, IndicatorStyle>
-  /** Ordered sub-panel ids below the price panel (e.g. `volume`, `macd`). */
+  /** Ordered sub-panel ids below the price panel (e.g. `volume`, `macd`, `rs`). */
   sub_panels: string[]
+  /** RS series column key (`rs_000300`) -> benchmark display name (沪深300). */
+  rs_benchmark_names?: Record<string, string>
 }
 
 export interface MaConfig {
@@ -49,10 +51,21 @@ export interface MacdConfig {
   signal: number
 }
 
+export interface RsConfig {
+  enabled: boolean
+  /** Empty = server default resolution (the stock's persisted default benchmark). */
+  benchmarks: string[]
+  /** SMA window over the stock/benchmark ratio, in bars of the chart's
+   *  interval; 0 = annual-equivalent auto (260 daily / 52 weekly / 12 monthly).
+   *  The UI always sends 0 — an explicit window is an API-level capability. */
+  window: number
+}
+
 export interface IndicatorConfig {
   ma: MaConfig[]
   boll: BollConfig
   macd: MacdConfig
+  rs: RsConfig
   volume: boolean
 }
 
@@ -101,6 +114,7 @@ export function defaultIndicatorConfig(): IndicatorConfig {
     ],
     boll: { enabled: false, period: 20, std: 2, color: "#FB8C00", width: 1 },
     macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
+    rs: { enabled: false, benchmarks: [], window: 0 },
     volume: true,
   }
 }

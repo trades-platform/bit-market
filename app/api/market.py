@@ -21,6 +21,7 @@ from app.services.kline import (
     render_image,
     to_payload,
 )
+from app.services.kline.relative_strength import attach_rs
 
 import asyncio
 import math
@@ -165,6 +166,11 @@ def _load_and_build(
 
         t = time.perf_counter()
         payload = to_payload(symbol, df, config)
+        # RS sub-panel: computed on demand against benchmark indices, for
+        # daily/weekly/monthly CN-listed charts with rs enabled; attaches in
+        # place and degrades to "no series" on any failure so the chart itself
+        # is unaffected.
+        attach_rs(payload, symbol, interval, market, config.rs)
         span["build_ms"] = round((time.perf_counter() - t) * 1000)
     return payload
 

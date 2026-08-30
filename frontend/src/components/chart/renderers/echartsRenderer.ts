@@ -5,6 +5,12 @@ import { toDateString } from "../types"
 
 const UP_COLOR = "#ef5350"
 const DOWN_COLOR = "#26a69a"
+/** RS lines are comparative (not 涨跌), so they use a distinct palette rather
+ *  than the red/green convention; enough hues for all nine benchmarks. */
+const RS_COLORS = [
+  "#7C3AED", "#0EA5E9", "#F59E0B", "#10B981", "#EF4444",
+  "#6366F1", "#14B8A6", "#EC4899", "#84CC16",
+]
 
 interface PanelLayout {
   /** grid top as a percentage string, e.g. "6%". */
@@ -198,6 +204,34 @@ export function createEchartsRenderer(el: HTMLElement): ChartRenderer {
             yAxisIndex: gridIndex,
           },
         )
+      } else if (panel === "rs" && payload.indicator_map.rs) {
+        // Relative-strength pane: one line per benchmark (named in the legend
+        // via the payload's catalogue names), zero baseline on the first.
+        payload.indicator_map.rs.forEach((col, i) => {
+          const code = col.replace(/^rs_/, "")
+          const name = payload.rs_benchmark_names?.[col] ?? `RS ${code}`
+          legend.push(name)
+          series.push({
+            name,
+            type: "line",
+            data: payload.indicators[col] ?? [],
+            xAxisIndex: gridIndex,
+            yAxisIndex: gridIndex,
+            showSymbol: false,
+            connectNulls: true,
+            lineStyle: { width: 1, color: RS_COLORS[i % RS_COLORS.length] },
+            markLine:
+              i === 0
+                ? {
+                    silent: true,
+                    symbol: "none",
+                    label: { formatter: "0" },
+                    lineStyle: { type: "dashed", color: "#9CA3AF" },
+                    data: [{ yAxis: 0 }],
+                  }
+                : undefined,
+          })
+        })
       }
     })
 
