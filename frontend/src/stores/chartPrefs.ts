@@ -12,9 +12,11 @@ const STORAGE_KEY = "bit-market:chart-prefs"
 // interval, 0 = annual-equivalent auto". A stored 260 would read as 260
 // weekly/monthly bars and starve RS to all-null on those intervals.
 // v3: the UI no longer offers a window input at all (a per-interval persisted
-// number was a foot-gun); it always sends 0. Anything older than v3 has its
-// rs.window coerced to the auto default on load.
-const SCHEMA_VERSION = 3
+// number was a foot-gun); it always sends 0.
+// v4: the benchmark checkbox list was removed — RS always runs against the
+// instrument's persisted default benchmark, so a stored benchmarks list is
+// dropped on load. Anything older than v4 has rs.window/benchmarks coerced.
+const SCHEMA_VERSION = 4
 const VALID_ENGINES: ChartEngine[] = ["echarts", "lightweight"]
 const DEFAULT_INTERVALS = ["1d"]
 const DEFAULT_ENGINE: ChartEngine = "lightweight"
@@ -60,16 +62,19 @@ function removeStorage(): void {
 
 // Merge a stored indicator config over the current defaults so newly added
 // fields are always populated even when reading an older saved blob.
-// `legacyRsWindow` (v1 blobs) resets rs.window to the auto default, since the
-// stored number carries the old trading-days semantics.
-function mergeConfig(stored: unknown, coerceRsWindow = false): IndicatorConfig {
+// `coerceLegacyRs` (pre-v4 blobs) resets rs.window/benchmarks: the stored
+// values carry semantics the UI no longer offers (see SCHEMA_VERSION).
+function mergeConfig(stored: unknown, coerceLegacyRs = false): IndicatorConfig {
   const base = defaultIndicatorConfig()
   if (!stored || typeof stored !== "object") return base
   const s = stored as Partial<IndicatorConfig>
   const obj = (v: unknown): Record<string, unknown> =>
     v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
   const rs = { ...base.rs, ...obj(s.rs) }
-  if (coerceRsWindow) rs.window = 0
+  if (coerceLegacyRs) {
+    rs.window = 0
+    rs.benchmarks = []
+  }
   return {
     ma:
       Array.isArray(s.ma) && s.ma.length
@@ -97,17 +102,17 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
     const parsed = readStorage()
     if (!parsed || typeof parsed !== "object") return
     const p = parsed as Partial<StoredPrefs>
-    // Discard incompatible saved state rather than risk feeding bad data in.
-    // v1/v2 are migrated in place: only rs.window's handling changed (see
-    // SCHEMA_VERSION), so their other prefs survive.
-    if (p.version !== SCHEMA_VERSION && p.version !== 1 && p.version !== 2) return
+    // Migrate older versions in place (see SCHEMA_VERSION): only rs.window /
+    // rs.benchmarks handling changed, so their other prefs survive. A blob
+    // from a NEWER version is discarded rather than half-understood.
+    if (p.version !== SCHEMA_VERSION && (p.version ?? 0) > SCHEMA_VERSION) return
 
     const ivs = Array.isArray(p.intervals)
       ? p.intervals.filter((v) => INTERVAL_VALUES.includes(v))
       : []
     intervals.value = ivs.length ? ivs : [...DEFAULT_INTERVALS]
 
-    Object.assign(config, mergeConfig(p.config, (p.version ?? 0) < 3))
+    Object.assign(config, mergeConfig(p.config, (p.version ?? 0) < 4))
 
     engine.value =
       typeof p.engine === "string" && VALID_ENGINES.includes(p.engine)

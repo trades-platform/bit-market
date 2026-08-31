@@ -180,6 +180,7 @@ def test_payload_carries_rs_series(monkeypatch):
     body = resp.json()
     assert set(body["indicators"]) == {"rs_000300", "rs_000905"}
     assert body["indicator_map"]["rs"] == ["rs_000300", "rs_000905"]
+    assert body["rs_benchmark_names"]["rs_000905"] == "中证500"
     assert body["sub_panels"] == ["rs"]  # volume off, macd off
     assert len(body["indicators"]["rs_000300"]) == len(body["dates"])
     assert all(v is not None and v > 0 for v in body["indicators"]["rs_000300"][-5:])

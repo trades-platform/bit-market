@@ -90,6 +90,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   let brushActive = false
   let candleSeries: ReturnType<typeof chart.addSeries> | null = null
   let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
+  // RS-pane series for the crosshair tooltip, labeled with the index name.
+  let rsSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
+  // Benchmark name label for the RS pane ("沪深300"): the pane has no title
+  // API, so it is an HTML overlay pinned to the pane's top-left.
+  let rsLabel: HTMLDivElement | null = null
   let lastPayload: ChartPayload | null = null
   // Maps each bar's Time to the prior bar's close (前收盘价), so the crosshair
   // tooltip reports the day's change vs. the previous close rather than the
@@ -208,13 +213,21 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         maHtml += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${maColor};margin-right:4px;vertical-align:middle;"></span><span style="color:${maColor}">${label}</span> <b>${maData.value.toFixed(3)}</b></div>`
       }
     }
+    let rsHtml = ""
+    for (const { label, color: rsColor, series } of rsSeriesMap) {
+      const rsData = param.seriesData.get(series) as { value?: number } | undefined
+      if (rsData?.value != null) {
+        rsHtml += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${rsColor};margin-right:4px;vertical-align:middle;"></span><span style="color:${rsColor}">${label}</span> <b>${rsData.value.toFixed(2)}</b></div>`
+      }
+    }
     tooltip.innerHTML =
       `<div style="margin-bottom:2px;color:#666;font-weight:500">${dateStr}</div>` +
       `<div>开盘 <b>${data.open.toFixed(3)}</b></div>` +
       `<div>最高 <b>${data.high.toFixed(3)}</b></div>` +
       `<div>最低 <b>${data.low.toFixed(3)}</b></div>` +
       `<div>收盘 <b style="color:${color}">${data.close.toFixed(3)}</b> ${chgSpan}</div>` +
-      maHtml
+      maHtml +
+      rsHtml
     // Position near the crosshair point
     const offsetX = 16
     const offsetY = 16
@@ -321,6 +334,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
 
     // Moving averages on the price pane.
     maSeriesMap = []
+    rsSeriesMap = []
     for (const [key, cols] of Object.entries(payload.indicator_map)) {
       if (!key.startsWith("ma_")) continue
       const style = payload.indicator_styles?.[key]
@@ -400,15 +414,20 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         )
         signalSeries.setData(lineData(signal))
       } else if (panel === "rs" && payload.indicator_map.rs) {
-        // Relative-strength pane: one line per benchmark against a dashed
-        // zero baseline (RS 0 = the stock's own one-year norm vs the index).
+        // Relative-strength pane: one RS line per benchmark against a dashed
+        // zero baseline. The pane's corner label (see positionRsLabel) and
+        // the tooltip rows carry the benchmark name.
         let first = true
-        payload.indicator_map.rs.forEach((col, i) => {
+        let rsIdx = 0
+        payload.indicator_map.rs.forEach((col) => {
+          const code = col.replace(/^rs_/, "")
+          const name = payload.rs_benchmark_names?.[col] ?? code
+          const color = RS_COLORS[rsIdx % RS_COLORS.length]
           const rsSeries = chart.addSeries(
             LineSeries,
             {
               lineWidth: 1,
-              color: RS_COLORS[i % RS_COLORS.length],
+              color,
               priceLineVisible: false,
               priceScaleId: "left",
             },
@@ -422,10 +441,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
               lineWidth: 1,
               lineStyle: LineStyle.Dashed,
               axisLabelVisible: true,
-              title: "RS 0",
             })
             first = false
           }
+          rsSeriesMap.push({ label: `RS·${name}`, color, series: rsSeries })
+          rsIdx++
         })
       }
     })
@@ -439,6 +459,25 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       for (let i = 1; i < panes.length; i++) {
         panes[i].setStretchFactor(1)
       }
+    }
+
+    // Benchmark name ("沪深300"), pinned to the RS pane's own top-left — the
+    // label names the index the pane's RS line is based on. Pane heights are
+    // only final after the layout flush, so positioning is deferred a frame
+    // (see positionRsLabel) instead of reading possibly-stale getHeight()s.
+    if (rsLabel) {
+      rsLabel.remove()
+      rsLabel = null
+    }
+    if (payload.indicator_map.rs?.length) {
+      const rsKey =
+        payload.indicator_map.rs.find((k) => k.startsWith("rs_")) ?? ""
+      rsLabel = document.createElement("div")
+      rsLabel.style.cssText =
+        "position:absolute;left:46px;font-size:11px;font-weight:500;color:#6B7280;background:rgba(255,255,255,0.8);padding:1px 4px;border-radius:3px;pointer-events:none;z-index:4;"
+      rsLabel.textContent = payload.rs_benchmark_names?.[rsKey] ?? ""
+      el.appendChild(rsLabel)
+      requestAnimationFrame(positionRsLabel)
     }
 
     updateLastPriceBadge()
@@ -754,6 +793,18 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   function resize(): void {
     chart.resize(el.clientWidth || 600, el.clientHeight || 400)
     updateLastPriceBadge()
+    requestAnimationFrame(positionRsLabel)
+  }
+
+  function positionRsLabel(): void {
+    // Top offset = summed height of every pane above the RS pane (the last
+    // one). Called after the layout settles and on resize, when those
+    // heights are actually final.
+    if (!rsLabel) return
+    const panes = chart.panes()
+    let paneTop = 0
+    for (let i = 0; i < panes.length - 1; i++) paneTop += panes[i].getHeight()
+    rsLabel.style.top = `${paneTop + 6}px`
   }
 
   function dispose(): void {
@@ -773,6 +824,8 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     overlay.remove()
     tooltip.remove()
     rangeTooltip.remove()
+    rsLabel?.remove()
+    rsLabel = null
     lastPriceBadge.remove()
     chart.remove()
   }

@@ -130,24 +130,14 @@ watch(
         <label for="rs-toggle" class="font-medium text-gray-700">相对强度 RS</label>
       </div>
       <div v-if="config.rs.enabled" class="space-y-2 pl-6">
-        <p class="text-xs text-gray-400">窗口 = 一年(自动：日260/周52/月12)。勾选基准指数；不勾选 = 使用该股票的默认基准。</p>
-        <label
-          v-for="b in benchmarks ?? []"
-          :key="b.code"
-          class="flex items-center gap-2"
-          :class="{ 'opacity-50': !b.enabled }"
-        >
-          <input v-model="config.rs.benchmarks" type="checkbox" :value="b.code" class="h-4 w-4" />
-          <span class="text-gray-600">{{ b.name }}</span>
-          <span v-if="b.code === defaultBenchmark" class="text-xs text-blue-600">默认</span>
-        </label>
-        <div v-if="benchmarks?.length" class="flex items-center gap-2 pt-1">
+        <p class="text-xs text-gray-400">窗口 = 一年(自动：日260/周52/月12)。RS 按该股票的默认基准计算。</p>
+        <div v-if="benchmarks?.length" class="flex items-center gap-2">
           <select
             v-model="defaultDraft"
             class="flex-1 rounded border border-gray-300 px-1 py-0.5 text-xs"
           >
             <option v-for="b in benchmarks.filter((x) => x.enabled)" :key="b.code" :value="b.code">
-              {{ b.name }}
+              {{ b.name }}{{ b.code === defaultBenchmark ? "（当前默认）" : "" }}
             </option>
           </select>
           <button

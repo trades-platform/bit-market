@@ -26,6 +26,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -61,6 +65,37 @@ _ETF_TYPE = "etf"
 # parent index is premium/discount, a meaningful RS).
 _CN_MARKETS = frozenset({None, "cn_stock", "cn_etf"})
 _CN_EQUITY_CODE = re.compile(r"^\d{6}$")
+
+
+#: Short-TTL in-process frame memo. Benchmark bars are independent of the
+#: charted symbol, so every chart open would otherwise re-request the same
+#: 沪深300 frame; a 10-minute-old frame is indistinguishable on an
+#: annual-norm indicator. Lock-protected (chart endpoints run in the
+#: threadpool) and bounded (oldest entry evicted).
+_FRAME_TTL_SECONDS = 600
+_FRAME_CACHE_MAX = 64
+_frame_cache: "OrderedDict[tuple, tuple[float, pd.DataFrame]]" = OrderedDict()
+_frame_lock = threading.Lock()
+
+
+def _cached_frame(
+    key: tuple, loader: Callable[[], "pd.DataFrame | None"]
+) -> "pd.DataFrame | None":
+    """Return the memoized frame for *key*, fetching via *loader* on miss."""
+    now = time.monotonic()
+    with _frame_lock:
+        hit = _frame_cache.get(key)
+        if hit is not None and now - hit[0] < _FRAME_TTL_SECONDS:
+            _frame_cache.move_to_end(key)
+            return hit[1]
+    df = loader()
+    if df is not None and not df.empty:
+        with _frame_lock:
+            _frame_cache[key] = (now, df)
+            _frame_cache.move_to_end(key)
+            while len(_frame_cache) > _FRAME_CACHE_MAX:
+                _frame_cache.popitem(last=False)
+    return df
 
 
 def effective_window(interval: str, window: int) -> int:
@@ -210,7 +245,10 @@ def compute_rs_series(
     out: dict[str, list[float | None]] = {}
     for bench in benchmarks:
         try:
-            bench_df = get_kline(bench, interval, market="cn_index", start=start)
+            bench_df = _cached_frame(
+                ("bench", bench, interval, start.date()),
+                lambda b=bench: get_kline(b, interval, market="cn_index", start=start),
+            )
         except Exception as exc:  # noqa: BLE001 - one bad index never sinks the chart
             logger.warning("rs_chart.benchmark_failed", benchmark=bench, error=str(exc))
             continue
@@ -219,7 +257,10 @@ def compute_rs_series(
             continue
         if stock_df is None:
             try:
-                stock_df = get_kline(symbol, interval, market=market, start=start)
+                stock_df = _cached_frame(
+                    ("stock", symbol, interval, market, start.date()),
+                    lambda: get_kline(symbol, interval, market=market, start=start),
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("rs_chart.stock_failed", symbol=symbol, error=str(exc))
                 return {}

@@ -205,14 +205,15 @@ export function createEchartsRenderer(el: HTMLElement): ChartRenderer {
           },
         )
       } else if (panel === "rs" && payload.indicator_map.rs) {
-        // Relative-strength pane: one line per benchmark (named in the legend
-        // via the payload's catalogue names), zero baseline on the first.
+        // Relative-strength pane: one line per benchmark, named after its
+        // index ("沪深300·RS") so the legend says which index the RS is
+        // based on; zero baseline on the first.
         payload.indicator_map.rs.forEach((col, i) => {
-          const code = col.replace(/^rs_/, "")
-          const name = payload.rs_benchmark_names?.[col] ?? `RS ${code}`
-          legend.push(name)
+          const name = payload.rs_benchmark_names?.[col] ?? col.replace(/^rs_/, "")
+          const legendName = `${name}·RS`
+          legend.push(legendName)
           series.push({
-            name,
+            name: legendName,
             type: "line",
             data: payload.indicators[col] ?? [],
             xAxisIndex: gridIndex,

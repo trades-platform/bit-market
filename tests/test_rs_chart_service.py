@@ -33,6 +33,15 @@ def _frame(closes: list[float], start: str = "2024-01-01") -> pd.DataFrame:
 
 
 @pytest.fixture(autouse=True)
+def _clear_frame_memo():
+    # The process-wide frame memo must not leak frames between tests: each
+    # test installs its own fake fetch and asserts on its own data.
+    rs_module._frame_cache.clear()
+    yield
+    rs_module._frame_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 async def _seed():
     from app.core.database import async_session, init_db
 
@@ -281,6 +290,7 @@ def test_attach_explicit_benchmarks_wire_the_sub_panel(monkeypatch):
     attach_rs(payload, "600519", "1d", None, RsConfig(enabled=True, benchmarks=["000300", "000905"], window=3))
     assert set(payload.indicators) == {"rs_000300", "rs_000905"}
     assert payload.indicator_map["rs"] == ["rs_000300", "rs_000905"]
+    assert payload.rs_benchmark_names["rs_000300"] == "沪深300"
     assert payload.sub_panels[-1] == "rs"
 
 
