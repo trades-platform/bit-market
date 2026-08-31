@@ -4,7 +4,7 @@ import { storeToRefs } from "pinia"
 import KLineChart from "./KLineChart.vue"
 import IndicatorControls from "./IndicatorControls.vue"
 import { getKlinePayload } from "../../api/kline"
-import { type ChartEngine, type ChartPayload } from "./types"
+import { type ChartPayload } from "./types"
 import { ALL_INTERVALS, type IntervalDef } from "./intervals"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 import { useViewportTier } from "../../composables/useViewportTier"
@@ -108,11 +108,11 @@ onMounted(() => {
 })
 onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown))
 
-// Persisted view preferences (intervals, indicator config, render engine) are
-// the single source of truth. The store is seeded from localStorage on first
-// use, so binding to it both restores prior settings and writes changes back.
+// Persisted view preferences (intervals, indicator config) are the single
+// source of truth. The store is seeded from localStorage on first use, so
+// binding to it both restores prior settings and writes changes back.
 const prefs = useChartPrefsStore()
-const { intervals: selected, config, engine } = storeToRefs(prefs)
+const { intervals: selected, config } = storeToRefs(prefs)
 
 // RS selector context: the benchmark catalogue plus this symbol's persisted
 // default benchmark, so the settings panel can show/change what the RS pane
@@ -159,11 +159,6 @@ const showSettings = ref(false)
 const toolbarOpen = ref(false)
 const tier = useViewportTier()
 const isPhone = computed(() => tier.value === "phone")
-
-const ENGINE_OPTIONS: { label: string; value: ChartEngine }[] = [
-  { label: "Lightweight", value: "lightweight" },
-  { label: "ECharts", value: "echarts" },
-]
 
 // Per-interval data
 const payloads = ref<Record<string, ChartPayload | null>>({})
@@ -424,7 +419,6 @@ watch(() => props.symbol, (_next, _prev) => {
             v-else
             :payload="payloads[iv.value] ?? null"
             :height="chartHeight"
-            :engine="engine"
           />
         </div>
       </div>
@@ -441,23 +435,6 @@ watch(() => props.symbol, (_next, _prev) => {
         <div class="mb-3 flex items-center justify-between">
           <p class="text-sm font-semibold text-gray-700">指标设置</p>
           <button type="button" class="text-gray-400 hover:text-gray-600" @click="showSettings = false">✕</button>
-        </div>
-
-        <!-- Render engine -->
-        <div class="mb-4">
-          <p class="mb-1.5 text-xs font-medium text-gray-500">渲染引擎</p>
-          <div class="flex gap-1">
-            <button
-              v-for="opt in ENGINE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              class="flex-1 rounded px-2 py-1 text-xs font-medium transition"
-              :class="engine === opt.value
-                ? 'bg-blue-600 text-white'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
-              @click="engine = opt.value"
-            >{{ opt.label }}</button>
-          </div>
         </div>
 
         <IndicatorControls

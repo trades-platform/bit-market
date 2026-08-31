@@ -1,8 +1,8 @@
 """Engine-neutral models for K-line charting.
 
-These models are the contract shared between the backend, both frontend
-renderers (ECharts, Lightweight Charts) and the static-image renderer. They are
-deliberately free of any single engine's data shape.
+These models are the contract shared between the backend, the frontend's
+Lightweight Charts renderer and the static-image renderer. They are
+deliberately free of any single rendering library's data shape.
 """
 
 from __future__ import annotations

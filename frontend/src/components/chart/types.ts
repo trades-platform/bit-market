@@ -1,8 +1,6 @@
-// Engine-neutral contracts shared by every chart renderer.
+// Engine-neutral contracts shared by the chart renderer.
 // These mirror the backend `app/services/kline` Pydantic models so that a single
-// payload can drive either the ECharts or Lightweight Charts implementation.
-
-export type ChartEngine = "echarts" | "lightweight"
+// payload drives the Lightweight Charts implementation.
 
 export interface IndicatorStyle {
   color: string
@@ -88,8 +86,8 @@ export interface VisibleRange {
 }
 
 /**
- * The renderer contract. Each engine adapter implements this so `KLineChart.vue`
- * can stay engine-agnostic and swap implementations at runtime.
+ * The renderer contract implemented by `lightweightRenderer`, consumed by
+ * `KLineChart.vue` behind this engine-neutral interface.
  */
 export interface ChartRenderer {
   render(payload: ChartPayload): void

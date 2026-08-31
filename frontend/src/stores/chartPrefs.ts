@@ -2,7 +2,6 @@ import { defineStore } from "pinia"
 import { nextTick, reactive, ref, watch } from "vue"
 import {
   defaultIndicatorConfig,
-  type ChartEngine,
   type IndicatorConfig,
 } from "../components/chart/types"
 import { INTERVAL_VALUES } from "../components/chart/intervals"
@@ -16,10 +15,11 @@ const STORAGE_KEY = "bit-market:chart-prefs"
 // v4: the benchmark checkbox list was removed — RS always runs against the
 // instrument's persisted default benchmark, so a stored benchmarks list is
 // dropped on load. Anything older than v4 has rs.window/benchmarks coerced.
-const SCHEMA_VERSION = 4
-const VALID_ENGINES: ChartEngine[] = ["echarts", "lightweight"]
+// v5: the render-engine preference was removed along with the ECharts
+// renderer; Lightweight Charts is the only engine and the stored engine key
+// is simply ignored on load.
+const SCHEMA_VERSION = 5
 const DEFAULT_INTERVALS = ["1d"]
-const DEFAULT_ENGINE: ChartEngine = "lightweight"
 // Batch image-wall preferences. 0 columns = responsive auto-fill.
 const VALID_GRID_COLS = [0, 2, 3, 4, 6]
 const DEFAULT_GRID_COLS = 0
@@ -29,7 +29,6 @@ interface StoredPrefs {
   version: number
   intervals: string[]
   config: IndicatorConfig
-  engine: ChartEngine
   gridCols: number
   gridInterval: string
 }
@@ -90,7 +89,6 @@ function mergeConfig(stored: unknown, coerceLegacyRs = false): IndicatorConfig {
 export const useChartPrefsStore = defineStore("chartPrefs", () => {
   const intervals = ref<string[]>([...DEFAULT_INTERVALS])
   const config = reactive<IndicatorConfig>(defaultIndicatorConfig())
-  const engine = ref<ChartEngine>(DEFAULT_ENGINE)
   const gridCols = ref<number>(DEFAULT_GRID_COLS)
   const gridInterval = ref<string>(DEFAULT_GRID_INTERVAL)
 
@@ -114,11 +112,6 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
 
     Object.assign(config, mergeConfig(p.config, (p.version ?? 0) < 4))
 
-    engine.value =
-      typeof p.engine === "string" && VALID_ENGINES.includes(p.engine)
-        ? p.engine
-        : DEFAULT_ENGINE
-
     gridCols.value =
       typeof p.gridCols === "number" && VALID_GRID_COLS.includes(p.gridCols)
         ? p.gridCols
@@ -136,7 +129,6 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
       version: SCHEMA_VERSION,
       intervals: intervals.value,
       config,
-      engine: engine.value,
       gridCols: gridCols.value,
       gridInterval: gridInterval.value,
     })
@@ -146,7 +138,6 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
     suppressPersist = true
     intervals.value = [...DEFAULT_INTERVALS]
     Object.assign(config, defaultIndicatorConfig())
-    engine.value = DEFAULT_ENGINE
     gridCols.value = DEFAULT_GRID_COLS
     gridInterval.value = DEFAULT_GRID_INTERVAL
     removeStorage()
@@ -162,9 +153,8 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
 
   watch(intervals, persist, { deep: true })
   watch(config, persist, { deep: true })
-  watch(engine, persist)
   watch(gridCols, persist)
   watch(gridInterval, persist)
 
-  return { intervals, config, engine, gridCols, gridInterval, reset }
+  return { intervals, config, gridCols, gridInterval, reset }
 })

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue"
-import type { ChartEngine, ChartPayload, ChartRenderer, VisibleRange } from "./types"
-import { createEchartsRenderer } from "./renderers/echartsRenderer"
+import type { ChartPayload, ChartRenderer, VisibleRange } from "./types"
 import { createLightweightRenderer } from "./renderers/lightweightRenderer"
 
 const props = withDefaults(defineProps<{
@@ -10,7 +9,6 @@ const props = withDefaults(defineProps<{
 }>(), {
   height: "480px",
 })
-const engine = defineModel<ChartEngine>("engine", { default: "echarts" })
 const emit = defineEmits<{ visibleRangeChange: [range: VisibleRange] }>()
 
 const container = ref<HTMLElement | null>(null)
@@ -20,21 +18,13 @@ let observer: ResizeObserver | null = null
 
 function buildRenderer(): ChartRenderer | null {
   if (!container.value) return null
-  const factory =
-    engine.value === "echarts" ? createEchartsRenderer : createLightweightRenderer
-  const instance = factory(container.value)
+  const instance = createLightweightRenderer(container.value)
   instance.onVisibleRangeChange((range) => emit("visibleRangeChange", range))
   return instance
 }
 
 function renderCurrent(): void {
   if (renderer && props.payload) renderer.render(props.payload)
-}
-
-function recreate(): void {
-  renderer?.dispose()
-  renderer = buildRenderer()
-  renderCurrent()
 }
 
 onMounted(() => {
@@ -50,7 +40,6 @@ onBeforeUnmount(() => {
   renderer = null
 })
 
-watch(engine, recreate)
 watch(
   () => props.payload,
   () => renderCurrent(),

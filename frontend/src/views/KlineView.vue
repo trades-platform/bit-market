@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from "vue"
 import KLineChart from "../components/chart/KLineChart.vue"
 import IndicatorControls from "../components/chart/IndicatorControls.vue"
-import type { ChartEngine, VisibleRange, RangeStats } from "../components/chart/types"
+import type { VisibleRange, RangeStats } from "../components/chart/types"
 import { klineImageUrl } from "../api/kline"
 import {
   getRsMapping,
@@ -18,7 +18,6 @@ const SYMBOL_TYPE = "cn_stock"
 
 const { config, payload, loading, error, load } = useKline(SYMBOL)
 const showImage = ref(false)
-const engine = ref<ChartEngine>("lightweight")
 
 const settingsOpen = ref(false)
 const settingsRoot = ref<HTMLElement | null>(null)
@@ -145,30 +144,12 @@ onBeforeUnmount(() => document.removeEventListener("click", onDocClick))
             v-if="settingsOpen"
             class="absolute left-0 mt-2 max-h-[28rem] w-72 space-y-4 overflow-y-auto rounded-lg border border-gray-200 bg-white p-4 shadow-lg"
           >
-            <div class="space-y-2">
-              <p class="text-sm font-medium text-gray-700">渲染引擎</p>
-              <div class="flex gap-1">
-                <button
-                  type="button"
-                  :class="['flex-1 rounded px-2 py-1 text-xs font-medium', engine === 'echarts' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200']"
-                  @click="engine = 'echarts'"
-                >ECharts</button>
-                <button
-                  type="button"
-                  :class="['flex-1 rounded px-2 py-1 text-xs font-medium', engine === 'lightweight' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200']"
-                  @click="engine = 'lightweight'"
-                >Lightweight</button>
-              </div>
-            </div>
-
-            <div class="border-t border-gray-100 pt-3">
-              <IndicatorControls
-                :config="config"
-                :benchmarks="rsBenchmarks"
-                :default-benchmark="rsDefault ?? undefined"
-                @set-default="onSetDefault"
-              />
-            </div>
+            <IndicatorControls
+              :config="config"
+              :benchmarks="rsBenchmarks"
+              :default-benchmark="rsDefault ?? undefined"
+              @set-default="onSetDefault"
+            />
           </div>
         </div>
 
@@ -180,7 +161,6 @@ onBeforeUnmount(() => document.removeEventListener("click", onDocClick))
         />
         <KLineChart
           v-else
-          v-model:engine="engine"
           :payload="payload"
           @visible-range-change="onRangeSelect"
         />

@@ -44,8 +44,8 @@ def to_payload(
 ) -> ChartPayload:
     """Convert *df* into an engine-neutral chart payload for *symbol*.
 
-    The OHLCV arrays are emitted in neutral form (each as its own array); each
-    renderer reorders/reshapes them for its engine. Indicator series are keyed
+    The OHLCV arrays are emitted in neutral form (each as its own array); the
+    renderer reshapes them for its charting library. Indicator series are keyed
     by their resolved core-ti column name, with ``indicator_map`` linking config
     keys to those names so the frontend never hardcodes them.
     """
@@ -56,7 +56,7 @@ def to_payload(
     source = df.attrs.get("source")
     data = validate_ohlcv(df)
     # Upstream feeds (notably nanhua intraday futures) occasionally emit a bar
-    # with a duplicate timestamp. Both chart renderers require strictly
+    # with a duplicate timestamp. The chart renderer requires strictly
     # increasing, unique times; a repeated time makes lightweight-charts'
     # ``setData`` reject the series and hang the page. Collapse duplicates
     # (keep the last) and keep the index ordered so every consumer sees a clean,
@@ -66,7 +66,7 @@ def to_payload(
     # sessions) is not a displayable candle. Left in place its NaN serializes to
     # JSON ``null`` and feeds a null candle into the chart renderers, where the
     # price-axis auto-scale degenerates and hangs the page. Drop such bars at the
-    # source so every consumer (both renderers + the static image) sees only
+    # source so every consumer (the chart renderer + the static image) sees only
     # plottable candles.
     data = data.dropna(subset=["open", "high", "low", "close"])
     data, indicator_map, sub_panels = compute_indicators(data, config)
