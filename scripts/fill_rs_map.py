@@ -180,6 +180,12 @@ def main() -> int:
             "SELECT code FROM rs_benchmarks WHERE enabled = 1 ORDER BY sort_order"
         ).fetchall()
     ]
+    if not enabled:
+        # Fail before the constituent fetches: with nothing enabled there is
+        # nothing to assign, and assign()'s catalogue-order fallback would
+        # IndexError on the empty list.
+        print("no enabled benchmarks in rs_benchmarks; nothing to assign", file=sys.stderr)
+        return 1
     universe = sorted(
         {
             str(code)
