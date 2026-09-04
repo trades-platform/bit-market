@@ -1,4 +1,5 @@
 import {
+  BaselineSeries,
   createChart,
   CandlestickSeries,
   HistogramSeries,
@@ -14,12 +15,14 @@ import { currentTier } from "../../../composables/useViewportTier"
 
 const UP_COLOR = "#ef5350"
 const DOWN_COLOR = "#26a69a"
-/** RS lines are comparative (not 涨跌), so they use a distinct palette rather
- *  than the red/green convention; enough hues for all nine benchmarks. */
-const RS_COLORS = [
-  "#7C3AED", "#0EA5E9", "#F59E0B", "#10B981", "#EF4444",
-  "#6366F1", "#14B8A6", "#EC4899", "#84CC16",
-]
+/** RS baseline series: the line is sign-colored above/below zero and each
+ *  side carries a subtle gradient fill toward the baseline — native crossing
+ *  geometry, no hand-rolled split series (an earlier mask-based split
+ *  rendered spikes/gaps where the line oscillates around zero). */
+const RS_ABOVE = "#FF1493"
+const RS_BELOW = "#228B22"
+const RS_ABOVE_FILL = (a: number) => `rgba(255,20,147,${a})`
+const RS_BELOW_FILL = (a: number) => `rgba(34,139,34,${a})`
 
 /** Convert a Lightweight Charts `Time` value to a `YYYY-MM-DD` string. */
 function timeToDateString(t: Time | null): string | null {
@@ -91,7 +94,7 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   let candleSeries: ReturnType<typeof chart.addSeries> | null = null
   let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
   // RS-pane series for the crosshair tooltip, labeled with the index name.
-  let rsSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
+  let rsSeriesMap: { label: string; series: ReturnType<typeof chart.addSeries> }[] = []
   // Benchmark name label for the RS pane ("沪深300"): the pane has no title
   // API, so it is an HTML overlay pinned to the pane's top-left.
   let rsLabel: HTMLDivElement | null = null
@@ -214,10 +217,14 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       }
     }
     let rsHtml = ""
-    for (const { label, color: rsColor, series } of rsSeriesMap) {
-      const rsData = param.seriesData.get(series) as { value?: number } | undefined
-      if (rsData?.value != null) {
-        rsHtml += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${rsColor};margin-right:4px;vertical-align:middle;"></span><span style="color:${rsColor}">${label}</span> <b>${rsData.value.toFixed(2)}</b></div>`
+    for (const { label, series } of rsSeriesMap) {
+      const data = param.seriesData.get(series) as { value?: number } | undefined
+      const value = data?.value
+      if (value != null) {
+        // Row color mirrors the sign colors the line itself wears above /
+        // below the zero baseline (red = above its annual norm vs the index).
+        const rsColor = value > 0 ? RS_ABOVE : RS_BELOW
+        rsHtml += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${rsColor};margin-right:4px;vertical-align:middle;"></span><span style="color:${rsColor}">${label}</span> <b>${value.toFixed(2)}</b></div>`
       }
     }
     tooltip.innerHTML =
@@ -414,38 +421,42 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
         )
         signalSeries.setData(lineData(signal))
       } else if (panel === "rs" && payload.indicator_map.rs) {
-        // Relative-strength pane: one RS line per benchmark against a dashed
-        // zero baseline. The pane's corner label (see positionRsLabel) and
-        // the tooltip rows carry the benchmark name.
+        // Relative-strength pane: a BaselineSeries per benchmark — the line
+        // is sign-colored above/below the zero base and each side fades a
+        // subtle fill toward it, so above/below reads without tracing the
+        // axis; the solid zero rule stays the precise reference. The pane's
+        // corner label and tooltip rows carry the index name.
         let first = true
-        let rsIdx = 0
         payload.indicator_map.rs.forEach((col) => {
           const code = col.replace(/^rs_/, "")
           const name = payload.rs_benchmark_names?.[col] ?? code
-          const color = RS_COLORS[rsIdx % RS_COLORS.length]
-          const rsSeries = chart.addSeries(
-            LineSeries,
+          const series = chart.addSeries(
+            BaselineSeries,
             {
-              lineWidth: 1,
-              color,
+              baseValue: { type: "price", price: 0 },
+              topLineColor: RS_ABOVE,
+              topFillColor1: RS_ABOVE_FILL(0.12),
+              topFillColor2: RS_ABOVE_FILL(0.04),
+              bottomLineColor: RS_BELOW,
+              bottomFillColor1: RS_BELOW_FILL(0.04),
+              bottomFillColor2: RS_BELOW_FILL(0.12),
               priceLineVisible: false,
               priceScaleId: "left",
             },
             paneIndex,
           )
-          rsSeries.setData(lineData(col))
+          series.setData(lineData(col))
           if (first) {
-            rsSeries.createPriceLine({
+            series.createPriceLine({
               price: 0,
-              color: "#9CA3AF",
-              lineWidth: 1,
-              lineStyle: LineStyle.Dashed,
+              color: "#374151",
+              lineWidth: 2,
+              lineStyle: LineStyle.Solid,
               axisLabelVisible: true,
             })
             first = false
           }
-          rsSeriesMap.push({ label: `RS·${name}`, color, series: rsSeries })
-          rsIdx++
+          rsSeriesMap.push({ label: `RS·${name}`, series })
         })
       }
     })
