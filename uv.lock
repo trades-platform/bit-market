@@ -82,7 +82,7 @@ wheels = [
 [[package]]
 name = "baidu-finance"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/baidu-finance.git#1371e2316ecabe9a6db37484f6b2633a8a8fc69d" }
+source = { git = "ssh://git@github.com/trades-platform/baidu-finance.git#edd31bfbfe5f7049318a702c64695565c07f278b" }
 dependencies = [
     { name = "pandas", marker = "sys_platform == 'linux'" },
     { name = "requests", marker = "sys_platform == 'linux'" },
