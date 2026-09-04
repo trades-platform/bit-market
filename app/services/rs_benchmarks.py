@@ -13,12 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.rs_benchmark import RsBenchmark
 
-#: The nine benchmark indices relative strength is measured against, in
+#: The ten benchmark indices relative strength is measured against, in
 #: display order. Codes are the exchange codes the ``cn_index`` market
 #: resolves: Shanghai indices are ``000xxx``, Shenzhen ``399xxx``, and CSI
-#: (中证指数公司) published ones like 中证2000 are ``932xxx``. All nine codes
+#: (中证指数公司) published ones like 中证2000 are ``932xxx``. All ten codes
 #: verified fetchable under ``market="cn_index"`` (smoke-tested 2026-08-30,
-#: incl. 932000 中证2000), so no name-fallback is needed.
+#: incl. 932000 中证2000), so no name-fallback is needed. 北证50 (899050)
+#: lives in tickflow's separate CN_Index_BJ universe, which core-data
+#: resolves since 236bb0e; tdx doesn't serve it and eastmoney is the only
+#: free fallback.
 DEFAULT_BENCHMARKS: tuple[tuple[str, str, int], ...] = (
     ("000300", "沪深300", 10),
     ("000905", "中证500", 20),
@@ -29,6 +32,7 @@ DEFAULT_BENCHMARKS: tuple[tuple[str, str, int], ...] = (
     ("399673", "创业50", 70),
     ("000680", "科创综指", 80),
     ("399102", "创业板综", 90),
+    ("899050", "北证50", 100),
 )
 
 

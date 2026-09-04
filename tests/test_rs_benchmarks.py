@@ -20,15 +20,15 @@ async def _setup():
         await db.commit()
 
 
-async def test_seed_creates_the_nine_benchmarks():
+async def test_seed_creates_the_ten_benchmarks():
     from app.core.database import async_session
 
     async with async_session() as db:
         added = await seed_rs_benchmarks(db)
-    assert added == 9
+    assert added == 10
     async with async_session() as db:
         rows = (await db.execute(select(RsBenchmark))).scalars().all()
-    assert len(rows) == 9
+    assert len(rows) == 10
     by_code = {r.code: r for r in rows}
     assert by_code["000300"].name == "沪深300"
     assert by_code["932000"].name == "中证2000"
@@ -44,12 +44,12 @@ async def test_seed_is_idempotent():
     from app.core.database import async_session
 
     async with async_session() as db:
-        assert await seed_rs_benchmarks(db) == 9
+        assert await seed_rs_benchmarks(db) == 10
     async with async_session() as db:
         assert await seed_rs_benchmarks(db) == 0
     async with async_session() as db:
         rows = (await db.execute(select(RsBenchmark))).scalars().all()
-    assert len(rows) == 9
+    assert len(rows) == 10
 
 
 async def test_seed_never_overwrites_user_modifications():

@@ -106,18 +106,18 @@ async def test_explicit_benchmarks_are_served_without_touching_the_mapping():
 async def test_default_resolution_materializes_and_uses_first_by_sort():
     assert resolve_benchmarks("600519", []) == ["000300"]
     rows = await _mapping_rows()
-    assert len(rows) == 9
+    assert len(rows) == 10
     assert ("000300", 1) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
     # Second resolution creates nothing new and stays on the default.
     assert resolve_benchmarks("600519", []) == ["000300"]
-    assert len(await _mapping_rows()) == 9
+    assert len(await _mapping_rows()) == 10
 
 
 async def test_etf_resolution_materializes_under_etf_type():
     assert resolve_benchmarks("510300", [], market="cn_etf") == ["000300"]
     rows = await _mapping_rows()
-    assert len(rows) == 9  # typed 'etf', separate from cn_stock rows
+    assert len(rows) == 10  # typed 'etf', separate from cn_stock rows
     assert sum(1 for _c, flag in rows if flag) == 1
 
 

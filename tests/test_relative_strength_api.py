@@ -63,7 +63,7 @@ def test_benchmarks_endpoint_lists_catalogue_in_order():
     items = resp.json()
     assert [i["code"] for i in items] == [
         "000300", "000905", "000852", "932000", "000985",
-        "000688", "399673", "000680", "399102",
+        "000688", "399673", "000680", "399102", "899050",
     ]
     assert items[0]["name"] == "沪深300" and items[0]["enabled"] is True
 
@@ -86,7 +86,7 @@ def test_mapping_read_is_empty_and_non_materializing():
     listed = client.get(
         "/api/v1/relative-strength/cn_stock/600519", headers=auth_headers()
     ).json()
-    assert len(listed) == 9
+    assert len(listed) == 10
     assert sum(1 for i in listed if i["is_default"]) == 1
 
 
