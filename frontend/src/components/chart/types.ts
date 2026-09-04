@@ -95,6 +95,13 @@ export interface ChartRenderer {
   highlightRange(from: string, to: string): void
   resize(): void
   dispose(): void
+  /** Feed the RS pane's benchmark picker (options + the stock's persisted
+   *  default). Optional and lightweight-only: the catalogue arrives after
+   *  the renderer mounts, hence a setter rather than construction options. */
+  setRsOptions?(catalogue: {
+    options: { code: string; name: string }[]
+    persistedDefault: string | null
+  }): void
 }
 
 /** Normalise an ISO timestamp (or date) to a `YYYY-MM-DD` string. */

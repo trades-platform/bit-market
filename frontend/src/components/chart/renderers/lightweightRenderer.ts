@@ -95,9 +95,16 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
   let maSeriesMap: { label: string; color: string; series: ReturnType<typeof chart.addSeries> }[] = []
   // RS-pane series for the crosshair tooltip, labeled with the index name.
   let rsSeriesMap: { label: string; series: ReturnType<typeof chart.addSeries> }[] = []
-  // Benchmark name label for the RS pane ("沪深300"): the pane has no title
-  // API, so it is an HTML overlay pinned to the pane's top-left.
+  // RS pane corner host: a benchmark picker (select + save) pinned to the
+  // pane's top-left — the pane has no title API, so it is an HTML overlay.
   let rsLabel: HTMLDivElement | null = null
+  // Late-bound picker data: the catalogue arrives after the renderer mounts,
+  // so setRsOptions stores it and the picker builds once both it and an RS
+  // payload exist.
+  let rsCatalogue: {
+    options: { code: string; name: string }[]
+    persistedDefault: string | null
+  } | null = null
   let lastPayload: ChartPayload | null = null
   // Maps each bar's Time to the prior bar's close (前收盘价), so the crosshair
   // tooltip reports the day's change vs. the previous close rather than the
@@ -472,10 +479,11 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       }
     }
 
-    // Benchmark name ("沪深300"), pinned to the RS pane's own top-left — the
-    // label names the index the pane's RS line is based on. Pane heights are
-    // only final after the layout flush, so positioning is deferred a frame
-    // (see positionRsLabel) instead of reading possibly-stale getHeight()s.
+    // RS pane picker host ("[沪深300 ▾] [存]"), pinned to the pane's own
+    // top-left. Pane heights are only final after the layout flush, so
+    // positioning is deferred a frame (see positionRsLabel) instead of
+    // reading possibly-stale getHeight()s. Without a catalogue the host
+    // degrades to the plain index-name label.
     if (rsLabel) {
       rsLabel.remove()
       rsLabel = null
@@ -483,10 +491,49 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     if (payload.indicator_map.rs?.length) {
       const rsKey =
         payload.indicator_map.rs.find((k) => k.startsWith("rs_")) ?? ""
+      const current = rsKey.replace(/^rs_/, "")
       rsLabel = document.createElement("div")
       rsLabel.style.cssText =
-        "position:absolute;left:46px;font-size:11px;font-weight:500;color:#6B7280;background:rgba(255,255,255,0.8);padding:1px 4px;border-radius:3px;pointer-events:none;z-index:4;"
-      rsLabel.textContent = payload.rs_benchmark_names?.[rsKey] ?? ""
+        "position:absolute;left:46px;font-size:11px;font-weight:500;color:#6B7280;background:rgba(255,255,255,0.8);padding:1px 4px;border-radius:3px;z-index:4;pointer-events:none;"
+      if (rsCatalogue?.options.length) {
+        const select = document.createElement("select")
+        select.style.cssText =
+          "font-size:11px;color:#374151;border:1px solid #D1D5DB;border-radius:3px;padding:0 2px;background:transparent;max-width:9em;pointer-events:auto;"
+        for (const opt of rsCatalogue.options) {
+          const o = document.createElement("option")
+          o.value = opt.code
+          o.textContent = opt.name
+          o.selected = opt.code === current
+          select.appendChild(o)
+        }
+        select.addEventListener("change", () => {
+          el.dispatchEvent(
+            new CustomEvent("rs-benchmark-change", {
+              detail: select.value,
+              bubbles: true,
+            }),
+          )
+        })
+        rsLabel.appendChild(select)
+        const save = document.createElement("button")
+        save.type = "button"
+        save.textContent = "存"
+        save.title = "设为该股票的默认基准"
+        save.style.cssText =
+          "font-size:11px;color:#fff;background:#2563EB;border:none;border-radius:3px;padding:0 4px;margin-left:3px;cursor:pointer;pointer-events:auto;"
+        save.disabled = current === rsCatalogue.persistedDefault
+        save.addEventListener("click", () => {
+          el.dispatchEvent(
+            new CustomEvent("rs-default-set", {
+              detail: select.value,
+              bubbles: true,
+            }),
+          )
+        })
+        rsLabel.appendChild(save)
+      } else {
+        rsLabel.textContent = payload.rs_benchmark_names?.[rsKey] ?? current
+      }
       el.appendChild(rsLabel)
       requestAnimationFrame(positionRsLabel)
     }
@@ -841,5 +888,23 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
     chart.remove()
   }
 
-  return { render, onVisibleRangeChange, highlightRange, resize, dispose }
+  function setRsOptions(catalogue: {
+    options: { code: string; name: string }[]
+    persistedDefault: string | null
+  }): void {
+    rsCatalogue = catalogue
+    // The catalogue typically arrives after the first render; rebuild so the
+    // plain-name label is replaced by the picker without waiting for the
+    // next payload.
+    if (lastPayload) render(lastPayload)
+  }
+
+  return {
+    render,
+    onVisibleRangeChange,
+    highlightRange,
+    resize,
+    dispose,
+    setRsOptions,
+  }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import KLineChart from "../components/chart/KLineChart.vue"
 import IndicatorControls from "../components/chart/IndicatorControls.vue"
 import type { VisibleRange, RangeStats } from "../components/chart/types"
@@ -16,7 +16,10 @@ import { toDateString } from "../components/chart/types"
 const SYMBOL = "588000"
 const SYMBOL_TYPE = "cn_stock"
 
-const { config, payload, loading, error, load } = useKline(SYMBOL)
+// View-scoped temporary benchmark switch (pane picker); falls back to the
+// stock's persisted default whenever null.
+const rsOverride = ref<string | null>(null)
+const { config, payload, loading, error, load } = useKline(SYMBOL, "1d", "-1y", rsOverride)
 const showImage = ref(false)
 
 const settingsOpen = ref(false)
@@ -49,6 +52,20 @@ async function onSetDefault(code: string): Promise<void> {
     // Non-persistent default is a degradation, not a failure of the chart.
   }
 }
+
+// Pane picker data for the renderer (drives options + the save button's
+// disabled state); persistedDefault drives that state, so it must be
+// reactive rather than captured once.
+const rsCatalogue = computed(() => ({
+  options: rsBenchmarks.value.map((b) => ({ code: b.code, name: b.name })),
+  persistedDefault: rsDefault.value,
+}))
+
+function onRsBenchmarkChange(code: string): void {
+  rsOverride.value = code
+}
+
+watch(rsOverride, () => load())
 
 function computeRangeStats(from: string, to: string): RangeStats | null {
   if (!payload.value) return null
@@ -144,12 +161,7 @@ onBeforeUnmount(() => document.removeEventListener("click", onDocClick))
             v-if="settingsOpen"
             class="absolute left-0 mt-2 max-h-[28rem] w-72 space-y-4 overflow-y-auto rounded-lg border border-gray-200 bg-white p-4 shadow-lg"
           >
-            <IndicatorControls
-              :config="config"
-              :benchmarks="rsBenchmarks"
-              :default-benchmark="rsDefault ?? undefined"
-              @set-default="onSetDefault"
-            />
+            <IndicatorControls :config="config" />
           </div>
         </div>
 
@@ -162,7 +174,10 @@ onBeforeUnmount(() => document.removeEventListener("click", onDocClick))
         <KLineChart
           v-else
           :payload="payload"
+          :rs-catalogue="rsCatalogue"
           @visible-range-change="onRangeSelect"
+          @rs-benchmark-change="onRsBenchmarkChange"
+          @rs-default-set="onSetDefault"
         />
       </div>
     </div>

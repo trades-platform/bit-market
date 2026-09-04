@@ -120,10 +120,25 @@ const { intervals: selected, config } = storeToRefs(prefs)
 // shared prefs last stored).
 const rsBenchmarks = ref<RsBenchmarkItem[]>([])
 const rsDefault = ref<string | null>(null)
+// View-scoped temporary benchmark switch (pane picker): merged into every
+// interval's request as an explicit benchmark list; resets on symbol change.
+const rsOverride = ref<string | null>(null)
+const rsCatalogue = computed(() => ({
+  options: rsBenchmarks.value.map((b) => ({ code: b.code, name: b.name })),
+  persistedDefault: rsDefault.value,
+}))
 
 function rsType(): InstrumentType | null {
-  // The default-benchmark endpoints serve CN-listed instruments only.
-  return props.type === "cn_stock" || props.type === "etf" ? props.type : null
+  // Derive the mapping type from the REQUEST's market, exactly as the
+  // backend does (market "cn_etf" → etf rows; anything else CN → cn_stock
+  // rows). props.type disagrees with that for ETFs (callers pass market=""
+  // for non-futures, which the request layer drops → cn_stock rows), and a
+  // default saved under a different row type than the one the chart
+  // resolves never takes effect.
+  const market = props.market || null
+  if (market === "cn_etf") return "etf"
+  if (market == null || market === "cn_stock") return "cn_stock"
+  return null
 }
 
 async function loadRsContext(): Promise<void> {
@@ -151,6 +166,12 @@ async function onSetDefault(code: string): Promise<void> {
   } catch {
     // A non-persistent default degrades the affordance, not the chart.
   }
+}
+
+function onRsBenchmarkChange(code: string): void {
+  rsOverride.value = code
+  // Every interval re-requests so all RS panes re-render against the pick.
+  loadAll()
 }
 const showSettings = ref(false)
 // On phones the interval / settings controls collapse into a second toolbar
@@ -196,11 +217,25 @@ function toggleInterval(iv: IntervalDef) {
   }
 }
 
+// Request epoch: rapid benchmark/symbol switches fire overlapping loadAll()s;
+// only responses from the newest batch may write their payload (a slow earlier
+// response would otherwise overwrite the chart with a stale benchmark). The
+// epoch is bumped once per batch in loadAll and only read here — a
+// per-interval increment makes sibling requests in the same batch drop each
+// other's responses, blanking every chart but the last selected interval.
+let requestEpoch = 0
+
 async function loadInterval(iv: IntervalDef) {
+  const seq = requestEpoch
   loadingKeys.value.push(iv.value)
   delete errors.value[iv.value]
   try {
-    payloads.value[iv.value] = await getKlinePayload(props.symbol, config.value, iv.value, iv.start, props.market)
+    const requestConfig = rsOverride.value
+      ? { ...config.value, rs: { ...config.value.rs, benchmarks: [rsOverride.value] } }
+      : config.value
+    const payload = await getKlinePayload(props.symbol, requestConfig, iv.value, iv.start, props.market)
+    if (seq !== requestEpoch) return
+    payloads.value[iv.value] = payload
   } catch {
     errors.value[iv.value] = "加载失败"
   } finally {
@@ -209,6 +244,9 @@ async function loadInterval(iv: IntervalDef) {
 }
 
 async function loadAll() {
+  // New batch → new epoch: in-flight responses from the previous batch are
+  // dropped when they land (see requestEpoch above).
+  requestEpoch++
   await Promise.all(selectedIntervals.value.map(loadInterval))
 }
 
@@ -255,6 +293,7 @@ watch(() => props.overlayOpen, (overlay) => {
 // Initial load
 watch(() => props.symbol, (_next, _prev) => {
   payloads.value = {}
+  rsOverride.value = null
   loadRsContext()
   // Safety: never let the group popover carry over to a new symbol. If it were
   // left open (e.g. the host reuses this instance without a :key remount), its
@@ -419,6 +458,9 @@ watch(() => props.symbol, (_next, _prev) => {
             v-else
             :payload="payloads[iv.value] ?? null"
             :height="chartHeight"
+            :rs-catalogue="rsCatalogue"
+            @rs-benchmark-change="onRsBenchmarkChange"
+            @rs-default-set="onSetDefault"
           />
         </div>
       </div>
@@ -437,12 +479,7 @@ watch(() => props.symbol, (_next, _prev) => {
           <button type="button" class="text-gray-400 hover:text-gray-600" @click="showSettings = false">✕</button>
         </div>
 
-        <IndicatorControls
-          :config="config"
-          :benchmarks="rsBenchmarks"
-          :default-benchmark="rsDefault ?? undefined"
-          @set-default="onSetDefault"
-        />
+        <IndicatorControls :config="config" />
 
         <!-- Reset preferences -->
         <button

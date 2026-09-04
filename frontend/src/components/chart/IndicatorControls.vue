@@ -1,46 +1,14 @@
 <script setup lang="ts">
-import { ref, watch } from "vue"
 import type { IndicatorConfig } from "./types"
-import type { RsBenchmarkItem } from "../../api/relativeStrength"
 
 // `config` is the shared reactive object owned by `useKline`. Editing its nested
 // fields here flows back through the composable's deep watcher (shared reactive
 // state pattern), keeping this control panel purely presentational otherwise.
-const props = defineProps<{
-  config: IndicatorConfig
-  /** Catalogue entries for the RS benchmark multi-select. */
-  benchmarks?: RsBenchmarkItem[]
-  /** The stock's current persisted default benchmark code, if any. */
-  defaultBenchmark?: string
-}>()
-
-const emit = defineEmits<{
-  /** Persist a new default benchmark for the viewed stock. */
-  (e: "set-default", code: string): void
-}>()
-
-// Local draft for the default picker; follows the prop until the user edits.
-const defaultDraft = ref(props.defaultBenchmark ?? "")
-watch(
-  () => props.defaultBenchmark,
-  (code) => {
-    defaultDraft.value = code ?? ""
-  },
-)
+defineProps<{ config: IndicatorConfig }>()
 </script>
 
 <template>
   <div class="space-y-4 text-sm">
-    <div class="flex items-center gap-2">
-      <input
-        id="vol-toggle"
-        v-model="config.volume"
-        type="checkbox"
-        class="h-4 w-4"
-      />
-      <label for="vol-toggle" class="font-medium text-gray-700">成交量</label>
-    </div>
-
     <div class="space-y-2">
       <p class="font-medium text-gray-700">均线 MA</p>
       <div
@@ -58,6 +26,16 @@ watch(
         />
         <input v-model="ma.color" type="color" class="h-6 w-8 rounded border" />
       </div>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <input
+        id="vol-toggle"
+        v-model="config.volume"
+        type="checkbox"
+        class="h-4 w-4"
+      />
+      <label for="vol-toggle" class="font-medium text-gray-700">成交量</label>
     </div>
 
     <div class="space-y-2">
@@ -128,27 +106,6 @@ watch(
           class="h-4 w-4"
         />
         <label for="rs-toggle" class="font-medium text-gray-700">相对强度 RS</label>
-      </div>
-      <div v-if="config.rs.enabled" class="space-y-2 pl-6">
-        <p class="text-xs text-gray-400">窗口 = 一年(自动：日260/周52/月12)。RS 按该股票的默认基准计算。</p>
-        <div v-if="benchmarks?.length" class="flex items-center gap-2">
-          <select
-            v-model="defaultDraft"
-            class="flex-1 rounded border border-gray-300 px-1 py-0.5 text-xs"
-          >
-            <option v-for="b in benchmarks.filter((x) => x.enabled)" :key="b.code" :value="b.code">
-              {{ b.name }}{{ b.code === defaultBenchmark ? "（当前默认）" : "" }}
-            </option>
-          </select>
-          <button
-            type="button"
-            class="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            :disabled="!defaultDraft || defaultDraft === defaultBenchmark"
-            @click="emit('set-default', defaultDraft)"
-          >
-            设为默认
-          </button>
-        </div>
       </div>
     </div>
   </div>
