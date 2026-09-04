@@ -2,9 +2,9 @@
 
 Called from the (synchronous, threadpool-run) chart payload endpoints, this
 service resolves which benchmarks a stock's RS runs against, deep-fetches the
-stock's and benchmarks' daily bars, computes the RS series, and splices it
-onto the payload's own dates as ``rs_{benchmark_code}`` indicator series
-under the ``rs`` sub-panel.
+stock's and benchmarks' bars at the chart's interval, computes the RS series,
+and splices it onto the payload's own dates as ``rs_{benchmark_code}``
+indicator series under the ``rs`` sub-panel.
 
 Two implementation notes that shape the shape of this module:
 
@@ -14,16 +14,17 @@ Two implementation notes that shape the shape of this module:
   lazy materialization are therefore done over a short-lived ``sqlite3``
   connection (WAL-compatible, one per call). The admin PUT/GET endpoints use
   the normal async ORM — SQLite itself is the consistency arbiter.
-* **Deep fetch.** The chart's visible daily range defaults to one year
-  (~250 bars) — *shorter* than the 260-bar RS window — so the computation
-  fetches with a start deep enough to fill the SMA window behind the view
-  (window + visible-span + calendar slack), then splices onto the payload's
-  dates. A shallower history simply leaves warmup nulls at the left edge,
-  never wrong values.
+* **Deep fetch.** The chart's visible range is typically *shorter* than the
+  RS window (a one-year daily view vs the 260-bar annual norm; a five-day 1m
+  view vs the 1200-bar weekly norm), so the computation fetches with a start
+  deep enough to fill the SMA window behind the view (window + visible-span
+  + calendar slack), then splices onto the payload's dates. A shallower
+  history simply leaves warmup nulls at the left edge, never wrong values.
 """
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 import threading
@@ -46,17 +47,38 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 _DAILY = "1d"
-#: Intervals RS is offered on. Intraday is excluded by meaning, not by
-# ability: a 260-bar window on 5-minute bars spans days, so the "own annual
-# norm" semantics — the whole point of the book's RS line — cannot exist.
-_SUPPORTED_INTERVALS = frozenset({_DAILY, "1w", "1M"})
-#: Annual-equivalent SMA window per interval: the book's 52-week norm.
-_DEFAULT_WINDOW = {_DAILY: 260, "1w": 52, "1M": 12}
+#: Bars of each intraday interval per A-share trading day (four-hour
+#: session). Calibrated against tickflow's actual bucketing (000300,
+#: 2026-09-04): the 2h interval buckets by session half — one bar ending
+#: 11:30, one ending 15:00 — not by clock hours.
+_BARS_PER_DAY = {"1m": 240, "5m": 48, "15m": 16, "30m": 8, "60m": 4, "2h": 2}
+#: The intraday norm ladder, in trading days: the norm matches the timescale
+#: of the decisions made on that interval — a weekly-timescale norm on 1m up
+#: to a half-year norm on 2h. Deliberately NOT the daily family's annual
+#: norm: a year of minute bars is unfetchable, and a five-day view under an
+#: annual norm is a line with no in-view structure. The families are
+#: semantically distinct and their values are not comparable across
+#: intervals.
+_INTRADAY_NORM_DAYS = {"1m": 5, "5m": 10, "15m": 21, "30m": 42, "60m": 63, "2h": 126}
+#: Intervals RS is offered on: the daily family keeps the book's annual
+#: norm, intraday runs the ladder above.
+_SUPPORTED_INTERVALS = frozenset({_DAILY, "1w", "1M", *_INTRADAY_NORM_DAYS})
+#: Default SMA window per interval, in bars of that interval: the book's
+#: 52-week norm for the daily family, the ladder converted to bars for
+#: intraday.
+_DEFAULT_WINDOW = {_DAILY: 260, "1w": 52, "1M": 12} | {
+    iv: days * _BARS_PER_DAY[iv] for iv, days in _INTRADAY_NORM_DAYS.items()
+}
 #: Deep-fetch sizing per interval: how many calendar days a bar spans
-# (weekends/holidays slack, the screening pipeline's convention). The fetch
-# start is anchored to the payload's earliest visible date minus one window,
-# so RS covers whatever range the chart asks for — not a fixed lookback.
-_DAYS_PER_BAR = {_DAILY: 2.0, "1w": 8.0, "1M": 35.0}
+#: (weekends/holidays slack, the screening pipeline's convention). The fetch
+#: start is anchored to the payload's earliest visible date minus one window,
+#: so RS covers whatever range the chart asks for — not a fixed lookback.
+#: Intraday bars are sub-day: one trading day spans ~1.5 calendar days
+#: (365/243), so a ladder window of N trading days anchors N × 1.5 days
+#: behind the view.
+_DAYS_PER_BAR = {_DAILY: 2.0, "1w": 8.0, "1M": 35.0} | {
+    iv: 1.5 / _BARS_PER_DAY[iv] for iv in _BARS_PER_DAY
+}
 _CN_STOCK_TYPE = "cn_stock"
 _ETF_TYPE = "etf"
 #: The payload ``market`` values RS serves: A-share equities and CN ETFs
@@ -69,8 +91,9 @@ _CN_EQUITY_CODE = re.compile(r"^\d{6}$")
 
 #: Short-TTL in-process frame memo. Benchmark bars are independent of the
 #: charted symbol, so every chart open would otherwise re-request the same
-#: 沪深300 frame; a 10-minute-old frame is indistinguishable on an
-#: annual-norm indicator. Lock-protected (chart endpoints run in the
+#: 沪深300 frame; a 10-minute-old frame is indistinguishable on a
+#: norm-relative indicator (annual norm on the daily family, days-scale on
+#: intraday). Lock-protected (chart endpoints run in the
 #: threadpool) and bounded (oldest entry evicted).
 _FRAME_TTL_SECONDS = 600
 _FRAME_CACHE_MAX = 64
@@ -100,7 +123,8 @@ def _cached_frame(
 
 def effective_window(interval: str, window: int) -> int:
     """The SMA window in *interval* bars: an explicit value, or the
-    annual-equivalent default for the interval."""
+    interval's default — annual-equivalent on the daily family, the
+    trading-day ladder converted to bars on intraday."""
     return int(window) if window and int(window) > 0 else _DEFAULT_WINDOW[interval]
 
 
@@ -219,7 +243,19 @@ def _fetch_start(interval: str, window: int, payload_dates: list[str]) -> dateti
     a tight bound.
     """
     earliest = pd.to_datetime(payload_dates).min()
-    return earliest - timedelta(days=int(window * _DAYS_PER_BAR[interval]))
+    # Ceil, not int(): the window of days is a fetch-depth floor, and the
+    # intraday multipliers make the product fractional (a 1m window is 7.5
+    # calendar days) — truncating would shave up to a day off the floor. The
+    # daily family's products are already integral, so this changes only
+    # intraday anchoring.
+    anchor = earliest - timedelta(days=math.ceil(window * _DAYS_PER_BAR[interval]))
+    # Floor to midnight: the frame memo keys benchmark fetches by the
+    # anchor's calendar date, and intraday views anchor at bar timestamps
+    # (09:35, 14:50…) — without flooring, two same-day requests with
+    # different anchors can share a cache entry whose frame starts most of a
+    # session late for one of them. Midnight anchors make the date key exact
+    # and the fetch a little deeper, never shallower.
+    return anchor.normalize()
 
 
 def compute_rs_series(
@@ -232,11 +268,12 @@ def compute_rs_series(
 ) -> dict[str, list[float | None]]:
     """RS series per benchmark, spliced onto *payload_dates*.
 
-    The pair's bars are fetched at *interval* (``1d``/``1w``/``1M``) so the
-    window's "annual norm" semantics match the chart's timeframe. Each
-    benchmark is fetched independently and fails soft: an unreachable index
-    is skipped with a warning, never failing the chart. The stock frame is
-    fetched once; if it cannot be fetched there is nothing to compute.
+    The pair's bars are fetched at *interval* (the daily family or an
+    intraday ladder interval) so the window's norm matches the chart's
+    timeframe. Each benchmark is fetched independently and fails soft: an
+    unreachable index is skipped with a warning, never failing the chart.
+    The stock frame is fetched once; if it cannot be fetched there is
+    nothing to compute.
     """
     start = _fetch_start(interval, window, payload_dates)
     dates_idx = pd.to_datetime(payload_dates)
@@ -307,10 +344,11 @@ def attach_rs(
 ) -> None:
     """Attach RS series to *payload* in place; a no-op when out of domain.
 
-    Gates: RS is offered on daily, weekly and monthly intervals for A-share
-    equity symbols (intraday has no annual-norm semantics). Any unexpected
-    failure inside degrades to "no RS series" with a warning — the chart
-    itself must never fail because of RS.
+    Gates: RS is offered for A-share equity symbols on the daily family
+    (annual norm) and the six intraday intervals (the interval-matched norm
+    ladder — a distinct semantic family whose values are not comparable with
+    the daily family's). Any unexpected failure inside degrades to "no RS
+    series" with a warning — the chart itself must never fail because of RS.
     """
     if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_cn_equity(symbol, market):
         return

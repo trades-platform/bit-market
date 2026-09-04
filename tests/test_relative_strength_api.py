@@ -199,13 +199,29 @@ def test_payload_without_rs_is_shape_unchanged(monkeypatch):
     assert body["indicators"] == {} and body["sub_panels"] == []
 
 
-def test_payload_non_daily_degrades_gracefully(monkeypatch):
+def test_payload_intraday_carries_rs(monkeypatch):
+    # 5m is a ladder interval now: an explicit small window computes and the
+    # rs sub-panel is wired.
     stock = _frame([10 + i for i in range(30)])
     _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
     resp = client.post(
         "/api/v1/market/kline/600519/payload",
         params={"interval": "5m"},
         json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "rs" in resp.json()["sub_panels"]
+
+
+def test_payload_intraday_unfillable_window_degrades_gracefully(monkeypatch):
+    # 5m's ladder default is 480 bars; a pair history that can never fill it
+    # is dropped by the depth guard — valid payload, no rs series, no error.
+    stock = _frame([10 + i for i in range(30)])
+    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
+    resp = client.post(
+        "/api/v1/market/kline/600519/payload",
+        params={"interval": "5m"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 0}, "volume": False},
     )
     assert resp.status_code == 200, resp.text
     assert "rs" not in resp.json()["sub_panels"]

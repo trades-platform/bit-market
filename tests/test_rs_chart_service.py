@@ -17,8 +17,8 @@ from app.services.kline.relative_strength import (
 from app.services.rs_benchmarks import seed_rs_benchmarks
 
 
-def _frame(closes: list[float], start: str = "2024-01-01") -> pd.DataFrame:
-    idx = pd.date_range(start, periods=len(closes), freq="D")
+def _frame(closes: list[float], start: str = "2024-01-01", freq: str = "D") -> pd.DataFrame:
+    idx = pd.date_range(start, periods=len(closes), freq=freq)
     series = pd.Series(closes, index=idx, dtype=float)
     return pd.DataFrame(
         {
@@ -269,7 +269,9 @@ def test_attach_gates_interval_domain_and_flag(monkeypatch):
     )
     dates = [d.strftime("%Y-%m-%d") for d in stock.index[-5:]]
 
-    for interval, market in (("5m", None), ("1d", "hk_stock"), ("1d", "cn_index")):
+    # "3m" is outside the supported set (the six ladder intervals plus the
+    # daily family all attach now); the market gates are unchanged.
+    for interval, market in (("3m", None), ("1d", "hk_stock"), ("1d", "cn_index")):
         payload = _payload(dates)
         attach_rs(payload, "600519", interval, market, RsConfig(enabled=True))
         assert payload.indicators == {} and "rs" not in payload.sub_panels
@@ -305,6 +307,15 @@ def test_effective_window_resolves_annual_equivalent():
     assert effective_window("1M", 0) == 12
     assert effective_window("1w", 30) == 30  # explicit override wins
     assert effective_window("1d", 120) == 120
+    # The intraday norm ladder: N trading days converted to bars of the
+    # chart's own interval (bars/day 240/48/16/8/4/2 for days 5/10/21/42/63/126).
+    assert effective_window("1m", 0) == 1200
+    assert effective_window("5m", 0) == 480
+    assert effective_window("15m", 0) == 336
+    assert effective_window("30m", 0) == 336
+    assert effective_window("60m", 0) == 252
+    assert effective_window("2h", 0) == 252
+    assert effective_window("15m", 30) == 30  # explicit override wins
 
 
 def test_weekly_attach_fetches_weekly_bars(monkeypatch):
@@ -334,14 +345,76 @@ def test_weekly_attach_fetches_weekly_bars(monkeypatch):
     assert payload.indicators["rs_000300"][-1] is not None
 
 
-def test_monthly_attach_gates_intraday_out(monkeypatch):
+def test_monthly_and_intraday_attach_at_their_own_intervals(monkeypatch):
+    class _FreqFetch(_FakeFetch):
+        def __init__(self, frames):
+            super().__init__(frames)
+            self.freqs: dict[str, str] = {}
+
+        def __call__(self, code, freq, market=None, start=None, **_):
+            self.freqs[code] = freq
+            return super().__call__(code, freq, market=market, start=start)
+
     bench = _frame([100.0] * 30)
     stock = _frame([10 + i for i in range(30)])
-    monkeypatch.setattr(rs_module, "get_kline", _FakeFetch({"000300": bench, "600519": stock}))
+    fake = _FreqFetch({"000300": bench, "600519": stock})
+    monkeypatch.setattr(rs_module, "get_kline", fake)
+
     dates = [d.strftime("%Y-%m-%d") for d in stock.index[-5:]]
     payload = _payload(dates)
-    attach_rs(payload, "600519", "1M", None, RsConfig(enabled=True, benchmarks=["000300"]))
+    attach_rs(payload, "600519", "1M", None, RsConfig(enabled=True, benchmarks=["000300"], window=3))
     assert "rs" in payload.sub_panels
+
+    # 30m attaches too (the intraday ladder), fetching at its own interval.
     payload2 = _payload(dates)
-    attach_rs(payload2, "600519", "30m", None, RsConfig(enabled=True, benchmarks=["000300"]))
-    assert "rs" not in payload2.sub_panels
+    attach_rs(payload2, "600519", "30m", None, RsConfig(enabled=True, benchmarks=["000300"], window=3))
+    assert "rs" in payload2.sub_panels
+    assert fake.freqs["000300"] == "30m" and fake.freqs["600519"] == "30m"
+
+
+def test_intraday_default_ladder_window_fills_across_the_view(monkeypatch):
+    # window=0 on 15m resolves to the 336-bar ladder default: with 350 bars
+    # of history the SMA is filled before the view starts, so the visible
+    # bars are all non-null — the deep fetch anchors a window behind the view.
+    bench = _frame([100.0] * 350, start="2026-07-01 09:45", freq="15min")
+    stock = _frame([10 + i for i in range(350)], start="2026-07-01 09:45", freq="15min")
+    monkeypatch.setattr(
+        rs_module, "get_kline", _FakeFetch({"000300": bench, "600519": stock})
+    )
+    dates = [d.strftime("%Y-%m-%d %H:%M:%S") for d in stock.index[-10:]]
+    payload = _payload(dates)
+    attach_rs(payload, "600519", "15m", None, RsConfig(enabled=True, benchmarks=["000300"], window=0))
+    assert payload.sub_panels[-1] == "rs"
+    assert all(v is not None for v in payload.indicators["rs_000300"])
+
+
+def test_intraday_unfillable_ladder_degrades_to_no_pane(monkeypatch):
+    # 1m's default window is 1200 bars; a pair history that can never fill it
+    # yields an all-null series, which the depth guard drops — no pane, no
+    # error, chart unaffected.
+    bench = _frame([100.0] * 30, start="2026-08-31 09:31", freq="1min")
+    stock = _frame([10 + i for i in range(30)], start="2026-08-31 09:31", freq="1min")
+    monkeypatch.setattr(
+        rs_module, "get_kline", _FakeFetch({"000300": bench, "600519": stock})
+    )
+    dates = [d.strftime("%Y-%m-%d %H:%M:%S") for d in stock.index[-10:]]
+    payload = _payload(dates)
+    attach_rs(payload, "600519", "1m", None, RsConfig(enabled=True, benchmarks=["000300"], window=0))
+    assert payload.indicators == {} and "rs" not in payload.sub_panels
+
+
+def test_minute_alignment_drops_minutes_missing_on_either_side(monkeypatch):
+    # The inner join is timestamp-exact at minute granularity: payload dates
+    # (the stock's own minutes) where the benchmark has no bar carry null RS,
+    # while the neighbouring common minutes still compute.
+    stock = _frame([10 + i for i in range(30)], start="2026-08-31 09:45", freq="15min")
+    bench = stock.drop(stock.index[[22, 27]])  # benchmark missing two view minutes
+    monkeypatch.setattr(
+        rs_module, "get_kline", _FakeFetch({"000300": bench, "600519": stock})
+    )
+    dates = [d.strftime("%Y-%m-%d %H:%M:%S") for d in stock.index[-10:]]
+    payload = _payload(dates)
+    attach_rs(payload, "600519", "15m", None, RsConfig(enabled=True, benchmarks=["000300"], window=5))
+    values = payload.indicators["rs_000300"]
+    assert values[2] is None and values[7] is None  # the two dropped minutes
+    assert values[1] is not None and values[8] is not None
