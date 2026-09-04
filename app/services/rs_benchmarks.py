@@ -16,9 +16,10 @@ from app.models.rs_benchmark import RsBenchmark
 #: The ten benchmark indices relative strength is measured against, in
 #: display order. Codes are the exchange codes the ``cn_index`` market
 #: resolves: Shanghai indices are ``000xxx``, Shenzhen ``399xxx``, and CSI
-#: (中证指数公司) published ones like 中证2000 are ``932xxx``. All ten codes
-#: verified fetchable under ``market="cn_index"`` (smoke-tested 2026-08-30,
-#: incl. 932000 中证2000), so no name-fallback is needed. 北证50 (899050)
+#: (中证指数公司) published ones like 中证2000 are ``932xxx``. Verified
+#: fetchable under ``market="cn_index"``: the nine CN indices smoke-tested
+#: 2026-08-30 (incl. 932000 中证2000), 北证50 on 2026-09-04 — so no
+#: name-fallback is needed. 北证50 (899050)
 #: lives in tickflow's separate CN_Index_BJ universe, which core-data
 #: resolves since 236bb0e; tdx doesn't serve it and eastmoney is the only
 #: free fallback.
