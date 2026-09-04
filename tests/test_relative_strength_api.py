@@ -134,6 +134,24 @@ def test_put_default_accepts_etf():
     assert resp.json()["is_default"] is True
 
 
+def test_put_default_accepts_sector():
+    resp = client.put(
+        "/api/v1/relative-strength/sector/半导体/default",
+        json={"benchmark": "000688"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["is_default"] is True
+    # The board's mapping reads back with the saved default flagged.
+    got = client.get(
+        "/api/v1/relative-strength/sector/半导体",
+        headers=auth_headers(),
+    )
+    assert got.status_code == 200, got.text
+    default = [m for m in got.json() if m["is_default"]]
+    assert [m["code"] for m in default] == ["000688"]
+
+
 def test_put_default_rejects_unknown_disabled_and_non_cn_stock():
     headers = auth_headers()
     assert (
@@ -225,6 +243,56 @@ def test_payload_intraday_unfillable_window_degrades_gracefully(monkeypatch):
     )
     assert resp.status_code == 200, resp.text
     assert "rs" not in resp.json()["sub_panels"]
+
+
+def test_payload_sector_board_carries_rs(monkeypatch):
+    # A 板块 charted by name under a sector domain carries RS end to end:
+    # gate, resolution, computation, and sub-panel wiring.
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    board = _frame([10 + i for i in range(30)])
+    bench = _frame([100.0] * 30)
+    frames = {"半导体": board, "000300": bench}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: board)
+    monkeypatch.setattr(
+        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
+    )
+    resp = client.post(
+        "/api/v1/market/kline/半导体/payload",
+        params={"interval": "1d", "market": "cn_industry"},
+        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "rs" in body["sub_panels"]
+    assert body["rs_benchmark_names"]["rs_000300"] == "沪深300"
+    assert all(v is not None for v in body["indicators"]["rs_000300"][-5:])
+
+
+def test_payload_sector_default_resolution_serves_all_share(monkeypatch):
+    # No explicit benchmark list: a board's first RS request materializes
+    # sector-typed rows and serves the board family's default, 中证全指.
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    board = _frame([10 + i for i in range(30)])
+    all_share = _frame([100.0] * 30)
+    frames = {"半导体": board, "000985": all_share}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: board)
+    monkeypatch.setattr(
+        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
+    )
+    resp = client.post(
+        "/api/v1/market/kline/半导体/payload",
+        params={"interval": "1d", "market": "cn_industry"},
+        json={"rs": {"enabled": True, "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["indicator_map"].get("rs") == ["rs_000985"]
+    assert body["rs_benchmark_names"]["rs_000985"] == "中证全指"
+    assert all(v is not None for v in body["indicators"]["rs_000985"][-5:])
 
 
 def test_payload_weekly_carries_rs_with_annual_window(monkeypatch):

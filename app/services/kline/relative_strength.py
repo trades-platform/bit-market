@@ -39,6 +39,7 @@ import pandas as pd
 import structlog
 from core_data import get_kline
 
+from app.core.markets import SECTOR_DOMAINS
 from app.services.analysis.relative_strength import rs_series
 
 if TYPE_CHECKING:
@@ -81,6 +82,12 @@ _DAYS_PER_BAR = {_DAILY: 2.0, "1w": 8.0, "1M": 35.0} | {
 }
 _CN_STOCK_TYPE = "cn_stock"
 _ETF_TYPE = "etf"
+_SECTOR_TYPE = "sector"
+#: The board family's materialization default: 中证全指, a size-neutral
+#: whole-market baseline. 沪深300 is large-cap biased — a mid/small-cap
+#: board's RS against it conflates size rotation with the board's own
+#: strength. Equity/ETF rows keep the first-by-sort default (沪深300).
+_SECTOR_DEFAULT_BENCHMARK = "000985"
 #: The payload ``market`` values RS serves: A-share equities and CN ETFs
 # (``None`` is core-data's auto-route for a 6-digit CN code — which covers
 # both, so the explicit domains and the auto route agree; an ETF vs its
@@ -128,9 +135,14 @@ def effective_window(interval: str, window: int) -> int:
     return int(window) if window and int(window) > 0 else _DEFAULT_WINDOW[interval]
 
 
-def is_cn_equity(symbol: str, market: str | None) -> bool:
-    """Whether *symbol* under *market* is a CN-listed instrument (RS's domain)."""
-    return market in _CN_MARKETS and bool(_CN_EQUITY_CODE.match(symbol))
+def is_rs_eligible(symbol: str, market: str | None) -> bool:
+    """Whether *symbol* under *market* is in RS's domain: a CN-listed
+    instrument (6-digit code under the equity markets or core-data's auto
+    route) or a sector board — any of the 板块 domains, addressed by board
+    NAME or numeric board code alike."""
+    if market in _CN_MARKETS:
+        return bool(_CN_EQUITY_CODE.match(symbol))
+    return market in SECTOR_DOMAINS
 
 
 def _type_for(market: str | None) -> str:
@@ -140,8 +152,12 @@ def _type_for(market: str | None) -> str:
     without a market hint therefore materializes stock-typed mapping rows,
     while the same ETF sent as ``cn_etf`` gets ``etf`` rows — two independent
     mapping sets with independent defaults. Harmless (each request resolves
-    its own consistently) but worth knowing when inspecting the table.
+    its own consistently) but worth knowing when inspecting the table. The
+    板块 domains map to ``sector`` rows keyed by the requested identifier
+    (board name or numeric code) — the same split, one more time.
     """
+    if market in SECTOR_DOMAINS:
+        return _SECTOR_TYPE
     return _ETF_TYPE if market == "cn_etf" else _CN_STOCK_TYPE
 
 
@@ -182,18 +198,26 @@ def _mapping(conn: sqlite3.Connection, type_: str, code: str) -> list[tuple[str,
 def _materialize_default_mapping(
     conn: sqlite3.Connection, type_: str, code: str, enabled: list[str]
 ) -> None:
-    """Create the instrument's default mapping: one row per enabled benchmark,
-    the first by sort order flagged as the default. ``INSERT OR IGNORE`` on
-    the pair-unique key makes concurrent workers converge instead of
+    """Create the instrument's default mapping: one row per enabled
+    benchmark, the family's default flagged. ``INSERT OR IGNORE`` on the
+    pair-unique key makes concurrent workers converge instead of
     duplicating; the partial default-unique index makes the flagged inserts
-    converge the same way. Never touches an instrument that already has rows.
+    converge the same way. Never touches an instrument that already has
+    rows. The flagged default is 中证全指 for the board family
+    (size-neutral whole-market baseline — see ``_SECTOR_DEFAULT_BENCHMARK``)
+    and the first-by-sort entry (沪深300) for equities and ETFs.
     """
+    default_pos = (
+        enabled.index(_SECTOR_DEFAULT_BENCHMARK)
+        if type_ == _SECTOR_TYPE and _SECTOR_DEFAULT_BENCHMARK in enabled
+        else 0
+    )
     conn.executemany(
         "INSERT OR IGNORE INTO relative_strength_map"
         " (type, code, benchmark_code, is_default, created_at)"
         " VALUES (?, ?, ?, ?, datetime('now'))",
         [
-            (type_, code, bench, 1 if i == 0 else 0)
+            (type_, code, bench, 1 if i == default_pos else 0)
             for i, bench in enumerate(enabled)
         ],
     )
@@ -344,13 +368,15 @@ def attach_rs(
 ) -> None:
     """Attach RS series to *payload* in place; a no-op when out of domain.
 
-    Gates: RS is offered for A-share equity symbols on the daily family
-    (annual norm) and the six intraday intervals (the interval-matched norm
-    ladder — a distinct semantic family whose values are not comparable with
-    the daily family's). Any unexpected failure inside degrades to "no RS
-    series" with a warning — the chart itself must never fail because of RS.
+    Gates: RS is offered for RS-domain instruments — A-share equities, CN
+    ETFs, and sector boards (any 板块 domain, name or numeric code) — on
+    the daily family (annual norm) and the six intraday intervals (the
+    interval-matched norm ladder — a distinct semantic family whose values
+    are not comparable with the daily family's). Any unexpected failure
+    inside degrades to "no RS series" with a warning — the chart itself
+    must never fail because of RS.
     """
-    if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_cn_equity(symbol, market):
+    if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_rs_eligible(symbol, market):
         return
     window = effective_window(interval, rs.window)
     try:

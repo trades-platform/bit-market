@@ -2,7 +2,7 @@
 
 import pandas as pd
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 import app.services.kline.relative_strength as rs_module
 from app.models.relative_strength_map import RelativeStrengthMap
@@ -11,7 +11,7 @@ from app.services.kline.models import ChartPayload, RsConfig
 from app.services.kline.relative_strength import (
     attach_rs,
     compute_rs_series,
-    is_cn_equity,
+    is_rs_eligible,
     resolve_benchmarks,
 )
 from app.services.rs_benchmarks import seed_rs_benchmarks
@@ -85,13 +85,18 @@ class _FakeFetch:
 # --- domain gate --------------------------------------------------------------
 
 
-def test_is_cn_equity():
-    assert is_cn_equity("600519", None)
-    assert is_cn_equity("600519", "cn_stock")
-    assert is_cn_equity("510300", "cn_etf")  # ETF vs parent index = premium/discount
-    assert not is_cn_equity("600519", "cn_index")
-    assert not is_cn_equity("00700", None)  # 5-digit HK code
-    assert not is_cn_equity("AAPL", None)
+def test_is_rs_eligible():
+    assert is_rs_eligible("600519", None)
+    assert is_rs_eligible("600519", "cn_stock")
+    assert is_rs_eligible("510300", "cn_etf")  # ETF vs parent index = premium/discount
+    # 板块: board name or numeric code under any sector domain.
+    assert is_rs_eligible("半导体", "cn_industry")
+    assert is_rs_eligible("881319", "cn_industry")
+    assert is_rs_eligible("机器人", "cn_sw_l2")
+    assert not is_rs_eligible("600519", "cn_index")
+    assert not is_rs_eligible("00700", None)  # 5-digit HK code
+    assert not is_rs_eligible("AAPL", None)
+    assert not is_rs_eligible("半导体", None)  # a board needs its sector market hint
 
 
 # --- benchmark resolution -----------------------------------------------------
@@ -119,6 +124,31 @@ async def test_etf_resolution_materializes_under_etf_type():
     rows = await _mapping_rows()
     assert len(rows) == 10  # typed 'etf', separate from cn_stock rows
     assert sum(1 for _c, flag in rows if flag) == 1
+
+
+async def test_sector_resolution_materializes_with_all_share_default():
+    # 板块 materialize under the 'sector' type, keyed by the requested board
+    # name, with 中证全指 (000985) as the family default — not 沪深300.
+    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
+    rows = await _mapping_rows()
+    assert len(rows) == 10
+    assert ("000985", 1) in rows
+    assert ("000300", 0) in rows
+    assert sum(1 for _c, flag in rows if flag) == 1
+    # Repeat resolution is idempotent and stays on the family default.
+    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
+    assert len(await _mapping_rows()) == 10
+
+
+async def test_sector_falls_back_to_first_by_sort_when_all_share_disabled():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        await db.execute(
+            update(RsBenchmark).where(RsBenchmark.code == "000985").values(enabled=False)
+        )
+        await db.commit()
+    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000300"]
 
 
 async def test_default_resolution_follows_a_persisted_default():
@@ -292,6 +322,23 @@ def test_attach_explicit_benchmarks_wire_the_sub_panel(monkeypatch):
     attach_rs(payload, "600519", "1d", None, RsConfig(enabled=True, benchmarks=["000300", "000905"], window=3))
     assert set(payload.indicators) == {"rs_000300", "rs_000905"}
     assert payload.indicator_map["rs"] == ["rs_000300", "rs_000905"]
+    assert payload.rs_benchmark_names["rs_000300"] == "沪深300"
+    assert payload.sub_panels[-1] == "rs"
+
+
+def test_board_attach_wires_the_sub_panel(monkeypatch):
+    # A 板块 charted by name under a sector domain attaches like an equity:
+    # same sub-panel wiring, benchmark names, and pane registration.
+    bench = _frame([100.0] * 30)
+    board = _frame([10 + i for i in range(30)])
+    monkeypatch.setattr(
+        rs_module, "get_kline", _FakeFetch({"000300": bench, "半导体": board})
+    )
+    dates = [d.strftime("%Y-%m-%d") for d in board.index[-5:]]
+    payload = _payload(dates)
+    attach_rs(payload, "半导体", "1d", "cn_industry", RsConfig(enabled=True, benchmarks=["000300"], window=3))
+    assert set(payload.indicators) == {"rs_000300"}
+    assert payload.indicator_map["rs"] == ["rs_000300"]
     assert payload.rs_benchmark_names["rs_000300"] == "沪深300"
     assert payload.sub_panels[-1] == "rs"
 

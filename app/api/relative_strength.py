@@ -1,4 +1,4 @@
-"""Read/write API for relative-strength benchmarks and the per-stock mapping.
+"""Read/write API for relative-strength benchmarks and the per-instrument mapping.
 
 Three authenticated endpoints (async ORM, unlike the sync sqlite3 leaf the
 chart payload path uses — SQLite itself is the consistency arbiter):
@@ -66,11 +66,12 @@ async def list_rs_benchmarks(
 
 
 async def _require_cn_listed(type: InstrumentType) -> None:
-    # RS serves CN-listed instruments: A-share equities and CN ETFs (an ETF
-    # vs its parent index is premium/discount — a meaningful RS). A default
+    # RS serves CN-listed instruments and sector boards: A-share equities,
+    # CN ETFs (an ETF vs its parent index is premium/discount — a meaningful
+    # RS), and 板块 (board vs market index = rotation strength). A default
     # benchmark for an HK/US/futures symbol is nonsense state.
-    if type not in (InstrumentType.CN_STOCK, InstrumentType.ETF):
-        raise HTTPException(status_code=422, detail="relative strength supports cn_stock/etf only")
+    if type not in (InstrumentType.CN_STOCK, InstrumentType.ETF, InstrumentType.SECTOR):
+        raise HTTPException(status_code=422, detail="relative strength supports cn_stock/etf/sector only")
 
 
 @router.get("/relative-strength/{type}/{code}", response_model=list[RsMappingItem])

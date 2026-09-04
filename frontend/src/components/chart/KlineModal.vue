@@ -130,12 +130,21 @@ const rsCatalogue = computed(() => ({
 
 function rsType(): InstrumentType | null {
   // Derive the mapping type from the REQUEST's market, exactly as the
-  // backend does (market "cn_etf" → etf rows; anything else CN → cn_stock
-  // rows). props.type disagrees with that for ETFs (callers pass market=""
-  // for non-futures, which the request layer drops → cn_stock rows), and a
-  // default saved under a different row type than the one the chart
-  // resolves never takes effect.
+  // backend does (market "cn_etf" → etf rows; a 板块 domain → sector rows;
+  // anything else CN → cn_stock rows). props.type disagrees with that for
+  // ETFs (callers pass market="" for non-futures, which the request layer
+  // drops → cn_stock rows), and a default saved under a different row type
+  // than the one the chart resolves never takes effect.
+  const SECTOR_DOMAINS = [
+    "cn_industry",
+    "cn_concept",
+    "cn_strategy",
+    "cn_sw_l1",
+    "cn_sw_l2",
+    "cn_sw_l3",
+  ] // mirrors app/core/markets.py SECTOR_DOMAINS
   const market = props.market || null
+  if (SECTOR_DOMAINS.includes(market ?? "")) return "sector"
   if (market === "cn_etf") return "etf"
   if (market == null || market === "cn_stock") return "cn_stock"
   return null
