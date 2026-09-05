@@ -349,7 +349,7 @@ wheels = [
 [[package]]
 name = "core-data"
 version = "0.1.0"
-source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#236bb0e54f783c815842b62bbcd5cb7b16d54856" }
+source = { git = "ssh://git@github.com/trades-platform/core-data.git?branch=main#353b00acaff1615bda2a73efd34bedeec4483ee8" }
 dependencies = [
     { name = "baidu-finance", marker = "sys_platform == 'linux'" },
     { name = "diskcache-rs", marker = "sys_platform == 'linux'" },
