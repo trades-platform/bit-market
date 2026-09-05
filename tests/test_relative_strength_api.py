@@ -63,9 +63,15 @@ def test_benchmarks_endpoint_lists_catalogue_in_order():
     items = resp.json()
     assert [i["code"] for i in items] == [
         "000300", "000905", "000852", "932000", "000985",
-        "000688", "399673", "000680", "399102", "899050",
+        "000688", "399673", "000680", "399102", "899050", "000016",
+        "NHCI", "NHII", "NHAI", "NHMI", "NHEI",
     ]
     assert items[0]["name"] == "沪深300" and items[0]["enabled"] is True
+    # The three families route as seeded: equity under cn_index, NH under
+    # the futures index domain.
+    by_code = {i["code"]: i for i in items}
+    assert by_code["000016"]["market"] == "cn_index"
+    assert all(by_code[c]["market"] == "cn_future_index" for c in ("NHCI", "NHEI"))
 
 
 def test_benchmarks_endpoint_requires_auth():
@@ -86,7 +92,7 @@ def test_mapping_read_is_empty_and_non_materializing():
     listed = client.get(
         "/api/v1/relative-strength/cn_stock/600519", headers=auth_headers()
     ).json()
-    assert len(listed) == 10
+    assert len(listed) == 16
     assert sum(1 for i in listed if i["is_default"]) == 1
 
 
@@ -150,6 +156,23 @@ def test_put_default_accepts_sector():
     assert got.status_code == 200, got.text
     default = [m for m in got.json() if m["is_default"]]
     assert [m["code"] for m in default] == ["000688"]
+
+
+def test_put_default_accepts_futures():
+    # A futures variety saves a family index as its default (e.g. 南华金属
+    # for 螺纹钢) and the saved default persists through default resolution.
+    resp = client.put(
+        "/api/v1/relative-strength/futures/rb2610/default",
+        json={"benchmark": "NHMI"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "code": "NHMI", "name": "南华金属指数", "is_default": True,
+    }
+    from app.services.kline.relative_strength import resolve_benchmarks
+
+    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHMI"]
 
 
 def test_put_default_rejects_unknown_disabled_and_non_cn_stock():
@@ -295,6 +318,96 @@ def test_payload_sector_default_resolution_serves_all_share(monkeypatch):
     assert all(v is not None for v in body["indicators"]["rs_000985"][-5:])
 
 
+def test_payload_futures_daily_carries_rs_via_the_futures_route(monkeypatch):
+    # A commodity main contract on the daily family: default resolution
+    # materializes futures rows and serves 南华商品指数, whose bars fetch
+    # through the futures index route (the catalogue entry's data market).
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    contract = _frame([10 + i for i in range(30)])
+    nhci = _frame([100.0] * 30)
+    frames = {"rb2610": contract, "NHCI": nhci}
+    markets: dict[str, object] = {}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
+    monkeypatch.setattr(
+        rs_module,
+        "get_kline",
+        lambda code, freq, market=None, start=None, **k: (
+            markets.setdefault(code, market),
+            frames.get(code),
+        )[1],
+    )
+    resp = client.post(
+        "/api/v1/market/kline/rb2610/payload",
+        params={"interval": "1d", "market": "cn_future_main"},
+        json={"rs": {"enabled": True, "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["indicator_map"]["rs"] == ["rs_NHCI"]
+    assert body["rs_benchmark_names"]["rs_NHCI"] == "南华商品综合指数"
+    assert all(v is not None for v in body["indicators"]["rs_NHCI"][-5:])
+    assert markets["NHCI"] == "cn_future_index"
+    assert markets["rb2610"] == "cn_future_main"
+
+
+def test_payload_futures_1m_carries_no_rs(monkeypatch):
+    # Futures 1m is gate-excluded (the gateway's page cap can never fill the
+    # 1m norm): valid payload, no pane, no error.
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    contract = _frame([10 + i for i in range(30)])
+    frames = {"rb2610": contract, "NHCI": _frame([100.0] * 30)}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
+    monkeypatch.setattr(
+        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
+    )
+    resp = client.post(
+        "/api/v1/market/kline/rb2610/payload",
+        params={"interval": "1m", "market": "cn_future_main"},
+        json={"rs": {"enabled": True, "benchmarks": ["NHCI"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "rs" not in resp.json()["sub_panels"]
+
+
+def test_payload_futures_5m_carries_rs(monkeypatch):
+    # A commodity contract on 5m carries the NHCI pane end to end: gate,
+    # minute-canonicalized join, sub-panel wiring.
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    freq = pd.Timedelta(minutes=5)
+    starts = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-08-31 09:00") + pd.Timedelta(days=d) + freq * k
+            for d in range(6)
+            for k in range(8)
+        ]
+    )
+    contract = _frame([10 + i * 0.1 for i in range(len(starts))])
+    contract.index = starts + freq - pd.Timedelta(seconds=0.5)
+    bench = _frame([100.0] * len(starts))
+    bench.index = starts + freq - pd.Timedelta(minutes=1)
+    frames = {"rb2610": contract, "NHCI": bench}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
+    monkeypatch.setattr(
+        rs_module, "get_kline", lambda code, freq_, market=None, start=None, **k: frames.get(code)
+    )
+    resp = client.post(
+        "/api/v1/market/kline/rb2610/payload",
+        params={"interval": "5m", "market": "cn_future_main"},
+        json={"rs": {"enabled": True, "benchmarks": ["NHCI"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["indicator_map"]["rs"] == ["rs_NHCI"]
+    assert body["rs_benchmark_names"]["rs_NHCI"] == "南华商品综合指数"
+    assert body["indicators"]["rs_NHCI"][-1] is not None
+
+
 def test_payload_weekly_carries_rs_with_annual_window(monkeypatch):
     stock = _frame([10 + i for i in range(80)], start="2023-01-01")
     _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 80, start="2023-01-01")})
@@ -320,6 +433,27 @@ def test_payload_non_cn_market_degrades_gracefully(monkeypatch):
         "/api/v1/market/kline/600519/payload",
         params={"interval": "1d", "market": "hk_stock"},
         json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "rs" not in resp.json()["sub_panels"]
+
+
+def test_payload_bond_future_degrades_gracefully(monkeypatch):
+    # A treasury-bond contract under a futures domain: valid payload, no RS
+    # pane, no error (and no mapping materialized for it).
+    import app.api.market as market_module
+    import app.services.kline.relative_strength as rs_module
+
+    contract = _frame([10 + i for i in range(30)])
+    frames = {"T2609": contract, "NHCI": _frame([100.0] * 30)}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
+    monkeypatch.setattr(
+        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
+    )
+    resp = client.post(
+        "/api/v1/market/kline/T2609/payload",
+        params={"interval": "1d", "market": "cn_future_main"},
+        json={"rs": {"enabled": True, "benchmarks": ["NHCI"], "window": 3}, "volume": False},
     )
     assert resp.status_code == 200, resp.text
     assert "rs" not in resp.json()["sub_panels"]

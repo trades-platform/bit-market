@@ -66,12 +66,19 @@ async def list_rs_benchmarks(
 
 
 async def _require_cn_listed(type: InstrumentType) -> None:
-    # RS serves CN-listed instruments and sector boards: A-share equities,
-    # CN ETFs (an ETF vs its parent index is premium/discount — a meaningful
-    # RS), and 板块 (board vs market index = rotation strength). A default
-    # benchmark for an HK/US/futures symbol is nonsense state.
-    if type not in (InstrumentType.CN_STOCK, InstrumentType.ETF, InstrumentType.SECTOR):
-        raise HTTPException(status_code=422, detail="relative strength supports cn_stock/etf/sector only")
+    # RS serves CN-listed instruments, sector boards, and futures contracts:
+    # A-share equities, CN ETFs (an ETF vs its parent index is
+    # premium/discount — a meaningful RS), 板块 (board vs market index =
+    # rotation strength), and futures varieties (variety vs the commodity
+    # complex = rotation; stock-index futures vs the parent = basis). A
+    # default benchmark for an HK/US symbol is nonsense state.
+    if type not in (
+        InstrumentType.CN_STOCK,
+        InstrumentType.ETF,
+        InstrumentType.SECTOR,
+        InstrumentType.FUTURES,
+    ):
+        raise HTTPException(status_code=422, detail="relative strength supports cn_stock/etf/sector/futures only")
 
 
 @router.get("/relative-strength/{type}/{code}", response_model=list[RsMappingItem])

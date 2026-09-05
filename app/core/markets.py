@@ -20,6 +20,17 @@ SECTOR_DOMAINS: frozenset[str] = frozenset(
     }
 )
 
+#: Futures domains served by the nanhua backend: contracts, the dominant
+#: (dated) main contract, the main-continuous series, and variety indices.
+FUTURES_DOMAINS: frozenset[str] = frozenset(
+    {
+        "cn_future",
+        "cn_future_main",
+        "cn_future_continuous",
+        "cn_future_index",
+    }
+)
+
 #: Equity domains. ``cn_stock`` uses the default backend; HK/US route through
 #: the free-backend chain. ETF constituent screens hint these per market.
 EQUITY_DOMAINS: frozenset[str] = frozenset({"cn_stock", "hk_stock", "us_stock"})

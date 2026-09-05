@@ -43,9 +43,11 @@ class RsConfig(BaseModel):
 
     ``benchmarks`` empty means default resolution: the stock's persisted
     default benchmark (materialized on first use). ``window`` is in bars of
-    the chart's interval; ``0`` (the default) picks the annual-equivalent
-    window automatically — 260 daily / 52 weekly / 12 monthly bars, the
-    book's 52-week norm. Values are computed on demand per request — nothing
+    the chart's interval; ``0`` (the default) picks the norm family's window
+    automatically — 260 daily / 52 weekly / 12 monthly bars (the book's
+    52-week norm), the interval-matched trading-day ladder on intraday
+    (equity session density, or the charted variety's own session density
+    for futures). Values are computed on demand per request — nothing
     about RS is persisted except the mapping.
     """
 

@@ -39,8 +39,9 @@ import pandas as pd
 import structlog
 from core_data import get_kline
 
-from app.core.markets import SECTOR_DOMAINS
-from app.services.analysis.relative_strength import rs_series
+from app.core.fetch_gates import nanhua_fetch_gate
+from app.core.markets import FUTURES_DOMAINS, SECTOR_DOMAINS
+from app.services.analysis.relative_strength import align_dates, compute_rs, rs_series
 
 if TYPE_CHECKING:
     from app.services.kline.models import ChartPayload, RsConfig
@@ -64,6 +65,16 @@ _INTRADAY_NORM_DAYS = {"1m": 5, "5m": 10, "15m": 21, "30m": 42, "60m": 63, "2h":
 #: Intervals RS is offered on: the daily family keeps the book's annual
 #: norm, intraday runs the ladder above.
 _SUPPORTED_INTERVALS = frozenset({_DAILY, "1w", "1M", *_INTRADAY_NORM_DAYS})
+#: The daily family (annual-equivalent norm): the annual norm applies to
+#: these intervals for every RS-eligible family.
+_DAILY_FAMILY = frozenset({_DAILY, "1w", "1M"})
+#: The intraday ladder minus 1m — the intervals futures RS is offered on.
+#: 1m is excluded because the nanhua gateway serves at most one page (~799
+#: bars) per fetch regardless of `start`, and the 1m norm (5 trading days,
+#: ≥1200 bars for every variety) is unreachable within a page.
+_FUTURES_INTRADAY = frozenset(_INTRADAY_NORM_DAYS) - {"1m"}
+#: Futures RS intervals: the daily family plus the ladder minus 1m.
+_FUTURES_RS_INTERVALS = _DAILY_FAMILY | _FUTURES_INTRADAY
 #: Default SMA window per interval, in bars of that interval: the book's
 #: 52-week norm for the daily family, the ladder converted to bars for
 #: intraday.
@@ -97,6 +108,29 @@ _FUND_CODE_PREFIXES = ("50", "51", "56", "58", "15", "16")
 #: conflates size rotation with the instrument's own strength. Equity rows
 #: keep the first-by-sort default (沪深300).
 _ALL_SHARE_DEFAULT_BENCHMARK = "000985"
+_FUTURES_TYPE = "futures"
+#: The commodity family's materialization default: 南华商品指数 (NHCI) —
+#: the commodity complex's size-neutral whole-basket baseline, the same
+#: reasoning as the all-share default (variety vs complex = rotation, not
+#: size). Variety→family index auto-matching is deliberately absent; users
+#: can save a family index per variety.
+_COMMODITY_DEFAULT_BENCHMARK = "NHCI"
+#: Stock-index futures varieties -> their parent (underlying) index; the
+#: same premium/discount semantics as an ETF vs its parent.
+_STOCK_INDEX_PARENTS = {
+    "IF": "000300",
+    "IH": "000016",
+    "IC": "000905",
+    "IM": "000852",
+}
+#: Treasury-bond futures varieties: no applicable benchmark on the free
+#: chain (no bond index), so they neither materialize nor carry RS.
+_BOND_VARIETIES = frozenset({"T", "TF", "TS", "TL"})
+#: The alphabetic variety segment of a futures code (``rb2610`` / ``RB8888``
+#: / ``IF9999`` → the leading letters; nanhua main codes are lowercase,
+#: index codes uppercase). Classification matches this segment exactly —
+#: a prefix match would misfile TA (PTA) under the bond variety T.
+_VARIETY_SEGMENT = re.compile(r"^[A-Za-z]+")
 #: The payload ``market`` values RS serves: A-share equities and CN ETFs
 # (``None`` is core-data's auto-route for a 6-digit CN code — which covers
 # both, so the explicit domains and the auto route agree; an ETF vs its
@@ -144,14 +178,38 @@ def effective_window(interval: str, window: int) -> int:
     return int(window) if window and int(window) > 0 else _DEFAULT_WINDOW[interval]
 
 
-def is_rs_eligible(symbol: str, market: str | None) -> bool:
+def is_rs_eligible(symbol: str, market: str | None, interval: str | None = None) -> bool:
     """Whether *symbol* under *market* is in RS's domain: a CN-listed
     instrument (6-digit code under the equity markets or core-data's auto
-    route) or a sector board — any of the 板块 domains, addressed by board
-    NAME or numeric board code alike."""
+    route), a sector board — any of the 板块 domains, addressed by board
+    NAME or numeric board code alike — or a futures contract under any of
+    the four futures domains, on the daily family and the intraday ladder
+    minus 1m (pass *interval* to apply that restriction). Bond-futures
+    varieties carry no applicable benchmark and are never eligible."""
+    if market in FUTURES_DOMAINS:
+        if interval is not None and interval not in _FUTURES_RS_INTERVALS:
+            return False
+        return _futures_variety_family(symbol) != "bond"
     if market in _CN_MARKETS:
         return bool(_CN_EQUITY_CODE.match(symbol))
     return market in SECTOR_DOMAINS
+
+
+def _futures_variety(code: str) -> str:
+    """The code's alphabetic variety segment, uppercased (``rb2610`` → RB)."""
+    match = _VARIETY_SEGMENT.match(code)
+    return match.group(0).upper() if match else ""
+
+
+def _futures_variety_family(code: str) -> str:
+    """``"stock_index"`` / ``"bond"`` / ``"commodity"`` by exact variety
+    match — everything unlisted is a commodity variety."""
+    variety = _futures_variety(code)
+    if variety in _STOCK_INDEX_PARENTS:
+        return "stock_index"
+    if variety in _BOND_VARIETIES:
+        return "bond"
+    return "commodity"
 
 
 def _type_for(market: str | None) -> str:
@@ -163,10 +221,14 @@ def _type_for(market: str | None) -> str:
     mapping sets with independent defaults. Harmless (each request resolves
     its own consistently) but worth knowing when inspecting the table. The
     板块 domains map to ``sector`` rows keyed by the requested identifier
-    (board name or numeric code) — the same split, one more time.
+    (board name or numeric code), and the futures domains map to ``futures``
+    rows keyed by the charted code (contract, continuous series or variety
+    index) — the same split, one more time.
     """
     if market in SECTOR_DOMAINS:
         return _SECTOR_TYPE
+    if market in FUTURES_DOMAINS:
+        return _FUTURES_TYPE
     return _ETF_TYPE if market == "cn_etf" else _CN_STOCK_TYPE
 
 
@@ -186,12 +248,13 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def _enabled_benchmarks(conn: sqlite3.Connection) -> list[str]:
-    """Enabled benchmark codes in catalogue sort order."""
+def _enabled_benchmarks(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Enabled benchmark entries as ``(code, data market)`` in catalogue sort
+    order — the market scopes each family's fallback default."""
     rows = conn.execute(
-        "SELECT code FROM rs_benchmarks WHERE enabled = 1 ORDER BY sort_order"
+        "SELECT code, market FROM rs_benchmarks WHERE enabled = 1 ORDER BY sort_order"
     ).fetchall()
-    return [str(code) for (code,) in rows]
+    return [(str(code), str(market)) for code, market in rows]
 
 
 def _mapping(conn: sqlite3.Connection, type_: str, code: str) -> list[tuple[str, int]]:
@@ -216,31 +279,59 @@ def _uses_all_share_default(type_: str, code: str) -> bool:
     return type_ in (_SECTOR_TYPE, _ETF_TYPE) or _is_fund_code(code)
 
 
+def _materialization_default(
+    type_: str, code: str, enabled: list[tuple[str, str]]
+) -> str | None:
+    """The benchmark code to flag when first materializing, or ``None`` to
+    materialize nothing (bond futures — no applicable benchmark, so no rows
+    and no default). Equity rows take the first-by-sort entry (沪深300);
+    sector boards and CN-listed funds take 中证全指; futures rows take the
+    variety family's default — NHCI for commodities, the parent index for
+    stock-index varieties. When that default is absent or disabled, the
+    first enabled entry of its own market family applies (a disabled NHCI
+    falls to NHII, a disabled 000300 to 000905 — not across families).
+    """
+    codes = [bench for bench, _market in enabled]
+    if type_ == _FUTURES_TYPE:
+        family = _futures_variety_family(code)
+        if family == "bond":
+            return None
+        preferred = (
+            _COMMODITY_DEFAULT_BENCHMARK
+            if family == "commodity"
+            else _STOCK_INDEX_PARENTS[_futures_variety(code)]
+        )
+        if preferred in codes:
+            return preferred
+        market = "cn_future_index" if family == "commodity" else "cn_index"
+        in_family = [bench for bench, m in enabled if m == market]
+        return in_family[0] if in_family else codes[0]
+    if _uses_all_share_default(type_, code) and _ALL_SHARE_DEFAULT_BENCHMARK in codes:
+        return _ALL_SHARE_DEFAULT_BENCHMARK
+    return codes[0]
+
+
 def _materialize_default_mapping(
-    conn: sqlite3.Connection, type_: str, code: str, enabled: list[str]
+    conn: sqlite3.Connection, type_: str, code: str, enabled: list[tuple[str, str]]
 ) -> None:
     """Create the instrument's default mapping: one row per enabled
     benchmark, the family's default flagged. ``INSERT OR IGNORE`` on the
     pair-unique key makes concurrent workers converge instead of
     duplicating; the partial default-unique index makes the flagged inserts
     converge the same way. Never touches an instrument that already has
-    rows. The flagged default is 中证全指 for the board and fund families
-    (size-neutral whole-market baseline — see
-    ``_ALL_SHARE_DEFAULT_BENCHMARK``) and the first-by-sort entry (沪深300)
-    for equities.
+    rows (and writes nothing at all when the family has no default — bond
+    futures).
     """
-    default_pos = (
-        enabled.index(_ALL_SHARE_DEFAULT_BENCHMARK)
-        if _uses_all_share_default(type_, code) and _ALL_SHARE_DEFAULT_BENCHMARK in enabled
-        else 0
-    )
+    default = _materialization_default(type_, code, enabled)
+    if default is None:
+        return
     conn.executemany(
         "INSERT OR IGNORE INTO relative_strength_map"
         " (type, code, benchmark_code, is_default, created_at)"
         " VALUES (?, ?, ?, ?, datetime('now'))",
         [
-            (type_, code, bench, 1 if i == default_pos else 0)
-            for i, bench in enumerate(enabled)
+            (type_, code, bench, 1 if bench == default else 0)
+            for bench, _market in enabled
         ],
     )
     conn.commit()
@@ -264,22 +355,26 @@ def resolve_benchmarks(
             return []
         rows = _mapping(conn, type_, code)
         if not rows:
+            # A no-op for bond futures (no applicable default → no rows), so
+            # they fall straight through to the empty resolution below.
             _materialize_default_mapping(conn, type_, code, enabled)
             rows = _mapping(conn, type_, code)
-        enabled_set = set(enabled)
+        enabled_set = {bench for bench, _market in enabled}
         for bench, flag in rows:
             if flag and bench in enabled_set:
                 return [bench]
         # The flagged default is missing/disabled: first enabled mapped row
         # in catalogue order.
         mapped = {bench for bench, _flag in rows}
-        for bench in enabled:
+        for bench, _market in enabled:
             if bench in mapped:
                 return [bench]
         return []
 
 
-def _fetch_start(interval: str, window: int, payload_dates: list[str]) -> datetime:
+def _fetch_start(
+    interval: str, window: int, payload_dates: list[str], market: str | None = None
+) -> datetime:
     """One window of bars behind the payload's earliest visible date.
 
     Anchored to the view, not to "now": a chart asking for ten years of
@@ -287,6 +382,11 @@ def _fetch_start(interval: str, window: int, payload_dates: list[str]) -> dateti
     fetches only window + view. The per-bar day multipliers already carry
     weekend/holiday slack, so one window of days is a fetch-depth floor, not
     a tight bound.
+
+    Futures intraday anchors by calendar days from the ladder (design D4):
+    the window there is calibrated from the joined data *after* the fetch,
+    so the anchor cannot depend on it — and a trading day spans ~1.5
+    calendar days whatever the session length.
     """
     earliest = pd.to_datetime(payload_dates).min()
     # Ceil, not int(): the window of days is a fetch-depth floor, and the
@@ -294,6 +394,9 @@ def _fetch_start(interval: str, window: int, payload_dates: list[str]) -> dateti
     # calendar days) — truncating would shave up to a day off the floor. The
     # daily family's products are already integral, so this changes only
     # intraday anchoring.
+    if market in FUTURES_DOMAINS and interval in _FUTURES_INTRADAY:
+        days = math.ceil(_INTRADAY_NORM_DAYS[interval] * 1.5) + 2
+        return (earliest - timedelta(days=days)).normalize()
     anchor = earliest - timedelta(days=math.ceil(window * _DAYS_PER_BAR[interval]))
     # Floor to midnight: the frame memo keys benchmark fetches by the
     # anchor's calendar date, and intraday views anchor at bar timestamps
@@ -302,6 +405,142 @@ def _fetch_start(interval: str, window: int, payload_dates: list[str]) -> dateti
     # session late for one of them. Midnight anchors make the date key exact
     # and the fetch a little deeper, never shallower.
     return anchor.normalize()
+
+
+def _benchmark_markets(codes: list[str]) -> dict[str, str]:
+    """Catalogue data markets for *codes*; a code absent from the catalogue
+    (explicit requests are not validated against it) defaults to the equity
+    index route."""
+    if not codes:
+        return {}
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT code, market FROM rs_benchmarks WHERE code IN "
+            f"({','.join('?' * len(codes))})",
+            codes,
+        ).fetchall()
+    markets = {str(code): str(market) for code, market in rows}
+    return {code: markets.get(code, "cn_index") for code in codes}
+
+
+def _fetch_frame(
+    code: str, interval: str, market: str | None, start: datetime
+) -> "pd.DataFrame | None":
+    """One kline frame, sharing the app-wide nanhua gate: futures frames
+    (the charted contract and the NH benchmarks alike) ride the same
+    single-WebSocket cap as the chart's own OHLC fetch."""
+    if market and market.startswith("cn_future"):
+        with nanhua_fetch_gate():
+            return get_kline(code, interval, market=market, start=start)
+    return get_kline(code, interval, market=market, start=start)
+
+
+#: The nanhua gateway serves at most one page of bars per request (~799),
+#: but a page can be anchored to any ``end`` — deeper history is therefore
+#: assembled by walking ``end`` backwards page by page. Four pages cover
+#: every ladder window at any variety's density with room to spare (the
+#: gateway's own history floor — ~1 month at 5m, ~2.5 months at 15m, days
+#: at 1m — stops the walk first).
+_FUTURES_FETCH_MAX_CHUNKS = 4
+
+
+def _fetch_futures_intraday_frame(
+    code: str, interval: str, market: str | None, start: datetime
+) -> "pd.DataFrame | None":
+    """Assemble a futures intraday frame across the gateway's one-page
+    fetches: each page is anchored to its ``end``, so walking ``end`` from
+    now back to *start* (or the history floor, whichever comes first)
+    concatenates the pages into one frame. Every page rides the nanhua
+    gate; adjacent pages overlap at their boundary bar, deduplicated here.
+    """
+    frames: list[pd.DataFrame] = []
+    cursor: datetime | None = None
+    for _ in range(_FUTURES_FETCH_MAX_CHUNKS):
+        with nanhua_fetch_gate():
+            df = get_kline(code, interval, market=market, start=start, end=cursor)
+        if df is None or df.empty:
+            break
+        frames.append(df)
+        earliest = df.index.min()
+        if earliest <= start:
+            break
+        cursor = earliest
+    if not frames:
+        return None
+    out = pd.concat(frames)
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def _daily_normalized(df: pd.DataFrame) -> pd.DataFrame:
+    """The frame with its index floored to midnight.
+
+    Daily-family bars carry a time-of-day anchor that differs by backend —
+    nanhua futures anchor at the 15:00 close, the equity index chain at
+    midnight — but the RS join policy is common trading *dates*. A copy, not
+    an in-place edit: cached frames serve many charts and must keep their
+    native anchors. A no-op for intraday pairs, which join on their own
+    canonicalization (see ``_minute_canonical``) or exact timestamps.
+    """
+    normalized = df.copy()
+    normalized.index = normalized.index.normalize()
+    return normalized
+
+
+#: pandas offset aliases for the futures intraday ladder intervals.
+_PANDAS_FREQ = {"5m": "5min", "15m": "15min", "30m": "30min", "60m": "60min", "2h": "2h"}
+
+
+def _minute_canonical(df: pd.DataFrame, interval: str, *, cross_backend: bool) -> pd.DataFrame:
+    """The frame with its index canonicalized for a futures intraday join.
+
+    nanhua labels minute buckets differently per code family — contracts
+    ≈ bucket-end−ε (ε up to ~1.5s, with session-close buckets a few hundred
+    ms *past* the end), NH indices ≈ bucket-end−1min as exact whole
+    minutes — and the free-chain index labels are the exact bucket end.
+    Two join regimes (verified 2026-09-05, design D1):
+
+    * ``cross_backend=False`` (nanhua↔nanhua: commodity vs NH family):
+      floor to the minute — both label styles land in the bucket's final
+      minute. Stamps that cross the bucket end floor one minute late and
+      drop out of the join (a null, never a wrong pair).
+    * ``cross_backend=True`` (nanhua contract ↔ free-chain parent index):
+      normalize both sides to the interval bucket end — the contract side
+      ceils ``(stamp − 1s)`` so past-the-end close buckets fold back into
+      their own bucket, the free-chain side's exact-end labels ceil to
+      themselves.
+
+    A copy, like ``_daily_normalized``: cached frames keep native stamps.
+    """
+    out = df.copy()
+    if cross_backend:
+        guarded = out.index - pd.Timedelta(seconds=1)
+        out.index = guarded.ceil(_PANDAS_FREQ[interval])
+    else:
+        out.index = out.index.floor("min")
+    return out
+
+
+def _trading_days(index: pd.DatetimeIndex) -> pd.Series:
+    """The trading date each bar belongs to: a night-session bar (≥20:00)
+    counts toward the following trading day (Thu 21:00 → Fri; a 02:30 bar
+    already carries Friday's calendar date)."""
+    normalized = pd.Series(index).dt.normalize()
+    return (normalized + pd.Timedelta(days=1)).where(
+        pd.Series(index).dt.hour >= 20, normalized
+    )
+
+
+def _calibrated_window(joined: pd.DataFrame, interval: str) -> int:
+    """The futures intraday SMA window in the chart's own bars: the ladder's
+    trading days times the joined pair's median bars per trading day — the
+    variety's own session density (night sessions included), so a long-night
+    metal and a day-session index future keep the same decision-timescale
+    zero axis. Falls back to the equity ladder conversion when too little
+    joined data survives to estimate a median."""
+    per_day = _trading_days(joined.index).value_counts()
+    if per_day.empty:
+        return _INTRADAY_NORM_DAYS[interval] * _BARS_PER_DAY[interval]
+    return max(2, int(round(_INTRADAY_NORM_DAYS[interval] * float(per_day.median()))))
 
 
 def compute_rs_series(
@@ -316,21 +555,46 @@ def compute_rs_series(
 
     The pair's bars are fetched at *interval* (the daily family or an
     intraday ladder interval) so the window's norm matches the chart's
-    timeframe. Each benchmark is fetched independently and fails soft: an
-    unreachable index is skipped with a warning, never failing the chart.
-    The stock frame is fetched once; if it cannot be fetched there is
-    nothing to compute.
+    timeframe. Each benchmark is fetched through the routing its catalogue
+    entry's data market prescribes and fails soft: an unreachable index is
+    skipped with a warning, never failing the chart. The stock frame is
+    fetched once; if it cannot be fetched there is nothing to compute.
+
+    Windows: an explicit positive *window* wins everywhere; otherwise the
+    daily family and equity intraday use ``effective_window`` (annual norm /
+    equity-session ladder), while futures intraday calibrates the ladder
+    through the joined pair's own session density (``_calibrated_window``).
     """
-    start = _fetch_start(interval, window, payload_dates)
+    futures_intraday = market in FUTURES_DOMAINS and interval in _FUTURES_INTRADAY
+    if not futures_intraday:
+        window = effective_window(interval, window)
+    start = _fetch_start(interval, window, payload_dates, market)
     dates_idx = pd.to_datetime(payload_dates)
+    bench_markets = _benchmark_markets(benchmarks)
+
+    def fetch(code: str, m: str | None) -> "pd.DataFrame | None":
+        # Futures intraday needs the page-assembling fetch (the one-page cap
+        # cannot cover the ladder window); every other path fetches whole.
+        if futures_intraday and m and m.startswith("cn_future"):
+            return _fetch_futures_intraday_frame(code, interval, m, start)
+        return _fetch_frame(code, interval, m, start)
+
+    # Daily-family joins run on midnight-canonical dates (see
+    # ``_daily_normalized``); futures intraday joins on minute-canonicalized
+    # buckets (``_minute_canonical``); the splice target follows the same
+    # policy as the pair's join.
+    daily = interval in _DAILY_FAMILY
+    if daily:
+        dates_idx = dates_idx.normalize()
 
     stock_df: pd.DataFrame | None = None
     out: dict[str, list[float | None]] = {}
     for bench in benchmarks:
+        bench_market = bench_markets[bench]
         try:
             bench_df = _cached_frame(
-                ("bench", bench, interval, start.date()),
-                lambda b=bench: get_kline(b, interval, market="cn_index", start=start),
+                ("bench", bench, bench_market, interval, start.date()),
+                lambda b=bench, m=bench_market: fetch(b, m),
             )
         except Exception as exc:  # noqa: BLE001 - one bad index never sinks the chart
             logger.warning("rs_chart.benchmark_failed", benchmark=bench, error=str(exc))
@@ -342,7 +606,7 @@ def compute_rs_series(
             try:
                 stock_df = _cached_frame(
                     ("stock", symbol, interval, market, start.date()),
-                    lambda: get_kline(symbol, interval, market=market, start=start),
+                    lambda: fetch(symbol, market),
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("rs_chart.stock_failed", symbol=symbol, error=str(exc))
@@ -350,10 +614,30 @@ def compute_rs_series(
             if stock_df is None or stock_df.empty:
                 logger.warning("rs_chart.stock_no_data", symbol=symbol)
                 return {}
-        frame = rs_series(stock_df, bench_df, int(window))
+        pair_stock, pair_bench, join_dates = stock_df, bench_df, dates_idx
+        win = int(window)
+        if daily:
+            pair_stock = _daily_normalized(pair_stock)
+            pair_bench = _daily_normalized(pair_bench)
+        elif futures_intraday:
+            cross = bench_market != "cn_future_index"
+            pair_stock = _minute_canonical(pair_stock, interval, cross_backend=cross)
+            pair_bench = _minute_canonical(pair_bench, interval, cross_backend=cross)
+            join_dates = _minute_canonical(
+                pd.DataFrame(index=dates_idx), interval, cross_backend=cross
+            ).index
+        if futures_intraday and not window:
+            joined = align_dates(pair_stock, pair_bench)
+            if joined.empty:
+                frame = None
+            else:
+                win = _calibrated_window(joined, interval)
+                frame = compute_rs(joined["stock"], joined["bench"], win)
+        else:
+            frame = rs_series(pair_stock, pair_bench, win)
         if frame is None or frame.empty:
             continue
-        aligned = frame["rs"].reindex(dates_idx)
+        aligned = frame["rs"].reindex(join_dates)
         values = [None if pd.isna(v) else round(float(v), 4) for v in aligned]
         # A series that never fills within the view (window longer than the
         # pair's whole history — e.g. a legacy config asking for 260 monthly
@@ -362,7 +646,7 @@ def compute_rs_series(
             logger.warning(
                 "rs_chart.window_unfilled",
                 benchmark=bench,
-                window=window,
+                window=win,
                 interval=interval,
             )
             continue
@@ -394,17 +678,22 @@ def attach_rs(
     ETFs, and sector boards (any 板块 domain, name or numeric code) — on
     the daily family (annual norm) and the six intraday intervals (the
     interval-matched norm ladder — a distinct semantic family whose values
-    are not comparable with the daily family's). Any unexpected failure
-    inside degrades to "no RS series" with a warning — the chart itself
-    must never fail because of RS.
+    are not comparable with the daily family's), and for futures contracts
+    (any futures domain) on the daily family plus the intraday ladder minus
+    1m; bond-futures varieties have no applicable benchmark and degrade to
+    a pane-less chart. Any unexpected failure inside degrades to "no RS
+    series" with a warning — the chart itself must never fail because of RS.
     """
-    if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_rs_eligible(symbol, market):
+    if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_rs_eligible(
+        symbol, market, interval
+    ):
         return
-    window = effective_window(interval, rs.window)
     try:
         benchmarks = resolve_benchmarks(symbol, rs.benchmarks, market)
         series = (
-            compute_rs_series(symbol, interval, market, benchmarks, window, payload.dates)
+            # The raw requested window: compute_rs_series resolves it per
+            # family (explicit > calibrated futures ladder > interval default).
+            compute_rs_series(symbol, interval, market, benchmarks, rs.window, payload.dates)
             if benchmarks
             else {}
         )

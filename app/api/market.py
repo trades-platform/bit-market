@@ -10,6 +10,7 @@ from core_data import get_quote as fetch_quote
 
 from app.core.auth import get_current_user
 from app.core.config import get_settings
+from app.core.fetch_gates import nanhua_fetch_gate as _nanhua_fetch_gate
 from app.core.markets import SECTOR_DOMAINS as _SECTOR_DOMAINS
 from app.core.timing import log_timing
 from app.models.user import User
@@ -36,18 +37,6 @@ import structlog
 router = APIRouter(prefix="/market", tags=["market"])
 
 logger = structlog.get_logger(__name__)
-
-
-@lru_cache(maxsize=1)
-def _nanhua_fetch_gate() -> threading.Semaphore:
-    """Per-process cap on concurrent nanhua fetches (see settings docstring).
-
-    Built once from settings. ``def`` handlers run in Starlette's threadpool, so
-    a plain ``threading`` semaphore is the right primitive to throttle the
-    multi-interval fan-out before it saturates nanhua's single WebSocket.
-    """
-    limit = max(1, get_settings().nanhua_max_concurrent_fetches)
-    return threading.Semaphore(limit)
 
 
 @lru_cache(maxsize=1)
