@@ -83,11 +83,20 @@ _DAYS_PER_BAR = {_DAILY: 2.0, "1w": 8.0, "1M": 35.0} | {
 _CN_STOCK_TYPE = "cn_stock"
 _ETF_TYPE = "etf"
 _SECTOR_TYPE = "sector"
-#: The board family's materialization default: 中证全指, a size-neutral
-#: whole-market baseline. 沪深300 is large-cap biased — a mid/small-cap
-#: board's RS against it conflates size rotation with the board's own
-#: strength. Equity/ETF rows keep the first-by-sort default (沪深300).
-_SECTOR_DEFAULT_BENCHMARK = "000985"
+#: CN-listed fund code prefixes (exchange-allocated ranges): SH 50 (LOF),
+#: 51/56/58 (ETF/科创ETF), SZ 15 (ETF), 16 (LOF). A-share equity prefixes
+#: (SH 600/601/603/605/688/689, SZ 000/001/002/003/300/301) do not overlap,
+#: so the prefix alone identifies the family — the app's ETF charts mostly
+#: arrive through the equity auto-route (the request layer drops an empty
+#: market) and materialize cn_stock-typed rows; the fund default must reach
+#: those rows too, not just etf-typed ones.
+_FUND_CODE_PREFIXES = ("50", "51", "56", "58", "15", "16")
+#: The size-neutral materialization default for the board and fund
+#: families: 中证全指 (000985), a whole-market baseline. 沪深300 is
+#: large-cap biased — a mid/small-cap board's (or fund's) RS against it
+#: conflates size rotation with the instrument's own strength. Equity rows
+#: keep the first-by-sort default (沪深300).
+_ALL_SHARE_DEFAULT_BENCHMARK = "000985"
 #: The payload ``market`` values RS serves: A-share equities and CN ETFs
 # (``None`` is core-data's auto-route for a 6-digit CN code — which covers
 # both, so the explicit domains and the auto route agree; an ETF vs its
@@ -195,6 +204,18 @@ def _mapping(conn: sqlite3.Connection, type_: str, code: str) -> list[tuple[str,
     return [(str(bench), int(flag)) for bench, flag in rows]
 
 
+def _is_fund_code(code: str) -> bool:
+    """Whether *code* is a CN-listed fund (ETF/LOF) by its exchange prefix."""
+    return code.startswith(_FUND_CODE_PREFIXES)
+
+
+def _uses_all_share_default(type_: str, code: str) -> bool:
+    """Whether the family's materialization default is 中证全指: sector
+    boards, etf-typed rows, and fund-prefixed codes (which covers the
+    equity auto-route path — those materialize cn_stock-typed rows)."""
+    return type_ in (_SECTOR_TYPE, _ETF_TYPE) or _is_fund_code(code)
+
+
 def _materialize_default_mapping(
     conn: sqlite3.Connection, type_: str, code: str, enabled: list[str]
 ) -> None:
@@ -203,13 +224,14 @@ def _materialize_default_mapping(
     pair-unique key makes concurrent workers converge instead of
     duplicating; the partial default-unique index makes the flagged inserts
     converge the same way. Never touches an instrument that already has
-    rows. The flagged default is 中证全指 for the board family
-    (size-neutral whole-market baseline — see ``_SECTOR_DEFAULT_BENCHMARK``)
-    and the first-by-sort entry (沪深300) for equities and ETFs.
+    rows. The flagged default is 中证全指 for the board and fund families
+    (size-neutral whole-market baseline — see
+    ``_ALL_SHARE_DEFAULT_BENCHMARK``) and the first-by-sort entry (沪深300)
+    for equities.
     """
     default_pos = (
-        enabled.index(_SECTOR_DEFAULT_BENCHMARK)
-        if type_ == _SECTOR_TYPE and _SECTOR_DEFAULT_BENCHMARK in enabled
+        enabled.index(_ALL_SHARE_DEFAULT_BENCHMARK)
+        if _uses_all_share_default(type_, code) and _ALL_SHARE_DEFAULT_BENCHMARK in enabled
         else 0
     )
     conn.executemany(

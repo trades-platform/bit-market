@@ -120,9 +120,11 @@ async def test_default_resolution_materializes_and_uses_first_by_sort():
 
 
 async def test_etf_resolution_materializes_under_etf_type():
-    assert resolve_benchmarks("510300", [], market="cn_etf") == ["000300"]
+    # etf-typed rows take the fund family default, 中证全指 (not 沪深300).
+    assert resolve_benchmarks("510300", [], market="cn_etf") == ["000985"]
     rows = await _mapping_rows()
     assert len(rows) == 10  # typed 'etf', separate from cn_stock rows
+    assert ("000985", 1) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
 
 
@@ -149,6 +151,30 @@ async def test_sector_falls_back_to_first_by_sort_when_all_share_disabled():
         )
         await db.commit()
     assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000300"]
+
+
+async def test_fund_codes_materialize_with_all_share_default():
+    # Auto-routed ETF/LOF codes (the app's dominant path — the request layer
+    # drops an empty market) materialize cn_stock rows with the fund family
+    # default, 中证全指; the etf-typed path does too; a stock stays 沪深300.
+    assert resolve_benchmarks("510300", []) == ["000985"]
+    assert resolve_benchmarks("159915", []) == ["000985"]  # SZ ETF (15)
+    assert resolve_benchmarks("161226", []) == ["000985"]  # SZ LOF (16)
+    assert resolve_benchmarks("501018", []) == ["000985"]  # SH LOF (50)
+    assert resolve_benchmarks("588000", []) == ["000985"]  # SH 科创ETF (58)
+    assert resolve_benchmarks("510300", [], market="cn_etf") == ["000985"]
+    assert resolve_benchmarks("600519", []) == ["000300"]
+
+
+async def test_fund_family_falls_back_to_first_by_sort_when_all_share_disabled():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        await db.execute(
+            update(RsBenchmark).where(RsBenchmark.code == "000985").values(enabled=False)
+        )
+        await db.commit()
+    assert resolve_benchmarks("512880", []) == ["000300"]
 
 
 async def test_default_resolution_follows_a_persisted_default():
