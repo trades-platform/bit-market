@@ -1332,6 +1332,7 @@ function formatMomentum(v: number | null): string {
     :symbol="batchCurrent.code"
     :name="batchCurrent.name"
     :type="market"
+    :market="market"
     :position="batch.list.length > 1 ? `${batch.index + 1} / ${batch.list.length}` : ''"
     :has-prev="batch.index > 0"
     :has-next="batch.index < batch.list.length - 1"
@@ -1344,6 +1345,7 @@ function formatMomentum(v: number | null): string {
     :symbol="klineSymbol"
     :name="klineName"
     :type="market"
+    :market="market"
     @close="showKlineModal = false"
   />
 

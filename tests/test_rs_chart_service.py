@@ -76,10 +76,12 @@ class _FakeFetch:
         self._fail = fail_codes
         self.starts: dict[str, object] = {}
         self.markets: dict[str, object] = {}
+        self.sources: dict[str, object] = {}
 
-    def __call__(self, code, freq, market=None, start=None, **_):
+    def __call__(self, code, freq, market=None, start=None, source=None, **_):
         self.starts[code] = start
         self.markets[code] = market
+        self.sources[code] = source
         if code in self._fail:
             raise RuntimeError(f"fetch failed for {code}")
         return self._frames.get(code)
@@ -114,9 +116,18 @@ def test_is_rs_eligible():
     # not a prefix (T would swallow TA).
     assert is_rs_eligible("TA509", "cn_future_main", "1d")
     assert not is_rs_eligible("600519", "cn_index")
-    assert not is_rs_eligible("00700", None)  # 5-digit HK code
+    assert not is_rs_eligible("00700", None)  # 5-digit HK code, no market hint
     assert not is_rs_eligible("AAPL", None)
     assert not is_rs_eligible("半导体", None)  # a board needs its sector market hint
+    # HK/US equities: daily family only (no free source serves their
+    # markets' index intraday bars); code shapes gate per market.
+    assert is_rs_eligible("00700", "hk_stock", "1d")
+    assert is_rs_eligible("00700", "hk_stock", "1M")
+    assert not is_rs_eligible("00700", "hk_stock", "5m")
+    assert not is_rs_eligible("AAPL", "hk_stock", "1d")  # not a 5-digit HK code
+    assert is_rs_eligible("AAPL", "us_stock", "1w")
+    assert not is_rs_eligible("AAPL", "us_stock", "15m")
+    assert not is_rs_eligible("00700", "us_stock", "1d")  # not a letter ticker
     # The pre-existing two-arg call (no interval) keeps working: equity and
     # board domains never interval-gate.
     assert is_rs_eligible("600519", None)
@@ -135,19 +146,19 @@ async def test_explicit_benchmarks_are_served_without_touching_the_mapping():
 async def test_default_resolution_materializes_and_uses_first_by_sort():
     assert resolve_benchmarks("600519", []) == ["000300"]
     rows = await _mapping_rows()
-    assert len(rows) == 16
+    assert len(rows) == 21
     assert ("000300", 1) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
     # Second resolution creates nothing new and stays on the default.
     assert resolve_benchmarks("600519", []) == ["000300"]
-    assert len(await _mapping_rows()) == 16
+    assert len(await _mapping_rows()) == 21
 
 
 async def test_etf_resolution_materializes_under_etf_type():
     # etf-typed rows take the fund family default, 中证全指 (not 沪深300).
     assert resolve_benchmarks("510300", [], market="cn_etf") == ["000985"]
     rows = await _mapping_rows()
-    assert len(rows) == 16  # typed 'etf', separate from cn_stock rows
+    assert len(rows) == 21  # typed 'etf', separate from cn_stock rows
     assert ("000985", 1) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
 
@@ -157,13 +168,13 @@ async def test_sector_resolution_materializes_with_all_share_default():
     # name, with 中证全指 (000985) as the family default — not 沪深300.
     assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
     rows = await _mapping_rows()
-    assert len(rows) == 16
+    assert len(rows) == 21
     assert ("000985", 1) in rows
     assert ("000300", 0) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
     # Repeat resolution is idempotent and stays on the family default.
     assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
-    assert len(await _mapping_rows()) == 16
+    assert len(await _mapping_rows()) == 21
 
 
 async def test_sector_falls_back_to_first_by_sort_when_all_share_disabled():
@@ -210,12 +221,12 @@ async def test_commodity_futures_materialize_with_nhci_default():
     # 沪深300 (variety vs commodity complex = rotation, not cross-asset).
     assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHCI"]
     rows = await _mapping_rows("futures")
-    assert len(rows) == 16
+    assert len(rows) == 21
     assert ("NHCI", 1) in rows and ("000300", 0) in rows
     assert sum(1 for _c, flag in rows if flag) == 1
     # Repeat resolution is idempotent and stays on the family default.
     assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHCI"]
-    assert len(await _mapping_rows("futures")) == 16
+    assert len(await _mapping_rows("futures")) == 21
 
 
 async def test_stock_index_futures_materialize_with_their_parent():
@@ -227,7 +238,7 @@ async def test_stock_index_futures_materialize_with_their_parent():
     assert resolve_benchmarks("IH9999", [], market="cn_future_continuous") == ["000016"]
     assert resolve_benchmarks("IC8888", [], market="cn_future_index") == ["000905"]
     # Four separate code keys → four separate sets, each one default.
-    assert len(await _mapping_rows("futures")) == 16 * 4
+    assert len(await _mapping_rows("futures")) == 21 * 4
 
 
 async def test_bond_futures_never_materialize():
@@ -257,7 +268,7 @@ async def test_commodity_default_falls_back_within_its_own_family():
     # across families (沪深300 sorts first overall).
     assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHII"]
     rows = await _mapping_rows("futures")
-    assert len(rows) == 15  # the disabled benchmark contributes no row
+    assert len(rows) == 20  # the disabled benchmark contributes no row
     assert ("NHII", 1) in rows
 
 
@@ -323,6 +334,102 @@ async def test_disabled_default_falls_back_to_first_enabled_mapped():
         db.add(RelativeStrengthMap(type="cn_stock", code="600519", benchmark_code="399102"))
         await db.commit()
     assert resolve_benchmarks("600519", []) == ["000905"]
+
+
+# --- HK/US resolution ----------------------------------------------------------
+
+
+async def test_hk_us_materialize_with_family_first_by_sort():
+    # 00700 materializes hk_stock-typed rows with 恒生指数 (the HK family's
+    # first-by-sort) as the default; AAPL us_stock-typed rows with 标普500.
+    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSI"]
+    rows = await _mapping_rows("hk_stock")
+    assert len(rows) == 21
+    assert ("hkHSI", 1) in rows and ("usINX", 0) in rows
+    assert sum(1 for _c, flag in rows if flag) == 1
+    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
+    rows = await _mapping_rows("us_stock")
+    assert len(rows) == 21
+    assert ("usINX", 1) in rows and ("hkHSI", 0) in rows
+    # Idempotent repeats stay on the family defaults.
+    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSI"]
+    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
+
+
+async def test_hk_default_falls_back_within_its_own_family():
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        await db.execute(
+            update(RsBenchmark).where(RsBenchmark.code == "hkHSI").values(enabled=False)
+        )
+        await db.commit()
+    # 恒指 disabled: first-by-sort within the HK family (恒生科技), not across
+    # families (沪深300 sorts first overall).
+    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSTECH"]
+    rows = await _mapping_rows("hk_stock")
+    assert len(rows) == 20  # the disabled benchmark contributes no row
+    assert ("hkHSTECH", 1) in rows
+
+
+def test_hk_daily_attach_pins_tencent_for_the_benchmark(monkeypatch):
+    # The HK benchmark frame fetches with source pinned to tencent (the
+    # domains' default chain leads with tdx, which returns an empty frame
+    # for index codes); the stock frame fetches unpinned. The pair joins on
+    # common trading dates like any daily chart.
+    bench = _frame([100.0] * 30)
+    stock = _frame([10 + i for i in range(30)])
+    fake = _FakeFetch({"hkHSI": bench, "00700": stock})
+    monkeypatch.setattr(rs_module, "get_kline", fake)
+    dates = [d.strftime("%Y-%m-%d") for d in stock.index[-5:]]
+    payload = _payload(dates)
+    attach_rs(
+        payload, "00700", "1d", "hk_stock",
+        RsConfig(enabled=True, benchmarks=["hkHSI"], window=3),
+    )
+    assert payload.indicator_map["rs"] == ["rs_hkHSI"]
+    assert payload.rs_benchmark_names["rs_hkHSI"] == "恒生指数"
+    assert fake.sources["hkHSI"] == "tencent"
+    assert fake.sources["00700"] is None
+    assert fake.markets["hkHSI"] == "hk_stock"
+
+
+def test_hk_us_intraday_attach_carries_no_rs(monkeypatch):
+    # No free source serves HK/US index intraday bars — the interval gate
+    # excludes the whole minute family for these markets.
+    bench = _frame([100.0] * 30)
+    stock = _frame([10 + i for i in range(30)])
+    monkeypatch.setattr(
+        rs_module, "get_kline", _FakeFetch({"hkHSI": bench, "00700": stock})
+    )
+    dates = [d.strftime("%Y-%m-%d %H:%M:%S") for d in stock.index[-5:]]
+    payload = _payload(dates)
+    attach_rs(payload, "00700", "5m", "hk_stock", RsConfig(enabled=True, benchmarks=["hkHSI"], window=3))
+    assert payload.indicators == {} and "rs" not in payload.sub_panels
+    payload = _payload(dates)
+    attach_rs(payload, "AAPL", "15m", "us_stock", RsConfig(enabled=True, benchmarks=["usINX"], window=3))
+    assert payload.indicators == {} and "rs" not in payload.sub_panels
+
+
+def test_tencent_sanitized_drops_stray_bars_and_sorts():
+    from app.services.kline.relative_strength import _tencent_sanitized
+
+    n = 10
+    clean = _frame([10 + i for i in range(n)])
+    anchor = clean.index[0]
+    # The observed quirk: tencent prepends a listing-day bar at the head
+    # (AAPL daily leading with 2011-06-02 ahead of 2026 bars) — a stray
+    # far before the fetch anchor.
+    stray = _frame([5.0], start="2011-06-02")
+    dirty = pd.concat([stray, clean])
+    out = _tencent_sanitized(dirty, anchor)
+    assert out.index.min() >= anchor
+    assert len(out) == n  # the stray is gone
+    # Sorting is part of the contract too: a shuffled frame comes back
+    # ordered.
+    shuffled = pd.concat([clean.iloc[5:], clean.iloc[:5]])
+    assert not shuffled.index.is_monotonic_increasing
+    assert _tencent_sanitized(shuffled, anchor).index.is_monotonic_increasing
 
 
 # --- compute + splice ---------------------------------------------------------

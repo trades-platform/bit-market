@@ -65,6 +65,7 @@ def test_benchmarks_endpoint_lists_catalogue_in_order():
         "000300", "000905", "000852", "932000", "000985",
         "000688", "399673", "000680", "399102", "899050", "000016",
         "NHCI", "NHII", "NHAI", "NHMI", "NHEI",
+        "hkHSI", "hkHSTECH", "usINX", "usIXIC", "usDJI",
     ]
     assert items[0]["name"] == "沪深300" and items[0]["enabled"] is True
     # The three families route as seeded: equity under cn_index, NH under
@@ -72,6 +73,9 @@ def test_benchmarks_endpoint_lists_catalogue_in_order():
     by_code = {i["code"]: i for i in items}
     assert by_code["000016"]["market"] == "cn_index"
     assert all(by_code[c]["market"] == "cn_future_index" for c in ("NHCI", "NHEI"))
+    assert by_code["hkHSI"]["market"] == "hk_stock"
+    assert by_code["usINX"]["market"] == "us_stock"
+    assert by_code["usINX"]["name"] == "标普500"
 
 
 def test_benchmarks_endpoint_requires_auth():
@@ -92,7 +96,7 @@ def test_mapping_read_is_empty_and_non_materializing():
     listed = client.get(
         "/api/v1/relative-strength/cn_stock/600519", headers=auth_headers()
     ).json()
-    assert len(listed) == 16
+    assert len(listed) == 21
     assert sum(1 for i in listed if i["is_default"]) == 1
 
 
@@ -175,7 +179,27 @@ def test_put_default_accepts_futures():
     assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHMI"]
 
 
-def test_put_default_rejects_unknown_disabled_and_non_cn_stock():
+def test_put_default_accepts_hk_and_us_stock():
+    resp = client.put(
+        "/api/v1/relative-strength/hk_stock/00700/default",
+        json={"benchmark": "hkHSTECH"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"code": "hkHSTECH", "name": "恒生科技指数", "is_default": True}
+    resp = client.put(
+        "/api/v1/relative-strength/us_stock/AAPL/default",
+        json={"benchmark": "usINX"},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    from app.services.kline.relative_strength import resolve_benchmarks
+
+    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSTECH"]
+    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
+
+
+def test_put_default_rejects_unknown_benchmark_and_bad_type():
     headers = auth_headers()
     assert (
         client.put(
@@ -185,9 +209,12 @@ def test_put_default_rejects_unknown_disabled_and_non_cn_stock():
         ).status_code
         == 422
     )
+    # A type outside the RS domain's instrument types is a 422 (the enum
+    # rejects unknown values); every domain type — HK and US included — is
+    # accepted now.
     assert (
         client.put(
-            "/api/v1/relative-strength/hk_stock/00700/default",
+            "/api/v1/relative-strength/warrant/00700/default",
             json={"benchmark": "000300"},
             headers=headers,
         ).status_code

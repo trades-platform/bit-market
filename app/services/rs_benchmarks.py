@@ -14,16 +14,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.rs_benchmark import RsBenchmark
 
 #: The benchmark indices relative strength is measured against, in display
-#: order, as ``(code, name, data market, sort)``. Two families by data
+#: order, as ``(code, name, data market, sort)``. Five families by data
 #: market: the equity/sector benchmarks resolve under ``cn_index`` —
 #: Shanghai indices are ``000xxx``, Shenzhen ``399xxx``, CSI (中证指数公司)
 #: published ones like 中证2000 are ``932xxx`` (verified fetchable
-#: 2026-08-30/09-04), plus 上证50 as IH's parent — and the 南华 commodity
-#: benchmarks resolve under ``cn_future_index`` (NH codes, live on the nanhua
-#: gateway). NH names are the publisher's own (the nanhua gateway's contract
-#: metadata, read 2026-09-05): NHCI is 南华商品综合指数, and NHEI is
-#: 南华能源指数 — a different index from NHECI 南华能化指数 (also served;
-#: NHEI correlates 0.98 with 原油 SC, NHECI 0.95 with NHEI).
+#: 2026-08-30/09-04), plus 上证50 as IH's parent; the 南华 commodity
+#: benchmarks under ``cn_future_index`` (NH codes on the nanhua gateway,
+#: names from its own contract metadata, read 2026-09-05 — NHCI is
+#: 南华商品综合指数, NHEI is 南华能源指数, distinct from NHECI 南华能化指数);
+#: and the HK/US benchmarks under ``hk_stock``/``us_stock`` — the domains
+#: the free chain actually serves those markets' index bars under (tencent;
+#: fetched with a pinned source, see the RS service). Codes are the tencent
+#: quote codes (hkHSI…usDJI, verified 2026-09-05; hkHSCI/usRUT/usSOX are
+#: not served). Family sort order pins each family's materialization
+#: default: 沪深300, NHCI, 恒生指数, 标普500.
 DEFAULT_BENCHMARKS: tuple[tuple[str, str, str, int], ...] = (
     ("000300", "沪深300", "cn_index", 10),
     ("000905", "中证500", "cn_index", 20),
@@ -41,6 +45,11 @@ DEFAULT_BENCHMARKS: tuple[tuple[str, str, str, int], ...] = (
     ("NHAI", "南华农产品指数", "cn_future_index", 140),
     ("NHMI", "南华金属指数", "cn_future_index", 150),
     ("NHEI", "南华能源指数", "cn_future_index", 160),
+    ("hkHSI", "恒生指数", "hk_stock", 170),
+    ("hkHSTECH", "恒生科技指数", "hk_stock", 180),
+    ("usINX", "标普500", "us_stock", 190),
+    ("usIXIC", "纳斯达克综合", "us_stock", 200),
+    ("usDJI", "道琼斯", "us_stock", 210),
 )
 
 

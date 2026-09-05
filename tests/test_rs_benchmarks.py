@@ -20,15 +20,15 @@ async def _setup():
         await db.commit()
 
 
-async def test_seed_creates_the_three_families():
+async def test_seed_creates_the_five_families():
     from app.core.database import async_session
 
     async with async_session() as db:
         added = await seed_rs_benchmarks(db)
-    assert added == len(DEFAULT_BENCHMARKS) == 16
+    assert added == len(DEFAULT_BENCHMARKS) == 21
     async with async_session() as db:
         rows = (await db.execute(select(RsBenchmark))).scalars().all()
-    assert len(rows) == 16
+    assert len(rows) == 21
     by_code = {r.code: r for r in rows}
     assert by_code["000300"].name == "沪深300"
     assert by_code["932000"].name == "中证2000"
@@ -46,7 +46,20 @@ async def test_seed_creates_the_three_families():
     ):
         assert by_code[code].name == name
         assert by_code[code].market == "cn_future_index"
-    assert {r.market for r in rows} == {"cn_index", "cn_future_index"}
+    # The HK/US families route under the domains the free chain serves
+    # those markets' index bars under.
+    for code, name, market in (
+        ("hkHSI", "恒生指数", "hk_stock"),
+        ("hkHSTECH", "恒生科技指数", "hk_stock"),
+        ("usINX", "标普500", "us_stock"),
+        ("usIXIC", "纳斯达克综合", "us_stock"),
+        ("usDJI", "道琼斯", "us_stock"),
+    ):
+        assert by_code[code].name == name
+        assert by_code[code].market == market
+    assert {r.market for r in rows} == {
+        "cn_index", "cn_future_index", "hk_stock", "us_stock",
+    }
     assert all(r.enabled for r in rows)
     assert [r.code for r in sorted(rows, key=lambda r: r.sort_order)] == [
         c for c, _n, _m, _s in sorted(DEFAULT_BENCHMARKS, key=lambda t: t[3])
@@ -57,12 +70,12 @@ async def test_seed_is_idempotent():
     from app.core.database import async_session
 
     async with async_session() as db:
-        assert await seed_rs_benchmarks(db) == 16
+        assert await seed_rs_benchmarks(db) == 21
     async with async_session() as db:
         assert await seed_rs_benchmarks(db) == 0
     async with async_session() as db:
         rows = (await db.execute(select(RsBenchmark))).scalars().all()
-    assert len(rows) == 16
+    assert len(rows) == 21
 
 
 async def test_seed_never_overwrites_user_modifications():

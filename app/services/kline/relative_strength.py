@@ -94,6 +94,14 @@ _DAYS_PER_BAR = {_DAILY: 2.0, "1w": 8.0, "1M": 35.0} | {
 _CN_STOCK_TYPE = "cn_stock"
 _ETF_TYPE = "etf"
 _SECTOR_TYPE = "sector"
+_HK_STOCK_TYPE = "hk_stock"
+_US_STOCK_TYPE = "us_stock"
+#: The HK/US benchmark families' data markets — the domains the free chain
+#: actually serves those markets' index bars under. Benchmark frames under
+#: these markets fetch with a pinned tencent source: the domains' default
+#: chain leads with tdx, which returns an empty frame (without error) for
+#: index codes and so truncates the chain before tencent ever runs.
+_TENCENT_PINNED_MARKETS = frozenset({_HK_STOCK_TYPE, _US_STOCK_TYPE})
 #: CN-listed fund code prefixes (exchange-allocated ranges): SH 50 (LOF),
 #: 51/56/58 (ETF/科创ETF), SZ 15 (ETF), 16 (LOF). A-share equity prefixes
 #: (SH 600/601/603/605/688/689, SZ 000/001/002/003/300/301) do not overlap,
@@ -137,6 +145,11 @@ _VARIETY_SEGMENT = re.compile(r"^[A-Za-z]+")
 # parent index is premium/discount, a meaningful RS).
 _CN_MARKETS = frozenset({None, "cn_stock", "cn_etf"})
 _CN_EQUITY_CODE = re.compile(r"^\d{6}$")
+#: HK codes are 5-digit exchange numbers (00700); US codes are letter-led
+#: tickers (AAPL). Both daily-family only — no free source serves HK/US
+#: index intraday bars, so there is no benchmark to run against.
+_HK_EQUITY_CODE = re.compile(r"^\d{5}$")
+_US_EQUITY_CODE = re.compile(r"^[A-Za-z]")
 
 
 #: Short-TTL in-process frame memo. Benchmark bars are independent of the
@@ -182,14 +195,20 @@ def is_rs_eligible(symbol: str, market: str | None, interval: str | None = None)
     """Whether *symbol* under *market* is in RS's domain: a CN-listed
     instrument (6-digit code under the equity markets or core-data's auto
     route), a sector board — any of the 板块 domains, addressed by board
-    NAME or numeric board code alike — or a futures contract under any of
-    the four futures domains, on the daily family and the intraday ladder
-    minus 1m (pass *interval* to apply that restriction). Bond-futures
-    varieties carry no applicable benchmark and are never eligible."""
+    NAME or numeric board code alike — a futures contract under any of
+    the four futures domains (daily family and the intraday ladder minus
+    1m), or a Hong Kong / US equity, on the daily family only (pass
+    *interval* to apply the interval restrictions). Bond-futures varieties
+    carry no applicable benchmark and are never eligible."""
     if market in FUTURES_DOMAINS:
         if interval is not None and interval not in _FUTURES_RS_INTERVALS:
             return False
         return _futures_variety_family(symbol) != "bond"
+    if market in _TENCENT_PINNED_MARKETS:
+        shape = _HK_EQUITY_CODE if market == _HK_STOCK_TYPE else _US_EQUITY_CODE
+        return bool(shape.match(symbol)) and (
+            interval is None or interval in _DAILY_FAMILY
+        )
     if market in _CN_MARKETS:
         return bool(_CN_EQUITY_CODE.match(symbol))
     return market in SECTOR_DOMAINS
@@ -221,14 +240,19 @@ def _type_for(market: str | None) -> str:
     mapping sets with independent defaults. Harmless (each request resolves
     its own consistently) but worth knowing when inspecting the table. The
     板块 domains map to ``sector`` rows keyed by the requested identifier
-    (board name or numeric code), and the futures domains map to ``futures``
+    (board name or numeric code), the futures domains map to ``futures``
     rows keyed by the charted code (contract, continuous series or variety
-    index) — the same split, one more time.
+    index), and HK/US equities map to their own ``hk_stock``/``us_stock``
+    types — the same split, one more time.
     """
     if market in SECTOR_DOMAINS:
         return _SECTOR_TYPE
     if market in FUTURES_DOMAINS:
         return _FUTURES_TYPE
+    if market == _HK_STOCK_TYPE:
+        return _HK_STOCK_TYPE
+    if market == _US_STOCK_TYPE:
+        return _US_STOCK_TYPE
     return _ETF_TYPE if market == "cn_etf" else _CN_STOCK_TYPE
 
 
@@ -287,9 +311,11 @@ def _materialization_default(
     and no default). Equity rows take the first-by-sort entry (沪深300);
     sector boards and CN-listed funds take 中证全指; futures rows take the
     variety family's default — NHCI for commodities, the parent index for
-    stock-index varieties. When that default is absent or disabled, the
-    first enabled entry of its own market family applies (a disabled NHCI
-    falls to NHII, a disabled 000300 to 000905 — not across families).
+    stock-index varieties; HK/US rows take the first-by-sort entry of their
+    own market family (恒生指数 / 标普500). When the family default is absent
+    or disabled, the first enabled entry of the same market family applies
+    (a disabled NHCI falls to NHII, a disabled 恒指 to 恒生科技 — not across
+    families).
     """
     codes = [bench for bench, _market in enabled]
     if type_ == _FUTURES_TYPE:
@@ -305,6 +331,11 @@ def _materialization_default(
             return preferred
         market = "cn_future_index" if family == "commodity" else "cn_index"
         in_family = [bench for bench, m in enabled if m == market]
+        return in_family[0] if in_family else codes[0]
+    if type_ in _TENCENT_PINNED_MARKETS:
+        # The type IS the market family for HK/US rows: first-by-sort within
+        # it is the default (恒生指数 170 / 标普500 190 lead their families).
+        in_family = [bench for bench, m in enabled if m == type_]
         return in_family[0] if in_family else codes[0]
     if _uses_all_share_default(type_, code) and _ALL_SHARE_DEFAULT_BENCHMARK in codes:
         return _ALL_SHARE_DEFAULT_BENCHMARK
@@ -435,6 +466,18 @@ def _fetch_frame(
     return get_kline(code, interval, market=market, start=start)
 
 
+def _fetch_benchmark_frame(
+    code: str, interval: str, market: str, start: datetime
+) -> "pd.DataFrame | None":
+    """A benchmark index frame. HK/US benchmarks pin the tencent source:
+    those domains' default chain leads with tdx, which returns an empty
+    frame (without error) for index codes and truncates the chain before
+    tencent — the backend that actually serves them — ever runs."""
+    if market in _TENCENT_PINNED_MARKETS:
+        return get_kline(code, interval, market=market, source="tencent", start=start)
+    return _fetch_frame(code, interval, market, start)
+
+
 #: The nanhua gateway serves at most one page of bars per request (~799),
 #: but a page can be anchored to any ``end`` — deeper history is therefore
 #: assembled by walking ``end`` backwards page by page. Four pages cover
@@ -469,6 +512,18 @@ def _fetch_futures_intraday_frame(
         return None
     out = pd.concat(frames)
     return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def _tencent_sanitized(df: pd.DataFrame, start: datetime) -> pd.DataFrame:
+    """A tencent-sourced frame with its bars sorted and truncated to the
+    fetch anchor. The backend occasionally prepends a stray listing-day bar
+    to HK/US frames (observed: an AAPL daily frame leading with 2011-06-02
+    ahead of 2026 bars) — sorting restores order and the anchor cut removes
+    out-of-window strays. A copy, like the other frame transforms: cached
+    frames keep their native shape.
+    """
+    out = df.copy().sort_index()
+    return out[out.index >= start]
 
 
 def _daily_normalized(df: pd.DataFrame) -> pd.DataFrame:
@@ -579,6 +634,13 @@ def compute_rs_series(
             return _fetch_futures_intraday_frame(code, interval, m, start)
         return _fetch_frame(code, interval, m, start)
 
+    def fetch_bench(code: str, m: str) -> "pd.DataFrame | None":
+        # Benchmarks route by their catalogue market, with the HK/US families
+        # pinned to the source that serves them (see _fetch_benchmark_frame).
+        if futures_intraday and m.startswith("cn_future"):
+            return _fetch_futures_intraday_frame(code, interval, m, start)
+        return _fetch_benchmark_frame(code, interval, m, start)
+
     # Daily-family joins run on midnight-canonical dates (see
     # ``_daily_normalized``); futures intraday joins on minute-canonicalized
     # buckets (``_minute_canonical``); the splice target follows the same
@@ -594,7 +656,7 @@ def compute_rs_series(
         try:
             bench_df = _cached_frame(
                 ("bench", bench, bench_market, interval, start.date()),
-                lambda b=bench, m=bench_market: fetch(b, m),
+                lambda b=bench, m=bench_market: fetch_bench(b, m),
             )
         except Exception as exc:  # noqa: BLE001 - one bad index never sinks the chart
             logger.warning("rs_chart.benchmark_failed", benchmark=bench, error=str(exc))
@@ -617,6 +679,10 @@ def compute_rs_series(
         pair_stock, pair_bench, join_dates = stock_df, bench_df, dates_idx
         win = int(window)
         if daily:
+            if market in _TENCENT_PINNED_MARKETS:
+                pair_stock = _tencent_sanitized(pair_stock, start)
+            if bench_market in _TENCENT_PINNED_MARKETS:
+                pair_bench = _tencent_sanitized(pair_bench, start)
             pair_stock = _daily_normalized(pair_stock)
             pair_bench = _daily_normalized(pair_bench)
         elif futures_intraday:
@@ -678,11 +744,13 @@ def attach_rs(
     ETFs, and sector boards (any 板块 domain, name or numeric code) — on
     the daily family (annual norm) and the six intraday intervals (the
     interval-matched norm ladder — a distinct semantic family whose values
-    are not comparable with the daily family's), and for futures contracts
+    are not comparable with the daily family's), for futures contracts
     (any futures domain) on the daily family plus the intraday ladder minus
-    1m; bond-futures varieties have no applicable benchmark and degrade to
-    a pane-less chart. Any unexpected failure inside degrades to "no RS
-    series" with a warning — the chart itself must never fail because of RS.
+    1m, and for Hong Kong / US equities on the daily family only (no free
+    source serves their markets' index intraday bars); bond-futures
+    varieties have no applicable benchmark and degrade to a pane-less
+    chart. Any unexpected failure inside degrades to "no RS series" with a
+    warning — the chart itself must never fail because of RS.
     """
     if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_rs_eligible(
         symbol, market, interval

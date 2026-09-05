@@ -129,14 +129,18 @@ const rsOverride = ref<string | null>(null)
 const rsCatalogue = computed(() => {
   // Family-scoped picker: the chart's own benchmark family only — 南华 for
   // commodity varieties, the equity family for stock-index futures (their
-  // default is the parent index) and for every non-futures chart. Picker
-  // scope, not access control: the catalogue API stays unscoped and explicit
-  // requests are served as given.
-  const futures = (props.market || "").startsWith("cn_future")
-  const family =
-    futures && futuresVarietyFamily(props.symbol) === "other"
-      ? "cn_future_index"
-      : "cn_index"
+  // default is the parent index), the HK/US families for their markets'
+  // charts, and the equity family for every other chart. Picker scope, not
+  // access control: the catalogue API stays unscoped and explicit requests
+  // are served as given.
+  const market = props.market || null
+  let family = "cn_index"
+  if (market?.startsWith("cn_future")) {
+    family =
+      futuresVarietyFamily(props.symbol) === "other" ? "cn_future_index" : "cn_index"
+  } else if (market === "hk_stock" || market === "us_stock") {
+    family = market
+  }
   const options = rsBenchmarks.value
     .filter((b) => b.market === family)
     .map((b) => ({ code: b.code, name: b.name }))
@@ -172,6 +176,8 @@ function rsType(): InstrumentType | null {
   if (market === "cn_etf") return "etf"
   if (market == null || market === "cn_stock") return "cn_stock"
   if (market.startsWith("cn_future")) return "futures"
+  if (market === "hk_stock") return "hk_stock"
+  if (market === "us_stock") return "us_stock"
   return null
 }
 

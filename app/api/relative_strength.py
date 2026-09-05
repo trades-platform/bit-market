@@ -65,20 +65,25 @@ async def list_rs_benchmarks(
     ]
 
 
-async def _require_cn_listed(type: InstrumentType) -> None:
-    # RS serves CN-listed instruments, sector boards, and futures contracts:
-    # A-share equities, CN ETFs (an ETF vs its parent index is
-    # premium/discount — a meaningful RS), 板块 (board vs market index =
-    # rotation strength), and futures varieties (variety vs the commodity
-    # complex = rotation; stock-index futures vs the parent = basis). A
-    # default benchmark for an HK/US symbol is nonsense state.
+async def _require_rs_domain_type(type: InstrumentType) -> None:
+    # RS serves every instrument family in its domain: A-share equities,
+    # CN ETFs (an ETF vs its parent index is premium/discount — a meaningful
+    # RS), 板块 (board vs market index = rotation strength), futures
+    # varieties (variety vs the commodity complex = rotation; stock-index
+    # futures vs the parent = basis), and HK/US equities (vs their own
+    # markets' index families).
     if type not in (
         InstrumentType.CN_STOCK,
         InstrumentType.ETF,
         InstrumentType.SECTOR,
         InstrumentType.FUTURES,
+        InstrumentType.HK_STOCK,
+        InstrumentType.US_STOCK,
     ):
-        raise HTTPException(status_code=422, detail="relative strength supports cn_stock/etf/sector/futures only")
+        raise HTTPException(
+            status_code=422,
+            detail="relative strength supports cn_stock/etf/sector/futures/hk_stock/us_stock only",
+        )
 
 
 @router.get("/relative-strength/{type}/{code}", response_model=list[RsMappingItem])
@@ -122,7 +127,7 @@ async def set_default_benchmark(
     db: AsyncSession = Depends(get_db),
 ) -> RsMappingItem:
     """Persist the stock's default benchmark; survives restarts and seeding."""
-    await _require_cn_listed(type)
+    await _require_rs_domain_type(type)
     bench = (
         await db.execute(
             select(RsBenchmark).where(RsBenchmark.code == body.benchmark)
