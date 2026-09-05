@@ -24,11 +24,12 @@ from app.services.ai_insight.tools.base import (
     tool_specs,
 )
 
-# Import namespace modules so their tools self-register (order sets catalog order).
-from app.services.ai_insight.tools import analysis as _analysis  # noqa: E402
-from app.services.ai_insight.tools import market as _market  # noqa: E402
-from app.services.ai_insight.tools import indicator as _indicator  # noqa: E402
-from app.services.ai_insight.tools import scope as _scope  # noqa: E402
+# Import namespace modules so their tools self-register (order sets catalog
+# order); the underscore aliases are unused by design (side-effect imports).
+from app.services.ai_insight.tools import analysis as _analysis  # noqa: E402,F401
+from app.services.ai_insight.tools import market as _market  # noqa: E402,F401
+from app.services.ai_insight.tools import indicator as _indicator  # noqa: E402,F401
+from app.services.ai_insight.tools import scope as _scope  # noqa: E402,F401
 
 # Re-export executors used directly by tests.
 from app.services.ai_insight.tools.analysis import (  # noqa: E402
