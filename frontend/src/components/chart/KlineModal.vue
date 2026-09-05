@@ -8,6 +8,7 @@ import { type ChartPayload } from "./types"
 import { ALL_INTERVALS, type IntervalDef } from "./intervals"
 import { useChartPrefsStore } from "../../stores/chartPrefs"
 import { useViewportTier } from "../../composables/useViewportTier"
+import { futuresVarietyFamily } from "../../utils/futures"
 import GroupAssignMenu from "./GroupAssignMenu.vue"
 import { type InstrumentType } from "../../api/instruments"
 import {
@@ -120,13 +121,35 @@ const { intervals: selected, config } = storeToRefs(prefs)
 // shared prefs last stored).
 const rsBenchmarks = ref<RsBenchmarkItem[]>([])
 const rsDefault = ref<string | null>(null)
+// The persisted default's display name, for the cross-family append below.
+const rsDefaultName = ref<string | null>(null)
 // View-scoped temporary benchmark switch (pane picker): merged into every
 // interval's request as an explicit benchmark list; resets on symbol change.
 const rsOverride = ref<string | null>(null)
-const rsCatalogue = computed(() => ({
-  options: rsBenchmarks.value.map((b) => ({ code: b.code, name: b.name })),
-  persistedDefault: rsDefault.value,
-}))
+const rsCatalogue = computed(() => {
+  // Family-scoped picker: the chart's own benchmark family only — 南华 for
+  // commodity varieties, the equity family for stock-index futures (their
+  // default is the parent index) and for every non-futures chart. Picker
+  // scope, not access control: the catalogue API stays unscoped and explicit
+  // requests are served as given.
+  const futures = (props.market || "").startsWith("cn_future")
+  const family =
+    futures && futuresVarietyFamily(props.symbol) === "other"
+      ? "cn_future_index"
+      : "cn_index"
+  const options = rsBenchmarks.value
+    .filter((b) => b.market === family)
+    .map((b) => ({ code: b.code, name: b.name }))
+  // A cross-family default saved before scoping stays listed — visible and
+  // changeable, never silently hidden.
+  if (rsDefault.value && !options.some((o) => o.code === rsDefault.value)) {
+    options.push({
+      code: rsDefault.value,
+      name: rsDefaultName.value ?? rsDefault.value,
+    })
+  }
+  return { options, persistedDefault: rsDefault.value }
+})
 
 function rsType(): InstrumentType | null {
   // Derive the mapping type from the REQUEST's market, exactly as the
@@ -162,9 +185,12 @@ async function loadRsContext(): Promise<void> {
   if (!t) return
   try {
     const mapping = await getRsMapping(t, props.symbol)
-    rsDefault.value = mapping.find((m) => m.is_default)?.code ?? null
+    const def = mapping.find((m) => m.is_default)
+    rsDefault.value = def?.code ?? null
+    rsDefaultName.value = def?.name ?? null
   } catch {
     rsDefault.value = null
+    rsDefaultName.value = null
   }
 }
 
@@ -174,6 +200,8 @@ async function onSetDefault(code: string): Promise<void> {
   try {
     await setDefaultBenchmark(t, props.symbol, code)
     rsDefault.value = code
+    rsDefaultName.value =
+      rsBenchmarks.value.find((b) => b.code === code)?.name ?? code
   } catch {
     // A non-persistent default degrades the affordance, not the chart.
   }

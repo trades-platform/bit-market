@@ -19,6 +19,19 @@ export function futuresMarket(code: string): string {
   }
 }
 
+/** CFFEX stock-index varieties: their RS benchmarks are the parent equity
+ * indices (IF→沪深300, IH→上证50…), so they belong to the equity family. */
+const STOCK_INDEX_VARIETIES = new Set(["IF", "IH", "IC", "IM"])
+
+/** Variety family of a futures code for benchmark scoping: stock-index
+ * varieties vs everything else (commodities; bonds carry no RS). Mirrors
+ * the backend's exact variety-segment match — leading letters,
+ * case-insensitive, so TA (PTA) is never a stock index. */
+export function futuresVarietyFamily(code: string): "stock_index" | "other" {
+  const variety = (code.match(/^[A-Za-z]+/)?.[0] ?? "").toUpperCase()
+  return STOCK_INDEX_VARIETIES.has(variety) ? "stock_index" : "other"
+}
+
 export function classifyLabel(code: string): string {
   switch (classifyFutures(code)) {
     case "index":
