@@ -5,19 +5,16 @@ import {
   type IndicatorConfig,
 } from "../components/chart/types"
 import { INTERVAL_VALUES } from "../components/chart/intervals"
+import { getChartPreferences, putChartPreferences } from "../api/preferences"
+import { useAuthStore } from "./auth"
 
 const STORAGE_KEY = "bit-market:chart-prefs"
-// v2: rs.window changed meaning — from "trading days" to "bars of the chart's
-// interval, 0 = annual-equivalent auto". A stored 260 would read as 260
-// weekly/monthly bars and starve RS to all-null on those intervals.
-// v3: the UI no longer offers a window input at all (a per-interval persisted
-// number was a foot-gun); it always sends 0.
-// v4: the benchmark checkbox list was removed — RS always runs against the
-// instrument's persisted default benchmark, so a stored benchmarks list is
-// dropped on load. Anything older than v4 has rs.window/benchmarks coerced.
-// v5: the render-engine preference was removed along with the ECharts
-// renderer; Lightweight Charts is the only engine and the stored engine key
-// is simply ignored on load.
+// v5 is the first server-synced generation: the server document is the
+// source of truth and localStorage is only a first-paint cache, so the
+// client no longer carries migration knowledge — a cache whose version is
+// not current is ignored for rendering (the server document corrects it
+// within moments) and, if it predates the sync, adopted once by pushing it
+// to the server (server-side migration).
 const SCHEMA_VERSION = 5
 const DEFAULT_INTERVALS = ["1d"]
 // Batch image-wall preferences. 0 columns = responsive auto-fill.
@@ -59,21 +56,16 @@ function removeStorage(): void {
   }
 }
 
-// Merge a stored indicator config over the current defaults so newly added
-// fields are always populated even when reading an older saved blob.
-// `coerceLegacyRs` (pre-v4 blobs) resets rs.window/benchmarks: the stored
-// values carry semantics the UI no longer offers (see SCHEMA_VERSION).
-function mergeConfig(stored: unknown, coerceLegacyRs = false): IndicatorConfig {
+// Merge a stored indicator config over the current defaults so missing
+// fields are always populated. The document is already at the current
+// schema generation by the time it reaches here (older generations are
+// migrated server-side), so no legacy coercion remains client-side.
+function mergeConfig(stored: unknown): IndicatorConfig {
   const base = defaultIndicatorConfig()
   if (!stored || typeof stored !== "object") return base
   const s = stored as Partial<IndicatorConfig>
   const obj = (v: unknown): Record<string, unknown> =>
     v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
-  const rs = { ...base.rs, ...obj(s.rs) }
-  if (coerceLegacyRs) {
-    rs.window = 0
-    rs.benchmarks = []
-  }
   return {
     ma:
       Array.isArray(s.ma) && s.ma.length
@@ -81,7 +73,7 @@ function mergeConfig(stored: unknown, coerceLegacyRs = false): IndicatorConfig {
         : base.ma,
     boll: { ...base.boll, ...obj(s.boll) },
     macd: { ...base.macd, ...obj(s.macd) },
-    rs,
+    rs: { ...base.rs, ...obj(s.rs) },
     volume: typeof s.volume === "boolean" ? s.volume : base.volume,
   }
 }
@@ -92,46 +84,126 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
   const gridCols = ref<number>(DEFAULT_GRID_COLS)
   const gridInterval = ref<string>(DEFAULT_GRID_INTERVAL)
 
-  // Suppress the persist watchers for the duration of a reset so the cleared
-  // storage is not immediately rewritten by the value changes reset triggers.
+  // Suppress the persist watchers for the duration of a reset or a server
+  // apply so neither the cleared storage nor the just-fetched document is
+  // immediately rewritten/pushed by the change-driven watchers.
   let suppressPersist = false
+  // Server push only starts after the first successful sync — before that,
+  // local edits stay local so they cannot create a server document ahead
+  // of the one-time adoption decision.
+  let serverSynced = false
+  // A pre-sync local cache awaiting the adoption decision: pushed once if
+  // the server turns out to hold no document.
+  let pendingAdoption: StoredPrefs | null = null
+  let pushTimer: ReturnType<typeof setTimeout> | undefined
+
+  function apply(doc: StoredPrefs): void {
+    const ivs = Array.isArray(doc.intervals)
+      ? doc.intervals.filter((v) => INTERVAL_VALUES.includes(v))
+      : []
+    intervals.value = ivs.length ? ivs : [...DEFAULT_INTERVALS]
+    Object.assign(config, mergeConfig(doc.config))
+    gridCols.value =
+      typeof doc.gridCols === "number" && VALID_GRID_COLS.includes(doc.gridCols)
+        ? doc.gridCols
+        : DEFAULT_GRID_COLS
+    gridInterval.value =
+      typeof doc.gridInterval === "string" && INTERVAL_VALUES.includes(doc.gridInterval)
+        ? doc.gridInterval
+        : DEFAULT_GRID_INTERVAL
+  }
 
   function load(): void {
     const parsed = readStorage()
     if (!parsed || typeof parsed !== "object") return
     const p = parsed as Partial<StoredPrefs>
-    // Migrate older versions in place (see SCHEMA_VERSION): only rs.window /
-    // rs.benchmarks handling changed, so their other prefs survive. A blob
-    // from a NEWER version is discarded rather than half-understood.
-    if (p.version !== SCHEMA_VERSION && (p.version ?? 0) > SCHEMA_VERSION) return
-
-    const ivs = Array.isArray(p.intervals)
-      ? p.intervals.filter((v) => INTERVAL_VALUES.includes(v))
-      : []
-    intervals.value = ivs.length ? ivs : [...DEFAULT_INTERVALS]
-
-    Object.assign(config, mergeConfig(p.config, (p.version ?? 0) < 4))
-
-    gridCols.value =
-      typeof p.gridCols === "number" && VALID_GRID_COLS.includes(p.gridCols)
-        ? p.gridCols
-        : DEFAULT_GRID_COLS
-
-    gridInterval.value =
-      typeof p.gridInterval === "string" && INTERVAL_VALUES.includes(p.gridInterval)
-        ? p.gridInterval
-        : DEFAULT_GRID_INTERVAL
+    if (typeof p.version !== "number") return
+    if (p.version === SCHEMA_VERSION) {
+      apply(p as StoredPrefs)
+    } else if (p.version < SCHEMA_VERSION) {
+      // Old-generation cache: not rendered (the server document corrects
+      // within moments) but kept verbatim for the one-time adoption push —
+      // the server migrates it.
+      pendingAdoption = p as StoredPrefs
+    }
+    // A cache from a NEWER version is ignored entirely rather than
+    // half-understood.
   }
 
-  function persist(): void {
-    if (suppressPersist) return
-    writeStorage({
+  function currentDocument(): StoredPrefs {
+    return {
       version: SCHEMA_VERSION,
       intervals: intervals.value,
       config,
       gridCols: gridCols.value,
       gridInterval: gridInterval.value,
-    })
+    }
+  }
+
+  function persist(): void {
+    if (suppressPersist) return
+    writeStorage(currentDocument())
+  }
+
+  function pushToServer(immediate = false): void {
+    if (!serverSynced) return
+    if (suppressPersist && !immediate) return
+    if (pushTimer) clearTimeout(pushTimer)
+    const fire = () => {
+      pushTimer = undefined
+      // Fire-and-forget: a failed save keeps the local state (and cache),
+      // and the next change's save supersedes it — last write wins.
+      putChartPreferences(currentDocument()).catch(() => {})
+    }
+    if (immediate) fire()
+    else pushTimer = setTimeout(fire, 600)
+  }
+
+  async function sync(): Promise<void> {
+    if (serverSynced) return
+    const auth = useAuthStore()
+    if (!auth.isAuthenticated) return
+    try {
+      const res = await getChartPreferences()
+      if (res.stored) {
+        serverSynced = true
+        pendingAdoption = null
+        suppressPersist = true
+        apply(res)
+        // The cache becomes the server truth for the next first paint.
+        writeStorage(res)
+        nextTick(() => {
+          suppressPersist = false
+        })
+      } else if (pendingAdoption) {
+        // One-time adoption: the server holds nothing and this device used
+        // the pre-sync local storage — push its (possibly old-generation)
+        // document verbatim; the server migrates and stores it. A rejected
+        // push (a blob too old to validate) must not block sync forever:
+        // sync completes without a server document and the user's next
+        // edit saves the current state, adopting it effectively.
+        try {
+          const adopted = await putChartPreferences(pendingAdoption)
+          suppressPersist = true
+          apply(adopted)
+          writeStorage(adopted)
+          nextTick(() => {
+            suppressPersist = false
+          })
+        } catch {
+          /* adoption failed — fall through with the local state intact */
+        }
+        pendingAdoption = null
+        serverSynced = true
+      } else {
+        // No server document, no local history: the in-memory defaults
+        // stand and nothing is written until the user changes something.
+        serverSynced = true
+      }
+    } catch {
+      // Sync is best-effort: keep rendering from the local state and try
+      // again next session.
+    }
   }
 
   function reset(): void {
@@ -141,20 +213,38 @@ export const useChartPrefsStore = defineStore("chartPrefs", () => {
     gridCols.value = DEFAULT_GRID_COLS
     gridInterval.value = DEFAULT_GRID_INTERVAL
     removeStorage()
+    // The server must follow the reset too, or the next sync would
+    // resurrect the preferences the user just cleared.
+    if (serverSynced) pushToServer(true)
     // Re-enable persistence only after the change-driven watchers have flushed.
     nextTick(() => {
       suppressPersist = false
     })
   }
 
-  // Seed from storage before wiring up the persist watchers so the initial
-  // load does not trigger a redundant write-back.
+  // Seed from the local cache before wiring up the persist watchers so the
+  // initial load does not trigger a redundant write-back.
   load()
 
   watch(intervals, persist, { deep: true })
   watch(config, persist, { deep: true })
   watch(gridCols, persist)
   watch(gridInterval, persist)
+  watch(intervals, () => pushToServer(), { deep: true })
+  watch(config, () => pushToServer(), { deep: true })
+  watch(gridCols, () => pushToServer())
+  watch(gridInterval, () => pushToServer())
 
-  return { intervals, config, gridCols, gridInterval, reset }
+  // Sync once authenticated — covers both a session restored from a stored
+  // token and a fresh login after this store was created.
+  const auth = useAuthStore()
+  watch(
+    () => auth.isAuthenticated,
+    (authed) => {
+      if (authed) void sync()
+    },
+    { immediate: true },
+  )
+
+  return { intervals, config, gridCols, gridInterval, reset, sync }
 })

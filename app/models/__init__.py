@@ -1,5 +1,6 @@
 from app.models.ai_settings import AiSettings
 from app.models.ai_conversation import AiConversation
+from app.models.chart_preference import ChartPreference
 from app.models.email_config import EmailConfig
 from app.models.instrument import (
     Group,

@@ -16,6 +16,7 @@ from app.api.llm_provider import router as llm_provider_router
 from app.api.ma_proximity_state import router as ma_proximity_router
 from app.api.market import router as market_router
 from app.api.pat import router as pat_router
+from app.api.preferences import router as preferences_router
 from app.api.relative_strength import router as relative_strength_router
 from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
@@ -43,4 +44,5 @@ api_router.include_router(futures_router)
 api_router.include_router(hk_connect_router)
 api_router.include_router(sector_sync_router)
 api_router.include_router(pat_router)
+api_router.include_router(preferences_router)
 api_router.include_router(relative_strength_router)
