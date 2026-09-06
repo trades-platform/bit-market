@@ -51,11 +51,6 @@ export async function getKlineIndicators(
 }
 
 /** URL for the static PNG endpoint (includes auth via the shared client baseURL). */
-export function klineImageUrl(symbol: string, volume = true, market?: string): string {
-  const q = new URLSearchParams({ volume: String(volume) })
-  if (market) q.set("market", market)
-  return `/api/v1/market/kline/${symbol}/image?${q.toString()}`
-}
 
 export interface BatchImageItem {
   code: string

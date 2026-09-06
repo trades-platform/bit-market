@@ -45,12 +45,6 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "板块" },
   },
   {
-    path: "/kline",
-    name: "kline",
-    component: () => import("../views/KlineView.vue"),
-    meta: { title: "K线" },
-  },
-  {
     path: "/futures",
     name: "futures",
     component: () => import("../views/FuturesView.vue"),

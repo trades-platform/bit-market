@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IndicatorConfig } from "./types"
 
-// `config` is the shared reactive object owned by `useKline`. Editing its nested
+// `config` is the shared reactive indicator config (the chart prefs' copy in
 // fields here flows back through the composable's deep watcher (shared reactive
 // state pattern), keeping this control panel purely presentational otherwise.
 defineProps<{ config: IndicatorConfig }>()
