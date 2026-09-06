@@ -6,7 +6,15 @@ The plaintext token is printed exactly once and is never stored.
 import argparse
 import asyncio
 import sys
-from datetime import datetime, timedelta, timezone
+
+# Run-from-anywhere: make the repo root importable when the script is
+# invoked by path (.venv/bin/python scripts/x.py) — python only puts the
+# script's own directory on sys.path, so `app` would not resolve.
+import sys as _sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
 from app.core.database import async_session
 from app.crud.pat import create_pat
@@ -36,7 +44,7 @@ async def main() -> int:
     expires_at: datetime | None = None
     if args.expires_days is not None:
         expires_at = (
-            datetime.now(timezone.utc) + timedelta(days=args.expires_days)
+            datetime.now(UTC) + timedelta(days=args.expires_days)
         ).replace(tzinfo=None)
 
     async with async_session() as session:

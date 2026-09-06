@@ -3,6 +3,13 @@
 import asyncio
 import getpass
 
+# Run-from-anywhere: make the repo root importable when the script is
+# invoked by path (.venv/bin/python scripts/x.py) — python only puts the
+# script's own directory on sys.path, so `app` would not resolve.
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
 from app.core.database import async_session
 from app.crud.user import create_user

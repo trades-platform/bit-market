@@ -26,11 +26,12 @@ index keeps exactly one default per stock; by default the script *re-flags*
 stocks that already have rows (the whole point is replacing the naive 沪深300
 default), and ``--skip-existing`` leaves any mapped stock untouched instead.
 
-Run from the repo root:
+Run from anywhere (both forms work — the script self-locates the repo
+root):
 
     uv run python -m scripts.fill_rs_map --dry-run   # fetch + report, no writes
-    uv run python -m scripts.fill_rs_map             # write
-    uv run python -m scripts.fill_rs_map --skip-existing
+    uv run python scripts/fill_rs_map.py             # write
+    uv run python scripts/fill_rs_map.py --skip-existing
 """
 
 from __future__ import annotations
@@ -38,9 +39,17 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+
+# Run-from-anywhere: make the repo root importable when the script is
+# invoked by path (.venv/bin/python scripts/x.py) — python only puts the
+# script's own directory on sys.path, so `app` would not resolve.
+import sys as _sys
 from collections import Counter
+from pathlib import Path as _Path
 
 from core_data import get_members
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
 
 # The DB path must be the exact one the chart payload path resolves, or the
 # script would populate a table the running app never reads.
