@@ -83,7 +83,9 @@ def to_payload(
         key = f"ma_{ma.period}"
         indicator_styles[key] = IndicatorStyle(color=ma.color, width=ma.width)
     if config.boll.enabled:
-        indicator_styles["boll"] = IndicatorStyle(color=config.boll.color, width=config.boll.width)
+        indicator_styles["boll"] = IndicatorStyle(
+            color=config.boll.color, width=config.boll.width, lineStyle="dashed"
+        )
 
     # Intraday bars carry a time-of-day component; emit it so each bar has a
     # unique, strictly-increasing timestamp. Daily+ bars stay date-only.

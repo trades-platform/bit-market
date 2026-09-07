@@ -18,11 +18,13 @@ from app.services.kline import (
     ChartPayload,
     IndicatorConfig,
     RangeStats,
+    TrendConfig,
     analyze_range,
     render_image,
     to_payload,
 )
 from app.services.kline.relative_strength import attach_rs
+from app.services.kline.trendline import attach_trendlines
 
 import asyncio
 import math
@@ -160,6 +162,9 @@ def _load_and_build(
         # place and degrades to "no series" on any failure so the chart itself
         # is unaffected.
         attach_rs(payload, symbol, interval, market, config.rs)
+        # Trendlines: geometric detection on the same bars, riding the
+        # indicator channels; same degrade-to-nothing failure posture.
+        attach_trendlines(payload, df, interval, config.trend)
         span["build_ms"] = round((time.perf_counter() - t) * 1000)
     return payload
 
@@ -204,14 +209,22 @@ def post_kline_indicators(
 
 
 @router.get("/kline/{symbol}/image")
-def get_kline_image(symbol: str, volume: bool = True, market: str | None = None) -> Response:
+def get_kline_image(
+    symbol: str,
+    volume: bool = True,
+    interval: str = "1d",
+    trend: bool = False,
+    market: str | None = None,
+) -> Response:
     """Static PNG of the candlestick chart.
 
     ``def`` (not ``async``): matplotlib rendering is blocking CPU work and runs
     in the threadpool.
     """
-    config = IndicatorConfig(volume=volume)
-    png = render_image(_load_ohlc(symbol, market=market), config, title=symbol)
+    config = IndicatorConfig(volume=volume, trend=TrendConfig(enabled=trend))
+    png = render_image(
+        _load_ohlc(symbol, interval, market=market), config, title=symbol, interval=interval
+    )
     return Response(content=png, media_type="image/png")
 
 
@@ -272,7 +285,11 @@ async def post_kline_payloads(body: BatchImageRequest) -> BatchPayloadResponse:
             if df is None or getattr(df, "empty", True):
                 continue
             try:
-                out[code] = to_payload(code, df, body.config)
+                payload = to_payload(code, df, body.config)
+                # Unlike RS (single-chart only), trendlines serve every chart
+                # surface — the wall fetches here, so attach in the batch path.
+                attach_trendlines(payload, df, body.interval, body.config.trend)
+                out[code] = payload
             except Exception:
                 logger.debug("market.kline.payloads.build_failed", code=code, exc_info=True)
                 continue

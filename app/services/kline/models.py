@@ -7,6 +7,8 @@ deliberately free of any single rendering library's data shape.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -56,6 +58,16 @@ class RsConfig(BaseModel):
     window: int = Field(default=0, ge=0, le=1000)
 
 
+class TrendConfig(BaseModel):
+    """Automatic trendline overlay (Weinstein-style, 《笑傲牛熊》).
+
+    Detection parameters are system-fixed per interval (see ``trendline.py``
+    and the add-trendlines design); the config only toggles the feature.
+    """
+
+    enabled: bool = False
+
+
 class IndicatorConfig(BaseModel):
     """Engine-neutral indicator configuration consumed by every renderer."""
 
@@ -63,6 +75,7 @@ class IndicatorConfig(BaseModel):
     boll: BollConfig = Field(default_factory=BollConfig)
     macd: MacdConfig = Field(default_factory=MacdConfig)
     rs: RsConfig = Field(default_factory=RsConfig)
+    trend: TrendConfig = Field(default_factory=TrendConfig)
     volume: bool = True
 
 
@@ -71,6 +84,16 @@ class IndicatorStyle(BaseModel):
 
     color: str = "#2962FF"
     width: float = 1.0
+    # camelCase to mirror the frontend ``IndicatorStyle`` contract; the
+    # payload's snake_case keys stay untouched elsewhere.
+    lineStyle: Literal["solid", "dashed"] = "solid"
+
+
+class TrendLineMeta(BaseModel):
+    """Direction and state of one detected trendline (trend_1 = newest)."""
+
+    dir: Literal["up", "down"]
+    broken: bool
 
 
 class ChartPayload(BaseModel):
@@ -98,6 +121,9 @@ class ChartPayload(BaseModel):
     # Display names for RS series (column key "rs_000300" -> "沪深300"), so the
     # renderers' legends identify the benchmark without a catalogue lookup.
     rs_benchmark_names: dict[str, str] = Field(default_factory=dict)
+    # Detected-trendline metadata (key "trend_1" -> direction and broken
+    # state), riding the payload alongside the line's per-bar series.
+    trend_meta: dict[str, TrendLineMeta] = Field(default_factory=dict)
 
 
 class RangeStats(BaseModel):

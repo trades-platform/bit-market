@@ -17,6 +17,7 @@ from app.services.kline.models import (
     MaConfig,
     MacdConfig,
     RangeStats,
+    TrendConfig,
 )
 from app.services.kline.payload import to_payload
 
@@ -33,4 +34,5 @@ __all__ = [
     "MaConfig",
     "MacdConfig",
     "RangeStats",
+    "TrendConfig",
 ]

@@ -66,6 +66,7 @@ function mergeConfig(stored: unknown): IndicatorConfig {
   const s = stored as Partial<IndicatorConfig>
   const obj = (v: unknown): Record<string, unknown> =>
     v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+  const trend = obj(s.trend)
   return {
     ma:
       Array.isArray(s.ma) && s.ma.length
@@ -74,6 +75,9 @@ function mergeConfig(stored: unknown): IndicatorConfig {
     boll: { ...base.boll, ...obj(s.boll) },
     macd: { ...base.macd, ...obj(s.macd) },
     rs: { ...base.rs, ...obj(s.rs) },
+    trend: {
+      enabled: typeof trend.enabled === "boolean" ? trend.enabled : base.trend.enabled,
+    },
     volume: typeof s.volume === "boolean" ? s.volume : base.volume,
   }
 }

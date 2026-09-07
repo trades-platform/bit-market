@@ -129,6 +129,29 @@ def test_put_requires_auth():
     assert client.put("/api/v1/preferences/chart", json=_doc()).status_code == 401
 
 
+def test_put_accepts_document_without_trend_field():
+    # A v5 document stored before trendlines shipped carries no `trend`
+    # section; it must still validate (the model default applies) and read
+    # back disabled — no schema bump for the additive field.
+    h = auth_headers()
+    doc = _doc()
+    doc["config"].pop("trend", None)
+    resp = client.put("/api/v1/preferences/chart", json=doc, headers=h)
+    assert resp.status_code == 200, resp.text
+    got = client.get("/api/v1/preferences/chart", headers=h).json()
+    assert got["config"]["trend"] == {"enabled": False}
+
+
+def test_put_round_trips_trend_enabled():
+    h = auth_headers()
+    doc = _doc()
+    doc["config"]["trend"] = {"enabled": True}
+    resp = client.put("/api/v1/preferences/chart", json=doc, headers=h)
+    assert resp.status_code == 200, resp.text
+    got = client.get("/api/v1/preferences/chart", headers=h).json()
+    assert got["config"]["trend"] == {"enabled": True}
+
+
 # --- migration -----------------------------------------------------------------
 
 

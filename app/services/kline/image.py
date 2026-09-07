@@ -18,6 +18,9 @@ import mplfinance as mpf  # noqa: E402
 from app.services.kline.contract import validate_ohlcv  # noqa: E402
 from app.services.kline.indicators import compute_indicators  # noqa: E402
 from app.services.kline.models import IndicatorConfig  # noqa: E402
+from app.services.kline.trendline import DOWN_COLOR as _TREND_DOWN  # noqa: E402
+from app.services.kline.trendline import UP_COLOR as _TREND_UP  # noqa: E402
+from app.services.kline.trendline import compute_trendlines  # noqa: E402
 
 # mplfinance expects capitalized OHLCV column names.
 _OHLCV_RENAME = {
@@ -47,8 +50,13 @@ def render_image(
     *,
     title: str | None = None,
     style=None,
+    interval: str = "1d",
 ) -> bytes:
-    """Render *df* as a candlestick PNG and return the image bytes."""
+    """Render *df* as a candlestick PNG and return the image bytes.
+
+    ``interval`` parameterizes interval-aware extras (trendline detection
+    spacing); it defaults to the daily chart like the image endpoint.
+    """
     config = config or IndicatorConfig()
     data = validate_ohlcv(df)
     data, indicator_map, _ = compute_indicators(data, config)
@@ -66,6 +74,17 @@ def render_image(
         for name in indicator_map.get("boll", []):
             if name in data.columns:
                 addplots.append(mpf.make_addplot(data[name], color=config.boll.color, width=config.boll.width))
+
+    # Trendline: color by direction (the canonical red-up/green-down
+    # pair), everything else fixed (solid, bold); a break shows solely as
+    # the series stopping at its break bar (NaN outside the span renders
+    # as a gap, like BOLL warm-up).
+    if config.trend.enabled:
+        data, trend_meta = compute_trendlines(data, interval)
+        meta = trend_meta.get("trend_1")
+        if meta is not None:
+            color = _TREND_UP if meta.dir == "up" else _TREND_DOWN
+            addplots.append(mpf.make_addplot(data["trend_1"], color=color, width=2.0))
 
     # MACD occupies its own panel below the (optional) volume panel.
     macd_panel = (2 if config.volume else 1) if config.macd.enabled else None

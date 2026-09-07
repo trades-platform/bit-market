@@ -5,6 +5,7 @@
 export interface IndicatorStyle {
   color: string
   width: number
+  lineStyle?: "solid" | "dashed"
 }
 
 export interface ChartPayload {
@@ -25,6 +26,8 @@ export interface ChartPayload {
   sub_panels: string[]
   /** RS series column key (`rs_000300`) -> benchmark display name (沪深300). */
   rs_benchmark_names?: Record<string, string>
+  /** Detected trendline metadata (`trend_1` = newest): direction + broken. */
+  trend_meta?: Record<string, { dir: "up" | "down"; broken: boolean }>
 }
 
 export interface MaConfig {
@@ -59,11 +62,16 @@ export interface RsConfig {
   window: number
 }
 
+export interface TrendConfig {
+  enabled: boolean
+}
+
 export interface IndicatorConfig {
   ma: MaConfig[]
   boll: BollConfig
   macd: MacdConfig
   rs: RsConfig
+  trend: TrendConfig
   volume: boolean
 }
 
@@ -120,6 +128,7 @@ export function defaultIndicatorConfig(): IndicatorConfig {
     boll: { enabled: false, period: 20, std: 2, color: "#FB8C00", width: 1 },
     macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
     rs: { enabled: false, benchmarks: [], window: 0 },
+    trend: { enabled: false },
     volume: true,
   }
 }

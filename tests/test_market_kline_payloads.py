@@ -74,6 +74,28 @@ def test_payloads_default_config_has_no_indicators(monkeypatch):
     assert data["sub_panels"] == ["volume"]
 
 
+def test_payloads_boll_style_is_dashed_and_ma_stays_solid(monkeypatch):
+    def fake_batch(codes, interval, start, market):
+        return {code: _frame([10.0, 11.0, 12.0, 13.0, 14.0, 15.0]) for code in codes}
+
+    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
+
+    res = client.post(
+        "/api/v1/market/kline/payloads",
+        json={
+            "symbols": [{"code": "600519"}],
+            "config": {
+                "ma": [{"period": 5, "enabled": True}],
+                "boll": {"enabled": True},
+            },
+        },
+    )
+    assert res.status_code == 200
+    styles = res.json()["payloads"][0]["payload"]["indicator_styles"]
+    assert styles["boll"]["lineStyle"] == "dashed"
+    assert styles["ma_5"]["lineStyle"] == "solid"
+
+
 def test_payloads_unresolvable_code_yields_null_payload(monkeypatch):
     def fake_batch(codes, interval, start, market):
         # Backend only serves one of the requested codes.

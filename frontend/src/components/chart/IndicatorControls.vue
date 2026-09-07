@@ -158,5 +158,15 @@ function removeMa(index: number): void {
         <label for="rs-toggle" class="font-medium text-gray-700">相对强度 RS</label>
       </div>
     </div>
+
+    <div class="flex items-center gap-2">
+      <input
+        id="trend-toggle"
+        v-model="config.trend.enabled"
+        type="checkbox"
+        class="h-4 w-4"
+      />
+      <label for="trend-toggle" class="font-medium text-gray-700">趋势线</label>
+    </div>
   </div>
 </template>

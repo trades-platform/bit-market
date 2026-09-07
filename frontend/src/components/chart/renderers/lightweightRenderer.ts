@@ -363,19 +363,38 @@ export function createLightweightRenderer(el: HTMLElement): ChartRenderer {
       maSeriesMap.push({ label: `MA${period}`, color: style?.color ?? "#999", series })
     }
 
-    // Bollinger Bands on the price pane.
+    // Bollinger Bands on the price pane (dashed via the payload's style
+    // contract — no renderer-side constant).
     if (payload.indicator_map.boll) {
       const bollStyle = payload.indicator_styles?.boll
       for (const col of payload.indicator_map.boll) {
         const series = chart.addSeries(LineSeries, {
           lineWidth: (bollStyle?.width ?? 1) as LineWidth,
           color: bollStyle?.color ?? "#FB8C00",
-          lineStyle: 2,
+          lineStyle: bollStyle?.lineStyle === "dashed" ? LineStyle.Dashed : LineStyle.Solid,
           priceLineVisible: false,
           priceScaleId: "left",
         })
         series.setData(lineData(col))
       }
+    }
+
+    // Automatic trendline: red for rising support, green for falling
+    // resistance (the payload style carries it); everything else fixed —
+    // a break shows solely as the series stopping at its break bar.
+    if (payload.indicator_map.trend_1) {
+      const col = payload.indicator_map.trend_1[0]
+      const meta = payload.trend_meta?.trend_1
+      const style = payload.indicator_styles?.trend_1
+      const series = chart.addSeries(LineSeries, {
+        lineWidth: (style?.width ?? 2) as LineWidth,
+        color: style?.color ?? (meta?.dir === "down" ? DOWN_COLOR : UP_COLOR),
+        lineStyle: style?.lineStyle === "dashed" ? LineStyle.Dashed : LineStyle.Solid,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        priceScaleId: "left",
+      })
+      series.setData(lineData(col))
     }
 
     // Sub-panels (each in its own pane below the price pane).
