@@ -109,7 +109,7 @@ export function toDateString(iso: string): string {
   return iso.split("T")[0]
 }
 
-const DEFAULT_MA_COLORS = ["#FF1493", "#228B22", "#FFD700", "#00CED1"]
+export const DEFAULT_MA_COLORS = ["#FF1493", "#228B22", "#FFD700", "#00CED1"]
 
 export function defaultIndicatorConfig(): IndicatorConfig {
   return {

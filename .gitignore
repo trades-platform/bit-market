@@ -16,6 +16,10 @@ openspec/
 frontend/node_modules/
 frontend/dist/
 data/
+.uvicorn.log
+.uvicorn.pid
+.vite.log
+.vite.pid
 *.db
 .github/prompts/
 .github/skills/

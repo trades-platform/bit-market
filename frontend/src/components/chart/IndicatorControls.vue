@@ -1,16 +1,56 @@
 <script setup lang="ts">
-import type { IndicatorConfig } from "./types"
+import { DEFAULT_MA_COLORS, type IndicatorConfig } from "./types"
 
 // `config` is the shared reactive indicator config (the chart prefs' copy in
-// fields here flows back through the composable's deep watcher (shared reactive
-// state pattern), keeping this control panel purely presentational otherwise.
-defineProps<{ config: IndicatorConfig }>()
+// fields here flows back through the deep watchers (shared reactive state
+// pattern), keeping this control panel purely presentational otherwise.
+const props = defineProps<{ config: IndicatorConfig }>()
+
+// Common-period ladder for the ＋ affordance; once every rung is taken,
+// any free multiple of 5 (within the backend's le=1000 bound) does — the
+// backend keys MA series by period (`ma_{period}`), so a duplicate period
+// would collapse into one chart line instead of adding a new one.
+const MA_PERIOD_LADDER = [5, 10, 20, 60, 120, 250]
+const MAX_MA_LINES = 8
+
+function freePeriod(used: Set<number>): number {
+  for (let p = 5; p <= 1000; p += 5) if (!used.has(p)) return p
+  return 1000
+}
+
+function addMa(): void {
+  if (props.config.ma.length >= MAX_MA_LINES) return
+  const usedPeriods = new Set(props.config.ma.map((m) => m.period))
+  const period =
+    MA_PERIOD_LADDER.find((p) => !usedPeriods.has(p)) ?? freePeriod(usedPeriods)
+  const usedColors = new Set(props.config.ma.map((m) => m.color))
+  const color =
+    DEFAULT_MA_COLORS.find((c) => !usedColors.has(c)) ??
+    DEFAULT_MA_COLORS[props.config.ma.length % DEFAULT_MA_COLORS.length]
+  props.config.ma.push({ period, color, width: 1, enabled: true })
+}
+
+function removeMa(index: number): void {
+  // Keep at least one line — an empty MA section renders a dead header.
+  if (props.config.ma.length > 1) props.config.ma.splice(index, 1)
+}
 </script>
 
 <template>
   <div class="space-y-4 text-sm">
     <div class="space-y-2">
-      <p class="font-medium text-gray-700">均线 MA</p>
+      <p class="flex items-center gap-2 font-medium text-gray-700">
+        均线 MA
+        <button
+          type="button"
+          :disabled="config.ma.length >= MAX_MA_LINES"
+          title="添加一条均线"
+          class="h-5 w-5 rounded border border-gray-300 text-xs leading-none text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+          @click="addMa"
+        >
+          ＋
+        </button>
+      </p>
       <div
         v-for="(ma, i) in config.ma"
         :key="i"
@@ -22,9 +62,19 @@ defineProps<{ config: IndicatorConfig }>()
           v-model.number="ma.period"
           type="number"
           min="1"
+          max="1000"
           class="w-16 rounded border border-gray-300 px-1 py-0.5"
         />
         <input v-model="ma.color" type="color" class="h-6 w-8 rounded border" />
+        <button
+          v-if="config.ma.length > 1"
+          type="button"
+          title="删除这条均线"
+          class="h-5 w-5 rounded border border-gray-300 text-xs leading-none text-gray-400 hover:bg-gray-100 hover:text-red-500"
+          @click="removeMa(i)"
+        >
+          ✕
+        </button>
       </div>
     </div>
 
