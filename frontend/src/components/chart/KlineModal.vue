@@ -351,102 +351,107 @@ watch(() => props.symbol, (_next, _prev) => {
 <template>
   <div class="fixed inset-0 z-50 flex flex-col bg-white">
     <!-- Header -->
-    <header class="relative z-30 flex items-center gap-2 border-b border-gray-200 px-3 py-2 md:gap-4 md:px-5 md:py-3">
+    <header class="relative z-30 border-b border-gray-200 px-3 py-2 md:flex md:items-center md:gap-4 md:px-5 md:py-3">
       <h2 class="min-w-0 truncate text-base font-semibold text-gray-800 md:text-lg">
         {{ name || symbol }}
         <span v-if="name" class="ml-1.5 text-sm font-normal text-gray-400 md:ml-2">{{ symbol }}</span>
       </h2>
 
-      <!-- Batch navigation (prev / position / next) -->
-      <div v-if="position" class="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
-          title="上一个 (← / A)"
-          :disabled="!hasPrev"
-          @click="emit('prev')"
-        >‹</button>
-        <span class="min-w-12 text-center text-xs tabular-nums text-gray-400">{{ position }}</span>
-        <button
-          type="button"
-          class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
-          title="下一个 (→ / D)"
-          :disabled="!hasNext"
-          @click="emit('next')"
-        >›</button>
-      </div>
+      <!-- Controls: mobile's own row under the title (nav left, actions
+           right) so the title keeps the full first row; desktop collapses
+           back into the header's single row. -->
+      <div class="mt-1.5 flex items-center gap-2 md:mt-0 md:min-w-0 md:flex-1 md:gap-4">
+        <!-- Batch navigation (prev / position / next) -->
+        <div v-if="position" class="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
+            title="上一个 (← / A)"
+            :disabled="!hasPrev"
+            @click="emit('prev')"
+          >‹</button>
+          <span class="min-w-12 text-center text-xs tabular-nums text-gray-400">{{ position }}</span>
+          <button
+            type="button"
+            class="flex h-8 w-8 items-center justify-center rounded text-gray-500 enabled:hover:bg-gray-100 disabled:opacity-30"
+            title="下一个 (→ / D)"
+            :disabled="!hasNext"
+            @click="emit('next')"
+          >›</button>
+        </div>
 
-      <!-- Interval toggles (desktop inline) -->
-      <div class="hidden flex-wrap gap-1 md:flex">
-        <button
-          v-for="iv in ALL_INTERVALS"
-          :key="iv.value"
-          type="button"
-          class="rounded px-2.5 py-1 text-xs font-medium transition"
-          :class="selected.includes(iv.value)
-            ? 'bg-blue-600 text-white'
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
-          @click="toggleInterval(iv)"
-        >{{ iv.label }}</button>
-      </div>
+        <!-- Interval toggles (desktop inline) -->
+        <div class="hidden flex-wrap gap-1 md:flex">
+          <button
+            v-for="iv in ALL_INTERVALS"
+            :key="iv.value"
+            type="button"
+            class="rounded px-2.5 py-1 text-xs font-medium transition"
+            :class="selected.includes(iv.value)
+              ? 'bg-blue-600 text-white'
+              : 'bg-gray-100 text-gray-600 hover:bg-gray-200'"
+            @click="toggleInterval(iv)"
+          >{{ iv.label }}</button>
+        </div>
 
-      <div class="ml-auto flex items-center gap-1.5 md:gap-2">
-        <!-- 加入分组 (only for groupable instrument types) -->
-        <GroupAssignMenu
-          v-if="canAssignGroup && props.type"
-          v-model:open="groupMenuOpen"
-          :type="props.type"
-          :code="symbol"
-          :name="name"
-        />
+        <div class="ml-auto flex items-center gap-1.5 md:gap-2">
+          <!-- 加入分组 (only for groupable instrument types) -->
+          <GroupAssignMenu
+            v-if="canAssignGroup && props.type"
+            v-model:open="groupMenuOpen"
+            :type="props.type"
+            :code="symbol"
+            :name="name"
+          />
 
-        <!-- 成分股 (opt-in; parent opens the constituent browser) -->
-        <button
-          v-if="showConstituents"
-          type="button"
-          class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm font-medium text-gray-600 hover:bg-gray-50"
-          title="查看成分股"
-          aria-label="查看成分股"
-          @click="emit('constituents')"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
-          </svg>
-          <span class="hidden md:inline">成分股</span>
-        </button>
+          <!-- 成分股 (opt-in; parent opens the constituent browser) -->
+          <button
+            v-if="showConstituents"
+            type="button"
+            class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm font-medium text-gray-600 hover:bg-gray-50"
+            title="查看成分股"
+            aria-label="查看成分股"
+            @click="emit('constituents')"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+            </svg>
+            <span class="hidden md:inline">成分股</span>
+          </button>
 
-        <!-- Settings toggle (desktop; mobile opens it from the toolbar row) -->
-        <button
-          type="button"
-          class="hidden h-9 w-9 items-center justify-center rounded border border-gray-200 text-gray-600 hover:bg-gray-50 md:flex"
-          title="指标设置"
-          @click="showSettings = !showSettings"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          </svg>
-        </button>
+          <!-- Settings toggle (desktop; mobile opens it from the toolbar row) -->
+          <button
+            type="button"
+            class="hidden h-9 w-9 items-center justify-center rounded border border-gray-200 text-gray-600 hover:bg-gray-50 md:flex"
+            title="指标设置"
+            @click="showSettings = !showSettings"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
 
-        <!-- Mobile toolbar toggle (intervals + settings). -->
-        <button
-          type="button"
-          class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm text-gray-600 hover:bg-gray-50 md:hidden"
-          :class="toolbarOpen ? 'bg-gray-100' : ''"
-          @click="toolbarOpen = !toolbarOpen"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
-            <path d="M4 6h16M4 12h16M4 18h16" />
-          </svg>
-          <span>{{ selected.length }} 周期</span>
-        </button>
+          <!-- Mobile toolbar toggle (intervals + settings). -->
+          <button
+            type="button"
+            class="flex h-9 items-center gap-1.5 rounded border border-gray-200 px-3 text-sm text-gray-600 hover:bg-gray-50 md:hidden"
+            :class="toolbarOpen ? 'bg-gray-100' : ''"
+            @click="toolbarOpen = !toolbarOpen"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+            <span>{{ selected.length }} 周期</span>
+          </button>
 
-        <!-- Close -->
-        <button
-          type="button"
-          class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
-          @click="emit('close')"
-        >✕</button>
+          <!-- Close -->
+          <button
+            type="button"
+            class="flex h-9 w-9 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+            @click="emit('close')"
+          >✕</button>
+        </div>
       </div>
     </header>
 
