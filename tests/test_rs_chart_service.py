@@ -37,8 +37,10 @@ def _clear_frame_memo():
     # The process-wide frame memo must not leak frames between tests: each
     # test installs its own fake fetch and asserts on its own data.
     rs_module._frame_cache.clear()
+    rs_module._frame_inflight.clear()
     yield
     rs_module._frame_cache.clear()
+    rs_module._frame_inflight.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -811,14 +813,16 @@ def test_effective_window_resolves_annual_equivalent():
     assert effective_window("1M", 0) == 12
     assert effective_window("1w", 30) == 30  # explicit override wins
     assert effective_window("1d", 120) == 120
-    # The intraday norm ladder: N trading days converted to bars of the
-    # chart's own interval (bars/day 240/48/16/8/4/2 for days 5/10/21/42/63/126).
-    assert effective_window("1m", 0) == 1200
-    assert effective_window("5m", 0) == 480
-    assert effective_window("15m", 0) == 336
-    assert effective_window("30m", 0) == 336
-    assert effective_window("60m", 0) == 252
-    assert effective_window("2h", 0) == 252
+    # The equity intraday ladder, tightened to ~1/3 (rs-latency): N trading
+    # days converted to bars of the chart's own interval (bars/day
+    # 240/48/16/8/4/2 for days 2/3/7/14/21/42). Futures resolve through
+    # _calibrated_window with their own unchanged ladder.
+    assert effective_window("1m", 0) == 480
+    assert effective_window("5m", 0) == 144
+    assert effective_window("15m", 0) == 112
+    assert effective_window("30m", 0) == 112
+    assert effective_window("60m", 0) == 84
+    assert effective_window("2h", 0) == 84
     assert effective_window("15m", 30) == 30  # explicit override wins
 
 
@@ -922,3 +926,112 @@ def test_minute_alignment_drops_minutes_missing_on_either_side(monkeypatch):
     values = payload.indicators["rs_000300"]
     assert values[2] is None and values[7] is None  # the two dropped minutes
     assert values[1] is not None and values[8] is not None
+
+
+# --- fetch budget & single-flight (rs-latency) -----------------------------------
+
+
+def test_budget_exceeded_degrades_within_the_budget(monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(rs_module, "_FETCH_BUDGET_SECONDS", 0.05)
+
+    def slow_fetch(code, freq, market=None, start=None, **_):
+        _time.sleep(0.6)  # an upstream fallback chain grinding through timeouts
+        return _frame([100.0] * 60)
+
+    monkeypatch.setattr(rs_module, "get_kline", slow_fetch)
+    view = _frame([10.0] * 30)
+    payload = ChartPayload(
+        symbol="600519",
+        dates=[d.strftime("%Y-%m-%d") for d in view.index],
+        open=[10.0] * 30,
+        high=[10.1] * 30,
+        low=[9.9] * 30,
+        close=[10.0] * 30,
+        volume=[1.0] * 30,
+    )
+    t0 = _time.monotonic()
+    attach_rs(payload, "600519", "1d", None, RsConfig(enabled=True))
+    elapsed = _time.monotonic() - t0
+    # Well inside the stubbed budget: degraded to a pane-less chart, not
+    # stalled until the chain exhausts itself.
+    assert elapsed < 0.4
+    assert payload.indicators == {} and "rs" not in payload.sub_panels
+
+
+def test_frame_memo_single_flight_dedups_concurrent_misses():
+    import threading as _threading
+    import time as _time
+
+    calls = {"n": 0}
+    lock = _threading.Lock()
+
+    def slow_loader():
+        with lock:
+            calls["n"] += 1
+        _time.sleep(0.2)
+        return _frame([1.0] * 5)
+
+    key = ("bench", "SFTEST", "cn_index", "1d", "2024-01-01")
+    results: list = []
+    errors: list = []
+
+    def worker():
+        try:
+            results.append(rs_module._cached_frame(key, slow_loader))
+        except Exception as exc:  # noqa: BLE001 - surfaced by the assert below
+            errors.append(exc)
+
+    threads = [_threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert calls["n"] == 1  # one upstream fetch, five waiters
+    assert all(r is not None and len(r) == 5 for r in results)
+
+
+# --- deep frame: fetch once, slice twice (rs-latency D3) -------------------------
+
+
+def test_deep_frame_fetch_once_slice_twice(monkeypatch):
+    import app.api.market as market_api
+    from app.services.kline.models import IndicatorConfig
+
+    # A frame whose head reaches the warmup anchor (~520 calendar days
+    # behind the view start for the 260-bar daily norm).
+    warm = _frame([10.0 + i * 0.01 for i in range(400)], start="2022-06-01")
+    view = _frame([13.0 + i * 0.01 for i in range(40)], start="2024-01-10")
+    deep = pd.concat([warm, view])
+
+    stock_fetches: list = []
+
+    def fake_load(symbol, interval="1d", start="-1y", market=None):
+        stock_fetches.append(start)
+        return deep.copy()
+
+    bench_calls: list = []
+
+    def fake_fetch(code, freq, market=None, start=None, **_):
+        bench_calls.append(code)
+        return _frame([100.0] * 700, start="2022-06-01")
+
+    monkeypatch.setattr(market_api, "_load_ohlc", fake_load)
+    monkeypatch.setattr(rs_module, "get_kline", fake_fetch)
+
+    config = IndicatorConfig(volume=False, rs=RsConfig(enabled=True))
+    payload = market_api._load_and_build("600519", "1d", "2024-01-30", None, config)
+
+    # The stock's bars move upstream exactly once; RS never refetches them.
+    assert len(stock_fetches) == 1
+    assert set(bench_calls) == {"000300"}
+    # The payload is sliced back to the view window (day-floored boundary).
+    expected_view = deep[deep.index >= pd.Timestamp("2024-01-30")]
+    assert payload.dates == [d.strftime("%Y-%m-%d") for d in expected_view.index]
+    # RS rides the same frame: warmup head fills the view's first bar.
+    assert "rs" in payload.sub_panels
+    rs_col = payload.indicator_map["rs"][0]
+    assert payload.indicators[rs_col][0] is not None

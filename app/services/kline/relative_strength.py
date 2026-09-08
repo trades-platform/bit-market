@@ -31,6 +31,8 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as _FutureTimeout
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -54,14 +56,24 @@ _DAILY = "1d"
 #: 2026-09-04): the 2h interval buckets by session half — one bar ending
 #: 11:30, one ending 15:00 — not by clock hours.
 _BARS_PER_DAY = {"1m": 240, "5m": 48, "15m": 16, "30m": 8, "60m": 4, "2h": 2}
-#: The intraday norm ladder, in trading days: the norm matches the timescale
-#: of the decisions made on that interval — a weekly-timescale norm on 1m up
-#: to a half-year norm on 2h. Deliberately NOT the daily family's annual
-#: norm: a year of minute bars is unfetchable, and a five-day view under an
-#: annual norm is a line with no in-view structure. The families are
-#: semantically distinct and their values are not comparable across
-#: intervals.
-_INTRADAY_NORM_DAYS = {"1m": 5, "5m": 10, "15m": 21, "30m": 42, "60m": 63, "2h": 126}
+#: The EQUITY intraday norm ladder, in trading days — tightened to about
+#: one third of the original ladder (5/10/21/42/63/126; the two densest
+#: rungs round to 2 and 3): the old norms' warmup fetch reached months
+#: behind the view (half a year on 2h, the whole view again on 1m),
+#: disproportionate for intraday horizons. The tightened norms keep every
+#: window 84–480 bars and at most ~40% of the view (1m; less on coarser
+#: intervals). Still deliberately NOT the daily family's annual norm — a
+#: year of minute bars is unfetchable, and a view under an annual norm is
+#: a line with no in-view structure. Norm families are semantically
+#: distinct and their values are not comparable across intervals.
+_EQUITY_NORM_DAYS = {"1m": 2, "5m": 3, "15m": 7, "30m": 14, "60m": 21, "2h": 42}
+#: The FUTURES intraday norm ladder — variety-calibrated (see
+#: ``_calibrated_window``) and unchanged from the rs-futures-intraday
+#: semantics; futures 1m stays excluded (the nanhua gateway serves at
+#: most one page).
+_FUTURES_NORM_DAYS = {"5m": 10, "15m": 21, "30m": 42, "60m": 63, "2h": 126}
+#: Intraday interval membership across both families.
+_INTRADAY_NORM_DAYS = {**_FUTURES_NORM_DAYS, **_EQUITY_NORM_DAYS}
 #: Intervals RS is offered on: the daily family keeps the book's annual
 #: norm, intraday runs the ladder above.
 _SUPPORTED_INTERVALS = frozenset({_DAILY, "1w", "1M", *_INTRADAY_NORM_DAYS})
@@ -72,14 +84,14 @@ _DAILY_FAMILY = frozenset({_DAILY, "1w", "1M"})
 #: 1m is excluded because the nanhua gateway serves at most one page (~799
 #: bars) per fetch regardless of `start`, and the 1m norm (5 trading days,
 #: ≥1200 bars for every variety) is unreachable within a page.
-_FUTURES_INTRADAY = frozenset(_INTRADAY_NORM_DAYS) - {"1m"}
+_FUTURES_INTRADAY = frozenset(_FUTURES_NORM_DAYS)
 #: Futures RS intervals: the daily family plus the ladder minus 1m.
 _FUTURES_RS_INTERVALS = _DAILY_FAMILY | _FUTURES_INTRADAY
 #: Default SMA window per interval, in bars of that interval: the book's
 #: 52-week norm for the daily family, the ladder converted to bars for
 #: intraday.
 _DEFAULT_WINDOW = {_DAILY: 260, "1w": 52, "1M": 12} | {
-    iv: days * _BARS_PER_DAY[iv] for iv, days in _INTRADAY_NORM_DAYS.items()
+    iv: days * _BARS_PER_DAY[iv] for iv, days in _EQUITY_NORM_DAYS.items()
 }
 #: Deep-fetch sizing per interval: how many calendar days a bar spans
 #: (weekends/holidays slack, the screening pipeline's convention). The fetch
@@ -163,24 +175,78 @@ _FRAME_CACHE_MAX = 64
 _frame_cache: "OrderedDict[tuple, tuple[float, pd.DataFrame]]" = OrderedDict()
 _frame_lock = threading.Lock()
 
+#: Per-request time budget for RS frame fetches (rs-latency design D2): a
+#: fetch that cannot finish inside the budget is treated as unfetchable —
+#: omitted with a warning, request completing — instead of riding out an
+#: upstream fallback chain. The abandoned fetch keeps running in its worker
+#: thread; its result is discarded (next request retries).
+_FETCH_BUDGET_SECONDS = 2.0
+_FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rs-fetch")
+
+
+class _BudgetExceededError(Exception):
+    """An RS frame fetch blew the per-request time budget."""
+
+
+class _Inflight:
+    """Single-flight slot: one loader runs, waiters share its result."""
+
+    __slots__ = ("error", "event", "result")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: pd.DataFrame | None = None
+        self.error: Exception | None = None
+
+
+_frame_inflight: dict[tuple, _Inflight] = {}
+
 
 def _cached_frame(
     key: tuple, loader: Callable[[], "pd.DataFrame | None"]
 ) -> "pd.DataFrame | None":
-    """Return the memoized frame for *key*, fetching via *loader* on miss."""
+    """Return the memoized frame for *key*, fetching via *loader* on miss.
+
+    Single-flight: concurrent misses of one key share a single loader run
+    (per-key in-flight slot) — a modal's parallel opens of sibling
+    intervals must not stampede the same upstream frame.
+    """
     now = time.monotonic()
     with _frame_lock:
         hit = _frame_cache.get(key)
         if hit is not None and now - hit[0] < _FRAME_TTL_SECONDS:
             _frame_cache.move_to_end(key)
             return hit[1]
-    df = loader()
-    if df is not None and not df.empty:
+        inflight = _frame_inflight.get(key)
+        owner = inflight is None
+        if owner:
+            inflight = _Inflight()
+            _frame_inflight[key] = inflight
+    if not owner:
+        inflight.event.wait()
+        if inflight.error is not None:
+            raise inflight.error
+        return inflight.result
+    try:
+        df = loader()
+        if df is not None and not df.empty:
+            with _frame_lock:
+                _frame_cache[key] = (time.monotonic(), df)
+                _frame_cache.move_to_end(key)
+                while len(_frame_cache) > _FRAME_CACHE_MAX:
+                    _frame_cache.popitem(last=False)
+        inflight.result = df
+    except Exception as exc:
+        inflight.error = exc
+        raise
+    finally:
+        # Always release the slot's waiters — idempotent, and an owner
+        # killed by a BaseException (no result, no error) must never leave
+        # them waiting forever; they read result=None and degrade to
+        # no-data.
+        inflight.event.set()
         with _frame_lock:
-            _frame_cache[key] = (now, df)
-            _frame_cache.move_to_end(key)
-            while len(_frame_cache) > _FRAME_CACHE_MAX:
-                _frame_cache.popitem(last=False)
+            _frame_inflight.pop(key, None)
     return df
 
 
@@ -426,7 +492,7 @@ def _fetch_start(
     # daily family's products are already integral, so this changes only
     # intraday anchoring.
     if market in FUTURES_DOMAINS and interval in _FUTURES_INTRADAY:
-        days = math.ceil(_INTRADAY_NORM_DAYS[interval] * 1.5) + 2
+        days = math.ceil(_FUTURES_NORM_DAYS[interval] * 1.5) + 2
         return (earliest - timedelta(days=days)).normalize()
     anchor = earliest - timedelta(days=math.ceil(window * _DAYS_PER_BAR[interval]))
     # Floor to midnight: the frame memo keys benchmark fetches by the
@@ -436,6 +502,30 @@ def _fetch_start(
     # session late for one of them. Midnight anchors make the date key exact
     # and the fetch a little deeper, never shallower.
     return anchor.normalize()
+
+
+def rs_will_attach(symbol: str, market: str | None, interval: str, rs: RsConfig) -> bool:
+    """Whether ``attach_rs`` will attempt series for this request."""
+    return bool(
+        rs.enabled
+        and interval in _SUPPORTED_INTERVALS
+        and is_rs_eligible(symbol, market, interval)
+    )
+
+
+def warmup_fetch_start(
+    interval: str, market: str | None, view_start: datetime, window: int = 0
+) -> datetime:
+    """The fetch start deep enough to cover the RS warmup behind *view_start*.
+
+    Mirrors the anchor ``compute_rs_series`` derives from the payload's
+    dates, so the caller can fetch one deep frame (view + warmup) and hand
+    it to ``attach_rs`` — the visible window is never fetched twice
+    (rs-latency design D3).
+    """
+    if not (market in FUTURES_DOMAINS and interval in _FUTURES_INTRADAY):
+        window = effective_window(interval, window)
+    return _fetch_start(interval, window, [view_start], market)
 
 
 def _benchmark_markets(codes: list[str]) -> dict[str, str]:
@@ -594,8 +684,8 @@ def _calibrated_window(joined: pd.DataFrame, interval: str) -> int:
     joined data survives to estimate a median."""
     per_day = _trading_days(joined.index).value_counts()
     if per_day.empty:
-        return _INTRADAY_NORM_DAYS[interval] * _BARS_PER_DAY[interval]
-    return max(2, int(round(_INTRADAY_NORM_DAYS[interval] * float(per_day.median()))))
+        return _FUTURES_NORM_DAYS[interval] * _BARS_PER_DAY[interval]
+    return max(2, int(round(_FUTURES_NORM_DAYS[interval] * float(per_day.median()))))
 
 
 def compute_rs_series(
@@ -605,6 +695,7 @@ def compute_rs_series(
     benchmarks: list[str],
     window: int,
     payload_dates: list[str],
+    stock_frame: pd.DataFrame | None = None,
 ) -> dict[str, list[float | None]]:
     """RS series per benchmark, spliced onto *payload_dates*.
 
@@ -623,6 +714,30 @@ def compute_rs_series(
     futures_intraday = market in FUTURES_DOMAINS and interval in _FUTURES_INTRADAY
     if not futures_intraday:
         window = effective_window(interval, window)
+    deadline = time.monotonic() + _FETCH_BUDGET_SECONDS
+
+    def budgeted(loader: Callable[[], pd.DataFrame | None], label: str):
+        """Run *loader* under the per-request fetch budget (design D2).
+
+        Over-budget fetches raise and degrade to the caller's
+        omit-with-warning path; the abandoned worker thread finishes
+        harmlessly in the background.
+        """
+
+        def run() -> pd.DataFrame | None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("rs_chart.budget_exceeded", stage=label)
+                raise _BudgetExceededError(label)
+            fut = _FETCH_EXECUTOR.submit(loader)
+            try:
+                return fut.result(timeout=max(remaining, 0.05))
+            except _FutureTimeout:
+                logger.warning("rs_chart.budget_exceeded", stage=label)
+                fut.cancel()  # a running fetch cannot be cancelled; abandoned
+                raise _BudgetExceededError(label) from None
+
+        return run
     start = _fetch_start(interval, window, payload_dates, market)
     dates_idx = pd.to_datetime(payload_dates)
     bench_markets = _benchmark_markets(benchmarks)
@@ -649,14 +764,23 @@ def compute_rs_series(
     if daily:
         dates_idx = dates_idx.normalize()
 
-    stock_df: pd.DataFrame | None = None
+    stock_df: pd.DataFrame | None = stock_frame
+    if stock_df is not None and (
+        stock_df.empty or stock_df.index[0].normalize() > start
+    ):
+        # A preloaded frame shallower than the warmup anchor cannot serve
+        # the window — fetch at depth instead.
+        stock_df = None
     out: dict[str, list[float | None]] = {}
     for bench in benchmarks:
         bench_market = bench_markets[bench]
         try:
             bench_df = _cached_frame(
                 ("bench", bench, bench_market, interval, start.date()),
-                lambda b=bench, m=bench_market: fetch_bench(b, m),
+                budgeted(
+                    lambda b=bench, m=bench_market: fetch_bench(b, m),
+                    f"benchmark:{bench}",
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - one bad index never sinks the chart
             logger.warning("rs_chart.benchmark_failed", benchmark=bench, error=str(exc))
@@ -668,7 +792,7 @@ def compute_rs_series(
             try:
                 stock_df = _cached_frame(
                     ("stock", symbol, interval, market, start.date()),
-                    lambda: fetch(symbol, market),
+                    budgeted(lambda: fetch(symbol, market), f"stock:{symbol}"),
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("rs_chart.stock_failed", symbol=symbol, error=str(exc))
@@ -737,6 +861,7 @@ def attach_rs(
     interval: str,
     market: str | None,
     rs: "RsConfig",
+    stock_df: pd.DataFrame | None = None,
 ) -> None:
     """Attach RS series to *payload* in place; a no-op when out of domain.
 
@@ -752,16 +877,22 @@ def attach_rs(
     chart. Any unexpected failure inside degrades to "no RS series" with a
     warning — the chart itself must never fail because of RS.
     """
-    if not rs.enabled or interval not in _SUPPORTED_INTERVALS or not is_rs_eligible(
-        symbol, market, interval
-    ):
+    if not rs_will_attach(symbol, market, interval, rs) or not payload.dates:
         return
     try:
         benchmarks = resolve_benchmarks(symbol, rs.benchmarks, market)
         series = (
             # The raw requested window: compute_rs_series resolves it per
             # family (explicit > calibrated futures ladder > interval default).
-            compute_rs_series(symbol, interval, market, benchmarks, rs.window, payload.dates)
+            compute_rs_series(
+                symbol,
+                interval,
+                market,
+                benchmarks,
+                rs.window,
+                payload.dates,
+                stock_frame=stock_df,
+            )
             if benchmarks
             else {}
         )

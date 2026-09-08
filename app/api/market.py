@@ -1,8 +1,11 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
 from core_data import batch_klines as fetch_klines_batch
+from core_data.types import resolve_time_range
 from core_data import config as core_data_config
 from core_data import get_kline as fetch_kline
 from core_data import get_members as fetch_members
@@ -23,7 +26,7 @@ from app.services.kline import (
     render_image,
     to_payload,
 )
-from app.services.kline.relative_strength import attach_rs
+from app.services.kline.relative_strength import attach_rs, rs_will_attach, warmup_fetch_start
 from app.services.kline.trendline import attach_trendlines
 
 import asyncio
@@ -150,21 +153,44 @@ def _load_and_build(
         interval=interval,
         market=market,
     ) as span:
+        # One deep fetch when RS will run: the warmup anchor extends the
+        # fetch behind the view; the payload is sliced back to the view and
+        # the whole frame feeds RS (fetch once, slice twice — rs-latency D3).
+        deep_start: datetime | None = None
+        view_floor: datetime | None = None
+        if rs_will_attach(symbol, market, interval, config.rs):
+            view_start = resolve_time_range(start, None)[0]
+            deep_start = warmup_fetch_start(interval, market, view_start, config.rs.window)
+            view_floor = view_start.replace(hour=0, minute=0, second=0, microsecond=0)
+
         t = time.perf_counter()
-        df = _load_ohlc(symbol, interval, start, market)
+        df = _load_ohlc(symbol, interval, deep_start if deep_start else start, market)
         span["fetch_ms"] = round((time.perf_counter() - t) * 1000)
         span["bars"] = int(len(df)) if df is not None else 0
 
         t = time.perf_counter()
-        payload = to_payload(symbol, df, config)
+        view_df = df
+        if deep_start is not None and df is not None and len(df.index) and df.index[0] < view_floor:
+            # Slice the deep frame back to the view window. The boundary is
+            # day-floored: backends disagree on time-of-day comparisons, and
+            # an extra head bar is harmless where a missing day is not. A
+            # slice that empties the frame (everything the source returned
+            # predates the view — possible with capped or stale upstreams)
+            # falls back to the whole frame: a full-chart payload beats an
+            # empty one.
+            sliced = df[df.index >= view_floor]
+            if len(sliced):
+                view_df = sliced
+        payload = to_payload(symbol, view_df, config)
         # RS sub-panel: computed on demand against benchmark indices, for
         # daily/weekly/monthly CN-listed charts with rs enabled; attaches in
         # place and degrades to "no series" on any failure so the chart itself
-        # is unaffected.
-        attach_rs(payload, symbol, interval, market, config.rs)
-        # Trendlines: geometric detection on the same bars, riding the
+        # is unaffected. The deep frame is handed in so the stock's bars are
+        # fetched exactly once.
+        attach_rs(payload, symbol, interval, market, config.rs, stock_df=df)
+        # Trendlines: geometric detection on the view's bars, riding the
         # indicator channels; same degrade-to-nothing failure posture.
-        attach_trendlines(payload, df, interval, config.trend)
+        attach_trendlines(payload, view_df, interval, config.trend)
         span["build_ms"] = round((time.perf_counter() - t) * 1000)
     return payload
 
