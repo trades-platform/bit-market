@@ -2,7 +2,13 @@
 
 import pandas as pd
 
-from app.services.analysis.relative_strength import align_dates, compute_rs, rs_series
+from app.services.analysis.relative_strength import (
+    align_dates,
+    compute_rs,
+    daily_normalized,
+    rs_series,
+    rs_series_at,
+)
 
 
 def _frame(closes: list[float], start: str = "2024-01-01") -> pd.DataFrame:
@@ -83,3 +89,41 @@ def test_no_common_dates_returns_none():
     stock = _frame([10, 11], start="2024-01-01")
     bench = _frame([100, 100], start="2030-01-01")
     assert rs_series(stock, bench, 3) is None
+
+
+# --- rs_series_at: the frequency-aware entry (rs-screening task 1.1) ---------------
+
+
+def test_daily_family_joins_cross_anchored_frames_on_dates():
+    # A stock frame anchored at the 15:00 close (nanhua style) against an
+    # index frame anchored at midnight: the daily-family policy joins on
+    # common trading DATES, so every day pairs despite the differing
+    # time-of-day anchors.
+    stock = _frame([10.0, 11.0, 12.0, 13.0, 14.0], start="2024-01-01 15:00")
+    bench = _flat_bench(5)  # midnight-anchored
+    joined = align_dates(daily_normalized(stock), daily_normalized(bench))
+    assert len(joined) == 5  # all five dates pair
+
+
+def test_rs_series_at_dispatches_by_frequency():
+    stock = _frame([10.0 + i for i in range(8)], start="2024-01-01 15:00")
+    bench = _flat_bench(8)
+    daily = rs_series_at(stock, bench, 3, "1d")
+    plain = rs_series(daily_normalized(stock), daily_normalized(bench), 3)
+    assert daily is not None and daily["rs"].equals(plain["rs"])
+    # An intraday frequency keeps native stamps: a 15:00-anchored stock
+    # against a midnight-anchored bench has NO common timestamp at all.
+    intraday = rs_series_at(stock, bench, 3, "2h")
+    assert intraday is None or intraday.empty
+
+
+def test_intraday_joins_on_exact_timestamps():
+    idx = pd.date_range("2024-01-02 10:00", periods=6, freq="2h")
+    stock = pd.DataFrame({"close": pd.Series([10.0 + i for i in range(6)], index=idx, dtype=float)})
+    bench = pd.DataFrame({"close": pd.Series([100.0] * 6, index=idx, dtype=float)})
+    # One bench bar lands off-grid: exact-timestamp joining drops it (and
+    # its stock counterpart) rather than pairing the wrong stamps.
+    bench_off = bench.copy()
+    bench_off.index = bench_off.index[:-1].append(pd.DatetimeIndex([bench.index[-1] + pd.Timedelta(minutes=1)]))
+    frame = rs_series_at(stock, bench_off, 3, "2h")
+    assert frame is not None and len(frame) == 5

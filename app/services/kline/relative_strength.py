@@ -43,7 +43,15 @@ from core_data import get_kline
 
 from app.core.fetch_gates import nanhua_fetch_gate
 from app.core.markets import FUTURES_DOMAINS, SECTOR_DOMAINS
-from app.services.analysis.relative_strength import align_dates, compute_rs, rs_series
+from app.services.analysis.relative_strength import (
+    DAILY_FAMILY as _DAILY_FAMILY,
+)
+from app.services.analysis.relative_strength import (
+    align_dates,
+    compute_rs,
+    daily_normalized,
+    rs_series,
+)
 
 if TYPE_CHECKING:
     from app.services.kline.models import ChartPayload, RsConfig
@@ -77,9 +85,6 @@ _INTRADAY_NORM_DAYS = {**_FUTURES_NORM_DAYS, **_EQUITY_NORM_DAYS}
 #: Intervals RS is offered on: the daily family keeps the book's annual
 #: norm, intraday runs the ladder above.
 _SUPPORTED_INTERVALS = frozenset({_DAILY, "1w", "1M", *_INTRADAY_NORM_DAYS})
-#: The daily family (annual-equivalent norm): the annual norm applies to
-#: these intervals for every RS-eligible family.
-_DAILY_FAMILY = frozenset({_DAILY, "1w", "1M"})
 #: The intraday ladder minus 1m — the intervals futures RS is offered on.
 #: 1m is excluded because the nanhua gateway serves at most one page (~799
 #: bars) per fetch regardless of `start`, and the 1m norm (5 trading days,
@@ -616,21 +621,6 @@ def _tencent_sanitized(df: pd.DataFrame, start: datetime) -> pd.DataFrame:
     return out[out.index >= start]
 
 
-def _daily_normalized(df: pd.DataFrame) -> pd.DataFrame:
-    """The frame with its index floored to midnight.
-
-    Daily-family bars carry a time-of-day anchor that differs by backend —
-    nanhua futures anchor at the 15:00 close, the equity index chain at
-    midnight — but the RS join policy is common trading *dates*. A copy, not
-    an in-place edit: cached frames serve many charts and must keep their
-    native anchors. A no-op for intraday pairs, which join on their own
-    canonicalization (see ``_minute_canonical``) or exact timestamps.
-    """
-    normalized = df.copy()
-    normalized.index = normalized.index.normalize()
-    return normalized
-
-
 #: pandas offset aliases for the futures intraday ladder intervals.
 _PANDAS_FREQ = {"5m": "5min", "15m": "15min", "30m": "30min", "60m": "60min", "2h": "2h"}
 
@@ -654,7 +644,7 @@ def _minute_canonical(df: pd.DataFrame, interval: str, *, cross_backend: bool) -
       their own bucket, the free-chain side's exact-end labels ceil to
       themselves.
 
-    A copy, like ``_daily_normalized``: cached frames keep native stamps.
+    A copy, like ``daily_normalized``: cached frames keep native stamps.
     """
     out = df.copy()
     if cross_backend:
@@ -757,7 +747,7 @@ def compute_rs_series(
         return _fetch_benchmark_frame(code, interval, m, start)
 
     # Daily-family joins run on midnight-canonical dates (see
-    # ``_daily_normalized``); futures intraday joins on minute-canonicalized
+    # ``daily_normalized``); futures intraday joins on minute-canonicalized
     # buckets (``_minute_canonical``); the splice target follows the same
     # policy as the pair's join.
     daily = interval in _DAILY_FAMILY
@@ -807,8 +797,8 @@ def compute_rs_series(
                 pair_stock = _tencent_sanitized(pair_stock, start)
             if bench_market in _TENCENT_PINNED_MARKETS:
                 pair_bench = _tencent_sanitized(pair_bench, start)
-            pair_stock = _daily_normalized(pair_stock)
-            pair_bench = _daily_normalized(pair_bench)
+            pair_stock = daily_normalized(pair_stock)
+            pair_bench = daily_normalized(pair_bench)
         elif futures_intraday:
             cross = bench_market != "cn_future_index"
             pair_stock = _minute_canonical(pair_stock, interval, cross_backend=cross)

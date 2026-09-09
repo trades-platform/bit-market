@@ -49,9 +49,38 @@ class ScreenHit:
     snapshot: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ScreenContext:
+    """Run-level reference frames, shared by every instrument's evaluation.
+
+    Delivered to screeners that declare the ``reference_frames`` hook (the
+    ``prewarm_indicators``-isomorphic hint): the run prefetches each declared
+    instrument once per frequency and hands the frames over here. Picklable,
+    so the context rides into process-pool shards. Screeners without the
+    hook are never passed a context and see no change.
+    """
+
+    #: (code, market) -> {frequency: frame}
+    reference: Mapping[tuple[str, str | None], Mapping[str, pd.DataFrame]] = field(
+        default_factory=dict
+    )
+
+    def frame(self, code: str, market: str | None, freq: str) -> pd.DataFrame | None:
+        """The prefetched reference frame for *(code, market)* at *freq*."""
+        return self.reference.get((code, market), {}).get(freq)
+
+
 @runtime_checkable
 class Screener(Protocol):
-    """Protocol implemented by all screeners."""
+    """Protocol implemented by all screeners.
+
+    A screener needing extra reference instruments (a benchmark index, say)
+    may declare ``reference_frames(params) -> list[(code, market)]`` — the
+    run prefetches each declaration once per frequency through the same
+    provider and passes the frames via an optional fourth ``context``
+    argument to ``evaluate``. Screeners without the declaration keep the
+    three-argument contract untouched.
+    """
 
     name: ClassVar[str]
     params_model: ClassVar[type[BaseModel]]

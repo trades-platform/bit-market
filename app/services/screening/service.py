@@ -21,6 +21,7 @@ from app.services.screening.provider import SUPPORTED_FREQUENCIES, MarketDataPro
 from app.services.screening.registry import ScreenerRegistry, registry
 from app.services.screening.screener import (
     MultiFrequencyScreener,
+    ScreenContext,
     Screener,
     is_multi_frequency,
 )
@@ -94,6 +95,7 @@ def _eval_single(
     min_bars: int,
     data: dict[str, pd.DataFrame],
     name_by_code: dict[str, str],
+    context: ScreenContext | None = None,
 ) -> tuple[list[ScreenResult], list[str], int]:
     """Per-code evaluation of a single-frequency screener (no sort/normalize).
 
@@ -113,7 +115,12 @@ def _eval_single(
             skipped.append(code)
             continue
         evaluated += 1
-        hit = screener.evaluate(df, parsed, freq)
+        if context is not None and getattr(screener, "reference_frames", None) is not None:
+            # Only hook-declaring screeners take the context argument; every
+            # other screener keeps its three-argument contract untouched.
+            hit = screener.evaluate(df, parsed, freq, context)
+        else:
+            hit = screener.evaluate(df, parsed, freq)
         if hit is None:
             continue
         results.append(
@@ -347,6 +354,46 @@ class ScreeningService:
                 data_by_freq = {f: fetched[i][0] for i, f in enumerate(freqs)}
                 skipped_by_freq = {f: fetched[i][1] for i, f in enumerate(freqs)}
 
+                # Screeners may declare reference instruments (an RS benchmark,
+                # say) via the ``reference_frames`` hook: each declaration is
+                # fetched once per frequency at the same depth as the universe
+                # fetch (the disk cache serves the shared entry regardless of
+                # window) and reaches ``evaluate`` through the context — shared
+                # by every instrument's evaluation in this batch.
+                ref_needs: dict[tuple[str, str | None], set[str]] = {}
+                for job in prepared:
+                    hook = getattr(job.screener, "reference_frames", None)
+                    if hook is None:
+                        continue
+                    for ref_code, ref_market in hook(job.parsed):
+                        ref_needs.setdefault((ref_code, ref_market), set()).update(
+                            job.frequencies
+                        )
+                reference: dict[tuple[str, str | None], dict[str, pd.DataFrame]] = {}
+                if ref_needs:
+                    ref_jobs = [
+                        (pair, f)
+                        for pair, freqs_needed in ref_needs.items()
+                        for f in sorted(freqs_needed)
+                    ]
+                    ref_fetched = await asyncio.gather(
+                        *[
+                            asyncio.to_thread(
+                                self._provider.fetch,
+                                [pair[0]],
+                                min_bars=freq_bars[f],
+                                freq=f,
+                                markets={pair[0]: pair[1]} if pair[1] else None,
+                            )
+                            for pair, f in ref_jobs
+                        ]
+                    )
+                    for (pair, _f), (frames, _skipped) in zip(ref_jobs, ref_fetched):
+                        frame = frames.get(pair[0])
+                        if frame is not None:
+                            reference.setdefault(pair, {})[_f] = frame
+                context = ScreenContext(reference=reference) if reference else None
+
                 shard_jobs = [
                     ShardJob(
                         index=job.index,
@@ -380,6 +427,7 @@ class ScreeningService:
                         screen_codes,
                         name_by_code,
                         workers,
+                        context,
                     )
                 else:
                     merged = await asyncio.to_thread(
@@ -388,6 +436,7 @@ class ScreeningService:
                         data_by_freq,
                         screen_codes,
                         name_by_code,
+                        context,
                     )
                 span["codes"] = len(screen_codes)
                 span["parallel"] = use_parallel

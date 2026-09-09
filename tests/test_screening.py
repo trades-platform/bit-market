@@ -1,8 +1,9 @@
 from datetime import datetime
-from typing import cast
+from typing import ClassVar, cast
 
 import pandas as pd
 import pytest
+from pydantic import BaseModel
 from core_data import Frequency
 from sqlalchemy import delete
 
@@ -725,3 +726,75 @@ async def test_run_batch_parallel_matches_inline(_seed, monkeypatch):
         assert a.run.skipped == b.run.skipped
         assert a.run.evaluated == b.run.evaluated
 
+
+
+# --- reference_frames contract (rs-screening task 2.1) ---------------------------
+
+
+class _RefProbeParams(BaseModel):
+    model_config = {"frozen": True}
+
+
+class _RefProbeScreener:
+    """Declares a reference frame and records what its evaluate receives."""
+
+    name = "ref_probe_test"
+    label = "基准帧探针(测试)"
+    description = "测试 reference_frames 钩子:声明基准帧并记录收到的 context。"
+    params_model = _RefProbeParams
+    min_bars = 5
+    param_ui: ClassVar[dict] = {}
+    seen: ClassVar[list] = []
+
+    def required_bars(self, params, freq="1d"):
+        return 5
+
+    def reference_frames(self, params):
+        return [("000985", "cn_index")]
+
+    def evaluate(self, df, params, freq="1d", context=None):
+        frame = context.frame("000985", "cn_index", freq) if context else None
+        _RefProbeScreener.seen.append((freq, frame is not None, len(df)))
+        return None  # no hits — this probe only asserts wiring
+
+
+class _RefCountingProvider:
+    """Serves stock + benchmark frames and records per-call (freq, codes)."""
+
+    def __init__(self, data: dict[str, pd.DataFrame]):
+        self._data = data
+        self.calls: list[tuple[str | None, tuple[str, ...]]] = []
+
+    def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        self.calls.append((freq, tuple(codes)))
+        data = {c: df for c, df in self._data.items() if c in codes}
+        return data, [c for c in codes if c not in data]
+
+
+async def test_reference_frames_fetched_once_and_shared(_seed):
+    from app.core.database import async_session
+    from app.services.screening.registry import registry
+    from app.services.screening.service import ScreenJobSpec
+
+    registry.register(_RefProbeScreener())
+    _RefProbeScreener.seen = []
+
+    provider = _RefCountingProvider(
+        {"588000": _df(_RISING), "000985": _df(_RISING)}
+    )
+    service = ScreeningService(provider=provider)
+    async with async_session() as session:
+        outcomes = await service.run_batch(
+            session,
+            _seed["user_id"],
+            _seed["group_ids"],
+            [ScreenJobSpec("ref_probe_test", "1d", {})],
+        )
+    assert outcomes[0].error is None
+
+    # The benchmark is fetched exactly once for the run's frequency...
+    bench_calls = [c for c in provider.calls if "000985" in c[1]]
+    assert bench_calls == [("1d", ("000985",))]
+    # ...and every instrument's evaluation received it through the context.
+    assert _RefProbeScreener.seen, "probe never evaluated"
+    assert all(frame_found for _freq, frame_found, _n in _RefProbeScreener.seen)

@@ -6,6 +6,7 @@ from app.services.screening.screeners import ma_angle_streak as _ma_angle_streak
 from app.services.screening.screeners import ma_cross as _ma_cross  # noqa: F401
 from app.services.screening.screeners import momentum as _momentum  # noqa: F401
 from app.services.screening.screeners import price_ma as _price_ma  # noqa: F401
+from app.services.screening.screeners import rs_strength as _rs_strength  # noqa: F401
 from app.services.screening.screeners import swing as _swing  # noqa: F401
 from app.services.screening.screeners import trend_quadrant as _trend_quadrant  # noqa: F401
 
@@ -16,6 +17,7 @@ __all__ = [
     "_ma_cross",
     "_momentum",
     "_price_ma",
+    "_rs_strength",
     "_swing",
     "_trend_quadrant",
 ]

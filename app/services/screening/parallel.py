@@ -26,6 +26,7 @@ import pandas as pd
 
 from app.core.parallel import get_pool
 from app.services.screening.registry import registry
+from app.services.screening.screener import ScreenContext
 
 #: ``(index -> (results, skipped, evaluated))`` returned by a shard.
 ShardOutcome = dict[int, tuple[list, list[str], int]]
@@ -57,6 +58,7 @@ def evaluate_shard(
     data_by_freq: dict[str, dict[str, pd.DataFrame]],
     screen_codes: list[str],
     name_by_code: dict[str, str],
+    context: ScreenContext | None = None,
 ) -> ShardOutcome:
     """Evaluate every job over one shard's frames (runs inline or in a worker).
 
@@ -96,6 +98,7 @@ def evaluate_shard(
                 job.min_bars_by_freq[freq],
                 data_by_freq[freq],
                 name_by_code,
+                context,
             )
     return out
 
@@ -114,6 +117,7 @@ def run_parallel(
     screen_codes: list[str],
     name_by_code: dict[str, str],
     max_workers: int,
+    context: ScreenContext | None = None,
 ) -> ShardOutcome:
     """Evaluate all jobs across the process pool, sharding the code universe.
 
@@ -123,7 +127,7 @@ def run_parallel(
     """
     shards = _shard_codes(screen_codes, max_workers)
     if len(shards) <= 1:
-        return evaluate_shard(jobs, data_by_freq, screen_codes, name_by_code)
+        return evaluate_shard(jobs, data_by_freq, screen_codes, name_by_code, context)
 
     pool = get_pool(max_workers)
     futures = []
@@ -134,7 +138,9 @@ def run_parallel(
             for freq, frames in data_by_freq.items()
         }
         shard_names = {c: name_by_code.get(c, c) for c in shard}
-        futures.append(pool.submit(evaluate_shard, jobs, shard_data, shard, shard_names))
+        futures.append(
+            pool.submit(evaluate_shard, jobs, shard_data, shard, shard_names, context)
+        )
 
     merged: ShardOutcome = {}
     for future in futures:

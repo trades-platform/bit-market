@@ -60,3 +60,42 @@ def rs_series(
     if joined.empty:
         return None
     return compute_rs(joined["stock"], joined["bench"], window)
+
+
+#: The daily family — bars that join on common trading *dates*. Public so
+#: the kline chart path shares one definition (no drift between surfaces).
+DAILY_FAMILY = frozenset({"1d", "1w", "1M"})
+_DAILY_FAMILY = DAILY_FAMILY  # internal shorthand
+
+
+def daily_normalized(df: pd.DataFrame) -> pd.DataFrame:
+    """The frame with its index floored to midnight.
+
+    Daily-family bars carry a time-of-day anchor that differs by backend —
+    nanhua futures anchor at the 15:00 close, the equity index chain at
+    midnight — but the daily-family join policy is common trading *dates*.
+    A copy, not an in-place edit: cached frames serve many consumers and
+    must keep their native anchors. A no-op for intraday pairs, which join
+    on exact timestamps (or, futures-side in the kline chart path, on
+    minute-canonicalized buckets).
+    """
+    normalized = df.copy()
+    normalized.index = normalized.index.normalize()
+    return normalized
+
+
+def rs_series_at(
+    stock_df: pd.DataFrame, bench_df: pd.DataFrame, window: int, freq: str
+) -> pd.DataFrame | None:
+    """``rs_series`` with *freq*'s alignment policy applied.
+
+    Daily-family pairs join on common trading dates (both indexes floored
+    to midnight); intraday pairs join on exact timestamps. The futures
+    minute-canonical regime is the kline chart path's own preprocessing
+    (``_minute_canonical`` there) and stays there — every regime builds on
+    this module's ``align_dates``/``rs_series`` either way, so chart and
+    screening cannot drift apart.
+    """
+    if freq in _DAILY_FAMILY:
+        return rs_series(daily_normalized(stock_df), daily_normalized(bench_df), window)
+    return rs_series(stock_df, bench_df, window)
