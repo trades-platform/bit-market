@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -136,6 +136,8 @@ def create_app() -> FastAPI:
     _static = settings.static_dir
     _static_dir = Path(_static) if _static else Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if _static_dir.is_dir():
+        _static_root = _static_dir.resolve()
+
         # Vite-bundled JS/CSS served directly via StaticFiles.
         _assets_dir = _static_dir / "assets"
         if _assets_dir.is_dir():
@@ -145,9 +147,24 @@ def create_app() -> FastAPI:
         # Registered after API routes so /api/v1/* still works.
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
-            file_path = _static_dir / full_path
-            if file_path.is_file():
-                return FileResponse(file_path)
+            # Unknown /api/* paths must 404, not fall through to the SPA
+            # shell: scanner probes (/api/.env, /api/config, ...) and mistyped
+            # API calls otherwise come back 200-with-HTML, which buries real
+            # signal in the logs and confuses API clients expecting JSON.
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404)
+            # full_path is raw request input and may contain ../, so only
+            # serve files that resolve inside dist/.
+            try:
+                file_path = (_static_dir / full_path).resolve()
+                if file_path.is_file() and file_path.is_relative_to(_static_root):
+                    return FileResponse(file_path)
+            except (OSError, ValueError):
+                # resolve() raises on paths no filesystem call can take
+                # (null bytes, name-too-long, symlink loops); unlike
+                # is_file() it does not swallow them. Such requests get the
+                # shell instead of a 500.
+                pass
             return FileResponse(_static_dir / "index.html")
 
     return app
