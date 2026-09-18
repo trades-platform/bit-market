@@ -106,7 +106,11 @@ class Settings(BaseSettings):
     # Screening batch parallelism. The per-code screener compute is pure-Python
     # and GIL-bound, so neither asyncio nor threads parallelize it; a process
     # pool is the only way to use the box's cores. ``0`` = auto (min(cpu, 8)),
-    # ``1`` = disable (always evaluate inline on the event-loop thread).
+    # ``1`` = disable (evaluate inline, single core -- still off the event loop,
+    # the whole batch runs under ``asyncio.to_thread``). Auto sizes the pool to
+    # the WHOLE box and this setting is read once PER uvicorn worker, so a
+    # multi-worker deploy that also runs the scheduler must set it explicitly
+    # (scripts/deploy.sh renders SCREENING_MAX_WORKERS into the unit file).
     screening_max_workers: int = 0
     # Minimum ``codes * jobs`` work units before a batch fans out to the pool.
     # Below this the fork/pickle overhead outweighs the parallel speedup, so the

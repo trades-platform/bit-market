@@ -22,8 +22,12 @@
 #   --domain <name>   server_name for nginx        (default: _   ; env DOMAIN)
 #   --api-host <ip>   backend bind address         (default: 127.0.0.1; env API_HOST)
 #   --api-port <p>    backend bind port            (default: 8000; env API_PORT)
-#   --workers <n>     uvicorn worker count         (default: 2;    env WORKERS)
+#   --workers <n>     uvicorn worker count         (default: 1;    env WORKERS)
 #   --user <name>     user the services run as     (default: current user; env RUN_USER)
+#
+# Pool sizing (env only): SCREENING_POOL (default: nproc) and SCAN_POOL
+# (default: 1) are rendered into the unit files as SCREENING_MAX_WORKERS /
+# SCAN_MAX_WORKERS. See the comment block above ``render``.
 #
 # Examples:
 #   scripts/deploy.sh bootstrap --domain market.example.com
@@ -39,7 +43,11 @@ cd "$ROOT_DIR"
 DOMAIN="${DOMAIN:-_}"
 API_HOST="${API_HOST:-127.0.0.1}"
 API_PORT="${API_PORT:-8000}"
-WORKERS="${WORKERS:-2}"
+# One API worker by default: each one costs ~275MB plus its own screening pool
+# (SCREENING_POOL * ~187MB), and blocking work already runs off the event loop
+# in the anyio threadpool / the screening process pool. See the pool sizing
+# block below before raising this.
+WORKERS="${WORKERS:-1}"
 # When invoked via sudo, fall back to the real (pre-sudo) user, not root, so the
 # services and the built venv are owned by an unprivileged account.
 RUN_USER="${RUN_USER:-${SUDO_USER:-$(id -un)}}"
@@ -77,6 +85,30 @@ SUDO=""
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "Error: '$1' not found in PATH." >&2; exit 1; }; }
 
+# Size the CPU-bound process pools to the box they SHARE.
+#
+# Each uvicorn worker AND the scheduler build their own pool (settings
+# ``screening_max_workers`` / ``scan_max_workers``, both "0 = auto"), and auto
+# resolves to min(cpu, 8) -- the size of the WHOLE box -- because
+# ``app/core/parallel.auto_workers`` cannot know how many sibling processes do
+# the same. Measured on this codebase: a warm uvicorn/scheduler process is
+# ~275MB and every pool worker ~187MB, so a default 2-core deploy adds up to
+# ~1950MB across 9 processes and OOM-kills a 2GB box.
+#
+# WORKERS is the multiplier to cut, NOT the pool size: the pool is built per
+# uvicorn worker, while the pool size is exactly what buys screening latency
+# (POST /screening/run-batch). Leaving the whole box to the screening pool
+# measures ~920MB across 4 processes WITH screening on every core.
+CORES="$(nproc 2>/dev/null || echo 1)"
+SCREENING_POOL="${SCREENING_POOL:-$CORES}"
+# Background scans must neither duplicate that memory nor steal cores from an
+# interactive screen. ``1`` means inline: both call sites skip the pool entirely
+# and spawn no worker process at all (still off the event loop, via
+# asyncio.to_thread).
+SCAN_POOL="${SCAN_POOL:-1}"
+if (( SCREENING_POOL < 1 )); then SCREENING_POOL=1; fi
+if (( SCAN_POOL < 1 )); then SCAN_POOL=1; fi
+
 render() {
   # Substitute __PLACEHOLDERS__ in a template read from stdin.
   sed \
@@ -85,6 +117,8 @@ render() {
     -e "s|__DOMAIN__|$DOMAIN|g" \
     -e "s|__API_HOST__|$API_HOST|g" \
     -e "s|__API_PORT__|$API_PORT|g" \
+    -e "s|__SCREENING_POOL__|$SCREENING_POOL|g" \
+    -e "s|__SCAN_POOL__|$SCAN_POOL|g" \
     -e "s|__WORKERS__|$WORKERS|g"
 }
 

@@ -13,6 +13,10 @@ Group=__USER__
 WorkingDirectory=__ROOT__
 Environment=APP_ENV=production
 Environment=DEBUG=false
+# Rendered by deploy.sh as 1 (inline, no worker processes): these scans are
+# background work and must not hold a second copy of the pool's memory, nor
+# steal cores from an interactive screen. Raise SCAN_POOL to fan them out.
+Environment=SCAN_MAX_WORKERS=__SCAN_POOL__
 ExecStart=__ROOT__/.venv/bin/python -m app.scheduler
 Restart=always
 RestartSec=3

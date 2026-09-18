@@ -14,6 +14,11 @@ Group=__USER__
 WorkingDirectory=__ROOT__
 Environment=APP_ENV=production
 Environment=DEBUG=false
+# Rendered by deploy.sh as the box's core count: POST /screening/run-batch is the
+# only interactive endpoint that fans out, so it gets every core. Left on "auto"
+# this pool would be sized to the whole box ONCE PER uvicorn worker (~187MB
+# each), which is why WORKERS is kept low rather than this.
+Environment=SCREENING_MAX_WORKERS=__SCREENING_POOL__
 ExecStart=__ROOT__/.venv/bin/uvicorn app.main:app --host __API_HOST__ --port __API_PORT__ --workers __WORKERS__
 Restart=always
 RestartSec=3
