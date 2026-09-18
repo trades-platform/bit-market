@@ -24,6 +24,22 @@ class AuthError(CloudError):
     """
 
 
+#: Re-attempts for *connection establishment* only. The API host drops a sizable
+#: share of inbound SYNs in bursts (measured: handshake fails while ICMP is clean
+#: and an already-established connection keeps serving in ~16ms), so a one-shot
+#: connect regularly times out on an otherwise healthy server. httpcore retries
+#: ConnectError/ConnectTimeout with exponential backoff (0s, 0.5s, 1s, ...) and
+#: never re-sends a request that already went out, so this is safe for every
+#: method, not just idempotent ones.
+CONNECT_RETRIES = 3
+
+#: Split budget rather than one blanket number: the connect leg is short so a
+#: dropped handshake is retried quickly instead of burning the whole budget on a
+#: single silent drop, while the read leg is generous because market endpoints do
+#: real upstream work.
+HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+
+
 def _api_root(api_url: str) -> str:
     base = api_url.rstrip("/")
     return base if base.endswith("/api/v1") else f"{base}/api/v1"
@@ -38,11 +54,14 @@ class BitMarketClient:
         token: str,
         *,
         client: httpx.AsyncClient | None = None,
-        timeout: float = 10.0,
+        timeout: httpx.Timeout | float | None = None,
     ) -> None:
         self._root = _api_root(api_url)
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=timeout)
+        self._client = client or httpx.AsyncClient(
+            timeout=HTTP_TIMEOUT if timeout is None else timeout,
+            transport=httpx.AsyncHTTPTransport(retries=CONNECT_RETRIES),
+        )
         self._headers = {"Authorization": f"Bearer {token}"}
 
     async def aclose(self) -> None:

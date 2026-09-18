@@ -2389,23 +2389,38 @@ class PortfolioApp(App):
                 text = f"{text}  ·  {name}:{tag}"
         self.query_one("#status", Static).update(text)
 
+    async def _load_groups(self) -> str | None:
+        """Fetch the user's groups into ``_groups``; return an error note on failure.
+
+        ``AuthError`` propagates: a rejected credential breaks every call, so it
+        is not something a retry can fix and callers must surface it as fatal.
+        """
+        try:
+            self._groups = supported_group_types(await self._client.list_groups())
+        except AuthError:
+            raise
+        except CloudError as exc:
+            self._groups = []
+            return f"无法连接服务器：{exc}"
+        return None
+
     async def _load_sources(self) -> None:
         """Fetch the user's groups so the picker can list them."""
         try:
-            self._groups = supported_group_types(await self._client.list_groups())
+            error = await self._load_groups()
         except AuthError as exc:
             self._set_status(f"认证失败：{exc}")
             return
-        except CloudError as exc:
+        if error is not None:
             # Listing groups failed (e.g. a transient 502 from the gateway). The
-            # picker can't show groups this run, but a non-group watch selection
+            # picker can't show groups yet, but a non-group watch selection
             # (ETF / holdings) doesn't need the group list — still restore it.
             # A saved *group* selection will fail to resolve and degrade
-            # gracefully. Surface the server error only if nothing was restored.
-            self._groups = []
+            # gracefully. Surface the server error only if nothing was restored;
+            # opening the picker retries the fetch (see ``_open_picker``).
             await self._restore_selection()
             if self._selection is None:
-                self._set_status(f"无法连接服务器：{exc}")
+                self._set_status(error)
             return
         self._set_status("")
         await self._restore_selection()
@@ -2510,13 +2525,39 @@ class PortfolioApp(App):
                 break
         self.query_one("#picker", Button).label = f"监控：{label} ▾"
 
+    @work(exclusive=True, group="picker")
+    async def _open_picker(self) -> None:
+        """Open the source picker, re-fetching the group list when it's missing.
+
+        Groups are otherwise loaded exactly once, at startup. A transient
+        failure there (a dropped connection, a 502 from the gateway) left the
+        picker permanently listing only the "全部" entries — with the server
+        reachable again by the time the user clicked, and no way back short of
+        restarting. Retrying here costs one request on a path the user just
+        asked for, and only when the list is actually empty.
+        """
+        if not self._groups:
+            try:
+                error = await self._load_groups()
+            except AuthError as exc:
+                self._set_status(f"认证失败：{exc}")
+                return
+            if error is not None:
+                self._set_status(f"分组列表加载失败：{error}")
+            else:
+                # Never ran (or never finished) when the startup fetch failed;
+                # without it the A股 section buries the user's groups under
+                # hundreds of imported boards.
+                self._load_sector_board_names()
+        self.push_screen(
+            SourcePicker(self._picker_sections(), self._selection),
+            self._on_picker_dismissed,
+        )
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle the top-bar buttons (open picker / pick indicator / period / refresh)."""
         if event.button.id == "picker":
-            self.push_screen(
-                SourcePicker(self._picker_sections(), self._selection),
-                self._on_picker_dismissed,
-            )
+            self._open_picker()
         elif event.button.id == "indicator":
             self.action_indicator()
         elif event.button.id == "period":

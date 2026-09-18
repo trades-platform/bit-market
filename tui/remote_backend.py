@@ -19,6 +19,8 @@ import pandas as pd
 
 from core_data import BackendRegistry, config as core_data_config
 
+from tui.client import CONNECT_RETRIES, HTTP_TIMEOUT
+
 #: Standard quote fields core-data's quote normalisation expects to find.
 _QUOTE_FIELDS = (
     "name",
@@ -55,13 +57,17 @@ class RemoteBackend:
         api_url: str,
         token: str,
         *,
-        timeout: float = 10.0,
+        timeout: httpx.Timeout | float | None = None,
         client: httpx.Client | None = None,
     ) -> None:
         base = api_url.rstrip("/")
         self._root = base if base.endswith("/api/v1") else f"{base}/api/v1"
         self._client = client or httpx.Client(
-            timeout=timeout, headers={"Authorization": f"Bearer {token}"}
+            timeout=HTTP_TIMEOUT if timeout is None else timeout,
+            headers={"Authorization": f"Bearer {token}"},
+            # Same dropped-SYN problem the async client works around; see
+            # ``tui.client.CONNECT_RETRIES``.
+            transport=httpx.HTTPTransport(retries=CONNECT_RETRIES),
         )
 
     def supported_domains(self) -> pd.DataFrame:

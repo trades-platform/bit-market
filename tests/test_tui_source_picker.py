@@ -12,6 +12,7 @@ from textual.widgets import OptionList
 
 import tui.app as appmod
 from tui.app import PortfolioApp, SourcePicker
+from tui.client import CloudError
 from tui.config import TuiConfig
 from tui.models import Group
 
@@ -25,6 +26,19 @@ class _StubClient:
 
     async def aclose(self) -> None:
         pass
+
+
+class _FlakyClient(_StubClient):
+    """Drops the first ``list_groups`` call, then serves the real list."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def list_groups(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise CloudError("Request to /groups failed: ConnectTimeout")
+        return [Group(id=1, type="etf", name="持仓")]
 
 
 @pytest.fixture
@@ -158,4 +172,33 @@ def test_board_groups_all_listed_until_names_load(app):
     sections = dict(app._picker_sections())
 
     assert sorted(label for label, _ in sections["A股"]) == ["半导体", "持仓"]
+
+
+async def test_opening_the_picker_retries_a_failed_group_fetch(monkeypatch):
+    """A dropped startup fetch must not cost the user their groups for the run.
+
+    The list is loaded once, at mount. When that request fails (a flaky link to
+    the API host), the picker used to offer nothing but the "全部" entries for
+    the rest of the session even though the server was reachable again.
+    """
+    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
+    monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: [])
+    client = _FlakyClient()
+    app = PortfolioApp(client, TuiConfig(api_url="http://x", token="t"))
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # The startup fetch failed, so there is nothing to list yet.
+        assert client.calls == 1
+        assert app._groups == []
+
+        app._open_picker()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert client.calls == 2
+        assert isinstance(app.screen, SourcePicker)
+        olist = app.screen.query_one("#picker-list", OptionList)
+        assert olist.get_option_index("group:1") > 0
 
