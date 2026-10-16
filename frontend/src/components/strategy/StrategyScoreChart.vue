@@ -1,0 +1,198 @@
+<script setup lang="ts">
+import { computed, ref, useTemplateRef, watch } from "vue"
+import {
+  LineSeries,
+  LineStyle,
+  createSeriesMarkers,
+  type IChartApi,
+  type ISeriesApi,
+  type ISeriesMarkersPluginApi,
+  type LineData,
+  type MouseEventParams,
+  type SeriesMarker,
+  type Time,
+  type WhitespaceData,
+} from "lightweight-charts"
+import type { ReplayView, StrategyPreset } from "../../api/strategies"
+import { useLightweightChart } from "../../composables/useLightweightChart"
+import { codeColor } from "../../utils/strategyFormat"
+
+// Raw (pre-gate) primary and secondary scores per code in two panes, with the gate thresholds,
+// faded gated-out points, target-day (●) and held-day (■) markers; clicking selects a day.
+const props = defineProps<{ replay: ReplayView; preset: StrategyPreset | null; selectedDate: string | null }>()
+const emit = defineEmits<{ "select-date": [date: string] }>()
+
+const host = useTemplateRef<HTMLDivElement>("host")
+const hidden = ref<Set<string>>(new Set())
+
+interface CodeSeries {
+  lines: ISeriesApi<"Line">[]
+  markers: ISeriesMarkersPluginApi<Time> | null
+}
+let perCode = new Map<string, CodeSeries>()
+let helpers: ISeriesApi<"Line">[] = []
+/** Each code's full marker list, restored when the code is shown again. */
+const markerCache = new Map<string, SeriesMarker<Time>[]>()
+
+const names = computed(() => new Map(props.replay.members.map((m) => [m.code, m.name])))
+const legend = computed(() =>
+  props.replay.codes.map((code, i) => ({ code, name: names.value.get(code) ?? "", color: codeColor(i) })),
+)
+const roleLabels = computed(() =>
+  props.replay.roles.map((r) => props.preset?.roles.find((p) => p.name === r)?.label ?? r),
+)
+
+function fade(hex: string): string {
+  const n = parseInt(hex.slice(1), 16)
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},0.25)`
+}
+
+/** Business-day times come back from the chart as `{year, month, day}`, not as the string given. */
+function dateOf(time: Time | undefined): string | null {
+  if (time === undefined) return null
+  if (typeof time === "string") return time
+  if (typeof time === "number") return new Date(time * 1000).toISOString().slice(0, 10)
+  return `${time.year}-${String(time.month).padStart(2, "0")}-${String(time.day).padStart(2, "0")}`
+}
+
+function onClick(param: MouseEventParams<Time>): void {
+  const date = dateOf(param.time)
+  if (date) emit("select-date", date)
+}
+
+const { chart } = useLightweightChart(
+  host,
+  { rightPriceScale: { visible: true }, timeScale: { borderVisible: false }, crosshair: { mode: 0 } },
+  (c) => c.subscribeClick(onClick),
+)
+
+function clear(c: IChartApi): void {
+  for (const s of perCode.values()) {
+    s.markers?.detach()
+    for (const line of s.lines) c.removeSeries(line)
+  }
+  for (const h of helpers) c.removeSeries(h)
+  perCode = new Map()
+  helpers = []
+  markerCache.clear()
+}
+
+function render(): void {
+  const c = chart.value
+  if (!c) return
+  clear(c)
+  const { replay } = props
+  const times = replay.dates.map((d) => d as Time)
+  replay.roles.forEach((role, pane) => {
+    // Gate thresholds drawn as price lines on an invisible helper series spanning every day,
+    // so they stay visible (and in the autoscale) whichever codes are hidden.
+    const spec = props.preset?.roles.find((r) => r.name === role)
+    const gates = spec ? [spec.minimum, ...(spec.maximum ? [spec.maximum] : [])] : []
+    if (gates.length) {
+      // Price lines are not part of autoscaling, so the helper reports every gate bound as its range:
+      // the upper gate stays on screen with low scores, and with every code hidden.
+      // A single bound would give a zero-height range when every code is hidden: pad it a little.
+      const pad = gates.length > 1 ? 0 : Math.max(Math.abs(gates[0]) * 0.5, 0.01)
+      const low = Math.min(...gates) - pad
+      const high = Math.max(...gates) + pad
+      const helper = c.addSeries(
+        LineSeries,
+        {
+          lineVisible: false,
+          lastValueVisible: false,
+          priceLineVisible: false,
+          crosshairMarkerVisible: false,
+          autoscaleInfoProvider: () => ({ priceRange: { minValue: low, maxValue: high } }),
+        },
+        pane,
+      )
+      helper.setData(times.map((time) => ({ time, value: gates[0] })))
+      gates.forEach((price, i) =>
+        helper.createPriceLine({
+          price,
+          color: "#9ca3af",
+          lineStyle: LineStyle.Dashed,
+          lineWidth: 1,
+          axisLabelVisible: true,
+          title: i === 0 ? "下限" : "上限",
+        }),
+      )
+      helpers.push(helper)
+    }
+  })
+
+  replay.codes.forEach((code, index) => {
+    const color = codeColor(index)
+    const series = replay.series[code]
+    const lines = replay.roles.map((role, pane) => {
+      const raw = series[`${role}_raw`] as (number | null)[]
+      const gate = series[`${role}_gate`] as (string | null)[]
+      const line = c.addSeries(
+        LineSeries,
+        { color, lineWidth: 2, lastValueVisible: false, priceLineVisible: false, visible: !hidden.value.has(code) },
+        pane,
+      )
+      line.setData(
+        times.map((time, i): LineData<Time> | WhitespaceData<Time> =>
+          raw[i] === null || raw[i] === undefined
+            ? { time }
+            : { time, value: raw[i] as number, color: gate[i] === "pass" ? color : fade(color) },
+        ),
+      )
+      return line
+    })
+    const marks: SeriesMarker<Time>[] = []
+    times.forEach((time, i) => {
+      if (series.target[i]) marks.push({ time, position: "aboveBar", shape: "circle", color, size: 0.6 })
+      if (series.held[i]) marks.push({ time, position: "belowBar", shape: "square", color, size: 0.6 })
+    })
+    const markers = lines[0] ? createSeriesMarkers(lines[0], hidden.value.has(code) ? [] : marks) : null
+    perCode.set(code, { lines, markers })
+    markerCache.set(code, marks)
+  })
+  const panes = c.panes()
+  if (panes.length > 1) panes[1].setHeight(Math.round((host.value?.clientHeight ?? 420) * 0.4))
+  c.timeScale().fitContent()
+}
+
+function toggle(code: string): void {
+  const next = new Set(hidden.value)
+  if (next.has(code)) next.delete(code)
+  else next.add(code)
+  hidden.value = next
+  const entry = perCode.get(code)
+  if (!entry) return
+  const visible = !next.has(code)
+  for (const line of entry.lines) line.applyOptions({ visible })
+  entry.markers?.setMarkers(visible ? markerCache.get(code) ?? [] : [])
+}
+
+watch([chart, () => props.replay, () => props.preset], render)
+</script>
+
+<template>
+  <div class="space-y-2">
+    <div class="flex flex-wrap items-center gap-3 text-xs">
+      <span class="text-gray-500">上：{{ roleLabels[0] }}<template v-if="roleLabels[1]">　下：{{ roleLabels[1] }}</template>（门控前原始分）</span>
+      <span class="text-gray-400">● 当日目标　■ 当日持有　淡色 = 未通过门控　虚线 = 门控阈值</span>
+      <span v-if="replay.synthesized_last_day" class="rounded bg-purple-100 px-1.5 py-0.5 text-purple-700">
+        最后一日 {{ replay.as_of }} 为盘中合成（截至 {{ replay.cutoff }}）
+      </span>
+      <span v-if="selectedDate" class="ml-auto text-gray-600">选中：{{ selectedDate }}</span>
+    </div>
+    <div ref="host" class="h-[26rem] w-full" />
+    <div class="flex flex-wrap gap-2 text-xs">
+      <button
+        v-for="item in legend"
+        :key="item.code"
+        type="button"
+        class="flex items-center gap-1 rounded border px-2 py-0.5"
+        :class="hidden.has(item.code) ? 'border-gray-200 text-gray-400' : 'border-gray-300 text-gray-700'"
+        @click="toggle(item.code)"
+      >
+        <span class="inline-block h-2 w-3 rounded-sm" :style="{ backgroundColor: hidden.has(item.code) ? '#e5e7eb' : item.color }" />
+        {{ item.code }} {{ item.name }}
+      </button>
+    </div>
+  </div>
+</template>

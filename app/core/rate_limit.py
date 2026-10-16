@@ -25,15 +25,26 @@ extends it to further backends when their limits are known::
     )
 
 Tests instantiate a fresh registry to stay isolated from the singleton.
+
+The tickflow limiter is a :class:`SharedSlidingWindowRateLimiter`: its window lives
+in a small SQLite file, so every process on the host (web workers, the scheduler)
+admits through one budget -- the cap is per API key, not per process. If that store
+is unavailable it raises :class:`RateLimitUnavailable` rather than admitting locally,
+so the aggregate bound holds even when a process is unhealthy.
 """
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 #: Default sliding window (seconds). Most backends throttle per minute.
 RATE_WINDOW_SECONDS = 60.0
@@ -104,6 +115,131 @@ class SlidingWindowRateLimiter:
                 self._sleep(wait)
 
 
+class RateLimitUnavailable(RuntimeError):
+    """The shared admission store cannot be reached; the request is not admitted."""
+
+
+class SharedSlidingWindowRateLimiter:
+    """Cross-process block-and-admit limiter backed by SQLite.
+
+    One table of admission timestamps per ``source``. ``acquire()`` takes SQLite's
+    write lock (``BEGIN IMMEDIATE``), prunes entries older than the window, and
+    either records itself (admitted) or releases the lock and sleeps until the
+    oldest admission ages out. The write lock serializes admissions across every
+    process using the same file. Timestamps are wall-clock (``time.time``) because
+    a monotonic clock is not comparable between processes.
+
+    Any SQLite failure (unopenable path, lock timeout, corrupt file) raises
+    :class:`RateLimitUnavailable`; there is deliberately no local fallback.
+    """
+
+    _SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS admissions (source TEXT NOT NULL, ts REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS admissions_source_ts ON admissions (source, ts)",
+    )
+
+    def __init__(
+        self,
+        path: str | Path,
+        max_calls: int,
+        window: float = RATE_WINDOW_SECONDS,
+        *,
+        source: str = "tickflow",
+        busy_timeout: float = 30.0,
+        _clock: Callable[[], float] = time.time,
+        _sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if max_calls < 1:
+            raise ValueError("max_calls must be >= 1")
+        self._path = Path(path)
+        self._max = max_calls
+        self._window = window
+        self._source = source
+        self._busy_timeout = busy_timeout
+        self._clock = _clock
+        self._sleep = _sleep
+        self._initialised = False
+        self._init_lock = threading.Lock()
+        self._last_warning = 0.0
+
+    @property
+    def max_calls(self) -> int:
+        return self._max
+
+    @property
+    def window(self) -> float:
+        return self._window
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self._initialised:
+            with self._init_lock:
+                if not self._initialised:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    self._initialise()
+                    self._initialised = True
+        return sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
+
+    def _initialise(self) -> None:
+        # Switching to WAL does not wait on the busy handler, so when several processes open
+        # the store at once the pragma can fail with "database is locked" immediately. Retry
+        # within the busy timeout instead of reporting a healthy store as unavailable.
+        deadline = time.monotonic() + self._busy_timeout
+        while True:
+            conn = sqlite3.connect(self._path, timeout=self._busy_timeout, isolation_level=None)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                for statement in self._SCHEMA:
+                    conn.execute(statement)
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+            finally:
+                conn.close()
+            time.sleep(0.01)
+
+    def _unavailable(self, exc: BaseException) -> RateLimitUnavailable:
+        now = time.monotonic()
+        if now - self._last_warning >= 60:
+            self._last_warning = now
+            logger.error("rate_limit.shared_store_unavailable path=%s error=%s", self._path, exc)
+        return RateLimitUnavailable(f"shared rate-limit store {self._path} is unavailable: {exc}")
+
+    def acquire(self) -> None:
+        """Block until admitted through the shared window; raise if the store is unusable."""
+        while True:
+            try:
+                conn = self._connect()
+            except (sqlite3.Error, OSError) as exc:
+                raise self._unavailable(exc) from exc
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = self._clock()
+                conn.execute("DELETE FROM admissions WHERE source = ? AND ts <= ?", (self._source, now - self._window))
+                count, oldest = conn.execute(
+                    "SELECT COUNT(*), MIN(ts) FROM admissions WHERE source = ?", (self._source,)
+                ).fetchone()
+                if count < self._max:
+                    conn.execute("INSERT INTO admissions (source, ts) VALUES (?, ?)", (self._source, now))
+                    conn.execute("COMMIT")
+                    return
+                conn.execute("COMMIT")
+                wait = oldest + self._window - now
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise self._unavailable(exc) from exc
+            finally:
+                conn.close()
+            self._sleep(max(wait, 0.001))
+
+
 class RateLimiterRegistry:
     """Per-source :class:`RateLimiter` singletons, built lazily.
 
@@ -150,11 +286,18 @@ class RateLimiterRegistry:
             return limiter
 
 
-def _tickflow_factory() -> SlidingWindowRateLimiter:
-    """Build the tickflow limiter from settings (called lazily on first lookup)."""
+def _tickflow_factory() -> SharedSlidingWindowRateLimiter:
+    """Build the tickflow limiter from settings (called lazily on first lookup).
+
+    Shared across processes: the cap is per API key, and every process on the host
+    (web workers, the scheduler) spends the same key.
+    """
     from app.core.config import get_settings
 
-    return SlidingWindowRateLimiter(get_settings().screening_fetch_rate_limit_per_min)
+    settings = get_settings()
+    return SharedSlidingWindowRateLimiter(
+        settings.rate_limit_db_path, settings.screening_fetch_rate_limit_per_min, source="tickflow"
+    )
 
 
 #: Process-wide registry; every screening/scan provider shares it by default.
@@ -172,8 +315,8 @@ def get_rate_limiter(source: str) -> RateLimiter | None:
     return _default_registry.get(source)
 
 
-def get_tickflow_rate_limiter() -> SlidingWindowRateLimiter:
+def get_tickflow_rate_limiter() -> SharedSlidingWindowRateLimiter:
     """The shared tickflow limiter (concrete) — the one backend registered today."""
     limiter = _default_registry.get("tickflow")
-    assert isinstance(limiter, SlidingWindowRateLimiter)  # tickflow factory builds this type
+    assert isinstance(limiter, SharedSlidingWindowRateLimiter)  # tickflow factory builds this type
     return limiter

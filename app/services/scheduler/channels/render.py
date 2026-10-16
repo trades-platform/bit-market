@@ -135,9 +135,27 @@ def _columns(
     return [HitField(key=k, label=k) for k in keys]
 
 
+def _headline(payload: dict[str, Any]) -> str | None:
+    """A payload's own one-line summary (strategy alerts carry one), if it has a usable one."""
+    headline = payload.get("headline")
+    return headline.strip() if isinstance(headline, str) and headline.strip() else None
+
+
+def _notes(payload: dict[str, Any]) -> list[str]:
+    notes = payload.get("notes")
+    if not isinstance(notes, list):
+        return []
+    return [str(n) for n in notes if isinstance(n, str) and n.strip()]
+
+
 def _subject(payload: dict[str, Any], targets: list[dict[str, Any]]) -> str:
     """A subject that tells two alerts from one job apart in an inbox list."""
     job = str(payload.get("job_display_name") or payload.get("job_name") or "告警")
+    headline = _headline(payload)
+    if headline is not None:
+        # The payload summarises itself better than counts can (a strategy's 命中 is its
+        # target book, and an all-cash target would otherwise read 命中 0/N).
+        return f"{job} · {headline}"
     matched = payload.get("matched_count")
     scanned = payload.get("scanned")
     if matched is not None and scanned is not None:
@@ -171,11 +189,19 @@ def _html_body(
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
     footer = f'<p style="font-size:13px;color:#57606a">{esc(_footer(payload, targets))}</p>'
+    intro = ""
+    headline = _headline(payload)
+    if headline is not None:
+        intro += f'<p style="font-size:15px;font-family:sans-serif"><strong>{esc(headline)}</strong></p>'
+    notes = _notes(payload)
+    if notes:
+        items = "".join(f"<li>{esc(n)}</li>" for n in notes)
+        intro += f'<ul style="font-size:13px;color:#57606a;font-family:sans-serif">{items}</ul>'
     # A complete document rather than a bare fragment: most clients tolerate a
     # fragment, but the ones that do not render it as escaped text.
     return (
         '<html><head><meta charset="utf-8"></head>'
-        f"<body>{table}{footer}</body></html>"
+        f"<body>{intro}{table}{footer}</body></html>"
     )
 
 
@@ -191,6 +217,12 @@ def _plain_body(
     payload: dict[str, Any], targets: list[dict[str, Any]], columns: list[HitField]
 ) -> str:
     lines = []
+    headline = _headline(payload)
+    if headline is not None:
+        lines.append(headline)
+    lines.extend(f"- {note}" for note in _notes(payload))
+    if lines:
+        lines.append("")
     for target in targets:
         name = target.get("name")
         head = f"{target.get('code', '')} {name}".strip() if name else str(target.get("code", ""))

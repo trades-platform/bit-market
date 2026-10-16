@@ -16,6 +16,7 @@ from app.models.relative_strength_map import RelativeStrengthMap
 from app.models.rs_benchmark import RsBenchmark
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.models.screen_preset import ScreenPreset
+from app.models.strategy import Strategy, StrategyDay, StrategyRun
 from app.models.trend_state import TrendState
 from app.models.user import User
 
@@ -39,4 +40,7 @@ __all__ = [
     "RelativeStrengthMap",
     "PersonalAccessToken",
     "ScreenPreset",
+    "Strategy",
+    "StrategyDay",
+    "StrategyRun",
 ]

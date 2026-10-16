@@ -4,8 +4,11 @@ import { AxiosError } from "axios"
 import {
   type Alert,
   type AlertTarget,
+  type InstrumentTarget,
   alertFrequency,
   alertTargets,
+  instrumentTargets,
+  isCashTarget,
   clearReadAlerts,
   deleteAlert,
   listAlerts,
@@ -14,6 +17,7 @@ import {
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
 import { type JobHitField, getSchedulerMeta } from "../api/scheduledJobs"
+import { getStrategyMeta, listStrategies } from "../api/strategies"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import KlineModal from "../components/chart/KlineModal.vue"
@@ -30,6 +34,8 @@ const busy = ref(false)
 // Per-job field declarations, keyed by job_name. Empty until the scheduler meta
 // resolves, which the feed does not wait for -- see loadHitFields.
 const hitFields = ref<Record<string, JobHitField[]>>({})
+// Ids of the strategies that still exist: a strategy alert links to its strategy only then.
+const strategyIds = ref<Set<number>>(new Set())
 
 // Alerts expanded to their per-target breakdown. Collapsed by default: the feed
 // is for triaging across alerts, and a 15-member scan expanded inline would push
@@ -325,12 +331,36 @@ function targetLabel(t: AlertTarget): string {
  * before the type was carried have none. Withholding the type costs nothing: the
  * charts still render, only the type-specific controls stay hidden.
  */
-function wallType(targets: AlertTarget[]): InstrumentType | undefined {
+function wallType(targets: InstrumentTarget[]): InstrumentType | undefined {
   const types = new Set(targets.map((t) => t.type))
   return types.size === 1 ? chartType(targets[0]) : undefined
 }
 
-const wallTargets = computed(() => (wallAlert.value ? targetsOf(wallAlert.value) : []))
+// Cash rows are shown in the table but never put on the wall or used for its type.
+const wallTargets = computed(() => (wallAlert.value ? instrumentTargets(wallAlert.value.payload) : []))
+
+/**
+ * A row's identity. Instruments are unique by type and code; the two cash rows (目标现金 / 实际现金)
+ * share `cash:CASH`, so their name tells them apart.
+ */
+function rowKey(t: AlertTarget): string {
+  return isCashTarget(t) ? `cash:${t.code}:${t.name ?? ""}` : `${t.type ?? ""}:${t.code}`
+}
+
+function instrumentCount(a: Alert): number {
+  return instrumentTargets(a.payload).length
+}
+
+function notesOf(a: Alert): string[] {
+  const notes = a.payload.notes
+  return Array.isArray(notes) ? notes.filter((n): n is string => typeof n === "string") : []
+}
+
+/** The 策略 tab link for a strategy alert whose strategy still exists, else null. */
+function strategyLink(a: Alert): string | null {
+  const id = a.payload.strategy_id
+  return typeof id === "number" && strategyIds.value.has(id) ? `/admin/strategies?id=${id}` : null
+}
 const wallItems = computed(() =>
   wallTargets.value.map((t) => ({
     code: t.code,
@@ -342,6 +372,7 @@ const wallItems = computed(() =>
 /** One-line human summary of an alert payload. */
 function summarize(a: Alert): string {
   const p = a.payload
+  if (typeof p.headline === "string" && p.headline.trim()) return p.headline
   const targets = alertTargets(p)
   if (Array.isArray(p.matched)) {
     const listed = targets.map(targetLabel).join("、")
@@ -420,14 +451,22 @@ function toggleUnreadOnly(): void {
  * A failure is swallowed for the same reason: it costs detail, not the feed.
  */
 async function loadHitFields(): Promise<void> {
-  try {
-    const meta = await getSchedulerMeta()
-    hitFields.value = Object.fromEntries(
-      meta.job_names.map((j) => [j.name, j.hit_fields]),
-    )
-  } catch {
-    hitFields.value = {}
+  // Strategy alerts declare their presentation through /strategies/meta; merged into the same map.
+  const [jobs, strategyMeta, strategies] = await Promise.allSettled([
+    getSchedulerMeta(),
+    getStrategyMeta(),
+    listStrategies(),
+  ])
+  const fields: Record<string, JobHitField[]> = {}
+  if (jobs.status === "fulfilled") {
+    for (const j of jobs.value.job_names) fields[j.name] = j.hit_fields
   }
+  if (strategyMeta.status === "fulfilled") {
+    const { job_name, hit_fields } = strategyMeta.value.alert_presentation
+    fields[job_name] = hit_fields
+  }
+  hitFields.value = fields
+  strategyIds.value = new Set(strategies.status === "fulfilled" ? strategies.value.map((s) => s.id) : [])
 }
 
 onMounted(() => {
@@ -607,8 +646,18 @@ onMounted(() => {
             <tr v-if="isExpanded(a)" :class="a.read_at === null ? 'bg-blue-50/20' : 'bg-gray-50/60'">
               <td colspan="5" class="px-4 py-2">
                 <template v-for="tbl in [targetTable(a)]" :key="a.id">
+                  <ul v-if="notesOf(a).length" class="mb-1.5 list-disc pl-4 text-xs text-gray-500">
+                    <li v-for="note in notesOf(a)" :key="note">{{ note }}</li>
+                  </ul>
                   <!-- Fields identical on every row: shown once, not per instrument. -->
                   <div class="mb-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                    <router-link
+                      v-if="strategyLink(a)"
+                      :to="strategyLink(a)!"
+                      class="rounded-md border border-blue-300 bg-white px-2 py-1 font-medium text-blue-700 no-underline hover:bg-blue-50"
+                    >
+                      查看策略
+                    </router-link>
                     <span v-for="f in tbl.shared" :key="f.label">
                       <span class="text-gray-400">{{ f.label }}</span>
                       <span class="ml-1 font-medium text-gray-700">{{ f.value }}</span>
@@ -616,7 +665,7 @@ onMounted(() => {
                     <!-- Only worth offering for a comparison: with one match the
                          code in the table already opens that same chart. -->
                     <button
-                      v-if="tbl.rows.length > 1"
+                      v-if="instrumentCount(a) > 1"
                       type="button"
                       class="inline-flex items-center gap-1.5 rounded-md border border-gray-300 bg-white px-2 py-1 font-medium text-gray-700 transition hover:bg-gray-50"
                       @click="wallAlert = a"
@@ -645,9 +694,14 @@ onMounted(() => {
                         </tr>
                       </thead>
                       <tbody class="divide-y divide-gray-200/70">
-                        <tr v-for="row in tbl.rows" :key="`${row.target.type ?? ''}:${row.target.code}`">
+                        <tr v-for="row in tbl.rows" :key="rowKey(row.target)">
                           <td class="whitespace-nowrap py-1.5 pr-6">
+                            <!-- A cash row is not an instrument: no chart link. -->
+                            <span v-if="isCashTarget(row.target)" class="font-mono text-sm text-gray-400">
+                              {{ row.target.code }}
+                            </span>
                             <button
+                              v-else
                               type="button"
                               class="font-mono text-sm font-medium text-blue-700 hover:underline"
                               @click="chartTarget = row.target"

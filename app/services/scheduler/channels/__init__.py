@@ -8,7 +8,7 @@ isolated per channel: one channel raising never stops the others.
 """
 
 from app.services.scheduler.channels.base import Channel, ChannelContext
-from app.services.scheduler.channels.dispatch import dispatch
+from app.services.scheduler.channels.dispatch import dispatch, dispatch_isolated
 from app.services.scheduler.channels.registry import channel_registry
 
 
@@ -24,5 +24,6 @@ __all__ = [
     "ChannelContext",
     "channel_registry",
     "dispatch",
+    "dispatch_isolated",
     "bootstrap_channels",
 ]

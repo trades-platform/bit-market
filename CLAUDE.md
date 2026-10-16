@@ -90,7 +90,11 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   interpolated value is `html.escape`d — instrument/job names are operator-edited
   and reach the payload verbatim. Styles are inline only (clients strip `<style>`).
   Columns come from the job's declared `hit_fields`; a job that declares none
-  falls back to its recorded keys, so a new job's mail is never blank.
+  falls back to its recorded keys, so a new job's mail is never blank. A payload
+  carrying a string `headline` (strategy alerts) uses `<任务名> · <headline>` as the
+  subject instead of the counts, and opens both bodies with the headline plus its
+  `notes`, escaped. Presentations of non-job sources (strategies) are found via
+  `channels/presentation.py` after the job registry.
 - **`JobSpec.hit_fields`** declares how one matched instrument is presented
   (label + optional `{key}` template composing several payload keys, e.g.
   `"{frequency} {band}"` → `日K 上轨`). Served by `/scheduler/meta` and read by
@@ -137,11 +141,77 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   so a frame fetched under one routing never satisfies a read for another.
 - **tickflow rate limit (load-bearing).** tickflow enforces a hard **120
   requests/minute** sliding-window limit per API key and serves each batch
-  request **in parallel** (~5 ms/code, NOT serial). The screening provider paces
-  every tickflow request through a process-wide `SlidingWindowRateLimiter`
-  (`app/core/rate_limit.py`, cap = `screening_fetch_rate_limit_per_min`) shared by
-  all screening + scan fetches, and uses `screening_fetch_chunk_size` (default 50)
-  so one request carries many codes. Without pacing the provider bursts past the
-  cap and `core_data` drops codes as "no data" (recovered slowly via the tdx
-  fallback) — that is the root cause of slow large-universe screens.
+  request **in parallel** (~5 ms/code, NOT serial). The screening provider admits
+  every tickflow request through **one cross-process budget**:
+  `SharedSlidingWindowRateLimiter` (`app/core/rate_limit.py`, SQLite
+  `rate_limit_db_path` = `data/rate-limit.db`, `BEGIN IMMEDIATE`; cap =
+  `screening_fetch_rate_limit_per_min` as the **total** for the key across the
+  web workers and the scheduler). It counts **HTTP attempts**: the chunk pays for
+  its first attempt, and `app/core/tickflow_admission.py` charges every further
+  attempt inside that provider call (SDK retries, core-data's retry round, name
+  lookups). If the store is unreachable nothing is admitted locally: strategy
+  runs/replays fail (`RateLimitUnavailable`), screening skips the chunk. The
+  provider uses `screening_fetch_chunk_size` (default 50) so one request carries
+  many codes. Without pacing it bursts past the cap and `core_data` drops codes
+  as "no data" (recovered slowly via the tdx fallback) — the root cause of slow
+  large-universe screens. **Known gap:** chart/quote endpoints
+  (`app/api/market.py`) and AI tools call core-data directly and are neither
+  paced nor counted (pre-existing; deliberately left alone).
+
+## Strategies (策略)
+
+- **Entity, not a scheduled job.** `strategies` / `strategy_runs`
+  (`app/models/strategy.py`), CRUD + validation in `app/crud/strategy.py`
+  (`check_definition` is the single validator, re-run on every reconcile and
+  execution because rows can be DB-edited), API `/api/v1/strategies`
+  (`app/api/strategy.py`: meta, CRUD, `POST /{id}/run` → 202 `{requested_at}`,
+  runs list/detail, `GET /{id}/history` — stored days, no fetch). Global (any user sees all); a group pool
+  must be the caller's own when chosen. Pool kinds: `preset` (the preset's source
+  TOML pool, in source order = tie-break order; **the default when no pool is
+  given** — create omitting `pool_kind`, or update sending `null`), `group`, `list`.
+  Preset members missing from the instruments catalog are kept (type `etf`, preset
+  label, derived routing), never dropped. UI: 系统管理 → 策略
+  (`/admin/strategies?id=`, `frontend/src/components/strategy/`). Strategies never
+  appear in `scheduled_jobs`, `/scheduled-jobs/meta` or the 定时任务 tab.
+- **Pure core** `app/services/strategy/momentum/` (port of the source
+  `etf_momentum` engine; parity fixtures in `tests/fixtures/momentum/`): scorers →
+  dual-gated signal → selection → hold rule → policy, `replay` from the start date
+  and `advance` from a stored `BookState` (bit-identical to a full replay over the
+  same official data; every scorer value depends only on its own window — keep it
+  that way: no running/`rolling` accumulators), with a `PaperBroker`: sells first, lot floor, buys
+  scaled to cash, fee > proceeds rejects (`invalid_fee`), no bar/zero volume
+  rejects (`no_bar`), no top-up of held targets. Prices are **forward-adjusted**
+  (scores and fills): share counts are adjusted units, dividends are implicitly
+  reinvested, and past shares/cash can shift slightly after an ex-dividend date.
+- **Execution** in the scheduler process (`app/scheduler/strategies.py`):
+  `StrategyManager` reconciles every 60 s — recurring `strategy-<id>` jobs, and
+  manual one-shots `strategy-manual-<id>-<token>` driven by
+  `strategies.run_requested_at` (served even when disabled). The run row commits
+  first (clearing the stamp only if ≤ the served stamp), then alerts go out through
+  `dispatch_isolated` (own session per channel; `alert_status`
+  sent/partial/failed + per-channel results). Restart marks `dispatching` runs
+  failed, never resends. Data comes **straight from the provider, no kline cache**
+  (`app/services/strategy/runtime.py`).
+- **Incremental account** (`strategy_days`, one row per committed day: resumable
+  `state` + display `view`). First run (or after a reset) = bootstrap replay from
+  the start date; later runs load the latest day and advance only new days
+  (fetching `2 × history` warm-up bars), written in **one transaction** with the
+  run row. **A day is committed once**: close mode once its official bar exists
+  and (before today or run ≥ 15:00); cutoff mode today only by a run at the cutoff
+  (fills final, never re-settled), earlier runs are previews. Nothing new →
+  `run_kind=preview`. Edits of preset/pool/costs/lot/fill/capital/start/signal
+  (`crud.strategy.RESET_FIELDS` → `book_key`) delete the days; group membership
+  changes don't (removed-but-held codes stay, unranked, and are sold). A changed
+  前复权 close at the stored reference date rescales held shares (old/new).
+- **Timing.** `signal_time="close"`: compute after the close, orders fill at the
+  next session's close/open (shown as estimates). `signal_time="HH:MM"` (cutoff,
+  09:31–11:30 or 13:01–14:59): only **today's** bar is synthesized from today's 1-minute bars up to
+  the cutoff (re-read twice if lagging; no minutes → suspended) and fills at that
+  price; past days use official dailies. The live fill is final, so the stored
+  account can differ from a fresh replay by design. Trading day = some member has today's bar (no holiday
+  calendar); scheduled runs on non-trading days are recorded `skipped`.
+- **Alerts** carry `job_name="momentum_strategy"`, `strategy_id`, a `headline`
+  (`目标 … / 目标空仓 · 实际持有 …`), `notes`, member rows and `cash` rows
+  (目标现金 / 实际现金; never charted or put on the wall). Rows declare their
+  presentation once (`presentation.HIT_FIELDS`, served by `/strategies/meta`).
 

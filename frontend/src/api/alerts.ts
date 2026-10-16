@@ -8,12 +8,30 @@ import { type InstrumentType } from "./instruments"
  * later, so alerts recorded before then omit them. Everything else is
  * job-specific and is read through the field descriptions in the alert view.
  */
-export interface AlertTarget {
+export interface InstrumentTarget {
   code: string
   type?: InstrumentType | ""
   name?: string
   frequency?: string
   [key: string]: unknown
+}
+
+/**
+ * A cash row (strategy alerts: 目标现金 / 实际现金). Rendered in the table with its declared
+ * fields, but never a chart link, never on the chart wall, and never counted as an instrument.
+ */
+export interface CashTarget {
+  code: string
+  type: "cash"
+  name?: string
+  frequency?: string
+  [key: string]: unknown
+}
+
+export type AlertTarget = InstrumentTarget | CashTarget
+
+export function isCashTarget(t: AlertTarget): t is CashTarget {
+  return t.type === "cash"
 }
 
 /**
@@ -28,6 +46,12 @@ export interface AlertPayload {
   matched?: AlertTarget[]
   scanned?: number
   matched_count?: number
+  /** A payload's own one-line summary (strategy alerts), used instead of the generated one. */
+  headline?: string
+  /** Conventions and caveats listed when the alert is expanded. */
+  notes?: string[]
+  /** Set on strategy alerts; the strategy may since have been deleted. */
+  strategy_id?: number
   [key: string]: unknown
 }
 
@@ -45,6 +69,11 @@ export interface Alert {
 export function alertTargets(payload: AlertPayload): AlertTarget[] {
   if (Array.isArray(payload.matched)) return payload.matched
   return typeof payload.code === "string" ? [payload as AlertTarget] : []
+}
+
+/** The targets that are instruments (chartable, wall-able): every target but cash rows. */
+export function instrumentTargets(payload: AlertPayload): InstrumentTarget[] {
+  return alertTargets(payload).filter((t): t is InstrumentTarget => !isCashTarget(t))
 }
 
 /**

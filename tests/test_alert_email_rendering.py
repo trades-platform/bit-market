@@ -308,3 +308,54 @@ def test_a_payload_with_no_identity_still_renders():
         {"matched": [{"code": "600000", "frequency": "1d"}], "scanned": 3, "matched_count": 1}
     )
     assert subject and plain and html
+
+
+# --------------------------------------------------------------------------- headline / notes (strategy alerts)
+
+
+def _headline_payload(**extra) -> dict:
+    return {
+        **_group_payload(n=1),
+        "matched_count": 0,
+        "headline": "2026-10-15 · 空仓 · 净值 1.2345",
+        "notes": ["模拟盘: 收盘信号, 次日收盘价成交", "前复权价格口径"],
+        **extra,
+    }
+
+
+def test_headline_drives_the_subject_instead_of_counts():
+    subject, _, _ = render_alert(_headline_payload(), BOLL_FIELDS)
+    assert subject == "ETF科技分组布林轨触碰 · 2026-10-15 · 空仓 · 净值 1.2345"
+    assert "命中" not in subject and not subject.startswith("[")
+
+
+def test_headline_and_notes_open_both_bodies_before_the_counts():
+    _, plain, html_body = render_alert(_headline_payload(), BOLL_FIELDS)
+    lines = plain.splitlines()
+    assert lines[:3] == ["2026-10-15 · 空仓 · 净值 1.2345", "- 模拟盘: 收盘信号, 次日收盘价成交", "- 前复权价格口径"]
+    assert plain.index("前复权价格口径") < plain.index("扫描")
+    body = html_body.split("<body>", 1)[1]
+    assert body.index("净值 1.2345") < body.index("<table") < body.index("扫描")
+    assert body.index("<li>前复权价格口径</li>") < body.index("<table")
+
+
+def test_headline_and_notes_are_escaped():
+    subject, _, html_body = render_alert(_headline_payload(headline="<b>x</b>", notes=["<i>n</i>"]), BOLL_FIELDS)
+    assert "<b>x</b>" not in html_body and "&lt;b&gt;x&lt;/b&gt;" in html_body
+    assert "&lt;i&gt;n&lt;/i&gt;" in html_body and subject.endswith("<b>x</b>")
+
+
+def test_cash_row_renders_as_a_table_row():
+    payload = _headline_payload()
+    payload["matched"].append({"code": "CASH", "type": "cash", "name": "目标现金", "frequency": "1d"})
+    _, plain, html_body = render_alert(payload, BOLL_FIELDS)
+    assert "目标现金" in plain and html_body.count("<tr>") == 3
+
+
+@pytest.mark.parametrize("extra", [{}, {"headline": "", "notes": []}, {"headline": None, "notes": "x"}])
+def test_without_headline_output_is_unchanged(extra):
+    base = _group_payload()
+    assert render_alert({**base, **extra}, BOLL_FIELDS) == render_alert(base, BOLL_FIELDS)
+    subject, plain, html_body = render_alert(base, BOLL_FIELDS)
+    assert subject == "ETF科技分组布林轨触碰 · 命中 2/15"
+    assert plain.startswith("512980 标的0") and "<body><table" in html_body

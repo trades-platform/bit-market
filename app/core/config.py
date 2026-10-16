@@ -128,6 +128,11 @@ class Settings(BaseSettings):
     screening_fetch_chunk_size: int = 50
     screening_fetch_max_workers: int = 8
     screening_fetch_rate_limit_per_min: int = 120
+    # SQLite file holding the tickflow admission window shared by every process on
+    # the host (web workers, scheduler). The 120/min cap is per API key, so a
+    # process-local window let N processes jointly exceed it. See
+    # app/core/rate_limit.py (SharedSlidingWindowRateLimiter).
+    rate_limit_db_path: str = "data/rate-limit.db"
     # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
     # the per-instrument indicator compute. Same trade-off as screening: the
     # compute is GIL-bound, so a process pool is the only way to use the cores.

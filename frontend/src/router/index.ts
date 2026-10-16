@@ -94,6 +94,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: "定时任务" },
       },
       {
+        path: "strategies",
+        name: "admin-strategies",
+        component: () => import("../views/AdminStrategyView.vue"),
+        meta: { title: "策略" },
+      },
+      {
         path: "alerts",
         name: "admin-alerts",
         component: () => import("../views/AdminAlertView.vue"),

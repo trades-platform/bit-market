@@ -31,6 +31,13 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_PATH.as_posix()}"
 # their own instance against a tmp path.
 os.environ.setdefault("KLINE_CACHE_ENABLED", "false")
 
+# The tickflow admission window is shared across processes through a SQLite file;
+# give each worker its own so parallel workers neither share nor block one another.
+_RATE_LIMIT_DB_PATH = Path(f"data/test-rate-limit{('-' + _WORKER) if _WORKER else ''}.db")
+os.environ["RATE_LIMIT_DB_PATH"] = _RATE_LIMIT_DB_PATH.as_posix()
+for _suffix in ("", "-wal", "-shm"):
+    Path(f"{_RATE_LIMIT_DB_PATH}{_suffix}").unlink(missing_ok=True)
+
 # Start each test session from a clean database file.
 _TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 if _TEST_DB_PATH.exists():

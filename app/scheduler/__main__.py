@@ -25,6 +25,8 @@ from app.core.logging import init_logging
 from app.main import configure_market_data
 from app.scheduler.manager import MAX_INSTANCES, MISFIRE_GRACE_SECONDS, SchedulerManager
 from app.scheduler.prewarm import LOOKAHEAD_SECONDS, KlinePrewarmer
+from app.scheduler.strategies import RECONCILE_SECONDS as STRATEGY_RECONCILE_SECONDS
+from app.scheduler.strategies import StrategyManager, StrategyRunner
 from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
@@ -80,13 +82,28 @@ async def _run() -> None:
     manager = SchedulerManager(scheduler, runtime)
     prewarmer = KlinePrewarmer(kline)
 
+    # Managed strategies: their own table, runner and reconcile; never in scheduled_jobs.
+    strategy_manager = StrategyManager(scheduler, StrategyRunner(settings))
+    interrupted = await strategy_manager.startup()
+    if interrupted:
+        logger.warning("strategy.dispatch_interrupted_by_restart", runs=interrupted)
+
     # Seed the schedule before starting, then keep it in sync on an interval.
     await manager.reconcile()
+    await strategy_manager.reconcile()
     scheduler.add_job(
         manager.reconcile,
         trigger="interval",
         seconds=RECONCILE_SECONDS,
         id="__reconcile__",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        strategy_manager.reconcile,
+        trigger="interval",
+        seconds=STRATEGY_RECONCILE_SECONDS,
+        id="__strategies__",
         max_instances=1,
         coalesce=True,
     )

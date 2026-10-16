@@ -17,9 +17,10 @@ from typing import Any
 
 from app.crud.email_config import SmtpConfig, resolve_smtp_config
 from app.services.scheduler.channels.base import ChannelContext
+from app.services.scheduler.channels.presentation import hit_fields_for
 from app.services.scheduler.channels.registry import channel_registry
 from app.services.scheduler.channels.render import render_alert
-from app.services.scheduler.registry import HitField, job_registry
+from app.services.scheduler.registry import HitField
 
 
 def _recipients(ctx: ChannelContext, config: SmtpConfig) -> list[str]:
@@ -36,11 +37,10 @@ def _hit_fields(job_name: str) -> tuple[HitField, ...]:
 
     An alert outlives the job row, and could outlive the job function itself, so a
     missing registration degrades to the generic rendering rather than raising
-    inside a notification channel.
+    inside a notification channel. Alert sources that are not scheduled jobs
+    (managed strategies) are found through the presentation registry.
     """
-    if not job_registry.has(job_name):
-        return ()
-    return job_registry.get(job_name).hit_fields
+    return hit_fields_for(job_name)
 
 
 def _send_sync(

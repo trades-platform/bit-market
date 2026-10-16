@@ -9,6 +9,8 @@ const props = defineProps<{
   frequency: string
   jobs?: { id: number; name: string }[]
   currentId?: number
+  /** fixed_time: edit HH:MM:SS instead of HH:MM (strategy cutoff schedules fire at e.g. 14:50:20). */
+  withSeconds?: boolean
 }>()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
@@ -74,6 +76,7 @@ watch(
         <span class="text-gray-700">触发时间</span>
         <input
           type="time"
+          :step="props.withSeconds ? 1 : undefined"
           :value="str('time', '15:05')"
           class="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm"
           @input="patch({ time: ($event.target as HTMLInputElement).value })"

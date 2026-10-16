@@ -15,13 +15,18 @@ from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
 import pandas as pd
+import structlog
 
 from core_data import Adjust, Frequency, batch_klines
 
 from app.core.markets import SECTOR_DOMAINS
-from app.core.rate_limit import RateLimiterRegistry, get_rate_limiter_registry
+from app.core import tickflow_admission
+from app.core.rate_limit import RateLimiterRegistry, RateLimitUnavailable, get_rate_limiter_registry
+from app.core.tickflow_admission import admission_scope
 from app.core.timing import log_timing
 from app.services.kline.cache import CacheKey, KlineDiskCache
+
+logger = structlog.get_logger(__name__)
 
 # Calendar days spanned by a single bar of each supported frequency. Trading
 # days are sparser than calendar days (weekends/holidays), so these are kept
@@ -122,8 +127,14 @@ class MarketDataProvider:
         max_workers: int = _MAX_WORKERS,
         cache: KlineDiskCache | None = None,
         rate_limiters: RateLimiterRegistry | None = None,
+        strict_rate_limit: bool = False,
     ) -> None:
         self._source = source
+        # ``strict_rate_limit``: when the shared admission store is unavailable,
+        # raise RateLimitUnavailable out of fetch() instead of treating the chunk's
+        # codes as skipped. Strategy runs need the failure; screening keeps its
+        # per-code failure path (the default).
+        self._strict_rate_limit = strict_rate_limit
         self._adjust = adjust
         self._freq = freq
         self._fetch: _BatchFetch | Callable = fetch or _default_batch_fetch
@@ -136,6 +147,7 @@ class MarketDataProvider:
         # backend registered there (tickflow today; tdx/nanhua when added). Tests
         # inject a fresh registry to stay isolated.
         self._rate_limiters = rate_limiters or get_rate_limiter_registry()
+        tickflow_admission.install()
 
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
@@ -209,6 +221,24 @@ class MarketDataProvider:
         else:
             data = self._fetch_cached(codes, freq, start, markets)
 
+        data = {code: df for code, df in data.items() if df is not None and not df.empty}
+        skipped = [code for code in codes if code not in data]
+        return data, skipped
+
+    def fetch_since(
+        self,
+        codes: list[str],
+        start: datetime,
+        freq: str,
+        *,
+        markets: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, pd.DataFrame], list[str]]:
+        """Like :meth:`fetch` but from an explicit ``start`` (e.g. today's 00:00 for
+        today's one-minute bars), always straight from the backend (never the disk
+        cache), with the same routing, fallback and rate limiting."""
+        if not codes:
+            return {}, []
+        data = self._fetch_from_backend(codes, freq, start, markets or {})
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]
         return data, skipped
@@ -294,7 +324,25 @@ class MarketDataProvider:
             # stalls the event loop.
             limiter = self._rate_limiters.get(source)
             if limiter is not None:
-                limiter.acquire()
+                try:
+                    limiter.acquire()
+                except RateLimitUnavailable:
+                    if self._strict_rate_limit:
+                        raise
+                    logger.warning("provider.rate_limit_unavailable", source=source, codes=len(chunk))
+                    return {}
+                # The admission above pays for the chunk's first HTTP attempt; any
+                # further tickflow attempt inside the call (SDK/core-data retries,
+                # name lookups) is admitted by the scope (app/core/tickflow_admission.py).
+                with admission_scope(limiter) as scope:
+                    out = self._fetch(
+                        list(chunk), freq=freq, start=start, adjust=self._adjust, source=source, market=market
+                    )
+                if scope.unavailable is not None:
+                    if self._strict_rate_limit:
+                        raise scope.unavailable
+                    logger.warning("provider.rate_limit_unavailable", source=source, codes=len(chunk))
+                return out
             return self._fetch(
                 list(chunk),
                 freq=freq,

@@ -1,0 +1,389 @@
+"""CRUD and save-time validation for managed strategies (design D9)."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import case, delete, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
+
+from app.crud.exceptions import ValidationError
+from app.models.instrument import Group, InstrumentType
+from app.models.strategy import DEFAULT_TRIGGER_PARAMS, Strategy, StrategyDay, StrategyRun
+from app.services.scheduler.channels import bootstrap_channels, channel_registry
+from app.services.scheduler.triggers import build_trigger, parse_clock
+from app.services.strategy.momentum import PRESETS, ConfigurationError, CostModel, validate_cutoff
+
+MARKET_TZ = "Asia/Shanghai"
+#: ``preset`` (the preset's default pool, D19) is the default when no pool kind is given.
+POOL_KINDS = ("preset", "group", "list")
+FILL_PRICES = ("close", "open")
+ALERT_MODES = ("every", "on_orders")
+TRIGGER_KIND = "fixed_time"
+_CLOSE = time(15, 0, 0)
+_CUTOFF_WINDOW = timedelta(minutes=5)
+
+#: Every field a strategy definition carries, with its default (None = required).
+FIELDS: dict[str, Any] = {
+    "name": None,
+    "preset": None,
+    "pool_kind": "preset",
+    "group_id": None,
+    "pool_codes": [],
+    "start_date": None,
+    "initial_capital": None,
+    "commission_rate": 0.00015,
+    "min_commission": 0.0,
+    "slippage_rate": 0.001,
+    "lot_size": 100,
+    "fill_price": "close",
+    "signal_time": "close",
+    "trigger_kind": TRIGGER_KIND,
+    "trigger_params": DEFAULT_TRIGGER_PARAMS,
+    "alert_enabled": False,
+    "alert_mode": "every",
+    "channels": ["db"],
+    "alert_params": {},
+    "enabled": True,
+}
+_REQUIRED = ("name", "preset", "start_date", "initial_capital")
+
+#: Fields whose change discards the stored paper account (design D18). Name, alert, schedule and
+#: enabled edits keep it; so do membership changes of a group pool.
+RESET_FIELDS = (
+    "preset",
+    "pool_kind",
+    "group_id",
+    "pool_codes",
+    "start_date",
+    "initial_capital",
+    "commission_rate",
+    "min_commission",
+    "slippage_rate",
+    "lot_size",
+    "fill_price",
+    "signal_time",
+)
+
+
+def book_key(values) -> str:
+    """sha256 of the reset-relevant definition (a mapping or an object with those attributes)."""
+    get = values.get if isinstance(values, dict) else lambda name: getattr(values, name)
+    canonical = {}
+    for name in RESET_FIELDS:
+        value = get(name)
+        if isinstance(value, date):
+            value = value.isoformat()
+        elif isinstance(value, float) and value.is_integer():
+            value = int(value)
+        elif name == "pool_codes":
+            value = [{"type": str(e["type"]), "code": str(e["code"])} for e in (value or [])]
+        canonical[name] = value
+    text = json.dumps(canonical, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def market_today() -> date:
+    return datetime.now(ZoneInfo(MARKET_TZ)).date()
+
+
+def _fail(field: str, message: str) -> None:
+    raise ValidationError(f"{field}: {message}")
+
+
+def _choice(field: str, value: Any, options) -> str:
+    """A string that must be one of ``options`` (checked as a string first, so JSON objects or
+    lists are refused with a field error rather than an unhashable-type crash)."""
+    if not isinstance(value, str) or value not in options:
+        _fail(field, f"must be one of {', '.join(options)}; got {value!r}")
+    return value
+
+
+def _clock(value: tuple[int, int, int]) -> time:
+    return time(*value)
+
+
+def _check_schedule(signal_time: str, trigger_kind: str, params: Any) -> dict:
+    if not isinstance(trigger_kind, str) or trigger_kind != TRIGGER_KIND:
+        _fail("trigger_kind", f"strategies run on a daily fixed_time trigger only, got {trigger_kind!r}")
+    if not isinstance(params, dict):
+        _fail("trigger_params", "must be an object")
+    tz = params.get("tz")
+    if tz not in (None, "", MARKET_TZ):
+        _fail("trigger_params.tz", f"strategy schedules use {MARKET_TZ} (market time); got {tz!r}")
+    try:
+        build_trigger(trigger_kind, params)
+        fire = _clock(parse_clock(params["time"]))
+    except Exception as exc:  # noqa: BLE001 - surfaced as a field error
+        _fail("trigger_params", f"invalid fixed_time trigger: {exc}")
+    if signal_time == "close":
+        if fire < _CLOSE:
+            _fail("trigger_params.time", "a close signal runs at or after 15:00:00 (Asia/Shanghai)")
+    else:
+        cut = datetime.combine(date.min, time(*map(int, signal_time.split(":"))))
+        end = min(cut + _CUTOFF_WINDOW, datetime.combine(date.min, _CLOSE))
+        moment = datetime.combine(date.min, fire)
+        if not cut <= moment < end:
+            last = (end - timedelta(seconds=1)).time()
+            _fail(
+                "trigger_params.time",
+                f"a {signal_time} cutoff must run within {cut.time():%H:%M:%S}-{last:%H:%M:%S} (Asia/Shanghai)",
+            )
+    return dict(params)
+
+
+def _check_pool(values: dict, top_k: int) -> tuple[int | None, list[dict]]:
+    kind = _choice("pool_kind", values["pool_kind"], POOL_KINDS)
+    if kind == "preset":
+        # The pool is read from the preset at run time; nothing is stored (D19).
+        return None, []
+    if kind == "group":
+        group_id = values.get("group_id")
+        if isinstance(group_id, bool) or not isinstance(group_id, int):
+            _fail("group_id", "a group pool needs a group id")
+        return group_id, []
+    codes = values.get("pool_codes")
+    if not isinstance(codes, list) or not codes:
+        _fail("pool_codes", "a list pool needs at least one entry")
+    valid_types = {t.value for t in InstrumentType}
+    seen: dict[str, list[str]] = {}
+    out = []
+    for entry in codes:
+        if not isinstance(entry, dict) or not isinstance(entry.get("code"), str) or not entry["code"].strip():
+            _fail("pool_codes", 'each entry must be {"type": ..., "code": ...}')
+        type_value = entry.get("type")
+        if not isinstance(type_value, str) or type_value not in valid_types:
+            _fail("pool_codes", f"unknown instrument type {type_value!r} for {entry['code']}")
+        code = entry["code"].strip()
+        seen.setdefault(code, []).append(type_value)
+        out.append({"type": type_value, "code": code})
+    duplicates = {c: t for c, t in seen.items() if len(t) > 1}
+    if duplicates:
+        listed = "; ".join(f"{c} ({', '.join(t)})" for c, t in duplicates.items())
+        _fail("pool_codes", f"标的池中代码重复: {listed}; 请保留一个")
+    if len(out) < top_k:
+        _fail("pool_codes", f"the preset needs top_k = {top_k} but the list has {len(out)} entries")
+    return None, out
+
+
+def _number(field: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail(field, "must be a number")
+    return float(value)
+
+
+def check_definition(values: dict) -> dict:
+    """Validate and normalise a full strategy definition (no database access).
+
+    Group ownership and name uniqueness need a session and are checked by the callers.
+    """
+    for field in _REQUIRED:
+        if values.get(field) in (None, ""):
+            _fail(field, "is required")
+    out = {k: values[k] if k in values else copy.deepcopy(v) for k, v in FIELDS.items()}
+    if out["pool_kind"] is None:
+        out["pool_kind"] = "preset"
+    name = out["name"]
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+        _fail("name", "must be a non-empty string of at most 255 characters")
+    out["name"] = name.strip()
+    _choice("preset", out["preset"], tuple(PRESETS))
+    top_k = PRESETS[out["preset"]].top_k
+    out["group_id"], out["pool_codes"] = _check_pool(out, top_k)
+    start = out["start_date"]
+    if isinstance(start, str):
+        try:
+            start = date.fromisoformat(start)
+        except ValueError:
+            _fail("start_date", "must be a date YYYY-MM-DD")
+    if not isinstance(start, date):
+        _fail("start_date", "must be a date YYYY-MM-DD")
+    if start > market_today():
+        _fail("start_date", "must not be in the future")
+    out["start_date"] = start
+    capital = _number("initial_capital", out["initial_capital"])
+    if not math.isfinite(capital) or capital <= 0:
+        _fail("initial_capital", "must be a finite number > 0")
+    out["initial_capital"] = capital
+    for field in ("commission_rate", "min_commission", "slippage_rate"):
+        out[field] = _number(field, out[field])
+    lot = out["lot_size"]
+    if isinstance(lot, bool) or not isinstance(lot, int):
+        _fail("lot_size", "must be an integer >= 1")
+    try:
+        CostModel(out["commission_rate"], out["min_commission"], out["slippage_rate"], lot)
+    except ConfigurationError as exc:
+        field = str(exc).split(" ", 1)[0]
+        _fail(field if field in FIELDS else "costs", str(exc))
+    _choice("fill_price", out["fill_price"], FILL_PRICES)
+    signal_time = out["signal_time"]
+    if not isinstance(signal_time, str):
+        _fail("signal_time", "must be 'close' or a cutoff HH:MM")
+    if signal_time != "close":
+        try:
+            out["signal_time"] = validate_cutoff(signal_time)
+        except ConfigurationError as exc:
+            _fail("signal_time", f"must be 'close' or a cutoff 09:31-11:30 / 13:01-14:59 ({exc})")
+    out["trigger_params"] = _check_schedule(out["signal_time"], out["trigger_kind"], out["trigger_params"])
+    if not isinstance(out["alert_enabled"], bool):
+        _fail("alert_enabled", "must be true or false")
+    _choice("alert_mode", out["alert_mode"], ALERT_MODES)
+    channels = out["channels"]
+    if not isinstance(channels, list) or not all(isinstance(c, str) for c in channels):
+        _fail("channels", "must be a list of channel names")
+    bootstrap_channels()
+    unknown = [c for c in channels if not channel_registry.has(c)]
+    if unknown:
+        _fail("channels", f"unknown channel(s) {', '.join(unknown)}; available: {', '.join(channel_registry.list_names())}")
+    out["channels"] = list(dict.fromkeys(channels))
+    params = out["alert_params"]
+    if not isinstance(params, dict):
+        _fail("alert_params", "must be an object")
+    extra = sorted(set(params) - {"email_config", "email_to"})
+    if extra:
+        _fail("alert_params", f"unknown key(s) {', '.join(extra)}; accepted: email_config, email_to")
+    if params.get("email_config") is not None and not isinstance(params["email_config"], str):
+        _fail("alert_params.email_config", "must be a configuration name")
+    to = params.get("email_to")
+    if to is not None and not (isinstance(to, str) or (isinstance(to, list) and all(isinstance(x, str) for x in to))):
+        _fail("alert_params.email_to", "must be an address or a list of addresses")
+    out["alert_params"] = {k: v for k, v in params.items() if v not in (None, "", [])}
+    if not isinstance(out["enabled"], bool):
+        _fail("enabled", "must be true or false")
+    return out
+
+
+async def _check_db_rules(db: AsyncSession, values: dict, *, user_id: int, current: Strategy | None) -> None:
+    clash = await db.scalar(select(Strategy.id).where(Strategy.name == values["name"]))
+    if clash is not None and (current is None or clash != current.id):
+        _fail("name", f"a strategy named {values['name']!r} already exists")
+    if values["pool_kind"] != "group":
+        return
+    unchanged = current is not None and current.pool_kind == "group" and current.group_id == values["group_id"]
+    if unchanged:
+        return
+    group = await db.get(Group, values["group_id"])
+    if group is None or group.user_id != user_id:
+        _fail("group_id", f"group {values['group_id']} does not exist or does not belong to you")
+
+
+async def create_strategy(db: AsyncSession, values: dict, *, user_id: int) -> Strategy:
+    data = check_definition(values)
+    await _check_db_rules(db, data, user_id=user_id, current=None)
+    strategy = Strategy(**data, created_by=user_id)
+    db.add(strategy)
+    await db.commit()
+    await db.refresh(strategy)
+    return strategy
+
+
+async def update_strategy(db: AsyncSession, strategy: Strategy, changes: dict, *, user_id: int) -> Strategy:
+    merged = {field: getattr(strategy, field) for field in FIELDS}
+    merged.update(changes)
+    data = check_definition(merged)
+    await _check_db_rules(db, data, user_id=user_id, current=strategy)
+    reset = book_key(data) != book_key(strategy)
+    for field, value in data.items():
+        setattr(strategy, field, value)
+    if reset:
+        # A reset-relevant edit discards the paper account in the same transaction (D18).
+        await db.execute(delete(StrategyDay).where(StrategyDay.strategy_id == strategy.id))
+    await db.commit()
+    await db.refresh(strategy)
+    return strategy
+
+
+async def list_strategies(db: AsyncSession) -> list[Strategy]:
+    return list((await db.execute(select(Strategy).order_by(Strategy.id))).scalars())
+
+
+async def get_strategy(db: AsyncSession, strategy_id: int) -> Strategy | None:
+    return await db.get(Strategy, strategy_id)
+
+
+async def delete_strategy(db: AsyncSession, strategy: Strategy) -> None:
+    await db.delete(strategy)
+    await db.commit()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def request_run(db: AsyncSession, strategy: Strategy) -> datetime:
+    """Record a run-now request (server clock, naive UTC like the other timestamps).
+
+    One conditional UPDATE, so concurrent requests can never move the stamp backwards (an
+    earlier request committing last would otherwise replace a later one, and a run serving the
+    older stamp would clear it, losing the newer request). Returns the stored stamp — the one
+    the caller's request is served under.
+    """
+    now = _utcnow()
+    stored = await db.scalar(
+        update(Strategy)
+        .where(Strategy.id == strategy.id)
+        .values(
+            run_requested_at=case(
+                (or_(Strategy.run_requested_at.is_(None), Strategy.run_requested_at < now), now),
+                else_=Strategy.run_requested_at,
+            )
+        )
+        .returning(Strategy.run_requested_at)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    set_committed_value(strategy, "run_requested_at", stored)
+    return stored
+
+
+async def list_runs(
+    db: AsyncSession, strategy_id: int, *, limit: int = 50, before: int | None = None, trigger: str | None = None
+) -> list[StrategyRun]:
+    stmt = select(StrategyRun).where(StrategyRun.strategy_id == strategy_id)
+    if before is not None:
+        stmt = stmt.where(StrategyRun.id < before)
+    if trigger is not None:
+        stmt = stmt.where(StrategyRun.trigger == trigger)
+    stmt = stmt.order_by(StrategyRun.id.desc()).limit(limit)
+    return list((await db.execute(stmt)).scalars())
+
+
+async def get_run(db: AsyncSession, strategy_id: int, run_id: int) -> StrategyRun | None:
+    run = await db.get(StrategyRun, run_id)
+    if run is None or run.strategy_id != strategy_id:
+        return None
+    return run
+
+
+async def last_runs(db: AsyncSession, strategy_ids: list[int]) -> dict[int, StrategyRun]:
+    """The newest run of each strategy (for the list view)."""
+    out: dict[int, StrategyRun] = {}
+    for sid in strategy_ids:
+        run = await db.scalar(
+            select(StrategyRun).where(StrategyRun.strategy_id == sid).order_by(StrategyRun.id.desc()).limit(1)
+        )
+        if run is not None:
+            out[sid] = run
+    return out
+
+
+async def latest_day(db: AsyncSession, strategy_id: int) -> StrategyDay | None:
+    return await db.scalar(
+        select(StrategyDay).where(StrategyDay.strategy_id == strategy_id).order_by(StrategyDay.date.desc()).limit(1)
+    )
+
+
+async def list_days(db: AsyncSession, strategy_id: int, *, limit: int | None = None) -> list[StrategyDay]:
+    """Stored days in date order (the last ``limit`` when given)."""
+    stmt = select(StrategyDay).where(StrategyDay.strategy_id == strategy_id).order_by(StrategyDay.date.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(reversed(list((await db.execute(stmt)).scalars())))
+

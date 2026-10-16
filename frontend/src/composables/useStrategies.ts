@@ -1,0 +1,228 @@
+import { computed, onScopeDispose, ref, shallowRef } from "vue"
+import {
+  type Strategy,
+  type StrategyDefinition,
+  type StrategyMeta,
+  createStrategy,
+  deleteStrategy,
+  getStrategyMeta,
+  listStrategies,
+  listStrategyRuns,
+  requestStrategyRun,
+  strategyErrorMessage,
+  updateStrategy,
+} from "../api/strategies"
+
+const POLL_MS = 5_000
+const GIVE_UP_MS = 5 * 60_000
+
+/** A run-now request being waited for. */
+export interface RunNowState {
+  strategyId: number
+  requestedAt: string
+  phase: "waiting" | "served" | "gave-up" | "failed"
+  runId: number | null
+  message: string
+}
+
+/**
+ * Python `isoformat()` stamps sort lexicographically once the fraction is padded
+ * (`…:05` vs `…:05.000123`), which keeps microsecond precision `Date` would drop.
+ */
+function stampKey(value: string): string {
+  const [base, fraction = ""] = value.replace(/[zZ]$/, "").split(".")
+  return `${base}.${fraction.padEnd(6, "0")}`
+}
+
+/**
+ * Strategy list, metadata and CRUD for the 策略 tab, plus run-now tracking.
+ *
+ * Run-now is asynchronous: the API stores a request stamp and the scheduler process serves it within
+ * about a minute. The tab polls the newest *manual* run until its `served_request_at` reaches the
+ * stamp — scheduled runs never carry one, so they cannot be mistaken for the requested run.
+ */
+export function useStrategies(options: { onServed?: (strategyId: number, runId: number) => void } = {}) {
+  const strategies = ref<Strategy[]>([])
+  const meta = shallowRef<StrategyMeta | null>(null)
+  const loading = shallowRef(false)
+  const error = shallowRef("")
+  const runNow = ref<Record<number, RunNowState>>({})
+  const timers = new Map<number, number>()
+
+  const ids = computed(() => new Set(strategies.value.map((s) => s.id)))
+
+  async function load(): Promise<void> {
+    loading.value = true
+    error.value = ""
+    try {
+      const [m, list] = await Promise.all([getStrategyMeta(), listStrategies()])
+      meta.value = m
+      strategies.value = list
+    } catch (err) {
+      error.value = strategyErrorMessage(err, "加载策略失败")
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function refreshList(): Promise<void> {
+    try {
+      strategies.value = await listStrategies()
+    } catch (err) {
+      error.value = strategyErrorMessage(err, "刷新策略列表失败")
+    }
+  }
+
+  function replace(row: Strategy): void {
+    const i = strategies.value.findIndex((s) => s.id === row.id)
+    if (i >= 0) strategies.value.splice(i, 1, row)
+    else strategies.value.push(row)
+  }
+
+  /** Create or update; rethrows so the form can show the server's field message. */
+  async function save(definition: StrategyDefinition, id?: number): Promise<Strategy> {
+    const row = id === undefined ? await createStrategy(definition) : await updateStrategy(id, definition)
+    replace(row)
+    return row
+  }
+
+  async function toggle(strategy: Strategy): Promise<void> {
+    error.value = ""
+    try {
+      replace(await updateStrategy(strategy.id, { enabled: !strategy.enabled }))
+    } catch (err) {
+      error.value = strategyErrorMessage(err, "切换启用状态失败")
+    }
+  }
+
+  async function remove(strategy: Strategy): Promise<boolean> {
+    error.value = ""
+    try {
+      await deleteStrategy(strategy.id)
+      strategies.value = strategies.value.filter((s) => s.id !== strategy.id)
+      dismissRunNow(strategy.id)
+      return true
+    } catch (err) {
+      error.value = strategyErrorMessage(err, "删除策略失败")
+      return false
+    }
+  }
+
+  // Each run-now tracking gets a generation; stopping (newer request, dismissal, deletion, unmount)
+  // invalidates it. Every step re-checks after each await, so a late HTTP response can neither mark
+  // a newer request served nor schedule a timer after the tracking was stopped.
+  const generations = new Map<number, number>()
+  let nextGeneration = 0
+  let disposed = false
+
+  function isCurrent(strategyId: number, generation: number): boolean {
+    return !disposed && generations.get(strategyId) === generation
+  }
+
+  function stopTracking(strategyId: number): void {
+    const timer = timers.get(strategyId)
+    if (timer !== undefined) window.clearTimeout(timer)
+    timers.delete(strategyId)
+    generations.delete(strategyId)
+  }
+
+  function setState(strategyId: number, patch: Partial<RunNowState>): void {
+    const current = runNow.value[strategyId]
+    if (current) runNow.value[strategyId] = { ...current, ...patch }
+  }
+
+  function schedule(strategyId: number, generation: number, requestedAt: string, startedAt: number): void {
+    if (!isCurrent(strategyId, generation)) return
+    timers.set(
+      strategyId,
+      window.setTimeout(() => void poll(strategyId, generation, requestedAt, startedAt), POLL_MS),
+    )
+  }
+
+  async function poll(strategyId: number, generation: number, requestedAt: string, startedAt: number): Promise<void> {
+    if (!isCurrent(strategyId, generation)) return
+    try {
+      const page = await listStrategyRuns(strategyId, { trigger: "manual", limit: 1 })
+      if (!isCurrent(strategyId, generation)) return
+      const run = page.runs[0]
+      if (run?.served_request_at && stampKey(run.served_request_at) >= stampKey(requestedAt)) {
+        stopTracking(strategyId)
+        setState(strategyId, { phase: "served", runId: run.id, message: `运行 #${run.id} 已完成` })
+        await refreshList()
+        // A newer request started meanwhile (it tracks under a new generation) or the view is gone.
+        if (disposed || generations.has(strategyId)) return
+        options.onServed?.(strategyId, run.id)
+        return
+      }
+    } catch {
+      // A transient failure keeps waiting; the give-up deadline still applies.
+    }
+    if (!isCurrent(strategyId, generation)) return
+    if (Date.now() - startedAt >= GIVE_UP_MS) {
+      stopTracking(strategyId)
+      setState(strategyId, {
+        phase: "gave-up",
+        message: "5 分钟内未见运行结果：调度进程可能未运行或繁忙，请求仍会保留，稍后刷新查看。",
+      })
+      return
+    }
+    schedule(strategyId, generation, requestedAt, startedAt)
+  }
+
+  async function requestRun(strategy: Strategy): Promise<void> {
+    stopTracking(strategy.id)
+    const generation = ++nextGeneration
+    generations.set(strategy.id, generation)
+    try {
+      const requestedAt = await requestStrategyRun(strategy.id)
+      if (!isCurrent(strategy.id, generation)) return
+      runNow.value[strategy.id] = {
+        strategyId: strategy.id,
+        requestedAt,
+        phase: "waiting",
+        runId: null,
+        message: "已请求运行，等待调度进程…",
+      }
+      schedule(strategy.id, generation, requestedAt, Date.now())
+    } catch (err) {
+      if (!isCurrent(strategy.id, generation)) return
+      generations.delete(strategy.id)
+      runNow.value[strategy.id] = {
+        strategyId: strategy.id,
+        requestedAt: "",
+        phase: "failed",
+        runId: null,
+        message: strategyErrorMessage(err, "请求运行失败"),
+      }
+    }
+  }
+
+  function dismissRunNow(strategyId: number): void {
+    stopTracking(strategyId)
+    const next = { ...runNow.value }
+    delete next[strategyId]
+    runNow.value = next
+  }
+
+  onScopeDispose(() => {
+    disposed = true
+    for (const id of new Set([...timers.keys(), ...generations.keys()])) stopTracking(id)
+  })
+
+  return {
+    // Read-only views: state changes only through the actions below.
+    strategies: computed(() => strategies.value),
+    meta: computed(() => meta.value),
+    ids,
+    loading: computed(() => loading.value),
+    error,
+    runNow: computed(() => runNow.value),
+    load,
+    refreshList,
+    save,
+    toggle,
+    remove,
+    requestRun,
+    dismissRunNow,
+  }
+}

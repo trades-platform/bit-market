@@ -1,0 +1,766 @@
+"""I/O glue between a stored strategy and the pure momentum core (design D5, D6, D14, D18).
+
+Resolves the pool, checks identities, fetches forward-adjusted daily bars (and, for a cutoff
+strategy, only today's minute bars) directly from the market-data provider — no kline cache —
+applies the trading-day and minute-staleness rules, then either bootstraps (a full replay from the
+start date, when nothing is stored) or advances the stored book over the new days only. Which of
+the computed days may be committed follows the commit rule of D18.
+"""
+
+from __future__ import annotations
+
+import math
+import time as _time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time
+from typing import Protocol
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.instrument import Group, Instrument
+from app.services.market_routing import market_for
+from app.services.scheduler.universe import UniverseMember, resolve_universe
+from app.services.strategy.momentum import (
+    BookState,
+    CostModel,
+    Decision,
+    Order,
+    ReplayResult,
+    StrategyError,
+    Timing,
+    TodayBars,
+    advance,
+    get_preset,
+    replay,
+    synthesize_today,
+)
+from app.services.strategy.momentum.jsonable import to_jsonable
+
+MARKET_TZ = ZoneInfo("Asia/Shanghai")
+_OPEN = time(9, 30)
+_LUNCH_START, _LUNCH_END = time(11, 30), time(13, 1)
+_CLOSE = time(15, 0)
+#: Re-reads of members whose minute bars lag the synthesis boundary (D14).
+MINUTE_REREADS = 2
+MINUTE_REREAD_DELAY = 10.0
+
+
+class StrategyRunError(StrategyError):
+    """The strategy cannot be evaluated with the data at hand (pool, identity, missing data)."""
+
+
+def market_now() -> datetime:
+    """Asia/Shanghai wall clock, naive."""
+    return datetime.now(MARKET_TZ).replace(tzinfo=None)
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    """The fields of a stored strategy that drive an evaluation (a run's config snapshot)."""
+
+    id: int
+    name: str
+    preset: str
+    pool_kind: str
+    group_id: int | None
+    pool_codes: tuple[tuple[str, str], ...]
+    start_date: date
+    initial_capital: float
+    commission_rate: float
+    min_commission: float
+    slippage_rate: float
+    lot_size: int
+    fill_price: str
+    signal_time: str
+
+    @classmethod
+    def from_row(cls, row) -> StrategySpec:
+        """Re-validate the stored definition (it may have been edited in the database) and build
+        the spec; an invalid definition raises :class:`StrategyRunError`."""
+        return cls.from_definition(row.id, validated_definition(row))
+
+    @classmethod
+    def from_definition(cls, strategy_id: int, data: Mapping) -> StrategySpec:
+        """From a definition already normalised by ``check_definition`` (no coercion here)."""
+        return cls(
+            id=strategy_id,
+            name=data["name"],
+            preset=data["preset"],
+            pool_kind=data["pool_kind"],
+            group_id=data["group_id"],
+            pool_codes=tuple((e["type"], e["code"]) for e in data["pool_codes"]),
+            start_date=data["start_date"],
+            initial_capital=data["initial_capital"],
+            commission_rate=data["commission_rate"],
+            min_commission=data["min_commission"],
+            slippage_rate=data["slippage_rate"],
+            lot_size=data["lot_size"],
+            fill_price=data["fill_price"],
+            signal_time=data["signal_time"],
+        )
+
+    @property
+    def book_key(self) -> str:
+        """The reset-relevant definition hash stored days are computed under (D18)."""
+        from app.crud.strategy import book_key
+
+        return book_key(
+            {
+                "preset": self.preset,
+                "pool_kind": self.pool_kind,
+                "group_id": self.group_id,
+                "pool_codes": [{"type": t, "code": c} for t, c in self.pool_codes],
+                "start_date": self.start_date,
+                "initial_capital": self.initial_capital,
+                "commission_rate": self.commission_rate,
+                "min_commission": self.min_commission,
+                "slippage_rate": self.slippage_rate,
+                "lot_size": self.lot_size,
+                "fill_price": self.fill_price,
+                "signal_time": self.signal_time,
+            }
+        )
+
+    @property
+    def cutoff(self) -> str | None:
+        return None if self.signal_time == "close" else self.signal_time
+
+    @property
+    def costs(self) -> CostModel:
+        return CostModel(self.commission_rate, self.min_commission, self.slippage_rate, self.lot_size)
+
+    @property
+    def timing(self) -> Timing:
+        return Timing.close(self.fill_price) if self.cutoff is None else Timing.at(self.cutoff)
+
+    def snapshot(self) -> dict:
+        return to_jsonable(
+            {
+                "preset": self.preset,
+                "pool_kind": self.pool_kind,
+                "group_id": self.group_id,
+                "pool_codes": [{"type": t, "code": c} for t, c in self.pool_codes],
+                "start_date": self.start_date,
+                "initial_capital": self.initial_capital,
+                "commission_rate": self.commission_rate,
+                "min_commission": self.min_commission,
+                "slippage_rate": self.slippage_rate,
+                "lot_size": self.lot_size,
+                "fill_price": self.fill_price,
+                "signal_time": self.signal_time,
+            }
+        )
+
+
+def validated_definition(row) -> dict:
+    """The row's definition checked with the same validator the API uses on save.
+
+    Rows can be edited directly in the database; execution and scheduling must not trust them.
+    """
+    from app.crud.exceptions import ValidationError
+    from app.crud.strategy import FIELDS, check_definition
+
+    try:
+        return check_definition({name: getattr(row, name) for name in FIELDS})
+    except ValidationError as exc:
+        raise StrategyRunError(f"策略定义无效: {exc}") from exc
+
+
+# --------------------------------------------------------------------------- pool
+
+
+def _check_identity(members: list[UniverseMember]) -> list[UniverseMember]:
+    seen: dict[str, list[UniverseMember]] = {}
+    for m in members:
+        seen.setdefault(m.code, []).append(m)
+    duplicates = {code: ms for code, ms in seen.items() if len(ms) > 1}
+    if duplicates:
+        listed = "; ".join(f"{code} ({', '.join(m.type or '?' for m in ms)})" for code, ms in duplicates.items())
+        raise StrategyRunError(f"标的池中代码重复: {listed}; 请保留一个")
+    if not members:
+        raise StrategyRunError("标的池为空")
+    return members
+
+
+async def resolve_pool(db: AsyncSession, spec: StrategySpec) -> list[UniverseMember]:
+    """The strategy's pool: the preset's default pool or the stored list, in their order, or a
+    group's current members ordered by code."""
+    if spec.pool_kind == "group":
+        if spec.group_id is None or await db.get(Group, spec.group_id) is None:
+            raise StrategyRunError("分组已删除: 请重新选择分组或改用列表")
+        members = await resolve_universe(db, group_id=spec.group_id)
+        return _check_identity(sorted(members, key=lambda m: (m.code, m.type)))
+    if spec.pool_kind == "preset":
+        entries = get_preset(spec.preset).pool
+        if not entries:
+            raise StrategyRunError(f"预设 {spec.preset} 没有默认标的池: 请选择分组或列表")
+        return await _resolve_entries(db, [(e.type, e.code) for e in entries], {e.code: e.label for e in entries})
+    return await _resolve_entries(db, list(spec.pool_codes), {})
+
+
+async def preset_pool_members(db: AsyncSession, preset_key: str) -> list[UniverseMember]:
+    """A preset's default pool resolved like a run would (catalog names, else the preset label)."""
+    entries = get_preset(preset_key).pool
+    return await _resolve_entries(db, [(e.type, e.code) for e in entries], {e.code: e.label for e in entries})
+
+
+async def _resolve_entries(
+    db: AsyncSession, pool_codes: list[tuple[str, str]], labels: Mapping[str, str]
+) -> list[UniverseMember]:
+    """``(type, code)`` entries in their order. A code missing from the catalog is kept — named by
+    ``labels`` (preset pools) and routed from its type and code — so it is still fetched (D19)."""
+    codes = [c for _, c in pool_codes]
+    rows = (
+        await db.execute(
+            select(Instrument.type, Instrument.code, Instrument.name, Instrument.market).where(Instrument.code.in_(codes))
+        )
+    ).all()
+    found = {(str(t), str(c)): (str(n or ""), m) for t, c, n, m in rows}
+    members = []
+    for type_value, code in pool_codes:
+        name, stored = found.get((type_value, code), ("", None))
+        members.append(UniverseMember(type_value, code, name or labels.get(code, ""), market_for(type_value, code, stored)))
+    return _check_identity(members)
+
+
+# --------------------------------------------------------------------------- market data
+
+
+class MarketData(Protocol):
+    """Synchronous fetch interface (runs in a worker thread)."""
+
+    def daily(self, codes: list[str], min_bars: int, markets: Mapping[str, str]) -> tuple[dict, list[str]]: ...
+
+    def minutes(self, codes: list[str], start: datetime, markets: Mapping[str, str]) -> tuple[dict, list[str]]: ...
+
+
+class ProviderMarketData:
+    """The real provider: tickflow first (tdx fallback), forward-adjusted, routed, rate limited,
+    and strict about the shared rate limiter (an unavailable budget raises)."""
+
+    def __init__(self, provider=None) -> None:
+        if provider is None:
+            from app.services.screening.provider import MarketDataProvider
+
+            provider = MarketDataProvider(strict_rate_limit=True)
+        self._provider = provider
+
+    def daily(self, codes, min_bars, markets):
+        from core_data import Frequency
+
+        return self._provider.fetch(codes, min_bars, Frequency.DAILY.value, markets=dict(markets) or None)
+
+    def minutes(self, codes, start, markets):
+        from core_data import Frequency
+
+        return self._provider.fetch_since(codes, start, Frequency.MINUTE_1.value, markets=dict(markets) or None)
+
+
+# --------------------------------------------------------------------------- evaluation
+
+
+@dataclass
+class TodayInfo:
+    date: date
+    boundary: str
+    bars: dict[str, dict]
+    stale: dict[str, str | None] = field(default_factory=dict)
+    suspended: list[str] = field(default_factory=list)
+    rereads: int = 0
+
+
+# --------------------------------------------------------------------------- stored book (D18)
+
+
+def _num_or_none(value) -> float | None:
+    if value is None:
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _order_to_json(o: Order) -> dict:
+    # Bar numbers are positions in one run's panel; across runs they mean nothing, so a stored order
+    # is "before this panel" (-1) and is identified by its dates and id.
+    return {
+        "order_id": o.order_id, "submitted_bar": -1, "submitted_on": o.submitted_on.date().isoformat(),
+        "code": o.code, "value": o.value, "kind": o.kind, "side": o.side,
+        "requested_shares": _num_or_none(o.requested_shares), "filled_shares": o.filled_shares, "status": o.status,
+        "attempted_bar": None if o.attempted_bar is None else -1,
+        "attempted_on": o.attempted_on.date().isoformat() if o.attempted_on is not None else None,
+        "reasons": list(o.reasons),
+    }
+
+
+def _order_from_json(d: Mapping) -> Order:
+    return Order(
+        order_id=int(d["order_id"]), submitted_bar=int(d["submitted_bar"]), submitted_on=pd.Timestamp(d["submitted_on"]),
+        code=str(d["code"]), value=float(d["value"]), kind=str(d["kind"]), side=d["side"],
+        requested_shares=float("nan") if d["requested_shares"] is None else float(d["requested_shares"]),
+        filled_shares=float(d["filled_shares"]), status=str(d["status"]), attempted_bar=d["attempted_bar"],
+        attempted_on=pd.Timestamp(d["attempted_on"]) if d["attempted_on"] else None, reasons=list(d["reasons"]),
+    )
+
+
+def _decision_to_json(dec: Decision | None) -> dict | None:
+    if dec is None:
+        return None
+    return {"members": list(dec.members), "weights": dict(dec.weights), "protected": sorted(dec.protected),
+            "ranks": dict(dec.ranks), "ages": dict(dec.ages)}
+
+
+def _decision_from_json(d: Mapping | None) -> Decision | None:
+    if d is None:
+        return None
+    return Decision(tuple(d["members"]), {k: float(v) for k, v in d["weights"].items()}, frozenset(d["protected"]),
+                    {k: int(v) for k, v in d["ranks"].items()}, {k: int(v) for k, v in d["ages"].items()})
+
+
+#: A code's 前复权 reference: an official date and its official close, in the scale of the stored book.
+Ref = tuple[date, float]
+
+
+def _carry_json(carry) -> dict | None:
+    if carry is None:
+        return None
+    return {f: {c: _num_or_none(v) for c, v in values.items()} for f, values in carry.items()}
+
+
+def book_to_json(book: BookState, *, members: list[UniverseMember], refs: Mapping[str, Ref | None]) -> dict:
+    """The JSON stored in ``strategy_days.state`` (floats round-trip exactly; NaN becomes null)."""
+    return {
+        "version": 1,
+        "date": book.date.date().isoformat(),
+        "codes": list(book.codes),
+        "members": [m._asdict() for m in members],
+        "cash": book.cash,
+        "qty": dict(book.qty),
+        "cost_basis": dict(book.cost_basis),
+        "pending": [_order_to_json(o) for o in book.pending],
+        "next_order_id": book.next_order_id,
+        "next_trade_id": book.next_trade_id,
+        "since": dict(book.since),
+        "counter": book.counter,
+        "previous": _decision_to_json(book.previous),
+        "prev_nav": book.prev_nav,
+        "carry": {f: {c: _num_or_none(v) for c, v in values.items()} for f, values in book.carry.items()},
+        "origin": pd.Timestamp(book.origin).date().isoformat(),
+        "window_date": pd.Timestamp(book.window_date).date().isoformat() if book.window_date is not None else None,
+        "window_carry": _carry_json(book.window_carry),
+        # Per code: the latest official date and close known for it (carried over days it had no bar).
+        "refs": {c: ({"date": r[0].isoformat(), "close": r[1]} if r else None) for c, r in refs.items()},
+    }
+
+
+@dataclass(frozen=True)
+class StoredBook:
+    """The latest stored day of a strategy, as the runtime resumes from it."""
+
+    date: date
+    key: str
+    book: BookState
+    members: Mapping[str, UniverseMember]
+    refs: Mapping[str, Ref]
+    view: Mapping
+    #: The ``strategy_days`` row id (the commit guard checks the latest row is still this one).
+    row_id: int | None = None
+
+
+def stored_book(row) -> StoredBook:
+    """From a ``StrategyDay`` row (or anything with ``date``, ``book_key``, ``state``, ``view``)."""
+    st = row.state
+    book = BookState(
+        date=pd.Timestamp(st["date"]),
+        codes=tuple(st["codes"]),
+        cash=float(st["cash"]),
+        qty={c: float(v) for c, v in st["qty"].items()},
+        cost_basis={c: float(v) for c, v in st["cost_basis"].items()},
+        pending=tuple(_order_from_json(o) for o in st["pending"]),
+        next_order_id=int(st["next_order_id"]),
+        next_trade_id=int(st["next_trade_id"]),
+        since={c: int(v) for c, v in st["since"].items()},
+        counter=int(st["counter"]),
+        previous=_decision_from_json(st["previous"]),
+        prev_nav=float(st["prev_nav"]),
+        carry={f: {c: v for c, v in values.items()} for f, values in st["carry"].items()},
+        origin=pd.Timestamp(st["origin"]),
+        window_date=pd.Timestamp(st["window_date"]) if st.get("window_date") else None,
+        window_carry=st.get("window_carry"),
+    )
+    members = {m["code"]: UniverseMember(m["type"], m["code"], m["name"], m.get("market")) for m in st["members"]}
+    return StoredBook(
+        date=date.fromisoformat(st["date"]),
+        key=row.book_key,
+        book=book,
+        members=members,
+        refs=_refs_from_state(st),
+        view=row.view,
+        row_id=getattr(row, "id", None),
+    )
+
+
+def _refs_from_state(st: Mapping) -> dict[str, Ref]:
+    if "refs" in st:
+        return {c: (date.fromisoformat(r["date"]), float(r["close"])) for c, r in st["refs"].items() if r}
+    # First Round-5 rows: one reference date for the whole pool.
+    if not st.get("ref_date"):
+        return {}
+    day = date.fromisoformat(st["ref_date"])
+    return {c: (day, float(v)) for c, v in (st.get("ref_close") or {}).items() if v is not None}
+
+
+def _official_close(frames: Mapping[str, pd.DataFrame], code: str, day: date) -> float | None:
+    frame = frames.get(code)
+    if frame is None or frame.empty:
+        return None
+    rows = frame[frame.index.normalize() == pd.Timestamp(day)]
+    return _num_or_none(rows["close"].iloc[-1]) if len(rows) else None
+
+
+def rescale_for_adjustment(
+    stored: StoredBook, frames: Mapping[str, pd.DataFrame]
+) -> tuple[BookState, list[dict], dict[str, Ref]]:
+    """前复权 rescale (D18): per code, where the fetched official close at its reference date differs
+    from the stored one, shares x old/new (cost basis kept) and its carried prices x new/old.
+
+    Returns the book, the events and the references re-expressed in the fetched scale (so an
+    adjustment is applied exactly once). A held code whose reference cannot be fetched fails the run.
+    """
+    book = stored.book
+    refs = dict(stored.refs)
+    qty = dict(book.qty)
+    carries = [{f: dict(values) for f, values in book.carry.items()}]
+    if book.window_carry:
+        carries.append({f: dict(values) for f, values in book.window_carry.items()})
+    events = []
+    for code, (day, old) in stored.refs.items():
+        new = _official_close(frames, code, day)
+        if new is None:
+            if qty.get(code):
+                raise StrategyRunError(f"前复权参考价缺失: {code} 在 {day.isoformat()} 无日线, 无法核对持仓股数")
+            continue
+        refs[code] = (day, new)
+        if old <= 0 or new <= 0 or abs(new / old - 1) <= 1e-9:
+            continue
+        factor = old / new
+        if qty.get(code):
+            qty[code] = qty[code] * factor
+        for carry in carries:
+            for values in carry.values():
+                if values.get(code) is not None:
+                    values[code] = values[code] * (new / old)
+        events.append({"date": day.isoformat(), "code": code, "old": old, "new": new, "factor": factor})
+    if not events:
+        return book, [], refs
+    window = carries[1] if book.window_carry else book.window_carry
+    return replace(book, qty=qty, carry=carries[0], window_carry=window), events, refs
+
+
+@dataclass
+class Evaluation:
+    spec: StrategySpec
+    members: list[UniverseMember]
+    trigger: str
+    started_at: datetime
+    status: str = "ok"
+    reason: str | None = None
+    as_of: date | None = None
+    signal_basis: str | None = None
+    late: bool = False
+    finished_at: datetime | None = None
+    today: TodayInfo | None = None
+    late_start: list[str] = field(default_factory=list)
+    result: ReplayResult | None = None
+    #: bootstrap (full replay) / advance (resumed) / preview (stores nothing).
+    kind: str = "bootstrap"
+    #: How many leading ``result.days`` may be committed (the rest is today's preview).
+    committed: int = 0
+    #: Per committed day: the 前复权 reference per code (latest official date and close it had).
+    refs: list[dict[str, Ref]] = field(default_factory=list)
+    #: Removed group members still held or pending (priced, never ranked).
+    extras: list[UniverseMember] = field(default_factory=list)
+    #: 前复权 rescale events applied to the stored book before advancing.
+    adjustments: list[dict] = field(default_factory=list)
+    #: Stored days were computed under another definition: delete them (and bootstrap).
+    reset: bool = False
+    book_key: str = ""
+    #: The latest stored day's view, presented when nothing new was computed.
+    stored_view: Mapping | None = None
+
+
+def effective_boundary(cutoff: time, now: datetime) -> time | None:
+    """min(cutoff, now floored to the minute) on the session grid; None before the open."""
+    b = min(cutoff, now.time().replace(second=0, microsecond=0))
+    if b < _OPEN:
+        return None
+    if _LUNCH_START < b < _LUNCH_END:
+        return _LUNCH_START
+    return min(b, _CLOSE)
+
+
+def _bars_needed(start: date, today: date, history: int) -> int:
+    return int(np.busday_count(start, today)) + 1 + history + 10
+
+
+def _fetch_daily(data: MarketData, codes: list[str], min_bars: int, markets: Mapping[str, str]) -> dict:
+    frames, skipped = data.daily(codes, min_bars, markets)
+    frames = dict(frames)
+    if skipped:
+        more, still = data.daily(list(skipped), min_bars, {c: m for c, m in markets.items() if c in skipped})
+        frames.update(more)
+        if still:
+            raise StrategyRunError(f"无日线数据: {', '.join(still)}")
+    missing = [c for c in codes if c not in frames or frames[c] is None or frames[c].empty]
+    if missing:
+        raise StrategyRunError(f"无日线数据: {', '.join(missing)}")
+    return frames
+
+
+def _before(frames: dict[str, pd.DataFrame], day: date) -> dict[str, pd.DataFrame]:
+    out = {code: frame[frame.index.normalize() < pd.Timestamp(day)] for code, frame in frames.items()}
+    empty = [code for code, frame in out.items() if frame.empty]
+    if empty:
+        raise StrategyRunError(f"无日线数据: {', '.join(empty)}")
+    return out
+
+
+def _today_rows(frame: pd.DataFrame | None, today: date) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+    return frame[frame.index.normalize() == pd.Timestamp(today)]
+
+
+def _today_bars(
+    data: MarketData,
+    codes: list[str],
+    markets: Mapping[str, str],
+    today: date,
+    boundary: time,
+    *,
+    sleep: Callable[[float], None],
+    rereads: int,
+    delay: float,
+) -> tuple[dict[str, pd.DataFrame], TodayInfo]:
+    start = datetime.combine(today, time(0, 0))
+    frames, _ = data.minutes(codes, start, markets)
+    minutes = {c: _today_rows(frames.get(c), today) for c in codes}
+
+    def lagging() -> list[str]:
+        out = []
+        for c, frame in minutes.items():
+            if frame.empty:
+                continue
+            bar = synthesize_today(frame, boundary)
+            label = None if bar is None else bar["last_label"]
+            if label is None or label < boundary.strftime("%H:%M"):
+                out.append(c)
+        return out
+
+    behind = lagging()
+    used = 0
+    while behind and used < rereads:
+        sleep(delay)
+        used += 1
+        more, _ = data.minutes(behind, start, {c: m for c, m in markets.items() if c in behind})
+        for c in behind:
+            fresh = _today_rows(more.get(c), today)
+            if not fresh.empty:
+                minutes[c] = fresh
+        behind = lagging()
+    info = TodayInfo(date=today, boundary=boundary.strftime("%H:%M"), bars={}, rereads=used)
+    for c in codes:
+        frame = minutes[c]
+        bar = synthesize_today(frame, boundary) if not frame.empty else None
+        if bar is None or bar["last_label"] is None:
+            info.suspended.append(c)
+            continue
+        info.bars[c] = bar
+        if c in behind:
+            info.stale[c] = bar["last_label"]
+    return minutes, info
+
+
+def evaluate(
+    spec: StrategySpec,
+    members: list[UniverseMember],
+    data: MarketData,
+    *,
+    trigger: str,
+    now: datetime | None = None,
+    clock: Callable[[], datetime] = market_now,
+    sleep: Callable[[float], None] = _time.sleep,
+    rereads: int = MINUTE_REREADS,
+    reread_delay: float = MINUTE_REREAD_DELAY,
+    stored: StoredBook | None = None,
+) -> Evaluation:
+    """Evaluate one strategy now (synchronous; run it in a worker thread).
+
+    Without a usable ``stored`` book this bootstraps (a full replay from the start date);
+    otherwise it advances the stored book over the new days only. ``ev.committed`` says how many
+    of ``ev.result.days`` may be stored (D18 commit rule): close mode drops today's row before
+    15:00; in cutoff mode today is committable only at the cutoff itself (an earlier run's today is
+    a preview).
+
+    Today's eligibility is separate from catch-up: when today is not a trading day for this run
+    (weekend, no daily bar yet in close mode, no minute bars in cutoff mode), settled past days are
+    still advanced and committed; a *scheduled* run that commits nothing new is ``skipped``. Raises
+    :class:`StrategyError` (incl. :class:`StrategyRunError`) when the strategy cannot be evaluated,
+    and ``RateLimitUnavailable`` when the shared request budget cannot be reached.
+    """
+    now = now or clock()
+    today = now.date()
+    ev = Evaluation(spec=spec, members=list(members), trigger=trigger, started_at=now)
+    ev.book_key = spec.book_key
+    preset = get_preset(spec.preset)
+    scheduled = trigger == "schedule"
+
+    def skipped(reason: str) -> Evaluation:
+        ev.status, ev.reason, ev.result = "skipped", reason, None
+        ev.committed, ev.refs = 0, []
+        ev.finished_at = clock()
+        return ev
+
+    if stored is not None and stored.key != ev.book_key:
+        ev.reset, stored = True, None
+    weekend = today.weekday() >= 5
+    if stored is not None:
+        # Removed group members still held or with a pending order stay in the pool, unranked.
+        current = {m.code for m in members}
+        pending = {o.code for o in stored.book.pending}
+        keep = [c for c in stored.book.codes if c not in current and (stored.book.qty.get(c) or c in pending)]
+        ev.extras = [stored.members.get(c) or UniverseMember("", c, "", None) for c in keep]
+        ev.members = list(members) + ev.extras
+        ev.kind = "advance"
+        last_weekday = today - pd.offsets.BDay(1) if weekend else None
+        if stored.date >= today or (weekend and scheduled and stored.date >= last_weekday.date()):
+            if scheduled and stored.date < today:
+                return skipped("周末非交易日")
+            # Nothing can be new: a day is never re-applied.
+            ev.kind, ev.stored_view = "preview", stored.view
+            ev.as_of, ev.signal_basis = stored.date, stored.view.get("signal_basis")
+            ev.finished_at = clock()
+            return ev
+    codes = [m.code for m in ev.members]
+    markets = {m.code: m.market for m in ev.members if m.market}
+    min_bars = _bars_needed(spec.start_date, today, preset.history) if stored is None else _advance_bars(stored, today, preset.history)
+
+    today_bars: TodayBars | None = None
+    final_today = True
+    not_today: str | None = "周末非交易日" if weekend else None
+    if spec.cutoff is None:
+        frames = _fetch_daily(data, codes, min_bars, markets)
+        if not weekend and not any(len(_today_rows(f, today)) for f in frames.values()):
+            not_today = "今日无日线(非交易日或尚未发布)"
+        if now.time() < _CLOSE or not_today:
+            # Before the close today's official row (if any) is partial: never computed or stored.
+            frames = _before(frames, today)
+        ev.signal_basis = "close"
+    else:
+        cutoff = time(*map(int, spec.cutoff.split(":")))
+        boundary = effective_boundary(cutoff, now) if not weekend else None
+        info = None
+        if boundary is not None:
+            _, info = _today_bars(data, codes, markets, today, boundary, sleep=sleep, rereads=rereads,
+                                  delay=reread_delay)
+            if not info.bars:
+                info = None
+        if info is None and not weekend:
+            not_today = "今日无分钟数据(非交易日)"
+        frames = _fetch_daily(data, codes, min_bars, markets)
+        if info is not None:
+            ev.today = info
+            today_bars = TodayBars(pd.Timestamp(today), {c: b for c, b in info.bars.items()})
+            final_today = info.boundary == spec.cutoff
+            ev.signal_basis = ("cutoff " if final_today else "partial ") + info.boundary
+        else:
+            # No bar for today can be synthesized (before the open, a weekend, or no minutes):
+            # only settled past days, on their official closes. A daily row dated today must not be
+            # used — it may be a partial intraday bar, or a close beyond the cutoff.
+            frames = _before(frames, today)
+            ev.signal_basis = "close"
+
+    refs: dict[str, Ref] = {}
+    if stored is None:
+        result = replay(preset, frames, codes, start_date=spec.start_date, capital=spec.initial_capital,
+                        costs=spec.costs, timing=spec.timing, today=today_bars)
+        trim_start = result.panel.index[0]
+        ev.late_start = [c for c, first in result.panel.first_dates.items() if first is None or first > trim_start]
+    else:
+        book, ev.adjustments, refs = rescale_for_adjustment(stored, frames)
+        result = advance(preset, frames, codes, book, capital=spec.initial_capital, costs=spec.costs,
+                         timing=spec.timing, today=today_bars, excluded={m.code for m in ev.extras})
+    ev.result = result
+    days = result.days
+    preview_today = bool(days) and today_bars is not None and not final_today and days[-1].date.date() == today
+    ev.committed = len(days) - (1 if preview_today else 0)
+    official = _official_dates(frames)
+    for d in days[: ev.committed]:
+        day = d.date.date()
+        refs = _references(frames, official, codes, day, refs, synthesized=today_bars is not None and day == today)
+        ev.refs.append(dict(refs))
+    if not_today and scheduled and ev.committed == 0:
+        return skipped(not_today)
+    if not days:
+        ev.kind, ev.stored_view = "preview", stored.view if stored is not None else None
+        ev.as_of = stored.date if stored is not None else None
+        ev.signal_basis = stored.view.get("signal_basis") if stored is not None else ev.signal_basis
+    else:
+        ev.as_of = days[-1].date.date()
+        if ev.committed == 0:
+            ev.kind = "preview"
+    ev.finished_at = clock()
+    if spec.cutoff is not None and ev.today is not None:
+        ev.late = ev.finished_at.date() == today and ev.finished_at.time() >= _CLOSE
+    return ev
+
+
+def _advance_bars(stored: StoredBook, today: date, history: int) -> int:
+    """Bars an advance must fetch: back to the stored window start (or the origin) and to the oldest
+    reference date of a held code (its 前复权 check), plus the new days."""
+    book = stored.book
+    if book.window_carry is None:
+        earliest = stored.date - pd.offsets.BDay(2 * history)
+        earliest = earliest.date()
+    else:
+        earliest = (pd.Timestamp(book.window_date) if book.window_date is not None else pd.Timestamp(book.origin)).date()
+    held_refs = [d for c, (d, _) in stored.refs.items() if book.qty.get(c)]
+    earliest = min([earliest, *held_refs])
+    return int(np.busday_count(earliest, today)) + 1 + 12
+
+
+def _official_dates(frames: Mapping[str, pd.DataFrame]) -> dict[str, pd.DatetimeIndex]:
+    """Per code, the normalized dates with a finite official close (sorted)."""
+    out = {}
+    for code, frame in frames.items():
+        if frame is None or frame.empty:
+            out[code] = pd.DatetimeIndex([])
+            continue
+        valid = frame[np.isfinite(frame["close"].to_numpy(dtype=float))]
+        out[code] = pd.DatetimeIndex(valid.index.normalize()).unique().sort_values()
+    return out
+
+
+def _references(frames, official, codes, day: date, previous: Mapping[str, Ref], *, synthesized: bool) -> dict[str, Ref]:
+    """Per code, the 前复权 reference after a committed day: its latest official close on or before the
+    day (before it for a live, synthesized day); a code without a newer bar keeps its previous one."""
+    out = dict(previous)
+    bound = pd.Timestamp(day)
+    for code in codes:
+        dates = official.get(code)
+        if dates is None or not len(dates):
+            continue
+        pos = int(dates.searchsorted(bound, side="left" if synthesized else "right")) - 1
+        if pos < 0:
+            continue
+        ref_day = dates[pos].date()
+        if code in out and out[code][0] >= ref_day:
+            continue
+        close = _official_close(frames, code, ref_day)
+        if close is not None:
+            out[code] = (ref_day, close)
+    return out
