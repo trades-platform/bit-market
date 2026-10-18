@@ -94,6 +94,95 @@ async def test_preset_pool_resolves_in_source_order_with_catalog_names_and_label
     assert (missing.type, missing.market) == ("etf", None), "not in the catalog: still an ETF on the default route"
 
 
+# --------------------------------------------------------------------------- quote-chain name fill
+
+
+def _quote_frame(names: dict[str, str]) -> pd.DataFrame:
+    """A get_quote-shaped frame: indexed by the requested code, carrying ``name``."""
+    return pd.DataFrame({"name": names, "price": {c: 1.0 for c in names}})
+
+
+async def test_list_pool_fills_missing_names_off_the_quote_chain(monkeypatch):
+    from sqlalchemy import select
+
+    from app.models.instrument import Instrument
+    from app.services.strategy import runtime
+
+    user = await ensure_user("namefill", "namefillpw1234")
+    async with async_session() as db:
+        from app.crud.instrument import create_instrument
+        from app.models.instrument import InstrumentType
+
+        await create_instrument(db, user.id, InstrumentType.ETF, "159915", "创业板ETF易方达")
+        # An empty-name catalog row: filled from the quote and written back.
+        await create_instrument(db, user.id, InstrumentType.ETF, "518880", "")
+        calls = []
+
+        def fake_quote(codes, market=None, source=None):
+            calls.append((list(codes), market, source))
+            return _quote_frame({"511010": "国债ETF", "518880": "黄金ETF"})
+
+        monkeypatch.setattr(runtime, "fetch_quote", fake_quote)
+        values = preset_values(
+            pool_kind="list",
+            pool_codes=[{"type": "etf", "code": c} for c in ("159915", "518880", "511010")],
+        )
+        members = await resolve_pool(db, spec_of(check_definition(values)))
+
+    names = {m.code: m.name for m in members}
+    assert names["511010"] == "国债ETF", "catalog-missing code: named off the quote chain"
+    assert names["159915"] == "创业板ETF易方达", "catalog name untouched"
+    assert calls == [(["518880", "511010"], "cn_etf", None)], "only the unnamed codes, on the etf quote route"
+
+    async with async_session() as db:
+        row = (await db.execute(select(Instrument).where(Instrument.code == "518880"))).scalar_one()
+        assert row.name == "黄金ETF", "the empty-name catalog row is written back"
+
+
+async def test_quote_chain_failure_leaves_the_pool_untouched(monkeypatch):
+    from sqlalchemy import select
+
+    from app.models.instrument import Instrument, InstrumentType
+    from app.services.strategy import runtime
+
+    user = await ensure_user("namefail", "namefailpw1234")
+    async with async_session() as db:
+        from app.crud.instrument import create_instrument
+
+        await create_instrument(db, user.id, InstrumentType.ETF, "518880", "")
+
+        def boom(codes, market=None, source=None):
+            raise RuntimeError("no backend")
+
+        monkeypatch.setattr(runtime, "fetch_quote", boom)
+        values = preset_values(
+            pool_kind="list", pool_codes=[{"type": "etf", "code": c} for c in ("518880", "511010")]
+        )
+        members = await resolve_pool(db, spec_of(check_definition(values)))
+
+    assert all(m.name == "" for m in members), "a failing quote chain keeps the empty names"
+    async with async_session() as db:
+        row = (await db.execute(select(Instrument).where(Instrument.code == "518880"))).scalar_one()
+        assert row.name == "", "and writes nothing back"
+
+
+async def test_hk_pool_names_route_through_tencent(monkeypatch):
+    from app.services.strategy import runtime
+
+    calls = []
+
+    def fake_quote(codes, market=None, source=None):
+        calls.append((list(codes), market, source))
+        return _quote_frame({"00700": "腾讯控股"})
+
+    monkeypatch.setattr(runtime, "fetch_quote", fake_quote)
+    async with async_session() as db:
+        values = preset_values(pool_kind="list", pool_codes=[{"type": "hk_stock", "code": "00700"}])
+        members = await resolve_pool(db, spec_of(check_definition(values)))
+    assert calls == [(["00700"], "hk_stock", "tencent")], "the hk/us quote is pinned to tencent"
+    assert members[0].name == "腾讯控股" and members[0].market == "hk_stock"
+
+
 def _frames_for(codes, seed=3):
     base = daily_frames(n=140, seed=seed)
     sample = list(base.values())

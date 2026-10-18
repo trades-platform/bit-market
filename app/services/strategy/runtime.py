@@ -9,6 +9,7 @@ the computed days may be committed follows the commit rule of D18.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time as _time
 from collections.abc import Callable, Mapping
@@ -19,7 +20,9 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+import structlog
+from core_data import get_quote as fetch_quote
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instrument import Group, Instrument
@@ -42,6 +45,7 @@ from app.services.strategy.momentum import (
 from app.services.strategy.momentum.jsonable import to_jsonable
 
 MARKET_TZ = ZoneInfo("Asia/Shanghai")
+logger = structlog.get_logger(__name__)
 _OPEN = time(9, 30)
 _LUNCH_START, _LUNCH_END = time(11, 30), time(13, 1)
 _CLOSE = time(15, 0)
@@ -225,7 +229,82 @@ async def _resolve_entries(
     for type_value, code in pool_codes:
         name, stored = found.get((type_value, code), ("", None))
         members.append(UniverseMember(type_value, code, name or labels.get(code, ""), market_for(type_value, code, stored)))
-    return _check_identity(members)
+    return await _fill_missing_names(db, _check_identity(members))
+
+
+#: Quote-chain routing by pool-entry type — the market hint to pass (the same
+#: domains the frontend quotes with, so fund codes resolve through cn_etf) and
+#: the backend to pin. Free hk/us quotes only come from tencent (tickflow
+#: serves nothing for those domains on quote); futures and sector boards have
+#: no free quote name, so those entries are never fetched.
+_NAME_QUOTE_ROUTES = {
+    "etf": ("cn_etf", None),
+    "cn_stock": ("cn_stock", None),
+    "hk_stock": ("hk_stock", "tencent"),
+    "us_stock": ("us_stock", "tencent"),
+}
+
+
+def _fetch_missing_names(unnamed: list[UniverseMember]) -> dict[str, str]:
+    """code → display name off the market-data chain for catalogue-missing members.
+
+    One ``get_quote`` batch per routing group; the frame is indexed by the
+    requested code and carries ``name`` (tickflow's ``ext.name``, tencent's
+    own). Unresolvable codes come back absent. Raises freely — the caller
+    owns the failure policy.
+    """
+    groups: dict[tuple[str, str | None], list[str]] = {}
+    for member in unnamed:
+        route = _NAME_QUOTE_ROUTES.get(member.type)
+        if route is not None:
+            groups.setdefault(route, []).append(member.code)
+    names: dict[str, str] = {}
+    for (market, source), codes in groups.items():
+        try:
+            batch = fetch_quote(codes, market=market, source=source)
+        except Exception:  # noqa: BLE001 - one name batch failing must not sink the others
+            logger.debug("strategy.pool_name_quote_failed", market=market, source=source, codes=codes)
+            continue
+        if not isinstance(batch, pd.DataFrame) or batch.empty:
+            continue
+        for code in codes:
+            if code not in batch.index:
+                continue
+            name = batch.loc[code].get("name")
+            if isinstance(name, str) and name.strip():
+                names[code] = name.strip()
+    return names
+
+
+async def _fill_missing_names(db: AsyncSession, members: list[UniverseMember]) -> list[UniverseMember]:
+    """Name the members the catalogue left unnamed, best-effort.
+
+    A quote batch per routing group fetches the name straight off the
+    market-data chain; catalogue rows whose name was empty get it written
+    back so the next run skips the lookup. Codes absent from the catalog
+    keep their fetched name for this run only — the pool never inserts
+    catalog rows. Every failure path (unconfigured backend, rate limit,
+    commit) leaves the run untouched: this runs inside the scheduler's
+    recorded-error boundary, so nothing here may raise.
+    """
+    if not any(not m.name for m in members):
+        return members
+    try:
+        names = await asyncio.to_thread(_fetch_missing_names, [m for m in members if not m.name])
+        if not names:
+            return members
+        filled = [m if m.name or m.code not in names else m._replace(name=names[m.code]) for m in members]
+        for code, name in names.items():
+            await db.execute(
+                update(Instrument)
+                .where(Instrument.code == code, Instrument.name.is_(None) | (Instrument.name == ""))
+                .values(name=name)
+            )
+        await db.commit()
+        return filled
+    except Exception:
+        logger.debug("strategy.pool_name_backfill_failed", exc_info=True)
+        return members
 
 
 # --------------------------------------------------------------------------- market data
