@@ -57,6 +57,29 @@ export function screenColumnLabel(
   if (screener === "swing" && typeof params.days === "number") {
     parts.push(`${params.days}天`)
   }
+  // A dual-slope cell shows both windows ("主值 / 滤值"), so the header
+  // names them in that order.
+  if (screener === "dual_slope_gate") {
+    if (typeof params.n_primary === "number") parts.push(`主${params.n_primary}`)
+    if (typeof params.n_secondary === "number") parts.push(`滤${params.n_secondary}`)
+  }
   parts.push(frequencyLabel)
   return parts.join(" ")
+}
+
+/**
+ * The second number a dual_slope_gate cell appends after its ranking score —
+ * the secondary (filter) window's score from the hit snapshot. Any other
+ * screener, or a hit without the snapshot field, renders the score alone.
+ */
+export function screenSecondaryValue(
+  screener: string,
+  params: Record<string, unknown>,
+  snapshot: Record<string, unknown> | undefined,
+): number | undefined {
+  if (screener !== "dual_slope_gate") return undefined
+  const n = params.n_secondary
+  if (typeof n !== "number") return undefined
+  const value = snapshot?.[`log_slope_${n}`]
+  return typeof value === "number" ? value : undefined
 }

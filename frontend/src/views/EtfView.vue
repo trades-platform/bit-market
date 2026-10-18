@@ -30,6 +30,7 @@ import {
   displayScreenScore,
   effectiveScreenParams,
   screenColumnLabel,
+  screenSecondaryValue,
 } from "../utils/screenScore"
 import { listInstruments } from "../api/instruments"
 import { useScreenPresets } from "../composables/useScreenPresets"
@@ -226,6 +227,8 @@ interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
+  // Per-leaf hit snapshots (e.g. dual_slope_gate's 滤-window score rides here).
+  snapshots: Record<string, Record<string, unknown>>
   // Latest quote, only populated when listing without screening conditions.
   changePct?: number | null
   price?: number | null
@@ -416,7 +419,7 @@ async function run() {
       } else {
         instruments = await listInstruments("etf")
       }
-      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {}, snapshots: {} }))
       columnGroups.value = []
       hasRun.value = true
       showDialog.value = false
@@ -492,7 +495,10 @@ async function run() {
 
   // Per-leaf outcomes (key -> hits + skipped codes); the visible rows are the
   // AND of every completed leaf, with skipped codes excused (see andFilterLeafHits).
-  const outcomes = new Map<string, LeafOutcome<{ name: string; score: number }>>()
+  const outcomes = new Map<
+    string,
+    LeafOutcome<{ name: string; score: number; snapshot: Record<string, unknown> }>
+  >()
 
   function rebuild() {
     rows.value = andFilterLeafHits(
@@ -500,12 +506,14 @@ async function run() {
       outcomes,
     ).map(({ code, hits }) => {
       const scores: Record<string, number> = {}
+      const snapshots: Record<string, Record<string, unknown>> = {}
       let name = code
       for (const [key, hit] of Object.entries(hits)) {
         scores[key] = hit.score
+        snapshots[key] = hit.snapshot
         name = hit.name
       }
-      return { code, name, scores }
+      return { code, name, scores, snapshots }
     })
   }
 
@@ -537,8 +545,12 @@ async function run() {
               const leaf = groupLeaves.find((l) => l.key === item.key)
               if (!leaf) continue
               if (item.run) {
-                const m = new Map<string, { name: string; score: number }>()
-                for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+                const m = new Map<
+                  string,
+                  { name: string; score: number; snapshot: Record<string, unknown> }
+                >()
+                for (const r of item.run.results)
+                  m.set(r.code, { name: r.name, score: r.score, snapshot: r.snapshot })
                 outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
               } else if (item.error) {
                 error.value = error.value || item.error || "部分条件筛选失败"
@@ -661,6 +673,13 @@ function scoreColor(v: number): string {
 
 function displayScore(leaf: LeafColumn, score: number): number {
   return displayScreenScore(leaf.screener, leaf.params, score)
+}
+
+// dual_slope_gate cells append the secondary (filter) window's score from the
+// hit snapshot, so one column carries both window values ("主值 / 滤值").
+function secondaryText(leaf: LeafColumn, row: ScoreRow): string {
+  const v = screenSecondaryValue(leaf.screener, leaf.params, row.snapshots[leaf.key])
+  return v === undefined ? "" : ` / ${formatScore(v)}`
 }
 
 // %B is a position-in-band ratio, not a signed score, so it gets its own banded
@@ -894,6 +913,7 @@ function formatMomentum(v: number | null): string {
             >
               <span v-if="row.scores[l.key] !== undefined" :class="cellColor(l, row.scores[l.key])" class="font-medium">
                 {{ formatScore(displayScore(l, row.scores[l.key])) }}
+                <span v-if="secondaryText(l, row)" class="text-xs font-normal text-gray-400">{{ secondaryText(l, row) }}</span>
               </span>
               <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
               <span v-else class="text-gray-300">—</span>

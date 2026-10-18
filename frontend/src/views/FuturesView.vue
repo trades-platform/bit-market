@@ -31,6 +31,7 @@ import {
   displayScreenScore,
   effectiveScreenParams,
   screenColumnLabel,
+  screenSecondaryValue,
 } from "../utils/screenScore"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
@@ -130,6 +131,8 @@ interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
+  // Per-leaf hit snapshots (e.g. dual_slope_gate's 滤-window score rides here).
+  snapshots: Record<string, Record<string, unknown>>
   // Latest quote, folded in when the live-quote toggle is on.
   changePct?: number | null
   price?: number | null
@@ -186,7 +189,7 @@ function openKline(code: string, name: string): void {
 // A/D steps through the same 期货指数 list the user is looking at, mirroring the
 // screening-results behaviour.
 function openCatalogKline(code: string): void {
-  const list = catalogList.value.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+  const list = catalogList.value.map((i) => ({ code: i.code, name: i.name, scores: {}, snapshots: {} }))
   const index = list.findIndex((r) => r.code === code)
   if (index < 0) return
   batch.value = { list, index }
@@ -514,7 +517,7 @@ async function run() {
       // scope's futures_category so the listing isn't every contract type.
       const cat = futuresCategory.value
       if (cat) instruments = instruments.filter((i) => classifyFutures(i.code) === cat)
-      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {}, snapshots: {} }))
       columnGroups.value = []
       hasRun.value = true
       showDialog.value = false
@@ -581,7 +584,10 @@ async function run() {
 
   // Per-leaf outcomes; the visible rows are the AND of every completed leaf,
   // with skipped codes excused (see andFilterLeafHits).
-  const outcomes = new Map<string, LeafOutcome<{ name: string; score: number }>>()
+  const outcomes = new Map<
+    string,
+    LeafOutcome<{ name: string; score: number; snapshot: Record<string, unknown> }>
+  >()
 
   function rebuild() {
     rows.value = andFilterLeafHits(
@@ -589,12 +595,14 @@ async function run() {
       outcomes,
     ).map(({ code, hits }) => {
       const scores: Record<string, number> = {}
+      const snapshots: Record<string, Record<string, unknown>> = {}
       let name = code
       for (const [key, hit] of Object.entries(hits)) {
         scores[key] = hit.score
+        snapshots[key] = hit.snapshot
         name = hit.name
       }
-      return { code, name, scores }
+      return { code, name, scores, snapshots }
     })
   }
 
@@ -623,8 +631,12 @@ async function run() {
             const leaf = groupLeaves.find((l) => l.key === item.key)
             if (!leaf) continue
             if (item.run) {
-              const m = new Map<string, { name: string; score: number }>()
-              for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+              const m = new Map<
+                string,
+                { name: string; score: number; snapshot: Record<string, unknown> }
+              >()
+              for (const r of item.run.results)
+                m.set(r.code, { name: r.name, score: r.score, snapshot: r.snapshot })
               outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
             } else if (item.error) {
               screenError.value = screenError.value || item.error || "部分条件筛选失败"
@@ -670,6 +682,13 @@ function scoreColor(v: number): string {
 
 function displayScore(leaf: LeafColumn, score: number): number {
   return displayScreenScore(leaf.screener, leaf.params, score)
+}
+
+// dual_slope_gate cells append the secondary (filter) window's score from the
+// hit snapshot, so one column carries both window values ("主值 / 滤值").
+function secondaryText(leaf: LeafColumn, row: ScoreRow): string {
+  const v = screenSecondaryValue(leaf.screener, leaf.params, row.snapshots[leaf.key])
+  return v === undefined ? "" : ` / ${formatScore(v)}`
 }
 
 // %B is a position-in-band ratio, not a signed score, so it gets its own banded
@@ -911,6 +930,7 @@ function cellColor(leaf: LeafColumn, v: number): string {
             >
               <span v-if="row.scores[l.key] !== undefined" :class="cellColor(l, row.scores[l.key])" class="font-medium">
                 {{ formatScore(displayScore(l, row.scores[l.key])) }}
+                <span v-if="secondaryText(l, row)" class="text-xs font-normal text-gray-400">{{ secondaryText(l, row) }}</span>
               </span>
               <span v-else-if="loadingKeys.includes(l.key)" class="text-gray-300">…</span>
               <span v-else class="text-gray-300">—</span>

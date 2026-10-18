@@ -34,6 +34,7 @@ import {
   displayScreenScore,
   effectiveScreenParams,
   screenColumnLabel,
+  screenSecondaryValue,
 } from "../utils/screenScore"
 import { listInstruments, listInstrumentPage } from "../api/instruments"
 import { getSectorBoards } from "../api/sectorSync"
@@ -263,6 +264,8 @@ interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
+  // Per-leaf hit snapshots (e.g. dual_slope_gate's 滤-window score rides here).
+  snapshots: Record<string, Record<string, unknown>>
   // Latest quote, only populated when listing without screening conditions.
   changePct?: number | null
   price?: number | null
@@ -504,7 +507,7 @@ async function run() {
       } else {
         instruments = await listInstruments(market.value)
       }
-      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {} }))
+      rows.value = instruments.map((i) => ({ code: i.code, name: i.name, scores: {}, snapshots: {} }))
       // Enrich with the latest 涨跌幅/价格 snapshot when the toggle is on
       // (best-effort; chunked so a large universe doesn't blow the query string).
       if (liveQuotes.value) await loadQuotes(rows, market.value)
@@ -549,14 +552,18 @@ async function run() {
   }
   loadingKeys.value = allLeaves.map((l) => l.key)
 
-  function mergeScores(leaf: LeafColumn, results: { code: string; name: string; score: number }[]) {
+  function mergeScores(
+    leaf: LeafColumn,
+    results: { code: string; name: string; score: number; snapshot: Record<string, unknown> }[],
+  ) {
     for (const r of results) {
       let row = byCode.get(r.code)
       if (!row) {
-        row = { code: r.code, name: r.name, scores: {} }
+        row = { code: r.code, name: r.name, scores: {}, snapshots: {} }
         byCode.set(r.code, row)
       }
       row.scores[leaf.key] = r.score
+      row.snapshots[leaf.key] = r.snapshot
     }
     rows.value = [...byCode.values()]
   }
@@ -710,6 +717,13 @@ function scoreColor(v: number): string {
 
 function displayScore(leaf: LeafColumn, score: number): number {
   return displayScreenScore(leaf.screener, leaf.params, score)
+}
+
+// dual_slope_gate cells append the secondary (filter) window's score from the
+// hit snapshot, so one column carries both window values ("主值 / 滤值").
+function secondaryText(leaf: LeafColumn, row: ScoreRow): string {
+  const v = screenSecondaryValue(leaf.screener, leaf.params, row.snapshots[leaf.key])
+  return v === undefined ? "" : ` / ${formatScore(v)}`
 }
 
 // %B is a position-in-band ratio, not a signed score, so it gets its own banded
@@ -942,6 +956,7 @@ function formatMomentum(v: number | null): string {
               <td class="px-2 py-2 text-center text-gray-900 sm:px-4 sm:text-left" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="cellColor(leaf, row.scores[leaf.key])" class="font-medium">
                   {{ formatScore(displayScore(leaf, row.scores[leaf.key])) }}
+                  <span v-if="secondaryText(leaf, row)" class="text-xs font-normal text-gray-400">{{ secondaryText(leaf, row) }}</span>
                 </span>
                 <span v-else-if="loadingKeys.includes(leaf.key)" class="text-gray-300">…</span>
                 <span v-else class="text-gray-300">—</span>

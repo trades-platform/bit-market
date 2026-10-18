@@ -36,6 +36,7 @@ import {
   displayScreenScore,
   effectiveScreenParams,
   screenColumnLabel,
+  screenSecondaryValue,
 } from "../utils/screenScore"
 import { useScreenPresets } from "../composables/useScreenPresets"
 import { useScreenPresetActions } from "../composables/useScreenPresetActions"
@@ -136,6 +137,8 @@ interface ScoreRow {
   code: string
   name: string
   scores: Record<string, number>
+  // Per-leaf hit snapshots (e.g. dual_slope_gate's 滤-window score rides here).
+  snapshots: Record<string, Record<string, unknown>>
 }
 interface LeafColumn {
   key: string
@@ -255,6 +258,13 @@ function displayScore(leaf: LeafColumn, score: number): number {
   return displayScreenScore(leaf.screener, leaf.params, score)
 }
 
+// dual_slope_gate cells append the secondary (filter) window's score from the
+// hit snapshot, so one column carries both window values ("主值 / 滤值").
+function secondaryText(leaf: LeafColumn, row: ScoreRow): string {
+  const v = screenSecondaryValue(leaf.screener, leaf.params, row.snapshots[leaf.key])
+  return v === undefined ? "" : ` / ${formatScore(v)}`
+}
+
 const canRun = computed(
   () =>
     boardCodes.value.length > 0 &&
@@ -273,7 +283,7 @@ async function run() {
 
   // No conditions: just list all boards without screening.
   if (conditions.value.length === 0) {
-    rows.value = boards.value.map((b) => ({ code: b.code, name: b.name, scores: {} }))
+    rows.value = boards.value.map((b) => ({ code: b.code, name: b.name, scores: {}, snapshots: {} }))
     columnGroups.value = []
     hasRun.value = true
     showDialog.value = false
@@ -338,7 +348,10 @@ async function run() {
 
   // Per-leaf outcomes; the visible rows are the AND of every completed leaf,
   // with skipped codes excused (see andFilterLeafHits).
-  const outcomes = new Map<string, LeafOutcome<{ name: string; score: number }>>()
+  const outcomes = new Map<
+    string,
+    LeafOutcome<{ name: string; score: number; snapshot: Record<string, unknown> }>
+  >()
 
   function rebuild() {
     rows.value = andFilterLeafHits(
@@ -346,12 +359,14 @@ async function run() {
       outcomes,
     ).map(({ code, hits }) => {
       const scores: Record<string, number> = {}
+      const snapshots: Record<string, Record<string, unknown>> = {}
       let name = code
       for (const [key, hit] of Object.entries(hits)) {
         scores[key] = hit.score
+        snapshots[key] = hit.snapshot
         name = hit.name
       }
-      return { code, name, scores }
+      return { code, name, scores, snapshots }
     })
   }
 
@@ -387,8 +402,12 @@ async function run() {
               const leaf = groupLeaves.find((l) => l.key === item.key)
               if (!leaf) continue
               if (item.run) {
-                const m = new Map<string, { name: string; score: number }>()
-                for (const r of item.run.results) m.set(r.code, { name: r.name, score: r.score })
+                const m = new Map<
+                  string,
+                  { name: string; score: number; snapshot: Record<string, unknown> }
+                >()
+                for (const r of item.run.results)
+                  m.set(r.code, { name: r.name, score: r.score, snapshot: r.snapshot })
                 outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
               } else if (item.error) {
                 error.value = error.value || item.error || "部分条件筛选失败"
@@ -825,7 +844,7 @@ watch(category, (cat) => loadBoards(cat))
                 </div>
               </td>
               <td v-for="leaf in leafColumns" :key="leaf.key" class="px-2 py-2 text-center sm:px-4" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
-                <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(displayScore(leaf, row.scores[leaf.key]))" class="font-medium">{{ formatScore(displayScore(leaf, row.scores[leaf.key])) }}</span>
+                <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(displayScore(leaf, row.scores[leaf.key]))" class="font-medium">{{ formatScore(displayScore(leaf, row.scores[leaf.key])) }}<span v-if="secondaryText(leaf, row)" class="text-xs font-normal text-gray-400">{{ secondaryText(leaf, row) }}</span></span>
                 <span v-else-if="loadingKeys.includes(leaf.key)" class="text-gray-300">…</span>
                 <span v-else class="text-gray-300">—</span>
               </td>
