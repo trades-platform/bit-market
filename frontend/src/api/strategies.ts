@@ -21,6 +21,9 @@ export interface PoolEntry {
 /** A pool entry with its display name (`null` when none is known); names are never stored. */
 export interface PoolEntryName extends PoolEntry {
   name: string | null
+  /** `unavailable`: the lookup was busy/timed out/failed (ask again later), unlike `not_found`;
+   *  `invalid`: the code itself is blank or too long. Absent from older servers. */
+  status?: "ok" | "not_found" | "unavailable" | "invalid"
 }
 
 export interface StrategyTriggerParams {
@@ -396,8 +399,8 @@ export function strategyErrorMessage(err: unknown, fallback = "请求失败"): s
 }
 
 /**
- * Display names for list-pool entries, in request order: catalog name, else a preset label, else the
- * quote chain (bounded server-side). At most 200 entries per call.
+ * Display names for list-pool entries, in request order: the caller's own catalog name, else a
+ * preset label, else the quote chain (bounded server-side). At most 200 entries per call.
  */
 export async function resolvePoolNames(entries: PoolEntry[], signal?: AbortSignal): Promise<PoolEntryName[]> {
   const { data } = await client.post<{ entries: PoolEntryName[] }>(

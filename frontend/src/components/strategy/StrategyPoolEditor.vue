@@ -3,8 +3,8 @@ import { computed, shallowRef, watch } from "vue"
 import { type Group, listGroupInstruments } from "../../api/groups"
 import type { InstrumentType } from "../../api/instruments"
 import type { PoolEntry, PoolKind } from "../../api/strategies"
-import { poolNameState, rememberName, usePoolNames } from "../../composables/usePoolNames"
-import { INSTRUMENT_TYPE_LABELS as TYPE_LABELS } from "../../utils/instrumentCode"
+import { poolNameState, poolNamesSession, rememberName, usePoolNames } from "../../composables/usePoolNames"
+import { MAX_POOL_CODE_LENGTH, INSTRUMENT_TYPE_LABELS as TYPE_LABELS } from "../../utils/instrumentCode"
 import GroupCombobox from "../scheduler/GroupCombobox.vue"
 import PoolCodeCombobox, { type PoolCandidate } from "./PoolCodeCombobox.vue"
 
@@ -42,7 +42,8 @@ watch(
   { immediate: true },
 )
 watch(
-  () => [model.value.kind, model.value.codes] as const,
+  // A new sign-in session starts with an empty cache: look the names up again.
+  () => [model.value.kind, model.value.codes, poolNamesSession()] as const,
   ([kind, codes]) => {
     if (kind === "list" && codes.length) void resolveNames(codes)
   },
@@ -55,7 +56,9 @@ function nameOf(entry: PoolEntry): { text: string; muted: boolean; title?: strin
   if (state?.status === "ok") return { text: state.name, muted: false }
   if (state?.status === "loading") return { text: "…", muted: true, title: "名称加载中" }
   if (state?.status === "missing") return { text: "未找到名称", muted: true }
-  return { text: "—", muted: true, title: state?.status === "error" ? "名称查询失败" : undefined }
+  if (state?.status === "unavailable") return { text: "—", muted: true, title: "名称暂时查询不到，重新打开编辑器时再试" }
+  if (state?.status === "invalid") return { text: "—", muted: true, title: "代码无效" }
+  return { text: "—", muted: true }
 }
 
 const ownGroupSelected = computed(() =>
@@ -91,6 +94,10 @@ function setGroup(id: number | ""): void {
 function addEntry(entry: PoolCandidate): boolean {
   const code = entry.code.trim()
   if (!code) return false
+  if (code.length > MAX_POOL_CODE_LENGTH) {
+    notice.value = `代码过长（最多 ${MAX_POOL_CODE_LENGTH} 位）`
+    return false
+  }
   if (codeSet.value.has(code)) {
     notice.value = `${code} 已在列表中`
     return false
