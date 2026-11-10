@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 import time as _time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -29,6 +30,7 @@ from app.models.instrument import Group, Instrument
 from app.services.market_routing import market_for
 from app.services.scheduler.universe import UniverseMember, resolve_universe
 from app.services.strategy.momentum import (
+    PRESETS,
     BookState,
     CostModel,
     Decision,
@@ -218,6 +220,13 @@ async def _resolve_entries(
 ) -> list[UniverseMember]:
     """``(type, code)`` entries in their order. A code missing from the catalog is kept — named by
     ``labels`` (preset pools) and routed from its type and code — so it is still fetched (D19)."""
+    return await _fill_missing_names(db, _check_identity(await _catalog_members(db, pool_codes, labels)))
+
+
+async def _catalog_members(
+    db: AsyncSession, pool_codes: list[tuple[str, str]], labels: Mapping[str, str]
+) -> list[UniverseMember]:
+    """``(type, code)`` entries as members named from the catalog, else ``labels``; read-only."""
     codes = [c for _, c in pool_codes]
     rows = (
         await db.execute(
@@ -229,7 +238,7 @@ async def _resolve_entries(
     for type_value, code in pool_codes:
         name, stored = found.get((type_value, code), ("", None))
         members.append(UniverseMember(type_value, code, name or labels.get(code, ""), market_for(type_value, code, stored)))
-    return await _fill_missing_names(db, _check_identity(members))
+    return members
 
 
 #: Quote-chain routing by pool-entry type — the market hint to pass (the same
@@ -305,6 +314,66 @@ async def _fill_missing_names(db: AsyncSession, members: list[UniverseMember]) -
     except Exception:
         logger.debug("strategy.pool_name_backfill_failed", exc_info=True)
         return members
+
+
+# --------------------------------------------------------------------------- editor name lookup
+
+#: Bounds for :func:`pool_entry_names`, which serves the strategy editor from the web process: at
+#: most this many entries per call, the quote fallback abandoned after this many seconds, and at
+#: most this many quote lookups in flight process-wide (each holds a default-executor thread).
+POOL_NAMES_MAX_ENTRIES = 200
+POOL_NAMES_QUOTE_TIMEOUT = 5.0
+_POOL_NAME_QUOTE_SLOTS = threading.BoundedSemaphore(2)
+
+
+def _quote_names_in_slot(unnamed: list[UniverseMember]) -> dict[str, str]:
+    try:
+        return _fetch_missing_names(unnamed)
+    finally:
+        _POOL_NAME_QUOTE_SLOTS.release()
+
+
+async def _bounded_quote_names(unnamed: list[UniverseMember]) -> dict[str, str]:
+    """:func:`_fetch_missing_names` off the event loop, bounded; ``{}`` on any failure.
+
+    The blocking quote call runs in the default executor. A slot is taken before submitting and
+    released by the worker itself when the call really ends, so a call abandoned on timeout still
+    counts against the cap until its thread finishes. With every slot busy the lookup is skipped
+    rather than queued. ``shield`` keeps the timeout from cancelling a still-queued call, which
+    would otherwise never run and never release its slot.
+    """
+    if not _POOL_NAME_QUOTE_SLOTS.acquire(blocking=False):
+        logger.info("strategy.pool_names_quote_busy", codes=len(unnamed))
+        return {}
+    future = asyncio.get_running_loop().run_in_executor(None, _quote_names_in_slot, unnamed)
+    try:
+        return await asyncio.wait_for(asyncio.shield(future), POOL_NAMES_QUOTE_TIMEOUT)
+    except TimeoutError:
+        logger.info("strategy.pool_names_quote_timeout", codes=len(unnamed))
+    except Exception:
+        logger.debug("strategy.pool_names_quote_failed", exc_info=True)
+    return {}
+
+
+def _preset_labels() -> dict[str, str]:
+    """code → label over every preset's default pool."""
+    return {e.code: e.label for preset in PRESETS.values() for e in preset.pool if e.label}
+
+
+async def pool_entry_names(db: AsyncSession, entries: list[tuple[str, str]]) -> list[tuple[str, str, str | None]]:
+    """``(type, code, name)`` per entry, in order; ``name`` is ``None`` when nothing is known.
+
+    For the editor, display only: the catalog name, else a preset label, else the quote chain
+    (bounded, see :func:`_bounded_quote_names`). Unlike a run (:func:`_fill_missing_names`) it never
+    writes the catalog and never raises over a name.
+    """
+    members = await _catalog_members(db, entries, _preset_labels())
+    unnamed: dict[str, UniverseMember] = {}
+    for m in members:
+        if not m.name and m.type in _NAME_QUOTE_ROUTES:
+            unnamed.setdefault(m.code, m)
+    fetched = await _bounded_quote_names(list(unnamed.values())) if unnamed else {}
+    return [(m.type, m.code, m.name or fetched.get(m.code) or None) for m in members]
 
 
 # --------------------------------------------------------------------------- market data

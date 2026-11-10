@@ -11,20 +11,20 @@ from datetime import date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import strategy as strategy_crud
 from app.crud.exceptions import ValidationError
-from app.models.instrument import Group
+from app.models.instrument import Group, InstrumentType
 from app.models.strategy import Strategy, StrategyRun
 from app.models.user import User
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.strategy.momentum import PRESETS
 from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, ROLE_LABELS, build_history_view
-from app.services.strategy.runtime import preset_pool_members
+from app.services.strategy.runtime import POOL_NAMES_MAX_ENTRIES, pool_entry_names, preset_pool_members
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
 
@@ -174,6 +174,27 @@ async def get_meta(db: Db, user: CurrentUser):
             "hit_fields": [{"name": f.key, "label": f.label, "template": f.template} for f in HIT_FIELDS],
         },
     }
+
+
+class PoolNameEntry(BaseModel):
+    type: InstrumentType
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+
+
+class PoolNamesRequest(BaseModel):
+    entries: list[PoolNameEntry] = Field(max_length=POOL_NAMES_MAX_ENTRIES)
+
+
+@router.post("/pool-names")
+async def pool_names(body: PoolNamesRequest, db: Db, user: CurrentUser):
+    """Display names for list-pool entries, for the editor (read-only; read scope suffices).
+
+    Catalog name, else a preset label, else the quote chain (bounded in size and time, off the
+    event loop); ``name`` is null when none is known. Never writes the catalog. A POST only because
+    the entries are a list of pairs.
+    """
+    rows = await pool_entry_names(db, [(e.type.value, e.code) for e in body.entries])
+    return {"entries": [{"type": t, "code": c, "name": n} for t, c, n in rows]}
 
 
 @router.get("")
