@@ -82,7 +82,7 @@ class FixedSignal:
     def role_names(self):
         return ("primary",)
 
-    def score(self, panel_bars):
+    def score(self, panel_bars, excluded=frozenset()):
         from app.services.strategy.momentum.signal import RoleFrames, SignalFrames
 
         raw = self._scores.reindex(panel_bars.close.index)[list(panel_bars.close.columns)].astype(float)

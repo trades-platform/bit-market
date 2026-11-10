@@ -42,6 +42,7 @@ def code_states(result: ReplayResult, day: DayState | int) -> tuple[CodeState, .
     submitted = {o.code: o for o in day.submitted}
     attempted = {o.code: o for o in day.attempted}
     out = []
+    shown = day.decision.scores
     for code in result.codes:
         shares = float(day.shares.get(code, 0.0))
         price = float(day.mark.get(code, math.nan))
@@ -53,7 +54,9 @@ def code_states(result: ReplayResult, day: DayState | int) -> tuple[CodeState, .
                 verdict={f.name: str(f.verdict.iloc[t][code]) for f in result.signal.roles},
                 eligible=bool(result.signal.eligible.iloc[t][code]),
                 ranked=code in day.decision.ranks,
-                score=float(result.signal.score.iloc[t][code]),
+                # The ranking score the selection used (a re-ranking rule's own, else the signal's).
+                score=float(shown[code]) if shown is not None and code in shown
+                else float(result.signal.score.iloc[t][code]),
                 rank=day.decision.ranks.get(code),
                 target=code in day.decision.members,
                 protected=code in day.decision.protected,

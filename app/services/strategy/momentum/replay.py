@@ -3,7 +3,9 @@
 Close mode mirrors ``run_event`` + ``ETFMomentumStrategy.on_bar`` with ``lag = 1``: each bar
 first fills the orders submitted on the previous bar (at this bar's close, or open), then
 decides on this bar's scores, submits target-weight orders only when the held set differs
-from the decision's intended set, and marks the portfolio at the forward-filled close.
+from the decision's intended set or the policy raises its rebalance ask, and marks the
+portfolio at the forward-filled close. Selection and policy layers may read the unfilled daily
+history up to the decision bar (:class:`~app.services.strategy.momentum.bars.MarketView`).
 
 Cutoff mode (an intraday ``HH:MM`` signal) decides and fills on the same bar: past days at
 their official close, today at the synthesized cutoff close (see ``bars.replace_today``).
@@ -26,6 +28,7 @@ import pandas as pd
 from app.services.strategy.momentum.bars import (
     PRICE_FIELDS,
     Bars,
+    MarketView,
     PreparedPanel,
     TodayBars,
     align,
@@ -36,7 +39,14 @@ from app.services.strategy.momentum.cutoff import validate_cutoff
 from app.services.strategy.momentum.errors import ConfigurationError, InsufficientHistoryError, SelectionError
 from app.services.strategy.momentum.hold import HoldContext, HoldRule, MinHold
 from app.services.strategy.momentum.paper import CostModel, Order, PaperBroker, Trade
-from app.services.strategy.momentum.policy import EqualWeight, PolicyContext, PositionPolicy, validate_weights
+from app.services.strategy.momentum.policy import (
+    EqualWeight,
+    PolicyContext,
+    PositionPolicy,
+    preload,
+    rebalance_ask,
+    validate_weights,
+)
 from app.services.strategy.momentum.selection import SelectionContext, SelectionRule, TopK, ranked
 from app.services.strategy.momentum.signal import Signal, SignalFrames
 
@@ -103,7 +113,9 @@ class MomentumConfig:
 
     @property
     def history(self) -> int:
-        return self.signal.history
+        """Bars of history before the start: the signal's window, raised to the selection's and the
+        policy's own lookback (the source's aligned warm-up, ``max(scorer history, policy preload)``)."""
+        return max(self.signal.history, preload(self.selection), preload(self.policy))
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,10 @@ class Decision:
     protected: frozenset[str]
     ranks: Mapping[str, int]
     ages: Mapping[str, int]
+    #: The policy's rebalance ask: trade although the held set equals the intended set.
+    rebalance: bool = field(default=False, compare=False)
+    #: The selection's own ranking scores when it re-ranks (``rank_scores``); None: the signal's.
+    scores: Mapping[str, float] | None = field(default=None, compare=False)
 
     @property
     def intended(self) -> frozenset[str]:
@@ -240,22 +256,35 @@ def _decide(
     previous: Decision | None,
     held: frozenset[str],
     ages: Mapping[str, int],
+    market: MarketView | None = None,
 ) -> Decision:
     order = ranked(scores)
     ranks = {s: r for r, s in enumerate(order, 1)}
     if not order:
         return Decision((), {}, frozenset(), ranks, dict(ages))
     prev_target = previous.members if previous is not None else ()
+    prev_weights = previous.weights if previous is not None else {}
+    # The hold rule sees the signal's ranks, as in the source (_allocate pins before the policy runs).
     protected = config.hold.protected(HoldContext(prev_target, held, ages, ranks, config.top_k))
+    rescore = getattr(config.selection, "rank_scores", None)
+    shown = None
+    if rescore is not None:
+        adjusted = rescore(scores, market)
+        if adjusted is not scores:
+            reordered = ranked(adjusted)
+            if set(reordered) != set(order):
+                raise SelectionError("rank_scores must keep exactly the codes with a finite score")
+            order, ranks, scores = reordered, {s: r for r, s in enumerate(reordered, 1)}, adjusted
+            shown = {str(c): float(v) for c, v in adjusted.items()}
     members = validate_selection(
-        config.selection.select(SelectionContext(order, protected, config.top_k, prev_target, scores)),
+        config.selection.select(SelectionContext(order, protected, config.top_k, prev_target, scores, market)),
         order,
         protected,
         config.top_k,
     )
-    raw_weights = config.policy.weights(PolicyContext(members, config.top_k, scores, protected))
-    weights = validate_weights(raw_weights, members, protected)
-    return Decision(members, weights, protected, ranks, dict(ages))
+    ctx = PolicyContext(members, config.top_k, scores, protected, prev_target, prev_weights, market)
+    weights = validate_weights(config.policy.weights(ctx), members, protected)
+    return Decision(members, weights, protected, ranks, dict(ages), rebalance_ask(config.policy, ctx, weights), shown)
 
 
 def replay(
@@ -339,6 +368,7 @@ def advance(
             f"续算需要 {anchor.date()} 之前至少 {config.history} 根日线, 实际 {p - w} 根"
         )
     trimmed = {f: t.iloc[w:].copy() for f, t in raw.items()}
+    observed = {f: t.iloc[w:] for f, t in raw.items()}
     seed_row = p - w
     for row, seeds in ((0, window_seed), (seed_row, book.carry)):
         for f in PRICE_FIELDS:
@@ -356,6 +386,7 @@ def advance(
         scoring=Bars(filled["open"], filled["high"], filled["low"], filled["close"]),
         raw=trimmed,
         first_dates={c: (v.index[0] if len(v := raw["close"][c].dropna()) else None) for c in codes},
+        observed=observed,
     )
     broker = PaperBroker.restore(
         codes, costs, capital, cash=book.cash, qty=dict(book.qty), cost_basis=dict(book.cost_basis),
@@ -399,7 +430,7 @@ def _simulate(
 ) -> ReplayResult:
     """The day loop shared by :func:`replay` and :func:`advance`."""
     codes = panel.codes
-    signal = config.signal.score(panel.scoring)
+    signal = config.signal.score(panel.scoring, excluded) if excluded else config.signal.score(panel.scoring)
     score_values = signal.score
     raw_close = panel.raw["close"].to_numpy(dtype=float)
     raw_open = panel.raw["open"].to_numpy(dtype=float)
@@ -408,6 +439,7 @@ def _simulate(
     carry_tables = {f: getattr(panel.scoring, f).to_numpy(dtype=float) for f in PRICE_FIELDS}
     exec_table = raw_open if (timing.mode == "close" and timing.fill_price == "open") else raw_close
     excluded_cols = [c for c in codes if c in excluded]
+    pool = tuple(c for c in codes if c not in excluded)
     days: list[DayState] = []
 
     def update_ages() -> tuple[frozenset[str], dict[str, int]]:
@@ -459,9 +491,9 @@ def _simulate(
         if excluded_cols:
             scores = scores.copy()
             scores[excluded_cols] = np.nan
-        decision = _decide(config, scores, previous, held, ages)
+        decision = _decide(config, scores, previous, held, ages, MarketView(panel, t, pool))
         submitted: list[Order] = []
-        if set(broker.held()) != set(decision.intended):
+        if set(broker.held()) != set(decision.intended) or decision.rebalance:
             submitted = broker.submit_target_weights(dict(decision.weights), t, date)
         if timing.mode == "cutoff" and broker.pending:
             fill(t)
