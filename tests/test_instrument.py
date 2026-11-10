@@ -421,3 +421,96 @@ def test_holding_cross_user_not_found():
         headers=auth_headers(OTHER),
     )
     assert resp.status_code == 404
+
+
+# --- /instruments/page: relevance ordering, type preference, literal LIKE -----
+
+
+async def _bulk_instruments(rows: list[tuple[str, str, str]], creds=USER) -> None:
+    """Insert ``(type, code, name)`` rows for *creds* in order (ids ascend with the list)."""
+    from app.core.database import async_session
+    from app.crud.user import get_user_by_username
+    from app.models.instrument import Instrument
+
+    async with async_session() as session:
+        user = await get_user_by_username(session, creds[0])
+        session.add_all(Instrument(user_id=user.id, type=t, code=c, name=n) for t, c, n in rows)
+        await session.commit()
+
+
+def _page(h, **params) -> dict:
+    resp = client.get("/api/v1/instruments/page", params=params, headers=h)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _codes(body: dict) -> list[str]:
+    return [item["code"] for item in body["items"]]
+
+
+# 60 A-shares that merely *contain* "510300" in their name come first (lowest ids), then one
+# per better rank: a name prefix, a code prefix and the exact code -- the best match last by id.
+_CONTAINS = [("cn_stock", f"6000{i:02d}", f"跟踪510300的股票{i}") for i in range(60)]
+_RANKED = [
+    ("cn_stock", "009999", "510300联接"),  # name prefix (2)
+    ("cn_stock", "5103001", "代码前缀"),  # code prefix (1)
+    ("etf", "510300", "沪深300ETF"),  # code equal (0)
+]
+
+
+async def test_relevance_puts_the_exact_code_first_before_the_page_is_cut():
+    await _bulk_instruments(_CONTAINS + _RANKED)
+    h = auth_headers()
+    default = _page(h, q="510300", page_size=8)
+    assert "510300" not in _codes(default), "by id, the exact code is cut off the short page"
+    ranked = _page(h, q="510300", page_size=8, sort="relevance")
+    assert _codes(ranked)[:3] == ["510300", "5103001", "009999"], "equal > code prefix > name prefix"
+    assert _codes(ranked)[3:] == [f"6000{i:02d}" for i in range(5)], "then the plain matches, by id"
+    assert ranked["total"] == default["total"] == 63
+    assert ranked["type_counts"] == default["type_counts"]
+    second = _page(h, q="510300", page_size=8, page=2, sort="relevance")
+    assert _codes(second) == [f"6000{i:02d}" for i in range(5, 13)], "pages continue the same order"
+
+
+async def test_relevance_is_case_insensitive():
+    await _bulk_instruments([("us_stock", "MSFTX", "x"), ("us_stock", "MSFT", "Microsoft")])
+    assert _codes(_page(auth_headers(), q="msft", sort="relevance"))[0] == "MSFT"
+
+
+async def test_prefer_type_orders_within_a_rank_but_filters_nothing():
+    stocks = [("cn_stock", f"51{i:04d}", f"股票{i}") for i in range(50)]  # code prefix "51"
+    etfs = [("etf", "510300", "沪深300ETF"), ("etf", "510500", "中证500ETF"), ("etf", "159951", "含51")]
+    await _bulk_instruments(stocks + etfs)
+    h = auth_headers()
+    etf_first = _page(h, q="51", page_size=8, sort="relevance", prefer_type="etf")
+    assert _codes(etf_first)[:2] == ["510300", "510500"], "the preferred type leads its rank"
+    assert _codes(etf_first)[2:] == [f"51{i:04d}" for i in range(6)], "then the rest of the rank, by id"
+    everything = _page(h, q="51", page_size=200, sort="relevance", prefer_type="etf")
+    assert _codes(everything)[-1] == "159951", "a lower rank stays below, preferred type or not"
+    assert everything["total"] == 53, "a preference, not a filter"
+    stock_first = _page(h, q="51", page_size=8, sort="relevance", prefer_type="cn_stock")
+    assert _codes(stock_first) == [f"51{i:04d}" for i in range(8)]
+
+
+async def test_default_order_is_unchanged_by_the_new_parameters():
+    await _bulk_instruments(_CONTAINS[:10] + _RANKED)
+    h = auth_headers()
+    by_id = _codes(_page(h, q="510300", page_size=200))
+    assert by_id == [c for _, c, _ in _CONTAINS[:10] + _RANKED], "no sort parameter: ids ascending"
+    assert _codes(_page(h, q="510300", page_size=200, sort="id")) == by_id
+    assert _codes(_page(h, page_size=200)) == by_id, "no query: ids ascending"
+    assert client.get("/api/v1/instruments/page?sort=bogus", headers=h).status_code == 422
+    assert client.get("/api/v1/instruments/page?prefer_type=bond", headers=h).status_code == 422
+
+
+async def test_like_wildcards_in_the_query_are_literal():
+    await _bulk_instruments(
+        [("etf", "510300", "沪深300ETF"), ("etf", "512_01", "下划线_基金"), ("etf", "513100", "纳指100%ETF"),
+         ("etf", "518880", "反斜杠\\黄金")]
+    )
+    h = auth_headers()
+    assert _codes(_page(h, q="_")) == ["512_01"], "_ matches an underscore, not any character"
+    assert _codes(_page(h, q="%")) == ["513100"], "% matches a percent sign, not everything"
+    assert _codes(_page(h, q="\\")) == ["518880"]
+    assert _codes(_page(h, q="300")) == ["510300"], "ordinary input matches as before"
+    assert _page(h, q="_", sort="relevance")["total"] == 1

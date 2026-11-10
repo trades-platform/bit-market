@@ -1,6 +1,7 @@
 from dataclasses import dataclass
+from typing import Literal
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +57,21 @@ async def list_instruments(
     return list(result.scalars().all())
 
 
+#: ``LIKE`` escape character for :func:`_like_literal`.
+_LIKE_ESCAPE = "\\"
+
+PageSort = Literal["id", "relevance"]
+
+
+def _like_literal(text: str) -> str:
+    """*text* with ``LIKE`` wildcards (``%``, ``_``) and the escape itself made literal."""
+    return (
+        text.replace(_LIKE_ESCAPE, _LIKE_ESCAPE * 2)
+        .replace("%", f"{_LIKE_ESCAPE}%")
+        .replace("_", f"{_LIKE_ESCAPE}_")
+    )
+
+
 async def list_instruments_page(
     session: AsyncSession,
     user_id: int,
@@ -65,7 +81,18 @@ async def list_instruments_page(
     group_filter: str = "all",
     page: int = 1,
     page_size: int = 100,
+    sort: PageSort = "id",
+    prefer_type: InstrumentType | None = None,
 ) -> InstrumentPage:
+    """One page of the user's instruments, filtered, with the total and per-type counts.
+
+    The query matches a substring of the code or the name, case-insensitively; ``%`` and ``_``
+    in it are literal. Rows are ordered by id unless ``sort="relevance"`` ranks a query's matches
+    first -- code equal, code prefix, name prefix, then any other match -- and ``prefer_type``
+    puts that type first within a rank (a preference, not a filter). The ordering applies before
+    the page is cut, so a short page still holds the best matches. ``total`` and ``type_counts``
+    do not depend on either.
+    """
     stmt = select(Instrument).where(Instrument.user_id == user_id)
     count_stmt = select(func.count(func.distinct(Instrument.id))).where(Instrument.user_id == user_id)
 
@@ -73,14 +100,31 @@ async def list_instruments_page(
         stmt = stmt.where(Instrument.type == type)
         count_stmt = count_stmt.where(Instrument.type == type)
 
+    order_by = []
     if query:
-        term = f"%{query.strip().lower()}%"
+        needle = query.strip().lower()
+        literal = _like_literal(needle)
+        code_lower = func.lower(Instrument.code)
+        name_lower = func.lower(Instrument.name)
+        term = f"%{literal}%"
         text_filter = or_(
-            func.lower(Instrument.code).like(term),
-            func.lower(Instrument.name).like(term),
+            code_lower.like(term, escape=_LIKE_ESCAPE),
+            name_lower.like(term, escape=_LIKE_ESCAPE),
         )
         stmt = stmt.where(text_filter)
         count_stmt = count_stmt.where(text_filter)
+        if sort == "relevance":
+            order_by.append(
+                case(
+                    (code_lower == needle, 0),
+                    (code_lower.like(f"{literal}%", escape=_LIKE_ESCAPE), 1),
+                    (name_lower.like(f"{literal}%", escape=_LIKE_ESCAPE), 2),
+                    else_=3,
+                )
+            )
+    if prefer_type is not None:
+        order_by.append(case((Instrument.type == prefer_type, 0), else_=1))
+    order_by.append(Instrument.id)
 
     if group_filter == "none":
         membership_exists = (
@@ -114,7 +158,7 @@ async def list_instruments_page(
     page = max(page, 1)
     page_size = max(page_size, 1)
     result = await session.execute(
-        stmt.order_by(Instrument.id).offset((page - 1) * page_size).limit(page_size)
+        stmt.order_by(*order_by).offset((page - 1) * page_size).limit(page_size)
     )
     items = list(result.scalars().all())
 

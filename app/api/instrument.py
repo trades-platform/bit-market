@@ -1,3 +1,5 @@
+from typing import Annotated, Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -137,6 +139,14 @@ async def list_instruments_page(
     group_filter: str = Query("all", pattern="^(all|none|\d+)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=200),
+    sort: Annotated[
+        Literal["id", "relevance"],
+        Query(description="id: by id (default); relevance: with q, best matches first"),
+    ] = "id",
+    prefer_type: Annotated[
+        InstrumentType | None,
+        Query(description="Within an ordering rank, rows of this type first (not a filter)"),
+    ] = None,
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> InstrumentPageResponse:
@@ -148,6 +158,8 @@ async def list_instruments_page(
         group_filter=group_filter,
         page=page,
         page_size=page_size,
+        sort=sort,
+        prefer_type=prefer_type,
     )
     return InstrumentPageResponse(
         items=page_result.items,
