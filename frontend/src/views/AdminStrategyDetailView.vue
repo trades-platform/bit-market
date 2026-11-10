@@ -80,6 +80,7 @@ const {
   replayLoading,
   replayError,
   replayEmpty,
+  replayComplete,
   runs,
   hasMoreRuns,
   runsLoading,
@@ -93,12 +94,10 @@ const {
 
 /**
  * The NAV before the window's first day: 1.0 (the initial capital) when the window holds the whole
- * stored history, which always starts at the strategy's first day; unknown for a cut window.
+ * stored history, which always starts at the strategy's first day; unknown for a cut window. Whether
+ * earlier days exist is known from the replay (it fetches one day more than the window).
  */
-const navBase = computed(() => {
-  const view = replay.value
-  return view && (days.value === null || view.dates.length < days.value) ? 1 : null
-})
+const navBase = computed(() => (replay.value && replayComplete.value ? 1 : null))
 
 /** The run table keeps its expanded rows: mounted on its first visit, then only hidden. */
 const runsMounted = shallowRef(false)

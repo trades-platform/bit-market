@@ -22,8 +22,10 @@ const calendarTab = defineModel<CalendarTab>("calendarTab", { required: true })
 const calendarMonth = defineModel<string | null>("calendarMonth", { required: true })
 
 const points = computed(() => navPoints(props.replay.dates, props.replay.nav))
-const drawdown = computed(() => maxDrawdown(points.value))
-const current = computed(() => currentDrawdown(points.value))
+// The initial capital is the first peak when the window starts at the strategy's first day, so a
+// first-day loss is a drawdown here as it is in the period returns.
+const drawdown = computed(() => maxDrawdown(points.value, props.base))
+const current = computed(() => currentDrawdown(points.value, props.base))
 const tradeDates = computed(() => props.replay.trades.map((t) => t.date))
 const dayPeriods = computed(() => periodReturns(points.value, "day", props.base, tradeDates.value))
 const monthPeriods = computed(() => periodReturns(points.value, "month", props.base, tradeDates.value))
@@ -38,7 +40,9 @@ const summary = computed(() =>
   ),
 )
 const baseNote = computed(() =>
-  props.base !== null ? "首期以初始资金（净值 1.0）为基准" : "窗口截断：首期以窗口首日净值为基准",
+  props.base !== null
+    ? "收益、年化与回撤以初始资金（净值 1.0）为基准"
+    : "窗口截断：收益、年化与回撤以窗口首日净值为基准",
 )
 
 function loss(depth: number): string {
@@ -64,7 +68,7 @@ function tone(value: number | null | undefined): string {
         <template v-if="drawdown && drawdown.depth > 0">
           <span class="font-medium text-green-600">{{ loss(drawdown.depth) }}</span>
           <span class="text-xs text-gray-600">
-            峰值 {{ drawdown.peak.date }}（{{ fmtNum(drawdown.peak.nav) }}） → 谷底 {{ drawdown.trough.date }}（{{ fmtNum(drawdown.trough.nav) }}）
+            峰值 {{ drawdown.peak.date ?? "初始资金" }}（{{ fmtNum(drawdown.peak.nav) }}） → 谷底 {{ drawdown.trough.date }}（{{ fmtNum(drawdown.trough.nav) }}）
           </span>
           <span class="text-xs text-gray-600">
             <template v-if="drawdown.recovery">恢复 {{ drawdown.recovery.date }}</template>
@@ -78,7 +82,7 @@ function tone(value: number | null | undefined): string {
         <span v-if="current" class="text-xs text-gray-600">
           当前回撤
           <span :class="current.depth > 0 ? 'font-medium text-green-600' : ''">{{ loss(current.depth) }}</span>
-          <template v-if="current.depth > 0">（距峰值 {{ current.peak.date }}）</template>
+          <template v-if="current.depth > 0">（距峰值 {{ current.peak.date ?? "初始资金" }}）</template>
         </span>
       </div>
 
@@ -116,7 +120,9 @@ function tone(value: number | null | undefined): string {
             </dd>
           </div>
         </dl>
-        <p class="text-xs text-gray-400">窗口内 · {{ baseNote }}；年化按 {{ TRADING_DAYS_PER_YEAR }} 个交易日/年复利折算</p>
+        <p class="text-xs text-gray-400">
+          窗口内 · {{ baseNote }}；年化 = (1 + 区间收益)^({{ TRADING_DAYS_PER_YEAR }} / 收益日数) − 1，按 {{ TRADING_DAYS_PER_YEAR }} 个交易日/年
+        </p>
       </section>
     </div>
 

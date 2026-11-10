@@ -2,21 +2,33 @@
 import { useTemplateRef, watch } from "vue"
 import {
   LineSeries,
+  LineStyle,
   createSeriesMarkers,
   type ISeriesApi,
+  type IPriceLine,
   type ISeriesMarkersPluginApi,
+  type LineData,
   type SeriesMarker,
   type Time,
+  type WhitespaceData,
 } from "lightweight-charts"
 import type { StrategyTrade } from "../../api/strategies"
 import { useLightweightChart } from "../../composables/useLightweightChart"
-import type { DrawdownStat } from "../../utils/navStats"
+import { type DrawdownStat, isValidNav } from "../../utils/navStats"
 
 // NAV line from the start date, with a marker on each trade day (buys below, sells above). Trade
 // markers carry no text: with daily rotation, per-trade labels overlap into noise; the day table and
 // run history name the codes. The window's maximum drawdown is drawn over its falling leg (peak →
-// trough) in amber, with 峰值 / 谷底 / 恢复 markers.
-const props = defineProps<{ dates: string[]; nav: number[]; trades: StrategyTrade[]; drawdown: DrawdownStat | null }>()
+// trough) in amber, with 峰值 / 谷底 / 恢复 markers; a peak at the initial capital (before the first
+// day, so dateless) is a 初始资金 price line instead. A missing or invalid NAV (the statistics skip it
+// too) is a gap: a whitespace point keeps its date on the axis, and a trade marker there is dropped,
+// as it has no value to sit on.
+const props = defineProps<{
+  dates: string[]
+  nav: (number | null)[]
+  trades: StrategyTrade[]
+  drawdown: DrawdownStat | null
+}>()
 
 const DRAWDOWN_COLOR = "#d97706"
 
@@ -24,6 +36,7 @@ const host = useTemplateRef<HTMLDivElement>("host")
 let series: ISeriesApi<"Line"> | null = null
 let drawdownLine: ISeriesApi<"Line"> | null = null
 let markers: ISeriesMarkersPluginApi<Time> | null = null
+let basePeakLine: IPriceLine | null = null
 
 const { chart } = useLightweightChart(host, { rightPriceScale: { visible: true }, timeScale: { borderVisible: false } }, (c) => {
   const priceFormat = { type: "price", precision: 4, minMove: 0.0001 } as const
@@ -41,17 +54,29 @@ const { chart } = useLightweightChart(host, { rightPriceScale: { visible: true }
 
 function render(): void {
   if (!series || !markers || !drawdownLine) return
-  series.setData(props.dates.map((d, i) => ({ time: d as Time, value: props.nav[i] })))
+  const points = props.dates.map((d, i): LineData<Time> | WhitespaceData<Time> => {
+    const value = props.nav[i]
+    return isValidNav(value) ? { time: d as Time, value } : { time: d as Time }
+  })
+  series.setData(points)
+  const valid = new Set(props.dates.filter((_, i) => isValidNav(props.nav[i])))
+
   const dd = props.drawdown && props.drawdown.depth > 0 ? props.drawdown : null
-  const peakAt = dd ? props.dates.indexOf(dd.peak.date) : -1
+  // An initial-capital peak starts the leg at the first day.
+  const peakAt = dd ? (dd.peak.date === null ? 0 : props.dates.indexOf(dd.peak.date)) : -1
   const troughAt = dd ? props.dates.indexOf(dd.trough.date) : -1
   drawdownLine.setData(
-    peakAt >= 0 && troughAt >= peakAt
-      ? props.dates.slice(peakAt, troughAt + 1).map((d, k) => ({ time: d as Time, value: props.nav[peakAt + k] }))
-      : [],
+    peakAt >= 0 && troughAt >= peakAt ? points.slice(peakAt, troughAt + 1).filter((p): p is LineData<Time> => "value" in p) : [],
   )
+  if (basePeakLine) series.removePriceLine(basePeakLine)
+  basePeakLine =
+    dd && dd.peak.date === null
+      ? series.createPriceLine({ price: dd.peak.nav, color: DRAWDOWN_COLOR, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true, title: "初始资金" })
+      : null
+
   const byDay = new Map<string, { buy: boolean; sell: boolean }>()
   for (const t of props.trades) {
+    if (!valid.has(t.date)) continue
     const entry = byDay.get(t.date) ?? { buy: false, sell: false }
     entry[t.side === "sell" ? "sell" : "buy"] = true
     byDay.set(t.date, entry)
@@ -65,7 +90,8 @@ function render(): void {
       list.push({ time: day as Time, position: "belowBar", shape: "arrowUp", color: "#dc2626", size: 0.5 })
   }
   if (dd) {
-    list.push({ time: dd.peak.date as Time, position: "aboveBar", shape: "circle", color: DRAWDOWN_COLOR, size: 0.8, text: "峰值" })
+    if (dd.peak.date !== null)
+      list.push({ time: dd.peak.date as Time, position: "aboveBar", shape: "circle", color: DRAWDOWN_COLOR, size: 0.8, text: "峰值" })
     list.push({ time: dd.trough.date as Time, position: "belowBar", shape: "circle", color: DRAWDOWN_COLOR, size: 0.8, text: "谷底" })
     if (dd.recovery)
       list.push({ time: dd.recovery.date as Time, position: "aboveBar", shape: "circle", color: DRAWDOWN_COLOR, size: 0.8, text: "恢复" })

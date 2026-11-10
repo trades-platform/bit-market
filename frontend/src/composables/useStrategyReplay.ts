@@ -8,6 +8,7 @@ import {
   listStrategyRuns,
   strategyErrorMessage,
 } from "../api/strategies"
+import { windowReplay } from "../utils/replayWindow"
 
 const RUN_PAGE = 20
 
@@ -19,6 +20,9 @@ const RUN_PAGE = 20
  * failed replay clears the chart data instead of leaving the last one up. Run details are fetched
  * once per run and cached for the strategy's lifetime: a stored run never changes, so refreshing
  * the history keeps them (only failed fetches are forgotten, to be retried).
+ *
+ * A window fetches one day more than it shows, to learn whether earlier history exists
+ * (`replayComplete`): see `windowReplay`.
  */
 export function useStrategyReplay(strategyId: Ref<number | null>, days: Ref<number | null>) {
   const replay = shallowRef<ReplayView | null>(null)
@@ -26,6 +30,8 @@ export function useStrategyReplay(strategyId: Ref<number | null>, days: Ref<numb
   const replayError = shallowRef("")
   /** The strategy has no stored days yet (never run since creation or the last reset). */
   const replayEmpty = shallowRef(false)
+  /** The loaded view holds the whole stored history, which starts at the strategy's first day. */
+  const replayComplete = shallowRef(false)
   const runs = ref<StrategyRun[]>([])
   const nextBefore = shallowRef<number | null>(null)
   const runsLoading = shallowRef(false)
@@ -44,12 +50,16 @@ export function useStrategyReplay(strategyId: Ref<number | null>, days: Ref<numb
     replay.value = null
     replayError.value = ""
     replayEmpty.value = false
+    replayComplete.value = false
     if (id === null) return
     replayLoading.value = true
     try {
-      const view = await getStrategyHistory(id, days.value ?? undefined)
+      const limit = days.value
+      const view = await getStrategyHistory(id, limit === null ? undefined : limit + 1)
       if (generation === replayGeneration) {
-        replay.value = view
+        const windowed = view === null ? null : windowReplay(view, limit)
+        replay.value = windowed?.view ?? null
+        replayComplete.value = windowed?.complete ?? false
         replayEmpty.value = view === null
       }
     } catch (err) {
@@ -119,6 +129,7 @@ export function useStrategyReplay(strategyId: Ref<number | null>, days: Ref<numb
     replayLoading: computed(() => replayLoading.value),
     replayError: computed(() => replayError.value),
     replayEmpty: computed(() => replayEmpty.value),
+    replayComplete: computed(() => replayComplete.value),
     runs: computed(() => runs.value),
     hasMoreRuns: computed(() => nextBefore.value !== null),
     runsLoading: computed(() => runsLoading.value),
