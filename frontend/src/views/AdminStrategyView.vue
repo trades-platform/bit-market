@@ -1,26 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue"
-import { useRoute, useRouter } from "vue-router"
+import { onBeforeRouteUpdate } from "vue-router"
 import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
 import { type Group, listGroups } from "../api/groups"
 import { type Strategy, type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
-import StrategyDetail from "../components/strategy/StrategyDetail.vue"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyList from "../components/strategy/StrategyList.vue"
 import { useStrategies } from "../composables/useStrategies"
+import { legacyStrategyRedirect, strategyDetailRoute } from "../utils/strategyRoutes"
 
-const route = useRoute()
-const router = useRouter()
-
-const refreshKey = shallowRef(0)
-const highlight = ref<{ strategyId: number; runId: number } | null>(null)
+// The 策略 list; each strategy's detail is its own page (admin-strategy-detail), opened in a new tab.
 const { strategies, meta, loading, error, runNow, load, save, toggle, remove, requestRun, dismissRunNow } =
-  useStrategies({
-    onServed(strategyId, runId) {
-      highlight.value = { strategyId, runId }
-      refreshKey.value++
-    },
-  })
+  useStrategies()
+
+// The route's `beforeEnter` only sees entries: an in-page change to a legacy `?id=` URL is caught here.
+onBeforeRouteUpdate(legacyStrategyRedirect)
 
 const groups = ref<Group[]>([])
 const emailConfigs = ref<EmailConfig[]>([])
@@ -28,21 +22,7 @@ const dialog = shallowRef<{ initial: Strategy | null } | null>(null)
 const saving = shallowRef(false)
 const formError = shallowRef("")
 
-/** The selected strategy lives in `?id=` so it can be linked to (e.g. from an alert). */
-const selectedId = computed<number | null>(() => {
-  const raw = Number(route.query.id)
-  return Number.isInteger(raw) && raw > 0 ? raw : null
-})
-const selected = computed(() => strategies.value.find((s) => s.id === selectedId.value) ?? null)
-const missingSelection = computed(() => selectedId.value !== null && !loading.value && meta.value && !selected.value)
 const runNowNotices = computed(() => Object.values(runNow.value))
-const highlightRunId = computed(() =>
-  highlight.value && highlight.value.strategyId === selectedId.value ? highlight.value.runId : null,
-)
-
-function select(id: number | null): void {
-  void router.replace({ query: { ...route.query, id: id === null ? undefined : String(id) } })
-}
 
 function strategyName(id: number): string {
   return strategies.value.find((s) => s.id === id)?.name ?? `#${id}`
@@ -62,9 +42,8 @@ async function submit(definition: StrategyDefinition): Promise<void> {
   saving.value = true
   formError.value = ""
   try {
-    const row = await save(definition, dialog.value?.initial?.id)
+    await save(definition, dialog.value?.initial?.id)
     dialog.value = null
-    select(row.id)
   } catch (err) {
     formError.value = strategyErrorMessage(err, "保存失败")
   } finally {
@@ -74,12 +53,7 @@ async function submit(definition: StrategyDefinition): Promise<void> {
 
 async function confirmDelete(strategy: Strategy): Promise<void> {
   if (!window.confirm(`删除策略「${strategy.name}」及其全部运行记录？告警记录会保留。`)) return
-  if ((await remove(strategy)) && selectedId.value === strategy.id) select(null)
-}
-
-async function runStrategy(strategy: Strategy): Promise<void> {
-  select(strategy.id)
-  await requestRun(strategy)
+  await remove(strategy)
 }
 
 onMounted(async () => {
@@ -95,7 +69,7 @@ onMounted(async () => {
   <div class="space-y-6">
     <header>
       <p class="text-sm text-gray-500">
-        动量轮动策略：模拟盘持仓与订单由调度进程按计划计算并发送告警；“立即运行”在约 1 分钟内由调度进程执行（停用的策略也可手动运行）。
+        动量轮动策略：模拟盘持仓与订单由调度进程按计划计算并发送告警；“立即运行”在约 1 分钟内由调度进程执行（停用的策略也可手动运行）；“详细结果”在新标签页打开策略的净值、评分与运行记录。
       </p>
     </header>
 
@@ -114,6 +88,14 @@ onMounted(async () => {
       >
         <span class="font-medium">{{ strategyName(notice.strategyId) }}</span>
         <span>{{ notice.message }}</span>
+        <router-link
+          v-if="notice.phase !== 'failed'"
+          :to="strategyDetailRoute(notice.strategyId, { tab: 'runs', run: notice.runId })"
+          target="_blank"
+          class="text-xs underline"
+        >
+          查看详情
+        </router-link>
         <button type="button" class="ml-auto text-xs opacity-70 hover:opacity-100" @click="dismissRunNow(notice.strategyId)">关闭</button>
       </li>
     </ul>
@@ -122,24 +104,13 @@ onMounted(async () => {
     <template v-else-if="meta">
       <StrategyList
         :strategies="strategies"
-        :selected-id="selectedId"
         :presets="meta.presets"
         :run-now="runNow"
-        @select="select"
         @create="openCreate"
         @edit="openEdit"
-        @run="runStrategy"
+        @run="requestRun"
         @toggle="toggle"
         @delete="confirmDelete"
-      />
-      <p v-if="missingSelection" class="text-sm text-gray-500">策略 #{{ selectedId }} 不存在或已删除。</p>
-      <StrategyDetail
-        v-if="selected"
-        :key="selected.id"
-        :strategy="selected"
-        :meta="meta"
-        :highlight-run-id="highlightRunId"
-        :refresh-key="refreshKey"
       />
     </template>
 

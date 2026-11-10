@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router"
+import { legacyStrategyRedirect } from "../utils/strategyRoutes"
 
 const routes: RouteRecordRaw[] = [
   {
@@ -98,6 +99,14 @@ const routes: RouteRecordRaw[] = [
         name: "admin-strategies",
         component: () => import("../views/AdminStrategyView.vue"),
         meta: { title: "策略" },
+        // Backward-compatible redirect: `?id=N` used to select a strategy on this page.
+        beforeEnter: legacyStrategyRedirect,
+      },
+      {
+        path: "strategies/:id",
+        name: "admin-strategy-detail",
+        component: () => import("../views/AdminStrategyDetailView.vue"),
+        meta: { title: "策略详情" },
       },
       {
         path: "alerts",

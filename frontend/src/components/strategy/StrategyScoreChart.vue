@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useTemplateRef, watch } from "vue"
+import { computed, useTemplateRef, watch } from "vue"
 import {
   LineSeries,
   LineStyle,
@@ -21,9 +21,10 @@ import { codeColor } from "../../utils/strategyFormat"
 // faded gated-out points, target-day (●) and held-day (■) markers; clicking selects a day.
 const props = defineProps<{ replay: ReplayView; preset: StrategyPreset | null; selectedDate: string | null }>()
 const emit = defineEmits<{ "select-date": [date: string] }>()
+/** Codes hidden from the legend; a model so the page can keep it while the chart is unmounted. */
+const hidden = defineModel<Set<string>>("hidden", { default: () => new Set() })
 
 const host = useTemplateRef<HTMLDivElement>("host")
-const hidden = ref<Set<string>>(new Set())
 
 interface CodeSeries {
   lines: ISeriesApi<"Line">[]

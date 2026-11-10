@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue"
 import { AxiosError } from "axios"
+import type { RouteLocationRaw } from "vue-router"
 import {
   type Alert,
   type AlertTarget,
@@ -24,6 +25,7 @@ import KlineModal from "../components/chart/KlineModal.vue"
 import { ALL_INTERVALS } from "../components/chart/intervals"
 import { formatLocalDateTime } from "../utils/datetime"
 import { futuresMarket } from "../utils/futures"
+import { strategyDetailRoute } from "../utils/strategyRoutes"
 
 const alerts = ref<Alert[]>([])
 const loading = ref(false)
@@ -356,10 +358,10 @@ function notesOf(a: Alert): string[] {
   return Array.isArray(notes) ? notes.filter((n): n is string => typeof n === "string") : []
 }
 
-/** The 策略 tab link for a strategy alert whose strategy still exists, else null. */
-function strategyLink(a: Alert): string | null {
+/** The strategy detail page for a strategy alert whose strategy still exists, else null. */
+function strategyLink(a: Alert): RouteLocationRaw | null {
   const id = a.payload.strategy_id
-  return typeof id === "number" && strategyIds.value.has(id) ? `/admin/strategies?id=${id}` : null
+  return typeof id === "number" && strategyIds.value.has(id) ? strategyDetailRoute(id) : null
 }
 const wallItems = computed(() =>
   wallTargets.value.map((t) => ({

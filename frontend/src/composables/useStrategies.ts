@@ -35,7 +35,7 @@ function stampKey(value: string): string {
 }
 
 /**
- * Strategy list, metadata and CRUD for the 策略 tab, plus run-now tracking.
+ * Strategy list, metadata and CRUD for the 策略 pages, plus run-now tracking.
  *
  * Run-now is asynchronous: the API stores a request stamp and the scheduler process serves it within
  * about a minute. The tab polls the newest *manual* run until its `served_request_at` reaches the
@@ -197,6 +197,26 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
     }
   }
 
+  /**
+   * Follow a run request made elsewhere (the list page in another tab, an earlier visit) from the
+   * strategy's stored `run_requested_at`: the API clears it once a run served it, so a set stamp is
+   * still pending. Does nothing when this view already tracks the strategy.
+   */
+  function resumeRun(strategy: Strategy): void {
+    const requestedAt = strategy.run_requested_at
+    if (!requestedAt || generations.has(strategy.id) || runNow.value[strategy.id]) return
+    const generation = ++nextGeneration
+    generations.set(strategy.id, generation)
+    runNow.value[strategy.id] = {
+      strategyId: strategy.id,
+      requestedAt,
+      phase: "waiting",
+      runId: null,
+      message: "已请求运行，等待调度进程…",
+    }
+    void poll(strategy.id, generation, requestedAt, Date.now())
+  }
+
   function dismissRunNow(strategyId: number): void {
     stopTracking(strategyId)
     const next = { ...runNow.value }
@@ -223,6 +243,7 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
     toggle,
     remove,
     requestRun,
+    resumeRun,
     dismissRunNow,
   }
 }
