@@ -4,7 +4,7 @@ import { type PeriodStat, weekdayGrid } from "../../utils/navStats"
 import { fmtWeight } from "../../utils/strategyFormat"
 
 // The window's return calendar (after quant-live's 收益日历): 日收益 (one month's trading days,
-// Monday–Friday), 月收益 (a year's twelve months, 3 × 4) and 年收益 (one row per year). A month
+// Monday–Friday), 月收益 (a year's twelve months, 3 × 4) and 年收益 (the window's years, 3 a row). A month
 // drills down to its days, a year to its months; ‹ › page by month or by year with the tab, within
 // the window. The tab and the month are models owned by the page, so tab switches keep them.
 export type CalendarTab = "daily" | "monthly" | "yearly"
@@ -216,19 +216,21 @@ function shade(stat: PeriodStat | null | undefined): string {
       </div>
 
       <div v-else data-cal="yearly" class="mt-3">
-        <div class="flex flex-col gap-1">
+        <!-- Only years with data, newest top-left, filled row by row; a short last row stays left. -->
+        <div class="grid grid-cols-3 gap-1">
           <div
             v-for="y in yearRows"
             :key="y.period"
             role="button"
             tabindex="0"
-            class="flex cursor-pointer items-center gap-3 rounded border border-gray-200 bg-gray-50 px-3 py-2.5 text-sm hover:border-gray-300 focus-visible:border-blue-500 focus-visible:outline-none"
+            class="min-h-14 cursor-pointer rounded px-1 py-1.5 text-center hover:ring-1 hover:ring-gray-300 focus-visible:ring-1 focus-visible:ring-blue-500 focus-visible:outline-none"
+            :class="shade(y)"
             :title="`查看 ${y.period} 年月收益`"
             @click="openYear(y.period)"
             @keydown.enter.space.prevent="openYear(y.period)"
           >
-            <span class="w-12 font-bold text-gray-800">{{ y.period }}</span>
-            <b class="ml-auto tabular-nums" :class="tone(y.return)">{{ signed(y.return) }}</b>
+            <div class="text-xs font-semibold">{{ y.period }}</div>
+            <div class="mt-0.5 text-[13px] font-bold tabular-nums">{{ signed(y.return) }}</div>
           </div>
         </div>
         <p class="mt-3 text-center text-sm text-gray-500" data-cal-foot>
