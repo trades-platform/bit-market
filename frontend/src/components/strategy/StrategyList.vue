@@ -1,52 +1,24 @@
 <script setup lang="ts">
 import type { Strategy, StrategyPreset } from "../../api/strategies"
 import type { RunNowState } from "../../composables/useStrategies"
-import {
-  RUN_STATUS_LABELS,
-  fmtNum,
-  presetLabel,
-  signalTimeLabel,
-} from "../../utils/strategyFormat"
+import { lastRunClass, lastRunText, poolText, presetLabel, signalTimeLabel } from "../../utils/strategyFormat"
+import { strategyDetailRoute } from "../../utils/strategyRoutes"
 
-// The strategy table: one row per strategy with its last run; every action is emitted.
+// The strategy table: one row per strategy with its last run; every action is emitted. The detail
+// opens in its own browser tab (a real link, so middle-click and 在新标签页中打开 work too).
 const props = defineProps<{
   strategies: Strategy[]
-  selectedId: number | null
   presets: StrategyPreset[]
   runNow: Record<number, RunNowState>
 }>()
 
 const emit = defineEmits<{
-  select: [id: number]
   create: []
   edit: [strategy: Strategy]
   run: [strategy: Strategy]
   toggle: [strategy: Strategy]
   delete: [strategy: Strategy]
 }>()
-
-function poolText(s: Strategy): string {
-  if (s.pool_kind === "preset") return `预设池 ${props.presets.find((p) => p.key === s.preset)?.pool.length ?? "?"} 只`
-  if (s.pool_kind === "list") return `列表 ${s.pool_codes.length} 只`
-  if (s.group_missing) return "分组已删除"
-  return `分组 ${s.group_name ?? `#${s.group_id}`}${s.group_owned ? "" : "（非本人分组）"}`
-}
-
-function lastRunText(s: Strategy): string {
-  const run = s.last_run
-  if (!run) return "未运行"
-  const parts = [RUN_STATUS_LABELS[run.status] ?? run.status]
-  if (run.as_of) parts.push(run.as_of)
-  if (run.nav !== null) parts.push(`净值 ${fmtNum(run.nav)}`)
-  return parts.join(" · ")
-}
-
-function lastRunClass(s: Strategy): string {
-  const status = s.last_run?.status
-  if (status === "error") return "text-red-600"
-  if (status === "skipped") return "text-amber-600"
-  return "text-gray-600"
-}
 
 function waiting(s: Strategy): boolean {
   return props.runNow[s.id]?.phase === "waiting"
@@ -82,16 +54,14 @@ function waiting(s: Strategy): boolean {
           </tr>
         </thead>
         <tbody>
-          <tr
-            v-for="s in strategies"
-            :key="s.id"
-            class="cursor-pointer border-t border-gray-100 hover:bg-blue-50/40"
-            :class="s.id === selectedId ? 'bg-blue-50' : ''"
-            @click="emit('select', s.id)"
-          >
-            <td class="px-3 py-2 font-medium text-gray-900">{{ s.name }}</td>
+          <tr v-for="s in strategies" :key="s.id" class="border-t border-gray-100 hover:bg-blue-50/40">
+            <td class="px-3 py-2 font-medium">
+              <router-link :to="strategyDetailRoute(s.id)" target="_blank" class="text-gray-900 no-underline hover:text-blue-700 hover:underline">
+                {{ s.name }}
+              </router-link>
+            </td>
             <td class="px-3 py-2 text-gray-600">{{ presetLabel(presets, s.preset) }}</td>
-            <td class="px-3 py-2" :class="s.group_missing ? 'text-red-600' : 'text-gray-600'">{{ poolText(s) }}</td>
+            <td class="px-3 py-2" :class="s.group_missing ? 'text-red-600' : 'text-gray-600'">{{ poolText(s, presets) }}</td>
             <td class="px-3 py-2 text-gray-600">{{ s.start_date }}</td>
             <td class="px-3 py-2 text-gray-600">{{ signalTimeLabel(s.signal_time) }}</td>
             <td class="px-3 py-2" :class="lastRunClass(s)">{{ lastRunText(s) }}</td>
@@ -104,8 +74,15 @@ function waiting(s: Strategy): boolean {
                 {{ s.enabled ? "启用" : "停用" }}
               </span>
             </td>
-            <td class="px-3 py-2" @click.stop>
+            <td class="px-3 py-2">
               <div class="flex flex-wrap gap-1">
+                <router-link
+                  :to="strategyDetailRoute(s.id)"
+                  target="_blank"
+                  class="rounded border border-gray-300 px-2 py-0.5 text-xs text-gray-700 no-underline hover:bg-gray-50"
+                >
+                  详细结果
+                </router-link>
                 <button
                   type="button"
                   class="rounded border border-blue-300 px-2 py-0.5 text-xs text-blue-600 disabled:opacity-50"

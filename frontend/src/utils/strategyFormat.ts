@@ -1,6 +1,6 @@
 /** Display helpers shared by the 策略 tab components. */
 
-import type { AlertStatus, RunStatus, StrategyPreset } from "../api/strategies"
+import type { AlertStatus, RunStatus, Strategy, StrategyPreset } from "../api/strategies"
 
 export function fmtNum(value: number | null | undefined, digits = 4): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—"
@@ -59,6 +59,29 @@ export function signalTimeLabel(signalTime: string): string {
 
 export function presetLabel(presets: readonly StrategyPreset[] | undefined, key: string): string {
   return presets?.find((p) => p.key === key)?.label ?? key
+}
+
+export function poolText(s: Strategy, presets: readonly StrategyPreset[]): string {
+  if (s.pool_kind === "preset") return `预设池 ${presets.find((p) => p.key === s.preset)?.pool.length ?? "?"} 只`
+  if (s.pool_kind === "list") return `列表 ${s.pool_codes.length} 只`
+  if (s.group_missing) return "分组已删除"
+  return `分组 ${s.group_name ?? `#${s.group_id}`}${s.group_owned ? "" : "（非本人分组）"}`
+}
+
+export function lastRunText(s: Strategy): string {
+  const run = s.last_run
+  if (!run) return "未运行"
+  const parts = [RUN_STATUS_LABELS[run.status] ?? run.status]
+  if (run.as_of) parts.push(run.as_of)
+  if (run.nav !== null) parts.push(`净值 ${fmtNum(run.nav)}`)
+  return parts.join(" · ")
+}
+
+export function lastRunClass(s: Strategy): string {
+  const status = s.last_run?.status
+  if (status === "error") return "text-red-600"
+  if (status === "skipped") return "text-amber-600"
+  return "text-gray-600"
 }
 
 /** Distinct, readable colours for per-code chart lines. */

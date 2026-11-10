@@ -1,0 +1,308 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, shallowRef, watch } from "vue"
+import { useRoute } from "vue-router"
+import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
+import { type Group, listGroups } from "../api/groups"
+import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
+import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
+import StrategyNavChart from "../components/strategy/StrategyNavChart.vue"
+import StrategyPositions from "../components/strategy/StrategyPositions.vue"
+import StrategyRunTable from "../components/strategy/StrategyRunTable.vue"
+import StrategyScoresPanel from "../components/strategy/StrategyScoresPanel.vue"
+import { useStrategies } from "../composables/useStrategies"
+import { useStrategyReplay } from "../composables/useStrategyReplay"
+import {
+  lastRunClass,
+  lastRunText,
+  poolText,
+  presetLabel,
+  signalTimeLabel,
+} from "../utils/strategyFormat"
+import { STRATEGY_TABS, parseId, parseStrategyTab, strategyDetailRoute } from "../utils/strategyRoutes"
+
+// One strategy's detail page (opened from the list in its own browser tab): a header with the
+// strategy's settings and actions, then one sub-tab per view, the tab kept in `?tab=`.
+const WINDOWS = [
+  { value: null, label: "自起始日" },
+  { value: 250, label: "近 250 日" },
+  { value: 120, label: "近 120 日" },
+  { value: 60, label: "近 60 日" },
+]
+
+const route = useRoute()
+const strategyId = computed(() => parseId(route.params.id as string | string[] | undefined))
+const activeTab = computed(() => parseStrategyTab(route.query.tab))
+
+const refreshKey = shallowRef(0)
+const highlight = ref<{ strategyId: number; runId: number } | null>(null)
+const { strategies, meta, loading, error, runNow, load, refreshList, save, toggle, requestRun, resumeRun, dismissRunNow } =
+  useStrategies({
+    onServed(id, runId) {
+      highlight.value = { strategyId: id, runId }
+      refreshKey.value++
+    },
+  })
+
+const strategy = computed(() => strategies.value.find((s) => s.id === strategyId.value) ?? null)
+const missing = computed(() => !loading.value && meta.value !== null && !strategy.value)
+const preset = computed(() => meta.value?.presets.find((p) => p.key === strategy.value?.preset) ?? null)
+const notice = computed(() => (strategy.value ? runNow.value[strategy.value.id] ?? null : null))
+const waiting = computed(() => notice.value?.phase === "waiting")
+/** The run served by a run-now request here, else the one named by `?run=` (the list page's link). */
+const highlightRunId = computed(() =>
+  highlight.value && highlight.value.strategyId === strategyId.value ? highlight.value.runId : parseId(route.query.run),
+)
+const groupWarning = computed(() => {
+  const s = strategy.value
+  if (!s || s.pool_kind !== "group") return ""
+  if (s.group_missing) return "分组已删除：请编辑策略，改选本人分组或改用列表。"
+  if (!s.group_owned) return `分组「${s.group_name ?? s.group_id}」非本人分组：修改标的池需改选本人分组或改用列表。`
+  return ""
+})
+
+// Page-level view state, so switching tabs (which unmounts the charts) loses neither.
+const days = shallowRef<number | null>(null)
+const selectedDate = shallowRef<string | null>(null)
+const hiddenCodes = ref<Set<string>>(new Set())
+
+const replayId = computed(() => strategy.value?.id ?? null)
+const {
+  replay,
+  replayLoading,
+  replayError,
+  replayEmpty,
+  runs,
+  hasMoreRuns,
+  runsLoading,
+  runsError,
+  details,
+  detailErrors,
+  refresh,
+  loadMoreRuns,
+  loadDetail,
+} = useStrategyReplay(replayId, days)
+
+/** The run table keeps its expanded rows: mounted on its first visit, then only hidden. */
+const runsMounted = shallowRef(false)
+watch(activeTab, (tab) => (runsMounted.value ||= tab === "runs"), { immediate: true })
+
+watch(replayId, () => {
+  selectedDate.value = null
+  hiddenCodes.value = new Set()
+  highlight.value = null
+})
+watch(refreshKey, () => void refresh())
+// An edit (or a toggle) changes `updated_at`: reload the history, as an edit may have reset it.
+watch(
+  () => [strategy.value?.id, strategy.value?.updated_at] as const,
+  ([id, at], [prevId, prevAt]) => {
+    if (id !== undefined && id === prevId && at !== prevAt) void refresh()
+  },
+)
+// After the router's own title (it runs on every tab switch too).
+watch(
+  [() => strategy.value?.name, () => route.fullPath],
+  ([name]) => (document.title = name ? `${name} · 策略详情` : "策略详情"),
+)
+
+const groups = ref<Group[]>([])
+const emailConfigs = ref<EmailConfig[]>([])
+const editing = shallowRef(false)
+const saving = shallowRef(false)
+const formError = shallowRef("")
+
+function openEdit(): void {
+  formError.value = ""
+  editing.value = true
+}
+
+async function submit(definition: StrategyDefinition): Promise<void> {
+  if (!strategy.value) return
+  saving.value = true
+  formError.value = ""
+  try {
+    await save(definition, strategy.value.id)
+    editing.value = false
+  } catch (err) {
+    formError.value = strategyErrorMessage(err, "保存失败")
+  } finally {
+    saving.value = false
+  }
+}
+
+function reload(): void {
+  void refreshList()
+  void refresh()
+}
+
+async function start(): Promise<void> {
+  await load()
+  // A run requested elsewhere (e.g. 立即运行 on the list page) is followed here too.
+  if (strategy.value) resumeRun(strategy.value)
+}
+
+onMounted(async () => {
+  await start()
+  // Form sources; a failure only limits the form (no group picker / email configs).
+  const [g, e] = await Promise.allSettled([listGroups(), listEmailConfigs()])
+  if (g.status === "fulfilled") groups.value = g.value
+  if (e.status === "fulfilled") emailConfigs.value = e.value
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <router-link :to="{ name: 'admin-strategies' }" class="text-sm text-gray-500 no-underline hover:text-gray-800">← 策略列表</router-link>
+
+    <p v-if="error" class="rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
+
+    <p v-if="!meta && !error" class="text-sm text-gray-500">加载中…</p>
+    <button
+      v-else-if="!meta"
+      type="button"
+      class="rounded border border-gray-300 px-3 py-1 text-xs text-gray-700 disabled:opacity-50"
+      :disabled="loading"
+      @click="start"
+    >
+      重试
+    </button>
+    <section v-else-if="missing" class="rounded-lg border border-gray-200 px-4 py-6 text-sm text-gray-500">
+      策略 #{{ route.params.id }} 不存在或已删除。
+      <router-link :to="{ name: 'admin-strategies' }" class="ml-1 text-blue-600">返回策略列表</router-link>
+    </section>
+
+    <template v-else-if="strategy && meta">
+      <header class="space-y-2 rounded-lg border border-gray-200 p-4">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 class="text-lg font-medium text-gray-900">{{ strategy.name }}</h2>
+          <span
+            class="rounded px-2 py-0.5 text-xs"
+            :class="strategy.enabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'"
+          >
+            {{ strategy.enabled ? "启用" : "停用" }}
+          </span>
+          <div class="ml-auto flex flex-wrap gap-1">
+            <button
+              type="button"
+              class="rounded border border-blue-300 px-2 py-1 text-xs text-blue-600 disabled:opacity-50"
+              :disabled="waiting"
+              @click="requestRun(strategy)"
+            >
+              {{ waiting ? "等待中…" : "立即运行" }}
+            </button>
+            <button type="button" class="rounded border border-gray-300 px-2 py-1 text-xs text-gray-700" @click="openEdit">编辑</button>
+            <button type="button" class="rounded border border-gray-300 px-2 py-1 text-xs text-gray-700" @click="toggle(strategy)">
+              {{ strategy.enabled ? "停用" : "启用" }}
+            </button>
+            <button type="button" class="rounded border border-gray-300 px-2 py-1 text-xs text-gray-700" @click="reload">刷新</button>
+          </div>
+        </div>
+        <dl class="flex flex-wrap gap-x-6 gap-y-1 text-xs">
+          <div class="flex gap-1"><dt class="text-gray-400">预设</dt><dd class="text-gray-700">{{ presetLabel(meta.presets, strategy.preset) }}</dd></div>
+          <div class="flex gap-1">
+            <dt class="text-gray-400">标的池</dt>
+            <dd :class="strategy.group_missing ? 'text-red-600' : 'text-gray-700'">{{ poolText(strategy, meta.presets) }}</dd>
+          </div>
+          <div class="flex gap-1"><dt class="text-gray-400">信号</dt><dd class="text-gray-700">{{ signalTimeLabel(strategy.signal_time) }}</dd></div>
+          <div class="flex gap-1"><dt class="text-gray-400">起始日</dt><dd class="text-gray-700">{{ strategy.start_date }}</dd></div>
+          <div class="flex gap-1"><dt class="text-gray-400">告警</dt><dd class="text-gray-700">{{ strategy.alert_enabled ? "开" : "关" }}</dd></div>
+          <div class="flex gap-1"><dt class="text-gray-400">最近运行</dt><dd :class="lastRunClass(strategy)">{{ lastRunText(strategy) }}</dd></div>
+        </dl>
+      </header>
+
+      <p
+        v-if="notice"
+        class="flex items-center gap-2 rounded px-3 py-2 text-sm"
+        :class="{
+          'bg-blue-50 text-blue-800': notice.phase === 'waiting',
+          'bg-green-50 text-green-800': notice.phase === 'served',
+          'bg-amber-50 text-amber-800': notice.phase === 'gave-up',
+          'bg-red-50 text-red-700': notice.phase === 'failed',
+        }"
+      >
+        <span>{{ notice.message }}</span>
+        <router-link
+          v-if="notice.phase === 'served' && activeTab !== 'runs'"
+          :to="strategyDetailRoute(strategy.id, { tab: 'runs', run: notice.runId })"
+          replace
+          class="text-xs underline"
+        >
+          查看运行记录
+        </router-link>
+        <button type="button" class="ml-auto text-xs opacity-70 hover:opacity-100" @click="dismissRunNow(strategy.id)">关闭</button>
+      </p>
+      <p v-if="groupWarning" class="rounded bg-amber-50 px-3 py-2 text-sm text-amber-800">{{ groupWarning }}</p>
+
+      <nav class="flex flex-wrap items-end gap-1 border-b border-gray-200" aria-label="策略详情">
+        <router-link
+          v-for="tab in STRATEGY_TABS"
+          :key="tab.key"
+          :to="{ query: { ...route.query, tab: tab.key } }"
+          replace
+          :aria-current="activeTab === tab.key ? 'page' : undefined"
+          :class="[
+            '-mb-px border-b-2 px-4 py-2 text-sm no-underline transition-colors',
+            activeTab === tab.key
+              ? 'border-blue-600 font-medium text-blue-700'
+              : 'border-transparent text-gray-600 hover:text-gray-900',
+          ]"
+        >
+          {{ tab.label }}
+        </router-link>
+        <label v-if="activeTab === 'nav' || activeTab === 'scores'" class="mb-1.5 ml-auto flex items-center gap-1 text-xs text-gray-500">
+          区间
+          <select v-model="days" class="rounded border border-gray-300 px-2 py-1 text-xs">
+            <option v-for="w in WINDOWS" :key="String(w.value)" :value="w.value">{{ w.label }}</option>
+          </select>
+        </label>
+      </nav>
+
+      <div v-if="activeTab !== 'runs'" class="space-y-4">
+        <p v-if="replayError" class="rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ replayError }}</p>
+        <p v-else-if="replayLoading" class="text-sm text-gray-500">加载每日状态…</p>
+        <p v-else-if="replayEmpty" class="rounded bg-blue-50 px-3 py-2 text-sm text-blue-800">
+          尚无已保存的每日状态：首次运行会从起始日回放并保存每一天，之后每次运行只计算新的交易日。
+          修改预设、标的池、费用、资金、起始日、成交价或信号时间会清空状态并在下次运行时重新回放。
+        </p>
+
+        <template v-if="replay">
+          <StrategyNavChart v-if="activeTab === 'nav'" :dates="replay.dates" :nav="replay.nav" :trades="replay.trades" />
+          <StrategyScoresPanel
+            v-else-if="activeTab === 'scores'"
+            v-model:selected-date="selectedDate"
+            v-model:hidden="hiddenCodes"
+            :replay="replay"
+            :preset="preset"
+          />
+          <StrategyPositions v-else-if="activeTab === 'positions'" :view="replay" />
+        </template>
+      </div>
+
+      <div v-if="runsMounted" v-show="activeTab === 'runs'">
+        <p v-if="runsError" class="mb-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">{{ runsError }}</p>
+        <StrategyRunTable
+          :runs="runs"
+          :details="details"
+          :detail-errors="detailErrors"
+          :has-more="hasMoreRuns"
+          :loading="runsLoading"
+          :highlight-run-id="highlightRunId"
+          @load-more="loadMoreRuns"
+          @expand="loadDetail"
+        />
+      </div>
+    </template>
+
+    <StrategyFormDialog
+      v-if="editing && meta && strategy"
+      :meta="meta"
+      :groups="groups"
+      :email-configs="emailConfigs"
+      :initial="strategy"
+      :saving="saving"
+      :server-error="formError"
+      @save="submit"
+      @close="editing = false"
+    />
+  </div>
+</template>
