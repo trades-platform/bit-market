@@ -175,7 +175,12 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   `positions`, opened in a new tab; the legacy `?id=N` redirects there; the 净值曲线 tab's
   drawdown and its return calendar (after quant-live's: 日收益 Monday–Friday grid / 月收益 3×4 /
   年收益 rows, drilling down) are computed in the browser from the stored history within the
-  selected window, `frontend/src/utils/navStats.ts`; `frontend/src/components/strategy/`). Strategies never
+  selected window, `frontend/src/utils/navStats.ts`. A window fetches one day more than it shows to
+  learn whether earlier days exist (`utils/replayWindow.ts`): only a window holding the whole history
+  is measured from the initial capital (NAV 1.0, also the first drawdown peak); a cut window starts
+  at its first NAV. Annualised at 252 days/year, the source backtest's performance convention
+  (`(1+R)^(252/N)-1`, N daily returns); the scorers' `annual: 250` is a slope scale, not that.
+  `frontend/src/components/strategy/`). Strategies never
   appear in `scheduled_jobs`, `/scheduled-jobs/meta` or the 定时任务 tab.
 - **Pure core** `app/services/strategy/momentum/` (port of the source
   `etf_momentum` engine; parity fixtures in `tests/fixtures/momentum/`): scorers →

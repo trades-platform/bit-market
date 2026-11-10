@@ -12,8 +12,17 @@
  * cutoff-mode day committed at the cutoff) is a stored day like any other and is counted.
  */
 
-/** Bars per year, the project's annualisation base (the momentum scorers' `annual: 250`). */
-export const TRADING_DAYS_PER_YEAR = 250
+/**
+ * Bars per year for annualising returns: 252, the source backtest's performance convention
+ * (quant-strategies `backtest/data/freq.py` periods_per_year, `backtest/report/metrics.py`
+ * annual_return = (1 + R) ** (252 / N) - 1 over N daily returns). The momentum scorers' `annual: 250`
+ * only scales slope scores and is not a performance convention.
+ *
+ * The base differs on purpose: the source starts at its first actual NAV, while a window holding the
+ * whole history here starts at the initial capital (NAV 1.0), so the first day (and its fees) is one
+ * of the N returns. A cut window starts at its first NAV, exactly as the source does.
+ */
+export const TRADING_DAYS_PER_YEAR = 252
 
 export interface NavPoint {
   date: string
@@ -38,14 +47,20 @@ export interface PeriodStat {
   trades: number
 }
 
+/** A drawdown peak: a stored day, or the initial capital (`date` null) before the first one. */
+export interface PeakPoint {
+  date: string | null
+  nav: number
+}
+
 export interface DrawdownStat {
   /** Fall from the peak to the trough as a fraction (0..1); 0 when the NAV never fell below a high. */
   depth: number
-  peak: NavPoint
+  peak: PeakPoint
   trough: NavPoint
   /** The first day back at or above the peak's NAV, null when not recovered by the series' end. */
   recovery: NavPoint | null
-  /** Trading days (bars) from the peak to the trough. */
+  /** Trading days (bars) from the peak to the trough; the initial capital sits one bar before day 1. */
   declineBars: number
   /** Trading days from the peak to the recovery, or to the last bar when not recovered. */
   durationBars: number
@@ -53,7 +68,7 @@ export interface DrawdownStat {
 
 export interface CurrentDrawdown {
   depth: number
-  peak: NavPoint
+  peak: PeakPoint
 }
 
 export interface ReturnSummary {
@@ -72,7 +87,8 @@ export interface ReturnSummary {
   worst: PeriodStat | null
 }
 
-function isValidNav(value: unknown): value is number {
+/** A usable NAV: finite and positive. Anything else is skipped by the statistics and the chart. */
+export function isValidNav(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
 }
 
@@ -144,21 +160,29 @@ export function periodReturns(
 
 /**
  * The deepest peak-to-trough fall within the points (the first such when tied), with its recovery.
- * Null for an empty series; depth 0 (peak = trough = the highest point) when the NAV never fell.
+ * With a `base` (the initial capital, when the points start at the strategy's first day) it is the
+ * first peak, at index -1: a first day below it is a drawdown, as in the period returns (a day level
+ * with it replaces it as the peak). Null for an empty series; depth 0 (peak = trough = the highest
+ * point) when the NAV never fell.
  */
-export function maxDrawdown(points: readonly NavPoint[]): DrawdownStat | null {
+export function maxDrawdown(points: readonly NavPoint[], base: number | null = null): DrawdownStat | null {
   if (points.length === 0) return null
-  let peakIndex = 0
-  let best = { depth: 0, peak: 0, trough: 0 }
+  const hasBase = isValidNav(base)
+  const navAt = (i: number): number => (i < 0 ? (base as number) : points[i].nav)
+  const peakAt = (i: number): PeakPoint => (i < 0 ? { date: null, nav: base as number } : points[i])
+  let peakIndex = hasBase ? -1 : 0
+  let best = { depth: 0, peak: peakIndex, trough: 0 }
   for (let i = 0; i < points.length; i++) {
-    if (points[i].nav > points[peakIndex].nav) peakIndex = i
-    const depth = 1 - points[i].nav / points[peakIndex].nav
+    // A day level with the initial capital takes over as the peak: a dated peak says more.
+    if (points[i].nav > navAt(peakIndex) || (peakIndex < 0 && points[i].nav >= navAt(peakIndex))) peakIndex = i
+    const depth = 1 - points[i].nav / navAt(peakIndex)
     if (depth > best.depth) best = { depth, peak: peakIndex, trough: i }
   }
   if (best.depth === 0) {
-    return { depth: 0, peak: points[peakIndex], trough: points[peakIndex], recovery: null, declineBars: 0, durationBars: 0 }
+    const top = Math.max(peakIndex, 0)
+    return { depth: 0, peak: peakAt(peakIndex), trough: points[top], recovery: null, declineBars: 0, durationBars: 0 }
   }
-  const peakNav = points[best.peak].nav
+  const peakNav = navAt(best.peak)
   let recovery = -1
   for (let k = best.trough + 1; k < points.length; k++) {
     if (points[k].nav >= peakNav) {
@@ -168,7 +192,7 @@ export function maxDrawdown(points: readonly NavPoint[]): DrawdownStat | null {
   }
   return {
     depth: best.depth,
-    peak: points[best.peak],
+    peak: peakAt(best.peak),
     trough: points[best.trough],
     recovery: recovery >= 0 ? points[recovery] : null,
     declineBars: best.trough - best.peak,
@@ -176,11 +200,14 @@ export function maxDrawdown(points: readonly NavPoint[]): DrawdownStat | null {
   }
 }
 
-/** How far the last point sits below the series' highest point so far. Null for an empty series. */
-export function currentDrawdown(points: readonly NavPoint[]): CurrentDrawdown | null {
+/**
+ * How far the last point sits below the highest level so far, the `base` (initial capital) included
+ * when given. Null for an empty series.
+ */
+export function currentDrawdown(points: readonly NavPoint[], base: number | null = null): CurrentDrawdown | null {
   if (points.length === 0) return null
-  let peak = points[0]
-  for (const p of points) if (p.nav > peak.nav) peak = p
+  let peak: PeakPoint = isValidNav(base) ? { date: null, nav: base } : points[0]
+  for (const p of points) if (p.nav > peak.nav || (peak.date === null && p.nav >= peak.nav)) peak = p
   return { depth: 1 - points[points.length - 1].nav / peak.nav, peak }
 }
 

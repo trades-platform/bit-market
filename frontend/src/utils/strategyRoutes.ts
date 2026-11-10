@@ -34,11 +34,18 @@ export function parseStrategyTab(raw: LocationQueryValue | LocationQueryValue[] 
 
 /**
  * A run-now request stamp (`?req=`): the API's naive `isoformat()` text, kept verbatim so its
- * microseconds survive (it is compared as text, never through `Date`). Anything else is null.
+ * microseconds survive (it is compared as text, never through `Date`). It must name a real calendar
+ * date and time of day (no 2026-02-30, no 24:00); anything else is null.
  */
 export function parseStamp(raw: LocationQueryValue | LocationQueryValue[] | undefined): string | null {
   const text = first(raw)
-  return text !== null && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z?$/i.test(text) ? text : null
+  const m = text === null ? null : /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?Z?$/i.exec(text)
+  if (!m) return null
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number)
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  const valid =
+    month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth && hour <= 23 && minute <= 59 && second <= 59
+  return valid ? text : null
 }
 
 /**
