@@ -101,26 +101,30 @@ function tone(value: number | null | undefined): string {
   return value > 0 ? "text-red-600" : "text-green-600"
 }
 
-// Shade by |return| (quant-live's calLevel): within ±0.05% is flat, then < 3%, < 8%, < 15%, beyond
-// that a solid fill with white text. Gains red, losses green, the project's colours; class names
-// are spelled out so Tailwind keeps them.
+// Shade by |return|: within ±0.05% is flat, then three tints and, beyond the last step, a solid
+// fill with white text. Gains red, losses green, the project's colours; class names are spelled out
+// so Tailwind keeps them. Days and months use quant-live's calLevel steps (3% / 8% / 15%). A year's
+// return is far wider - most years here move well past 15%, which left nearly every year cell solid
+// red - so years get their own steps (10% / 30% / 60%) on the same classes.
 const UP = ["", "bg-red-600/[10%] text-red-600", "bg-red-600/[22%] text-red-600", "bg-red-600/[38%] text-red-700", "bg-red-600 text-white"]
 const DOWN = ["", "bg-green-600/[10%] text-green-600", "bg-green-600/[22%] text-green-600", "bg-green-600/[38%] text-green-800", "bg-green-600 text-white"]
 const FLAT = "bg-gray-100 text-gray-500"
 const OFF = "bg-gray-50 text-gray-300"
+const FLAT_BELOW = 0.0005
+/** Upper bounds of tints 1–3; at or beyond the last is the solid fill. */
+const DAY_MONTH_STEPS = [0.03, 0.08, 0.15]
+const YEAR_STEPS = [0.1, 0.3, 0.6]
 
-function level(value: number): number {
+function level(value: number, steps: readonly number[]): number {
   const a = Math.abs(value)
-  if (a < 0.0005) return 0
-  if (a < 0.03) return 1
-  if (a < 0.08) return 2
-  if (a < 0.15) return 3
-  return 4
+  if (a < FLAT_BELOW) return 0
+  const i = steps.findIndex((bound) => a < bound)
+  return i < 0 ? steps.length + 1 : i + 1
 }
 
-function shade(stat: PeriodStat | null | undefined): string {
+function shade(stat: PeriodStat | null | undefined, steps: readonly number[] = DAY_MONTH_STEPS): string {
   if (!stat) return OFF
-  const lv = level(stat.return)
+  const lv = level(stat.return, steps)
   return lv === 0 ? FLAT : stat.return > 0 ? UP[lv] : DOWN[lv]
 }
 </script>
@@ -224,7 +228,7 @@ function shade(stat: PeriodStat | null | undefined): string {
             role="button"
             tabindex="0"
             class="min-h-14 cursor-pointer rounded px-1 py-1.5 text-center hover:ring-1 hover:ring-gray-300 focus-visible:ring-1 focus-visible:ring-blue-500 focus-visible:outline-none"
-            :class="shade(y)"
+            :class="shade(y, YEAR_STEPS)"
             :title="`查看 ${y.period} 年月收益`"
             @click="openYear(y.period)"
             @keydown.enter.space.prevent="openYear(y.period)"
