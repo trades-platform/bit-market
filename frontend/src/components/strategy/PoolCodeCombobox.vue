@@ -73,13 +73,6 @@ const exactCandidate = computed(() => {
 })
 const listVisible = computed(() => open.value && text.value.trim() !== "" && (candidates.value.length > 0 || searched.value))
 
-function rank(item: Instrument, q: string): number {
-  const code = item.code.toLowerCase()
-  if (code === q) return 0
-  if (code.startsWith(q)) return 1
-  return item.name.toLowerCase().startsWith(q) ? 2 : 3
-}
-
 function cancelPending(): void {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = null
@@ -89,16 +82,13 @@ function cancelPending(): void {
   quoteController = null
 }
 
-watch(text, (value) => {
-  const q = value.trim()
+/** (Re)start the debounced search for the current text and type; the newest one wins. */
+function scheduleSearch(): void {
+  const q = text.value.trim()
   generation += 1
   cancelPending()
   activeIndex.value = -1
   hint.value = { kind: "idle" }
-  if (!typeTouched.value) {
-    const inferred = inferInstrumentType(q)
-    if (inferred) type.value = inferred
-  }
   if (!q) {
     candidates.value = []
     searching.value = false
@@ -106,28 +96,43 @@ watch(text, (value) => {
     open.value = false
     return
   }
-  open.value = true
   searching.value = true
   const mine = generation
-  searchTimer = setTimeout(() => void search(q, mine), SEARCH_DELAY_MS)
+  const preferType = type.value
+  searchTimer = setTimeout(() => void search(q, preferType, mine), SEARCH_DELAY_MS)
+}
+
+watch(text, (value) => {
+  // Digits say their type at once. Letters may just as well be a name fragment ("ETF", "TCL"),
+  // so 美股 is only inferred once the search has found nothing (see describeTyped).
+  if (!typeTouched.value) {
+    const inferred = inferInstrumentType(value)
+    if (inferred && inferred !== "us_stock") type.value = inferred
+  }
+  if (value.trim()) open.value = true
+  scheduleSearch()
 })
 
-// A type picked by hand re-checks the typed code (a search in flight re-checks when it lands).
+// The type steers the ranking (and the typed code's check), so a new type searches again.
 watch(type, () => {
-  if (text.value.trim() && !searching.value) void describeTyped(generation)
+  if (text.value.trim()) scheduleSearch()
 })
 
-async function search(q: string, mine: number): Promise<void> {
+/**
+ * Candidates come ranked by the server -- code equal > code prefix > name prefix > other match,
+ * the selected type first within a rank -- before the page is cut, so the best matches are never
+ * the ones left out. Their order is kept as is.
+ */
+async function search(q: string, preferType: InstrumentType, mine: number): Promise<void> {
   const controller = new AbortController()
   searchController = controller
   try {
-    const page = await listInstrumentPage({ q, page_size: MAX_CANDIDATES }, controller.signal)
+    const page = await listInstrumentPage(
+      { q, page_size: MAX_CANDIDATES, sort: "relevance", prefer_type: preferType },
+      controller.signal,
+    )
     if (mine !== generation) return
-    const needle = q.toLowerCase()
     candidates.value = page.items
-      .map((item, i) => ({ item, i }))
-      .sort((a, b) => rank(a.item, needle) - rank(b.item, needle) || a.i - b.i)
-      .map(({ item }) => item)
   } catch {
     if (mine !== generation) return
     candidates.value = []
@@ -147,6 +152,15 @@ async function describeTyped(mine: number): Promise<void> {
   const exact = exactCandidate.value
   if (exact) {
     hint.value = { kind: "found", code: exact.code, name: exact.name, source: "catalog" }
+    return
+  }
+  if (
+    !typeTouched.value &&
+    !candidates.value.length &&
+    type.value !== "us_stock" &&
+    inferInstrumentType(text.value) === "us_stock"
+  ) {
+    type.value = "us_stock" // nothing matched: a ticker to add by hand; the type watcher re-runs this
     return
   }
   const code = typedCode.value
@@ -306,7 +320,7 @@ onBeforeUnmount(cancelPending)
           v-show="listVisible"
           :id="listId"
           role="listbox"
-          aria-label="目录中的匹配标的"
+          aria-label="标的管理中的匹配标的"
           class="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded border border-gray-200 bg-white py-1 shadow-lg"
         >
           <li
@@ -330,7 +344,7 @@ onBeforeUnmount(cancelPending)
             <span v-if="existing.has(item.code)" class="shrink-0 text-xs text-gray-400">已添加</span>
           </li>
           <li v-if="!candidates.length" role="presentation" class="px-3 py-1.5 text-sm text-gray-400">
-            {{ searching ? "搜索中…" : "目录中无匹配，可直接添加完整代码" }}
+            {{ searching ? "搜索中…" : "标的管理中没有匹配；输入完整代码可直接添加" }}
           </li>
         </ul>
       </div>
@@ -342,7 +356,7 @@ onBeforeUnmount(cancelPending)
       <template v-if="hint.kind === 'checking'"><span class="text-gray-400">正在查询 {{ hint.code }} 的名称…</span></template>
       <template v-else-if="hint.kind === 'found'">
         <span class="font-mono">{{ hint.code }}</span> → <span class="text-gray-800">{{ hint.name }}</span>
-        <span class="text-gray-400">{{ hint.source === "catalog" ? "（目录）" : "" }}</span>
+        <span class="text-gray-400">{{ hint.source === "catalog" ? "（标的管理）" : "" }}</span>
       </template>
       <span v-else-if="hint.kind === 'notfound'" class="text-amber-700">未找到 {{ hint.code }} 的名称，仍可添加</span>
       <span v-else-if="hint.kind === 'failed'" class="text-amber-700">名称查询失败，仍可添加 {{ hint.code }}</span>

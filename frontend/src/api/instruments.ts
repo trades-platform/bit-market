@@ -28,6 +28,11 @@ export interface InstrumentPageQuery {
   group_filter?: "all" | "none" | string
   page?: number
   page_size?: number
+  /** `relevance` (with `q`): code equal > code prefix > name prefix > other match, ranked before
+   *  the page is cut. Default `id`. */
+  sort?: "id" | "relevance"
+  /** Within a rank, this type first — a preference, not a filter. */
+  prefer_type?: InstrumentType
 }
 
 export interface InstrumentCreate {
@@ -57,6 +62,8 @@ export async function listInstrumentPage(
   if (query.group_filter) params.group_filter = query.group_filter
   if (query.page !== undefined) params.page = query.page
   if (query.page_size !== undefined) params.page_size = query.page_size
+  if (query.sort) params.sort = query.sort
+  if (query.prefer_type) params.prefer_type = query.prefer_type
   const { data } = await client.get<InstrumentPageResponse>("/instruments/page", {
     params,
     signal,
