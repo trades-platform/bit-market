@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 
 import numpy as np
@@ -251,6 +252,13 @@ def test_preset_parameters():
 def test_preset_histories():
     assert [PRESETS[k].history for k in ("dual_slope20_26", "dual_slope20_26_p2018", "dual_slope_rsrs_top2",
                                           "dual_slope_rsrs_defend")] == [26, 26, 60, 75]
+    # The eff family: blend window 26 (efficiency n25 reads 26 bars), raised to the RSRS buffer's 3 x 20
+    # and the breadth gate's 30 + 5 bars (the source's aligned warm-up, max(history, policy preload)).
+    histories = {k: p.history for k, p in PRESETS.items() if k.startswith("dual_slope_eff")}
+    assert histories == {
+        "dual_slope_eff375": 26, "dual_slope_eff375_rsrs_buffer": 60, "dual_slope_eff375_rsrs_buffer_loose": 60,
+        "dual_slope_eff625": 26, "dual_slope_eff375_ms2": 26, "dual_slope_eff375_wb": 35, "dual_slope_eff375_b": 35,
+    }
 
 
 def test_preset_labels_imply_no_periods_and_help_says_so():
@@ -267,10 +275,21 @@ SOURCE_POOLS = {
     "dual_slope20_26_p2018": ["518880", "513100", "159915", "513030", "162719"],
     "dual_slope_rsrs_top2": ["518880", "513100", "159915", "513030", "162719", "159985", "513520"],
     "dual_slope_rsrs_defend": ["518880", "159985", "513100", "159915", "511010"],
+    **{k: ["518880", "513100", "159915", "513030", "162719", "159985", "513520"]
+       for k in ("dual_slope_eff375", "dual_slope_eff375_rsrs_buffer", "dual_slope_eff375_rsrs_buffer_loose",
+                 "dual_slope_eff375_ms2", "dual_slope_eff375_wb", "dual_slope_eff375_b")},
+    "dual_slope_eff625": ["518880", "513100", "159915", "513030", "159518", "159985", "513520", "588000", "513090"],
 }
+
+#: Source TOML keys of presets renamed on porting (the pool suffix dropped).
+SOURCE_KEYS = {"dual_slope_eff625": "dual_slope_eff625_pool9"}
+#: Source variants that differ from a preset only by their pool (and t_plus_zero): no preset of their own.
+POOL_ONLY_VARIANTS = {"dual_slope_eff375_pool9_rsrs_buffer": "dual_slope_eff375_rsrs_buffer",
+                      "dual_slope_eff375_pool9_rsrs_buffer_loose": "dual_slope_eff375_rsrs_buffer_loose"}
 
 
 def test_presets_carry_the_source_default_pool_in_source_order():
+    assert set(SOURCE_POOLS) == set(PRESETS)
     for key, codes in SOURCE_POOLS.items():
         pool = get_preset(key).pool
         assert [e.code for e in pool] == codes, key
@@ -282,14 +301,30 @@ def test_default_pools_match_the_source_tomls_when_available():
     import tomllib
     from pathlib import Path
 
-    root = Path("/home/jenkins/code/quant-strategies/backtest/strategies/etf_momentum")
+    root = Path(os.environ.get("QUANT_STRATEGIES_ROOT", "/home/jenkins/code/quant-strategies"))
+    root = root / "backtest" / "strategies" / "etf_momentum"
     if not root.exists():
         pytest.skip("source repository not available")
-    files = {"dual_slope20_26.toml": ["dual_slope20_26", "dual_slope20_26_p2018"],
-             "dual_slope_rsrs.toml": ["dual_slope_rsrs_top2", "dual_slope_rsrs_defend"]}
-    for name, presets in files.items():
+    # A variant without its own codes inherits its base's (eff375 and its kin: dual_slope20_26's 7 codes).
+    codes: dict[str, list[str]] = {}
+    for name in ("dual_slope20_26.toml", "dual_slope_rsrs.toml", "dual_slope_eff.toml"):
         variants = tomllib.loads((root / name).read_text())["variant"]
-        assert [[c.split(".")[0] for c in v["codes"]] for v in variants] == [SOURCE_POOLS[p] for p in presets]
+        for v in variants:
+            codes[v["key"]] = [c.split(".")[0] for c in v["codes"]] if "codes" in v else codes[v["base"]]
+        if name == "dual_slope_eff.toml":
+            # Every eff variant is a preset (by its source key) or a pool-only twin of one, in TOML order.
+            source_of = {SOURCE_KEYS.get(k, k): k for k in PRESETS if k.startswith("dual_slope_eff")}
+            assert [v["key"] for v in variants if v["key"] not in POOL_ONLY_VARIANTS] == list(source_of)
+            assert set(POOL_ONLY_VARIANTS) <= {v["key"] for v in variants}
+    codes = {next((k for k, s in SOURCE_KEYS.items() if s == key), key): c for key, c in codes.items()}
+    # Every ported variant the source still ships carries its TOML pool (the source has since dropped
+    # dual_slope20_26_p2018 from its TOML; the preset keeps the pool it was ported with).
+    assert {k: v for k, v in codes.items() if k in SOURCE_POOLS} == {k: SOURCE_POOLS[k] for k in codes if k in SOURCE_POOLS}
+    assert set(SOURCE_POOLS) - set(codes) <= {"dual_slope20_26_p2018"}
+    # A pool-only twin's pool is the 9-code one a run selects to reproduce it.
+    for variant, preset in POOL_ONLY_VARIANTS.items():
+        assert codes[variant] == SOURCE_POOLS["dual_slope_eff625"]
+        assert variant in get_preset(preset).help
 
 
 def test_unknown_preset():
