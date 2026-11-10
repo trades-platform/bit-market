@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from "vue"
-import { onBeforeRouteUpdate } from "vue-router"
+import { onBeforeRouteUpdate, type RouteLocationRaw } from "vue-router"
 import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
 import { type Group, listGroups } from "../api/groups"
 import { type Strategy, type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyList from "../components/strategy/StrategyList.vue"
-import { useStrategies } from "../composables/useStrategies"
+import { type RunNowState, useStrategies } from "../composables/useStrategies"
 import { legacyStrategyRedirect, strategyDetailRoute } from "../utils/strategyRoutes"
 
 // The 策略 list; each strategy's detail is its own page (admin-strategy-detail), opened in a new tab.
@@ -23,6 +23,16 @@ const saving = shallowRef(false)
 const formError = shallowRef("")
 
 const runNowNotices = computed(() => Object.values(runNow.value))
+
+/**
+ * The detail page's run history for a notice: the served run, or the request's own stamp while it is
+ * pending, so the detail page can still find the run if it is served before that page loads.
+ */
+function noticeLink(notice: RunNowState): RouteLocationRaw {
+  return notice.phase === "served"
+    ? strategyDetailRoute(notice.strategyId, { tab: "runs", run: notice.runId })
+    : strategyDetailRoute(notice.strategyId, { tab: "runs", req: notice.requestedAt })
+}
 
 function strategyName(id: number): string {
   return strategies.value.find((s) => s.id === id)?.name ?? `#${id}`
@@ -90,7 +100,7 @@ onMounted(async () => {
         <span>{{ notice.message }}</span>
         <router-link
           v-if="notice.phase !== 'failed'"
-          :to="strategyDetailRoute(notice.strategyId, { tab: 'runs', run: notice.runId })"
+          :to="noticeLink(notice)"
           target="_blank"
           class="text-xs underline"
         >

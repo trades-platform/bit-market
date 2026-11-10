@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
-import { useRoute } from "vue-router"
+import { useRoute, useRouter } from "vue-router"
 import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
 import { type Group, listGroups } from "../api/groups"
 import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
@@ -18,7 +18,7 @@ import {
   presetLabel,
   signalTimeLabel,
 } from "../utils/strategyFormat"
-import { STRATEGY_TABS, parseId, parseStrategyTab, strategyDetailRoute } from "../utils/strategyRoutes"
+import { STRATEGY_TABS, parseId, parseStamp, parseStrategyTab, strategyDetailRoute } from "../utils/strategyRoutes"
 
 // One strategy's detail page (opened from the list in its own browser tab): a header with the
 // strategy's settings and actions, then one sub-tab per view, the tab kept in `?tab=`.
@@ -30,6 +30,7 @@ const WINDOWS = [
 ]
 
 const route = useRoute()
+const router = useRouter()
 const strategyId = computed(() => parseId(route.params.id as string | string[] | undefined))
 const activeTab = computed(() => parseStrategyTab(route.query.tab))
 
@@ -40,6 +41,9 @@ const { strategies, meta, loading, error, runNow, load, refreshList, save, toggl
     onServed(id, runId) {
       highlight.value = { strategyId: id, runId }
       refreshKey.value++
+      // The handed-over request is done: name its run instead, so a reload highlights it without polling.
+      if (id === strategyId.value && "req" in route.query)
+        void router.replace({ query: { ...route.query, req: undefined, run: String(runId) } })
     },
   })
 
@@ -137,8 +141,8 @@ function reload(): void {
 
 async function start(): Promise<void> {
   await load()
-  // A run requested elsewhere (e.g. 立即运行 on the list page) is followed here too.
-  if (strategy.value) resumeRun(strategy.value)
+  // A run requested elsewhere (立即运行 on the list page hands its stamp over in `?req=`) is followed here.
+  if (strategy.value) resumeRun(strategy.value, parseStamp(route.query.req))
 }
 
 onMounted(async () => {
