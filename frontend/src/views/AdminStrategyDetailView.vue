@@ -5,12 +5,13 @@ import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
 import { type Group, listGroups } from "../api/groups"
 import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
-import StrategyNavChart from "../components/strategy/StrategyNavChart.vue"
+import StrategyNavPanel from "../components/strategy/StrategyNavPanel.vue"
 import StrategyPositions from "../components/strategy/StrategyPositions.vue"
 import StrategyRunTable from "../components/strategy/StrategyRunTable.vue"
 import StrategyScoresPanel from "../components/strategy/StrategyScoresPanel.vue"
 import { useStrategies } from "../composables/useStrategies"
 import { useStrategyReplay } from "../composables/useStrategyReplay"
+import type { Granularity } from "../utils/navStats"
 import {
   lastRunClass,
   lastRunText,
@@ -68,6 +69,8 @@ const groupWarning = computed(() => {
 const days = shallowRef<number | null>(null)
 const selectedDate = shallowRef<string | null>(null)
 const hiddenCodes = ref<Set<string>>(new Set())
+const granularity = shallowRef<Granularity>("month")
+const windowLabel = computed(() => WINDOWS.find((w) => w.value === days.value)?.label ?? "")
 
 const replayId = computed(() => strategy.value?.id ?? null)
 const {
@@ -85,6 +88,15 @@ const {
   loadMoreRuns,
   loadDetail,
 } = useStrategyReplay(replayId, days)
+
+/**
+ * The NAV before the window's first day: 1.0 (the initial capital) when the window holds the whole
+ * stored history, which always starts at the strategy's first day; unknown for a cut window.
+ */
+const navBase = computed(() => {
+  const view = replay.value
+  return view && (days.value === null || view.dates.length < days.value) ? 1 : null
+})
 
 /** The run table keeps its expanded rows: mounted on its first visit, then only hidden. */
 const runsMounted = shallowRef(false)
@@ -270,7 +282,13 @@ onMounted(async () => {
         </p>
 
         <template v-if="replay">
-          <StrategyNavChart v-if="activeTab === 'nav'" :dates="replay.dates" :nav="replay.nav" :trades="replay.trades" />
+          <StrategyNavPanel
+            v-if="activeTab === 'nav'"
+            v-model:granularity="granularity"
+            :replay="replay"
+            :base="navBase"
+            :window-label="windowLabel"
+          />
           <StrategyScoresPanel
             v-else-if="activeTab === 'scores'"
             v-model:selected-date="selectedDate"
