@@ -165,7 +165,9 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   (`check_definition` is the single validator, re-run on every reconcile and
   execution because rows can be DB-edited), API `/api/v1/strategies`
   (`app/api/strategy.py`: meta, CRUD, `POST /{id}/run` → 202 `{requested_at}`,
-  runs list/detail, `GET /{id}/history` — stored days, no fetch). Global (any user sees all); a group pool
+  runs list/detail, `GET /{id}/history` — stored days, no fetch, `POST /pool-names` — the list
+  editor's display names: catalog → preset label → quote chain, read-only, ≤200 entries, quote
+  bounded to 5 s / 2 concurrent lookups off the event loop; names never enter `pool_codes`). Global (any user sees all); a group pool
   must be the caller's own when chosen. Pool kinds: `preset` (the preset's source
   TOML pool, in source order = tie-break order; **the default when no pool is
   given** — create omitting `pool_kind`, or update sending `null`), `group`, `list`.
