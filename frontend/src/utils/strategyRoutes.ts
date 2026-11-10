@@ -32,11 +32,27 @@ export function parseStrategyTab(raw: LocationQueryValue | LocationQueryValue[] 
   return STRATEGY_TABS.find((t) => t.key === text)?.key ?? DEFAULT_STRATEGY_TAB
 }
 
-/** The detail page of a strategy, optionally on a tab and highlighting a run. */
-export function strategyDetailRoute(id: number, options: { tab?: StrategyTab; run?: number | null } = {}): RouteLocationRaw {
+/**
+ * A run-now request stamp (`?req=`): the API's naive `isoformat()` text, kept verbatim so its
+ * microseconds survive (it is compared as text, never through `Date`). Anything else is null.
+ */
+export function parseStamp(raw: LocationQueryValue | LocationQueryValue[] | undefined): string | null {
+  const text = first(raw)
+  return text !== null && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z?$/i.test(text) ? text : null
+}
+
+/**
+ * The detail page of a strategy, optionally on a tab, highlighting a run (`run`), or following the
+ * run-now request stamped `req` until a manual run serves it (even if served before the page loads).
+ */
+export function strategyDetailRoute(
+  id: number,
+  options: { tab?: StrategyTab; run?: number | null; req?: string | null } = {},
+): RouteLocationRaw {
   const query: Record<string, string> = {}
   if (options.tab) query.tab = options.tab
   if (options.run) query.run = String(options.run)
+  if (options.req) query.req = options.req
   return { name: "admin-strategy-detail", params: { id: String(id) }, query }
 }
 

@@ -29,7 +29,7 @@ export interface RunNowState {
  * Python `isoformat()` stamps sort lexicographically once the fraction is padded
  * (`…:05` vs `…:05.000123`), which keeps microsecond precision `Date` would drop.
  */
-function stampKey(value: string): string {
+export function stampKey(value: string): string {
   const [base, fraction = ""] = value.replace(/[zZ]$/, "").split(".")
   return `${base}.${fraction.padEnd(6, "0")}`
 }
@@ -198,12 +198,15 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
   }
 
   /**
-   * Follow a run request made elsewhere (the list page in another tab, an earlier visit) from the
-   * strategy's stored `run_requested_at`: the API clears it once a run served it, so a set stamp is
-   * still pending. Does nothing when this view already tracks the strategy.
+   * Follow a run request made elsewhere (the list page in another tab, an earlier visit). `stamp` is
+   * that request's `requested_at` when known (the list hands it over in the link): a run that served it
+   * before this view loaded still reports done, because serving is judged from the manual runs, not
+   * from `run_requested_at` (the API clears that once served). The strategy's own pending
+   * `run_requested_at` is followed too, the later of the two winning. No-op when already tracked.
    */
-  function resumeRun(strategy: Strategy): void {
-    const requestedAt = strategy.run_requested_at
+  function resumeRun(strategy: Strategy, stamp: string | null = null): void {
+    const pending = strategy.run_requested_at
+    const requestedAt = stamp && pending ? (stampKey(pending) > stampKey(stamp) ? pending : stamp) : stamp ?? pending
     if (!requestedAt || generations.has(strategy.id) || runNow.value[strategy.id]) return
     const generation = ++nextGeneration
     generations.set(strategy.id, generation)
