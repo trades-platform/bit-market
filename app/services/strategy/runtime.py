@@ -16,7 +16,7 @@ import time as _time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
-from typing import Protocol
+from typing import Literal, Protocol
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -224,15 +224,22 @@ async def _resolve_entries(
 
 
 async def _catalog_members(
-    db: AsyncSession, pool_codes: list[tuple[str, str]], labels: Mapping[str, str]
+    db: AsyncSession,
+    pool_codes: list[tuple[str, str]],
+    labels: Mapping[str, str],
+    *,
+    user_id: int | None = None,
 ) -> list[UniverseMember]:
-    """``(type, code)`` entries as members named from the catalog, else ``labels``; read-only."""
+    """``(type, code)`` entries as members named from the catalog, else ``labels``; read-only.
+
+    ``user_id`` limits the catalog to that user's instruments (their names may be their own notes).
+    A run passes none: strategies are global and read the whole catalog, as they always have.
+    """
     codes = [c for _, c in pool_codes]
-    rows = (
-        await db.execute(
-            select(Instrument.type, Instrument.code, Instrument.name, Instrument.market).where(Instrument.code.in_(codes))
-        )
-    ).all()
+    stmt = select(Instrument.type, Instrument.code, Instrument.name, Instrument.market).where(Instrument.code.in_(codes))
+    if user_id is not None:
+        stmt = stmt.where(Instrument.user_id == user_id)
+    rows = (await db.execute(stmt)).all()
     found = {(str(t), str(c)): (str(n or ""), m) for t, c, n, m in rows}
     members = []
     for type_value, code in pool_codes:
@@ -262,17 +269,25 @@ def _fetch_missing_names(unnamed: list[UniverseMember]) -> dict[str, str]:
     own). Unresolvable codes come back absent. Raises freely — the caller
     owns the failure policy.
     """
+    return _quote_names(unnamed)[0]
+
+
+def _quote_names(unnamed: list[UniverseMember]) -> tuple[dict[str, str], set[str]]:
+    """:func:`_fetch_missing_names`'s names, plus the codes whose quote batch failed outright
+    (as opposed to answering without a name)."""
     groups: dict[tuple[str, str | None], list[str]] = {}
     for member in unnamed:
         route = _NAME_QUOTE_ROUTES.get(member.type)
         if route is not None:
             groups.setdefault(route, []).append(member.code)
     names: dict[str, str] = {}
+    failed: set[str] = set()
     for (market, source), codes in groups.items():
         try:
             batch = fetch_quote(codes, market=market, source=source)
         except Exception:  # noqa: BLE001 - one name batch failing must not sink the others
             logger.debug("strategy.pool_name_quote_failed", market=market, source=source, codes=codes)
+            failed.update(codes)
             continue
         if not isinstance(batch, pd.DataFrame) or batch.empty:
             continue
@@ -282,7 +297,7 @@ def _fetch_missing_names(unnamed: list[UniverseMember]) -> dict[str, str]:
             name = batch.loc[code].get("name")
             if isinstance(name, str) and name.strip():
                 names[code] = name.strip()
-    return names
+    return names, failed
 
 
 async def _fill_missing_names(db: AsyncSession, members: list[UniverseMember]) -> list[UniverseMember]:
@@ -319,40 +334,77 @@ async def _fill_missing_names(db: AsyncSession, members: list[UniverseMember]) -
 # --------------------------------------------------------------------------- editor name lookup
 
 #: Bounds for :func:`pool_entry_names`, which serves the strategy editor from the web process: at
-#: most this many entries per call, the quote fallback abandoned after this many seconds, and at
-#: most this many quote lookups in flight process-wide (each holds a default-executor thread).
+#: most this many entries per call, codes up to this length, the quote fallback abandoned after this
+#: many seconds, and at most this many quote lookups in flight process-wide (each holds a
+#: default-executor thread).
 POOL_NAMES_MAX_ENTRIES = 200
+POOL_NAMES_MAX_CODE = 32
 POOL_NAMES_QUOTE_TIMEOUT = 5.0
 _POOL_NAME_QUOTE_SLOTS = threading.BoundedSemaphore(2)
 
+#: Per-entry outcome of :func:`pool_entry_names`. ``unavailable``: a quote was needed but the
+#: lookup was busy, timed out or failed -- worth asking again later, unlike ``not_found``.
+PoolNameStatus = Literal["ok", "not_found", "unavailable", "invalid"]
 
-def _quote_names_in_slot(unnamed: list[UniverseMember]) -> dict[str, str]:
-    try:
-        return _fetch_missing_names(unnamed)
-    finally:
+
+class _QuoteSlot:
+    """One acquired quote slot, released exactly once by whichever side ends up owning it: the
+    worker when the call ran, the caller when it could not even be submitted."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._held = True
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._held:
+                return
+            self._held = False
         _POOL_NAME_QUOTE_SLOTS.release()
 
 
-async def _bounded_quote_names(unnamed: list[UniverseMember]) -> dict[str, str]:
-    """:func:`_fetch_missing_names` off the event loop, bounded; ``{}`` on any failure.
+def _quote_names_in_slot(unnamed: list[UniverseMember], slot: _QuoteSlot) -> tuple[dict[str, str], set[str]]:
+    try:
+        return _quote_names(unnamed)
+    finally:
+        slot.release()
+
+
+def _consume_outcome(future: asyncio.Future) -> None:
+    """Retrieve an abandoned lookup's exception so it is not reported as never retrieved."""
+    if not future.cancelled():
+        future.exception()
+
+
+async def _bounded_quote_names(unnamed: list[UniverseMember]) -> tuple[dict[str, str], set[str]]:
+    """``(names, unavailable codes)`` off the quote chain, off the event loop, bounded.
 
     The blocking quote call runs in the default executor. A slot is taken before submitting and
     released by the worker itself when the call really ends, so a call abandoned on timeout still
-    counts against the cap until its thread finishes. With every slot busy the lookup is skipped
-    rather than queued. ``shield`` keeps the timeout from cancelling a still-queued call, which
-    would otherwise never run and never release its slot.
+    counts against the cap until its thread finishes; a call that cannot be submitted gives its
+    slot straight back. With every slot busy the lookup is skipped rather than queued. ``shield``
+    keeps the timeout from cancelling a still-queued call, which would otherwise never run and
+    never release its slot. Every code without an answer for those reasons is ``unavailable``.
     """
+    every = {m.code for m in unnamed}
     if not _POOL_NAME_QUOTE_SLOTS.acquire(blocking=False):
         logger.info("strategy.pool_names_quote_busy", codes=len(unnamed))
-        return {}
-    future = asyncio.get_running_loop().run_in_executor(None, _quote_names_in_slot, unnamed)
+        return {}, every
+    slot = _QuoteSlot()
+    try:
+        future = asyncio.get_running_loop().run_in_executor(None, _quote_names_in_slot, unnamed, slot)
+    except Exception:
+        slot.release()
+        logger.warning("strategy.pool_names_quote_submit_failed", exc_info=True)
+        return {}, every
+    future.add_done_callback(_consume_outcome)
     try:
         return await asyncio.wait_for(asyncio.shield(future), POOL_NAMES_QUOTE_TIMEOUT)
     except TimeoutError:
         logger.info("strategy.pool_names_quote_timeout", codes=len(unnamed))
     except Exception:
         logger.debug("strategy.pool_names_quote_failed", exc_info=True)
-    return {}
+    return {}, every
 
 
 def _preset_labels() -> dict[str, str]:
@@ -360,20 +412,38 @@ def _preset_labels() -> dict[str, str]:
     return {e.code: e.label for preset in PRESETS.values() for e in preset.pool if e.label}
 
 
-async def pool_entry_names(db: AsyncSession, entries: list[tuple[str, str]]) -> list[tuple[str, str, str | None]]:
-    """``(type, code, name)`` per entry, in order; ``name`` is ``None`` when nothing is known.
+async def pool_entry_names(
+    db: AsyncSession, entries: list[tuple[str, str]], *, user_id: int
+) -> list[tuple[str, str, str | None, PoolNameStatus]]:
+    """``(type, code, name, status)`` per entry, in order (see :data:`PoolNameStatus`).
 
-    For the editor, display only: the catalog name, else a preset label, else the quote chain
-    (bounded, see :func:`_bounded_quote_names`). Unlike a run (:func:`_fill_missing_names`) it never
-    writes the catalog and never raises over a name.
+    For the editor, display only: the caller's own catalog name, else a preset label, else the
+    quote chain (bounded, see :func:`_bounded_quote_names`). A blank or over-long code is
+    ``invalid`` on its own rather than failing the batch. Unlike a run (:func:`_fill_missing_names`)
+    it reads only the caller's catalog, never writes it, and never raises over a name.
     """
-    members = await _catalog_members(db, entries, _preset_labels())
+    cleaned = [(t, c.strip()) for t, c in entries]
+    valid = [(t, c) for t, c in cleaned if c and len(c) <= POOL_NAMES_MAX_CODE]
+    members = await _catalog_members(db, valid, _preset_labels(), user_id=user_id)
+    named = {(m.type, m.code): m.name for m in members}
     unnamed: dict[str, UniverseMember] = {}
     for m in members:
         if not m.name and m.type in _NAME_QUOTE_ROUTES:
             unnamed.setdefault(m.code, m)
-    fetched = await _bounded_quote_names(list(unnamed.values())) if unnamed else {}
-    return [(m.type, m.code, m.name or fetched.get(m.code) or None) for m in members]
+    fetched, unavailable = await _bounded_quote_names(list(unnamed.values())) if unnamed else ({}, set())
+    out: list[tuple[str, str, str | None, PoolNameStatus]] = []
+    for (type_value, raw), (_, code) in zip(entries, cleaned, strict=True):
+        if not code or len(code) > POOL_NAMES_MAX_CODE:
+            out.append((type_value, raw, None, "invalid"))
+            continue
+        name = named.get((type_value, code)) or fetched.get(code)
+        if name:
+            out.append((type_value, code, name, "ok"))
+        elif code in unavailable and code not in fetched:
+            out.append((type_value, code, None, "unavailable"))
+        else:
+            out.append((type_value, code, None, "not_found"))
+    return out
 
 
 # --------------------------------------------------------------------------- market data

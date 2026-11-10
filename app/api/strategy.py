@@ -11,7 +11,7 @@ from datetime import date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user, require_write
@@ -178,7 +178,9 @@ async def get_meta(db: Db, user: CurrentUser):
 
 class PoolNameEntry(BaseModel):
     type: InstrumentType
-    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+    #: Any string: a blank or over-long code is reported as that entry's ``invalid`` status, so one
+    #: bad entry never fails the whole batch.
+    code: str
 
 
 class PoolNamesRequest(BaseModel):
@@ -189,12 +191,14 @@ class PoolNamesRequest(BaseModel):
 async def pool_names(body: PoolNamesRequest, db: Db, user: CurrentUser):
     """Display names for list-pool entries, for the editor (read-only; read scope suffices).
 
-    Catalog name, else a preset label, else the quote chain (bounded in size and time, off the
-    event loop); ``name`` is null when none is known. Never writes the catalog. A POST only because
-    the entries are a list of pairs.
+    The caller's own catalog name, else a preset label, else the quote chain (bounded in size and
+    time, off the event loop). Each entry carries ``name`` (null when none is known) and
+    ``status``: ``ok``, ``not_found``, ``unavailable`` (the quote was busy/timed out/failed: ask
+    again later) or ``invalid`` (blank or longer than 32). Never writes the catalog. A POST only
+    because the entries are a list of pairs; an unknown type or more than 200 entries is a 422.
     """
-    rows = await pool_entry_names(db, [(e.type.value, e.code) for e in body.entries])
-    return {"entries": [{"type": t, "code": c, "name": n} for t, c, n in rows]}
+    rows = await pool_entry_names(db, [(e.type.value, e.code) for e in body.entries], user_id=user.id)
+    return {"entries": [{"type": t, "code": c, "name": n, "status": st} for t, c, n, st in rows]}
 
 
 @router.get("")

@@ -166,8 +166,11 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   execution because rows can be DB-edited), API `/api/v1/strategies`
   (`app/api/strategy.py`: meta, CRUD, `POST /{id}/run` → 202 `{requested_at}`,
   runs list/detail, `GET /{id}/history` — stored days, no fetch, `POST /pool-names` — the list
-  editor's display names: catalog → preset label → quote chain, read-only, ≤200 entries, quote
-  bounded to 5 s / 2 concurrent lookups off the event loop; names never enter `pool_codes`). Global (any user sees all); a group pool
+  editor's display names: the **caller's own** catalog → preset label → quote chain (a run still
+  reads the whole catalog), read-only, ≤200 entries, quote bounded to 5 s / 2 concurrent lookups
+  off the event loop; each entry has `name` and `status` `ok | not_found | unavailable` (busy /
+  timeout / quote failure: ask again later) `| invalid` (blank or >32 chars, that entry only);
+  names never enter `pool_codes`; the editor's name hints use it too, never `/market/quote`). Global (any user sees all); a group pool
   must be the caller's own when chosen. Pool kinds: `preset` (the preset's source
   TOML pool, in source order = tie-break order; **the default when no pool is
   given** — create omitting `pool_kind`, or update sending `null`), `group`, `list`.
