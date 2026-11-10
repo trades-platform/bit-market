@@ -10,24 +10,31 @@ import StrategyOrderTable from "./StrategyOrderTable.vue"
 // scores, verdicts, flags, weights and shares. Rendered from the run alone, never from the replay.
 const props = defineProps<{ result: StrategyRunResult }>()
 
-const ROLE_LABELS: Record<string, string> = { primary: "主评分", secondary: "过滤评分" }
+const ROLE_LABELS: Record<string, string> = { primary: "主评分", secondary: "过滤评分", efficiency: "效率分量" }
 
 const codes = computed<StrategyCodeRow[]>(() => props.result.codes ?? [])
 const targetMembers = computed(() => props.result.target?.members ?? [])
 const positions = computed(() => props.result.positions ?? [])
-/** The roles this run scored with (a single-role preset records no secondary). */
-const roles = computed(() =>
-  codes.value.some((c) => c.secondary_gate !== null && c.secondary_gate !== undefined)
-    ? ["primary", "secondary"]
-    : ["primary"],
+/** The roles this run scored with: recorded on the run since blend presets (more than two roles);
+ * older runs only had primary/secondary (a single-role preset records no secondary). */
+const roles = computed<string[]>(() =>
+  props.result.roles?.length
+    ? props.result.roles
+    : codes.value.some((c) => c.secondary_gate !== null && c.secondary_gate !== undefined)
+      ? ["primary", "secondary"]
+      : ["primary"],
 )
-const roleLabels = computed(() => roles.value.map((r) => ROLE_LABELS[r]))
+const roleLabels = computed(() => roles.value.map((r) => props.result.role_labels?.[r] ?? ROLE_LABELS[r] ?? r))
+/** `<role>_raw` / `<role>_gate` of one row (every role's, not just primary/secondary). */
+function roleValue<T>(c: StrategyCodeRow, key: string): T | null {
+  return ((c as unknown as Record<string, unknown>)[key] as T | undefined) ?? null
+}
 const dayRows = computed<DayRow[]>(() =>
   codes.value.map((c) => ({
     code: c.code,
     name: c.name,
-    raw: roles.value.map((r) => (r === "primary" ? c.primary_raw : c.secondary_raw)),
-    verdicts: roles.value.map((r) => (r === "primary" ? c.primary_gate : c.secondary_gate)),
+    raw: roles.value.map((r) => roleValue<number>(c, `${r}_raw`)),
+    verdicts: roles.value.map((r) => roleValue<string>(c, `${r}_gate`)),
     score: c.score,
     rank: c.rank,
     target: c.target ?? (c.target_weight_pct ?? 0) > 0,

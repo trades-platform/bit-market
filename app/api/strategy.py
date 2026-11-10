@@ -23,7 +23,7 @@ from app.models.strategy import Strategy, StrategyRun
 from app.models.user import User
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.strategy.momentum import PRESETS
-from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, build_history_view
+from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, ROLE_LABELS, build_history_view
 from app.services.strategy.runtime import preset_pool_members
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -147,12 +147,15 @@ async def get_meta(db: Db, user: CurrentUser):
     presets = []
     for key, preset in PRESETS.items():
         roles = []
-        for name, role in (("primary", preset.signal.primary), ("secondary", preset.signal.secondary)):
-            if role is None:
-                continue
-            roles.append({"name": name, "label": "主评分" if name == "primary" else "过滤评分", "scorer": role.scorer,
-                          "n": role.n, "params": dict(role.params), "minimum": role.minimum,
-                          "maximum": role.maximum if role.capped else None})
+        blend = {c.name: c for c in getattr(preset.signal, "components", ())}
+        for name, role in preset.signal.named_roles:
+            entry = {"name": name, "label": ROLE_LABELS.get(name, name), "scorer": role.scorer,
+                     "n": role.n, "params": dict(role.params), "minimum": role.minimum,
+                     "maximum": role.maximum if role.capped else None}
+            if name in blend:
+                # A blend component: "rank" ones enter the combined (z-sum) score with their weight.
+                entry |= {"kind": blend[name].kind, "weight": blend[name].weight}
+            roles.append(entry)
         presets.append({
             "key": key, "label": preset.label, "help": preset.help, "top_k": preset.top_k,
             "hold": {"min_hold": getattr(preset.hold, "min_hold", 0),
