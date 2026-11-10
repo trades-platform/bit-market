@@ -5,6 +5,7 @@ import {
   LineStyle,
   createSeriesMarkers,
   type ISeriesApi,
+  type AutoscaleInfo,
   type IPriceLine,
   type ISeriesMarkersPluginApi,
   type LineData,
@@ -37,10 +38,26 @@ let series: ISeriesApi<"Line"> | null = null
 let drawdownLine: ISeriesApi<"Line"> | null = null
 let markers: ISeriesMarkersPluginApi<Time> | null = null
 let basePeakLine: IPriceLine | null = null
+/**
+ * The initial capital while it is the drawdown peak, else null. Price lines take no part in
+ * autoscaling, so the NAV series widens its range to it: after a first-day loss the line would
+ * otherwise sit outside the chart. Null leaves the library's own range untouched.
+ */
+let autoscaleBase: number | null = null
 
 const { chart } = useLightweightChart(host, { rightPriceScale: { visible: true }, timeScale: { borderVisible: false } }, (c) => {
   const priceFormat = { type: "price", precision: 4, minMove: 0.0001 } as const
-  series = c.addSeries(LineSeries, { color: "#2563eb", lineWidth: 2, priceFormat })
+  series = c.addSeries(LineSeries, {
+    color: "#2563eb",
+    lineWidth: 2,
+    priceFormat,
+    autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+      const info = original()
+      if (autoscaleBase === null || !info?.priceRange) return info
+      const { minValue, maxValue } = info.priceRange
+      return { ...info, priceRange: { minValue: Math.min(minValue, autoscaleBase), maxValue: Math.max(maxValue, autoscaleBase) } }
+    },
+  })
   drawdownLine = c.addSeries(LineSeries, {
     color: DRAWDOWN_COLOR,
     lineWidth: 3,
@@ -54,6 +71,8 @@ const { chart } = useLightweightChart(host, { rightPriceScale: { visible: true }
 
 function render(): void {
   if (!series || !markers || !drawdownLine) return
+  const dd = props.drawdown && props.drawdown.depth > 0 ? props.drawdown : null
+  autoscaleBase = dd && dd.peak.date === null ? dd.peak.nav : null
   const points = props.dates.map((d, i): LineData<Time> | WhitespaceData<Time> => {
     const value = props.nav[i]
     return isValidNav(value) ? { time: d as Time, value } : { time: d as Time }
@@ -61,7 +80,6 @@ function render(): void {
   series.setData(points)
   const valid = new Set(props.dates.filter((_, i) => isValidNav(props.nav[i])))
 
-  const dd = props.drawdown && props.drawdown.depth > 0 ? props.drawdown : null
   // An initial-capital peak starts the leg at the first day.
   const peakAt = dd ? (dd.peak.date === null ? 0 : props.dates.indexOf(dd.peak.date)) : -1
   const troughAt = dd ? props.dates.indexOf(dd.trough.date) : -1
