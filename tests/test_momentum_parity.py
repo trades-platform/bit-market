@@ -17,9 +17,10 @@ import pandas as pd
 import pytest
 
 from app.services.strategy.momentum import CostModel, Timing, get_preset, replay
-from tests.momentum_helpers import assert_close, dec, dec_list, frame_from_json, load_fixture
+from tests.momentum_helpers import assert_close, dec, dec_list, eff_scenarios, frame_from_json, load_fixture
 
-SCENARIOS = load_fixture("parity.json.gz")["scenarios"]
+#: The four original presets (parity.json.gz) and the dual_slope_eff family (eff.json.gz, generate_eff.py).
+SCENARIOS = load_fixture("parity.json.gz")["scenarios"] + eff_scenarios()
 
 
 def _run(sc):

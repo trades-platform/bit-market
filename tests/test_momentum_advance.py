@@ -23,10 +23,11 @@ from app.services.strategy.momentum import (
     get_preset,
     replay,
 )
-from tests.momentum_helpers import frame_from_json, load_fixture
+from tests.momentum_helpers import eff_scenarios, frame_from_json, load_fixture
 from tests.strategy_helpers import daily_frames
 
-SCENARIOS = load_fixture("parity.json.gz")["scenarios"]
+#: The four original presets (parity.json.gz) and the dual_slope_eff family (eff.json.gz, generate_eff.py).
+SCENARIOS = load_fixture("parity.json.gz")["scenarios"] + eff_scenarios()
 
 
 def _same(a, b) -> bool:
@@ -56,6 +57,12 @@ def assert_days_identical(full, full_offset, adv):
         ref = full.days[full_offset + i]
         assert day.date == ref.date
         assert day.decision == ref.decision, day.date
+        # compare=False fields: the rebalance ask and a re-ranking selection's scores, asserted on their own.
+        assert day.decision.rebalance is ref.decision.rebalance, day.date
+        assert (day.decision.scores is None) == (ref.decision.scores is None), day.date
+        if ref.decision.scores is not None:
+            assert day.decision.scores.keys() == ref.decision.scores.keys(), day.date
+            assert all(_same(day.decision.scores[c], ref.decision.scores[c]) for c in ref.decision.scores), day.date
         assert dict(day.shares) == dict(ref.shares), day.date
         for name in ("cash", "portfolio_value", "nav", "daily_return", "return_since_start",
                      "target_cash_weight", "actual_cash_weight"):

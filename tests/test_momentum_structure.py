@@ -23,7 +23,7 @@ def _imports(path: Path) -> set[str]:
 
 def test_modules_present():
     expected = {"bars", "scorers", "signal", "selection", "hold", "policy", "paper", "cutoff", "replay",
-                "snapshot", "presets", "jsonable", "errors"}
+                "snapshot", "presets", "jsonable", "errors", "wavelet"}
     assert expected <= {p.stem for p in PACKAGE.glob("*.py")}
 
 

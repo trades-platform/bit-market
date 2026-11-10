@@ -96,3 +96,10 @@ class FixedSignal:
 def flat_frames(codes, n, *, price=10.0, start="2024-01-02"):
     """Flat-price bars for ``codes`` (scores come from a FixedSignal)."""
     return {c: bars([price] * n, start=start) for c in codes}
+
+
+def eff_scenarios() -> list[dict]:
+    """The ``eff.json.gz`` engine scenarios in the ``parity.json.gz`` format (shared panels expanded)."""
+    data = load_fixture("eff.json.gz")
+    panels = data["panels"]
+    return [{**sc, "inputs": {c: panels[sc["panel"]][c] for c in sc["config"]["codes"]}} for sc in data["scenarios"]]

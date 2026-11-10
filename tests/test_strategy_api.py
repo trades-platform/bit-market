@@ -112,6 +112,15 @@ def test_meta(owner):
     assert meta["trigger_kinds"] == ["fixed_time"] and "db" in meta["channels"]
     assert meta["alert_presentation"]["job_name"] == "momentum_strategy"
     assert meta["defaults"]["alert_mode"] == "every"
+    presets = {p["key"]: p for p in meta["presets"]}
+    eff = presets["dual_slope_eff375_rsrs_buffer"]
+    assert [(r["name"], r["label"], r.get("kind"), r.get("weight")) for r in eff["roles"]] == [
+        ("primary", "主评分", "rank", 1.0), ("secondary", "过滤评分", "filter", 1.0),
+        ("efficiency", "效率分量", "rank", 0.375)]
+    assert eff["history"] == 60 and len(eff["pool"]) == 7
+    assert len(presets["dual_slope_eff625"]["pool"]) == 9
+    assert not [k for k in presets if "pool9" in k], "pool-only variants are a run-time pool choice"
+    assert [r["name"] for r in presets["dual_slope20_26"]["roles"]] == ["primary", "secondary"]
 
 
 def test_create_read_update_delete(owner):
