@@ -53,11 +53,38 @@ class PreparedPanel:
     scoring: Bars
     raw: Mapping[str, pd.DataFrame]
     first_dates: Mapping[str, pd.Timestamp | None]
+    #: The raw fields as fetched (never seeded with a stored carry); None means ``raw`` itself.
+    #: :func:`~app.services.strategy.momentum.replay.advance` seeds ``raw`` at the window start and the
+    #: book's day, which rule layers reading unfilled history must not see.
+    observed: Mapping[str, pd.DataFrame] | None = None
 
     @property
     def last_close(self) -> pd.DataFrame:
         """Raw closes forward-filled within the trimmed panel (the engine's mark price)."""
         return self.scoring.close
+
+    def unfilled(self, field: str) -> pd.DataFrame:
+        return (self.raw if self.observed is None else self.observed)[field]
+
+
+@dataclass(frozen=True, eq=False)
+class MarketView:
+    """What a rule layer may read on decision bar ``t``: the source's ``history_panel``.
+
+    Rows of the trimmed panel up to and including ``t`` (in cutoff mode today's row is the
+    synthesized bar), unfilled: a missing bar stays NaN. ``pool`` is the ranked pool (the
+    panel codes minus excluded ones), in pool order.
+    """
+
+    panel: PreparedPanel
+    t: int
+    pool: tuple[str, ...]
+
+    def history(self, field: str, rows: int | None = None) -> pd.DataFrame:
+        """The last ``rows`` rows (all when None) ending at ``t`` of an unfilled field table."""
+        end = self.t + 1
+        start = 0 if rows is None else max(0, end - rows)
+        return self.panel.unfilled(field).iloc[start:end]
 
 
 def _normalise_frame(code: str, frame: pd.DataFrame) -> pd.DataFrame:

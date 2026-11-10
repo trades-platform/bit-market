@@ -5,7 +5,7 @@ driven by :func:`replay` from a strategy's start date. See the OpenSpec change
 ``add-momentum-strategy-management`` (design D1-D15a).
 """
 
-from app.services.strategy.momentum.bars import Bars, PreparedPanel, TodayBars, align, prepare
+from app.services.strategy.momentum.bars import Bars, MarketView, PreparedPanel, TodayBars, align, prepare
 from app.services.strategy.momentum.cutoff import synthesize_today, validate_cutoff
 from app.services.strategy.momentum.errors import (
     ConfigurationError,
@@ -17,7 +17,13 @@ from app.services.strategy.momentum.errors import (
 from app.services.strategy.momentum.hold import HoldContext, HoldRule, MinHold, NoHold
 from app.services.strategy.momentum.jsonable import to_jsonable
 from app.services.strategy.momentum.paper import CostModel, Order, PaperBroker, Trade
-from app.services.strategy.momentum.policy import EqualWeight, PolicyContext, PositionPolicy, validate_weights
+from app.services.strategy.momentum.policy import (
+    EqualWeight,
+    PolicyContext,
+    PositionPolicy,
+    RsrsCashBuffer,
+    validate_weights,
+)
 from app.services.strategy.momentum.presets import PRESETS, get_preset
 from app.services.strategy.momentum.replay import (
     BookState,
@@ -38,9 +44,11 @@ from app.services.strategy.momentum.scorers import (
     registered_scorers,
     unregister_scorer,
 )
-from app.services.strategy.momentum.selection import SelectionContext, SelectionRule, TopK, ranked
+from app.services.strategy.momentum.selection import SelectionContext, SelectionRule, TopK, WaveletBreadth, ranked
 from app.services.strategy.momentum.signal import (
     GATE_REASONS,
+    Blend,
+    Component,
     DualMomentum,
     Role,
     RoleFrames,
@@ -53,8 +61,10 @@ __all__ = [
     "GATE_REASONS",
     "PRESETS",
     "Bars",
+    "Blend",
     "BookState",
     "CodeState",
+    "Component",
     "ConfigurationError",
     "CostModel",
     "DayState",
@@ -64,6 +74,7 @@ __all__ = [
     "HoldContext",
     "HoldRule",
     "InsufficientHistoryError",
+    "MarketView",
     "MinHold",
     "MomentumConfig",
     "NoHold",
@@ -77,6 +88,7 @@ __all__ = [
     "ReplayResult",
     "Role",
     "RoleFrames",
+    "RsrsCashBuffer",
     "Scorer",
     "SelectionContext",
     "SelectionError",
@@ -88,6 +100,7 @@ __all__ = [
     "TodayBars",
     "TopK",
     "Trade",
+    "WaveletBreadth",
     "advance",
     "align",
     "code_states",

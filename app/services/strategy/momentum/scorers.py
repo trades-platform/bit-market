@@ -1,9 +1,9 @@
-"""Scorer registry and the two ported scorers.
+"""Scorer registry and the ported scorers.
 
 Ported from ``quant-strategies/backtest/strategies/etf_momentum/scoring.py``
-(``log_slope_score`` weighted branch, ``rsrs_momentum_score``), keeping the source's batch
-kernels and float association so the values match it to round-off. Adding a scorer is one
-``@register_scorer`` function; nothing else in the core needs to change.
+(``log_slope_score`` weighted branch, ``rsrs_momentum_score``, ``efficiency_score``), keeping the
+source's batch kernels and float association so the values match it to round-off. Adding a scorer
+is one ``@register_scorer`` function; nothing else in the core needs to change.
 """
 
 from __future__ import annotations
@@ -226,3 +226,37 @@ def rsrs_momentum_score(bars: Bars, n: int = 25) -> pd.DataFrame:
             std = np.sqrt(((win - mean[..., None]) ** 2).mean(axis=2))
             z[m - 1:] = np.where(std > 0, (wide[m - 1:] - mean) / std, np.nan).astype(float)
     return pd.DataFrame(z, index=bars.high.index, columns=bars.high.columns)
+
+
+# --------------------------------------------------------------------------- efficiency
+
+
+def _center(bars: Bars) -> pd.DataFrame:
+    """Price centre (open + high + low + close) / 4, in the source's literal left-fold association."""
+    o, h, l, c = bars.open, bars.high, bars.low, bars.close
+    values = (((o.to_numpy() + h.to_numpy()) + l.to_numpy()) + c.to_numpy()) / 4.0
+    return pd.DataFrame(values, index=o.index, columns=o.columns)
+
+
+@register_scorer("efficiency", inputs="ohlc", history=lambda n, params: n + 1)
+def efficiency_score(bars: Bars, n: int = 20) -> pd.DataFrame:
+    """Displacement x path efficiency of the log price centre over n + 1 bars.
+
+    D = ln c[t] - ln c[t-n], P = sum of |ln c[i] - ln c[i-1]|, score D * |D| / P (keeps D's sign).
+    A zero path, a missing value or a non-positive centre in the window gives NaN.
+    """
+    _check_window("efficiency", n, 2)
+    center = _center(bars)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lc = np.log(center.where(center > 0).to_numpy(dtype=float))
+    raw = np.full(lc.shape, np.nan)
+    windows = sliding_window_view(lc, n + 1, axis=0) if len(lc) > n else None
+    if windows is not None:
+        for k0 in range(0, len(windows), _FIT_ROWS):
+            w = windows[k0:k0 + _FIT_ROWS]
+            d = w[:, :, -1] - w[:, :, 0]
+            path = np.abs(np.diff(w, axis=2)).sum(axis=2)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                raw[n + k0:n + k0 + len(w)] = np.where(path > 0, d * np.abs(d) / path, np.nan)
+    # + 0.0 shows a falling window's -0.0 as 0, as the source does.
+    return pd.DataFrame(raw, index=center.index, columns=center.columns) + 0.0
