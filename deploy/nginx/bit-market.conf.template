@@ -1,11 +1,63 @@
 # bit-market nginx site. Rendered by scripts/deploy.sh (placeholders __X__ are
 # substituted at install time). nginx serves the built SPA directly and reverse
 # -proxies the API to the uvicorn backend bound on loopback.
+#
+# The host silently drops a share of inbound SYNs (new connections fail, while
+# established ones are healthy), so everything below that keeps connections open
+# for reuse cuts how often a client has to win a fresh handshake. With a
+# certificate, `listen 443 ssl http2` would go further: the browser multiplexes
+# a whole page over one connection, i.e. one handshake per page.
+#
+# Upgrading an existing deploy to this keep-alive version is a one-time sequence
+# (see "Upgrading" in scripts/deploy.sh): reinstall the systemd units and
+# restart, so uvicorn's --timeout-keep-alive 75 is live, and only then reinstall
+# this site. A plain `deploy.sh deploy` installs neither file. Check with
+#   systemctl show -p ExecStart bit-market-api   (contains --timeout-keep-alive 75)
+#   sudo nginx -T | grep -A6 'upstream bit_market_api'
+#
+# The listen backlog (accept-queue size) is deliberately not set here. It is an
+# option of the listening socket that every server on the same address:port
+# shares, it may be declared only once, and a site that declares it next to
+# another one that does (or that sets reuseport) fails the whole `nginx -t` with
+# "duplicate listen options". If bursts overflow the accept queue (`nstat -az
+# TcpExtListenOverflows`), set it where the port has a single owner, e.g.
+# `listen 80 default_server backlog=1024;` in the main config, and raise
+# net.core.somaxconn and net.ipv4.tcp_max_syn_backlog to match.
+
+# Reused nginx -> uvicorn connections. Without this every API request opens a
+# new loopback connection, leaving a TIME_WAIT socket and a conntrack entry
+# each. A full conntrack table would drop new SYNs silently -- the symptom
+# above -- though that cause is unconfirmed on the host.
+#
+# The idle timeouts are ordered nginx < uvicorn: nginx keeps an idle upstream
+# connection for at most 60s, uvicorn for 75s (`--timeout-keep-alive 75` in
+# deploy/systemd/bit-market-api.service.template; its default is 5s), so nginx
+# is normally the side that closes an idle connection. That avoids the
+# idle-timeout mismatch in which nginx sends a request down a connection
+# uvicorn has just closed (a 502); a uvicorn restart or a network error can
+# still cut a pooled connection.
+#
+# `keepalive_timeout` inside `upstream` needs nginx >= 1.15.3 (deploy.sh checks
+# before installing). Do not just delete it for an older nginx: without it
+# idle upstream connections never expire, so the ordering above no longer
+# holds. Upgrade nginx, or drop the pool (`keepalive 32` here and the
+# `Connection ""` header below) instead.
+upstream bit_market_api {
+    server __API_HOST__:__API_PORT__;
+    keepalive 32;
+    keepalive_timeout 60s;
+}
 
 server {
     listen 80;
     listen [::]:80;
     server_name __DOMAIN__;
+
+    # Hold idle client connections (browser, TUI) for 120s so sparse requests
+    # reuse one. Kept above the TUI's 60s pool expiry (tui/transport.py), so the
+    # client normally retires an idle connection before nginx closes it.
+    keepalive_timeout 120s;
+    keepalive_requests 1000;
 
     # Built frontend (vite build output).
     root __ROOT__/frontend/dist;
@@ -20,8 +72,11 @@ server {
 
     # API -> backend uvicorn (loopback only; never exposed directly).
     location /api/ {
-        proxy_pass http://__API_HOST__:__API_PORT__;
+        proxy_pass http://bit_market_api;
+        # HTTP/1.1 with an empty Connection header (nginx would send `close`)
+        # is what lets the upstream connections above be reused.
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

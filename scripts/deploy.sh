@@ -4,6 +4,8 @@
 #
 # Topology:
 #   nginx  : serves frontend/dist (SPA) and reverse-proxies /api/ -> uvicorn
+#            (keep-alive both ways; idle timeouts ordered TUI 60s < nginx 120s
+#            for clients, nginx 60s < uvicorn 75s upstream -- see the templates)
 #   api    : uvicorn on 127.0.0.1:8000 (systemd: bit-market-api)
 #   sched  : python -m app.scheduler, single instance (systemd: bit-market-scheduler)
 #
@@ -13,7 +15,8 @@
 #   deploy      Routine redeploy: rebuild deps/frontend, restart services. (default)
 #   build       Sync Python deps and build the frontend only.
 #   services    (Re)install the systemd unit files. Needs sudo.
-#   nginx       (Re)install the nginx site and reload. Needs sudo.
+#   nginx       (Re)install the nginx site and reload. Needs sudo and
+#               nginx >= 1.15.3; a site that fails `nginx -t` is rolled back.
 #   restart     Restart the api + scheduler services.
 #   status      Show service status.
 #   logs        Tail the api + scheduler journals.
@@ -33,6 +36,22 @@
 #   scripts/deploy.sh bootstrap --domain market.example.com
 #   scripts/deploy.sh deploy
 #   scripts/deploy.sh build && sudo scripts/deploy.sh restart
+#
+# Upgrading (one time, existing deploys): keep-alive between nginx and uvicorn.
+#   Both templates changed together: the API unit now runs uvicorn with
+#   --timeout-keep-alive 75 and the nginx site pools upstream connections for
+#   60s. `deploy` installs neither file, so run these in this order, passing the
+#   SAME options/env as the original install (domain, api host/port, workers,
+#   user, SCREENING_POOL/SCAN_POOL) -- the <...> below are placeholders:
+#     scripts/deploy.sh deploy                        # build code + frontend
+#     scripts/deploy.sh services <original options>   # re-render units, daemon-reload
+#     scripts/deploy.sh restart                       # uvicorn picks up --timeout-keep-alive 75
+#     scripts/deploy.sh nginx <original options>      # version check, nginx -t, reload
+#   uvicorn's 75s must be live BEFORE nginx starts pooling for 60s; the other
+#   way round, nginx would reuse connections uvicorn still closes after 5s.
+#   Verify:
+#     systemctl show -p ExecStart bit-market-api      # shows --timeout-keep-alive 75
+#     sudo nginx -T | grep -A6 'upstream bit_market_api'
 
 set -euo pipefail
 
@@ -56,7 +75,9 @@ DEPLOY_DIR="$ROOT_DIR/deploy"
 API_UNIT="bit-market-api.service"
 SCHED_UNIT="bit-market-scheduler.service"
 
-usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^#\{0,1\} \{0,1\}//'; }
+# Print the comment block at the top of this file (line 2 to the first
+# non-comment line).
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"; }
 
 COMMAND="${1:-deploy}"
 shift || true
@@ -84,6 +105,13 @@ SUDO=""
 [[ "$(id -u)" -ne 0 ]] && SUDO="sudo"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "Error: '$1' not found in PATH." >&2; exit 1; }; }
+
+# nginx config root; overridable only so the install step can be rehearsed
+# against a scratch directory.
+NGINX_DIR="${NGINX_DIR:-/etc/nginx}"
+# The site template sets `keepalive_timeout` inside its `upstream` block, which
+# nginx accepts from 1.15.3 on.
+NGINX_MIN_VERSION="1.15.3"
 
 # Size the CPU-bound process pools to the box they SHARE.
 #
@@ -173,20 +201,60 @@ install_services() {
   echo "    Installed $API_UNIT and $SCHED_UNIT (user=$RUN_USER)."
 }
 
+check_nginx_version() {
+  local version
+  version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')"
+  if [[ -z "$version" ]]; then
+    echo "Error: could not read the nginx version from 'nginx -v'." >&2
+    exit 1
+  fi
+  if [[ "$(printf '%s\n%s\n' "$NGINX_MIN_VERSION" "$version" | sort -V | head -n1)" != "$NGINX_MIN_VERSION" ]]; then
+    echo "Error: nginx $version is too old; the bit-market site needs >= $NGINX_MIN_VERSION" >&2
+    echo "       for 'keepalive_timeout' inside its 'upstream' block (see the comment" >&2
+    echo "       there). Nothing was installed. Upgrade nginx first." >&2
+    exit 1
+  fi
+}
+
 install_nginx() {
   need nginx
+  check_nginx_version
   echo "==> Installing nginx site (server_name=$DOMAIN) ..."
-  local conf
-  if [[ -d /etc/nginx/sites-available ]]; then
-    conf="/etc/nginx/sites-available/bit-market.conf"
-    render < "$DEPLOY_DIR/nginx/bit-market.conf.template" | $SUDO tee "$conf" >/dev/null
-    $SUDO ln -sf "$conf" /etc/nginx/sites-enabled/bit-market.conf
+  local conf link="" backup="" had_link=0
+  if [[ -d "$NGINX_DIR/sites-available" ]]; then
+    conf="$NGINX_DIR/sites-available/bit-market.conf"
+    link="$NGINX_DIR/sites-enabled/bit-market.conf"
+    if [[ -L "$link" || -e "$link" ]]; then had_link=1; fi
   else
-    conf="/etc/nginx/conf.d/bit-market.conf"
-    render < "$DEPLOY_DIR/nginx/bit-market.conf.template" | $SUDO tee "$conf" >/dev/null
+    conf="$NGINX_DIR/conf.d/bit-market.conf"
+  fi
+  # Keep the current site so a new one that fails `nginx -t` can be rolled
+  # back instead of being left in the live config directory.
+  if [[ -e "$conf" ]]; then
+    backup="$(mktemp)"
+    $SUDO cat "$conf" > "$backup"
+  fi
+  render < "$DEPLOY_DIR/nginx/bit-market.conf.template" | $SUDO tee "$conf" >/dev/null
+  if [[ -n "$link" ]]; then
+    $SUDO ln -sf "$conf" "$link"
   fi
   echo "    Wrote $conf"
-  $SUDO nginx -t
+  if ! $SUDO nginx -t; then
+    if [[ -n "$backup" ]]; then
+      $SUDO cp "$backup" "$conf"
+      echo "Error: nginx -t failed; restored the previous $conf." >&2
+    else
+      $SUDO rm -f "$conf"
+      if [[ -n "$link" && "$had_link" -eq 0 ]]; then
+        $SUDO rm -f "$link"
+      fi
+      echo "Error: nginx -t failed; removed the new $conf." >&2
+    fi
+    rm -f "$backup"
+    echo "       nginx was not reloaded." >&2
+    exit 1
+  fi
+  rm -f "$backup"
   $SUDO systemctl reload nginx
   echo "    nginx reloaded."
   echo "    NOTE: nginx (www-data) must be able to read $ROOT_DIR/frontend/dist."
@@ -216,8 +284,10 @@ case "$COMMAND" in
     build_backend
     build_frontend
     install_services
-    install_nginx
+    # Restart before nginx so uvicorn's keep-alive timeout is live before nginx
+    # starts pooling upstream connections (see "Upgrading" above).
     restart_services
+    install_nginx
     ;;
   deploy)
     build_backend

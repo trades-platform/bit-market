@@ -2,6 +2,13 @@
 # Secrets (JWT_SECRET, ENCRYPTION_KEY, TICKFLOW_API_KEY, ...) are read by the
 # app from __ROOT__/.env via pydantic-settings; APP_ENV is forced here so the
 # production-secret validation kicks in.
+#
+# Upgrading an existing deploy to the keep-alive version (--timeout-keep-alive
+# 75 below plus the nginx upstream pool) is a one-time sequence; see
+# "Upgrading" in scripts/deploy.sh. Reinstall this unit and restart BEFORE
+# reinstalling the nginx site: a plain `deploy.sh deploy` restarts the
+# already-installed unit and never picks up changes to this file. Check with
+#   systemctl show -p ExecStart bit-market-api   (contains --timeout-keep-alive 75)
 [Unit]
 Description=bit-market API (uvicorn)
 After=network-online.target
@@ -19,7 +26,12 @@ Environment=DEBUG=false
 # this pool would be sized to the whole box ONCE PER uvicorn worker (~187MB
 # each), which is why WORKERS is kept low rather than this.
 Environment=SCREENING_MAX_WORKERS=__SCREENING_POOL__
-ExecStart=__ROOT__/.venv/bin/uvicorn app.main:app --host __API_HOST__ --port __API_PORT__ --workers __WORKERS__
+# --timeout-keep-alive 75: nginx reuses its connections to uvicorn (the
+# `upstream bit_market_api` block in deploy/nginx/bit-market.conf.template) and
+# drops an idle one after 60s. With uvicorn's default 5s uvicorn would close it
+# first, and a request nginx sends down that just-closed connection can come
+# back as a 502. Keep this above nginx's upstream keepalive_timeout.
+ExecStart=__ROOT__/.venv/bin/uvicorn app.main:app --host __API_HOST__ --port __API_PORT__ --workers __WORKERS__ --timeout-keep-alive 75
 Restart=always
 RestartSec=3
 KillSignal=SIGINT
