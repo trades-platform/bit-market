@@ -46,12 +46,33 @@ export function resolvableCode(type: InstrumentType, raw: string): string | null
   return /^\d{6}$/.test(value) ? value : null
 }
 
-/** What a well-formed code of `type` looks like, for validation hints; null when anything goes. */
-export function codeFormatHint(type: InstrumentType): string | null {
+/** Longest code a strategy pool entry may have (the pool-names lookup refuses longer ones). */
+export const MAX_POOL_CODE_LENGTH = 32
+
+/** A US ticker: 1–6 letters, optionally a share-class suffix (BRK.B). */
+const US_TICKER = /^[A-Za-z]{1,6}(?:\.[A-Za-z]{1,3})?$/
+/** Futures / board codes: letters and digits, dots and dashes inside, no spaces. */
+const FREE_FORM_CODE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
+
+/** What a well-formed code of `type` looks like, for validation hints. */
+export function codeFormatHint(type: InstrumentType): string {
   if (type === "etf" || type === "cn_stock") return "6 位数字"
   if (type === "hk_stock") return "1–5 位数字"
-  if (type === "us_stock") return "英文字母代码"
-  return null
+  if (type === "us_stock") return "1–6 位英文字母（可带 .B 这类后缀）"
+  return `字母或数字，不含空格，最多 ${MAX_POOL_CODE_LENGTH} 位`
+}
+
+/**
+ * The canonical code when `raw` is a complete, well-formed code of `type` for a strategy pool, else
+ * null: {@link resolvableCode}'s rules with a realistic ticker shape for 美股, a plain-token rule for
+ * 期货/板块, and never longer than {@link MAX_POOL_CODE_LENGTH}.
+ */
+export function poolCodeOf(type: InstrumentType, raw: string): string | null {
+  const value = raw.trim()
+  if (!value || value.length > MAX_POOL_CODE_LENGTH) return null
+  if (type === "us_stock") return US_TICKER.test(value) ? value.toUpperCase() : null
+  if (type === "futures" || type === "sector") return FREE_FORM_CODE.test(value) ? value : null
+  return resolvableCode(type, value)
 }
 
 /**
@@ -61,7 +82,7 @@ export function codeFormatHint(type: InstrumentType): string | null {
  */
 export function inferInstrumentType(raw: string): InstrumentType | null {
   const value = raw.trim()
-  if (/^[A-Za-z][A-Za-z.]*$/.test(value)) return "us_stock"
+  if (US_TICKER.test(value)) return "us_stock"
   if (/^\d{5}$/.test(value)) return "hk_stock"
   if (/^\d{6}$/.test(value)) return /^[15]/.test(value) ? "etf" : "cn_stock"
   return null
