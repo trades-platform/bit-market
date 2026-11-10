@@ -18,6 +18,11 @@ export interface PoolEntry {
   code: string
 }
 
+/** A pool entry with its display name (`null` when none is known); names are never stored. */
+export interface PoolEntryName extends PoolEntry {
+  name: string | null
+}
+
 export interface StrategyTriggerParams {
   time?: string
   days?: string
@@ -388,4 +393,17 @@ export function strategyErrorMessage(err: unknown, fallback = "请求失败"): s
   if (typeof detail === "string") return detail
   if (Array.isArray(detail)) return detail.map((d) => (d as { msg?: string }).msg ?? String(d)).join("; ")
   return err instanceof Error && err.message ? `${fallback}: ${err.message}` : fallback
+}
+
+/**
+ * Display names for list-pool entries, in request order: catalog name, else a preset label, else the
+ * quote chain (bounded server-side). At most 200 entries per call.
+ */
+export async function resolvePoolNames(entries: PoolEntry[], signal?: AbortSignal): Promise<PoolEntryName[]> {
+  const { data } = await client.post<{ entries: PoolEntryName[] }>(
+    "/strategies/pool-names",
+    { entries: entries.map(({ type, code }) => ({ type, code })) },
+    { signal },
+  )
+  return data.entries
 }

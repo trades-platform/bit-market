@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from "vue"
 import { type Group, listGroupInstruments } from "../../api/groups"
-import { type Instrument, type InstrumentType, listInstrumentPage } from "../../api/instruments"
+import type { InstrumentType } from "../../api/instruments"
 import type { PoolEntry, PoolKind } from "../../api/strategies"
+import { poolNameState, rememberName, usePoolNames } from "../../composables/usePoolNames"
+import { INSTRUMENT_TYPE_LABELS as TYPE_LABELS } from "../../utils/instrumentCode"
 import GroupCombobox from "../scheduler/GroupCombobox.vue"
+import PoolCodeCombobox, { type PoolCandidate } from "./PoolCodeCombobox.vue"
 
 export interface PoolValue {
   kind: PoolKind
@@ -23,28 +26,44 @@ const props = defineProps<{
 }>()
 const model = defineModel<PoolValue>({ required: true })
 
-const TYPE_LABELS: Record<string, string> = {
-  etf: "ETF",
-  cn_stock: "A股",
-  hk_stock: "港股",
-  us_stock: "美股",
-  futures: "期货",
-  sector: "板块",
-}
-
 const importGroupId = shallowRef<number | "">("")
 const importing = shallowRef(false)
 const notice = shallowRef("")
-const query = shallowRef("")
-const results = shallowRef<Instrument[]>([])
-const manualType = shallowRef<InstrumentType>("etf")
-const manualCode = shallowRef("")
+const { resolveNames } = usePoolNames()
+
+// Names are display only (pool_codes stays {type, code}). The preset's names are known up front, so
+// an imported preset pool shows them at once; any other entry without a known name — e.g. a saved
+// list being edited — is looked up in one batch.
+watch(
+  () => props.presetPool,
+  (pool) => {
+    for (const m of pool) rememberName(m.type, m.code, m.name)
+  },
+  { immediate: true },
+)
+watch(
+  () => [model.value.kind, model.value.codes] as const,
+  ([kind, codes]) => {
+    if (kind === "list" && codes.length) void resolveNames(codes)
+  },
+  { immediate: true },
+)
+
+/** What to show for an entry's name while/after it is looked up. */
+function nameOf(entry: PoolEntry): { text: string; muted: boolean; title?: string } {
+  const state = poolNameState(entry.type, entry.code)
+  if (state?.status === "ok") return { text: state.name, muted: false }
+  if (state?.status === "loading") return { text: "…", muted: true, title: "名称加载中" }
+  if (state?.status === "missing") return { text: "未找到名称", muted: true }
+  return { text: "—", muted: true, title: state?.status === "error" ? "名称查询失败" : undefined }
+}
 
 const ownGroupSelected = computed(() =>
   model.value.groupId !== null && props.groups.some((g) => g.id === model.value.groupId),
 )
 /** Copy the preset's default pool into the list (an editable copy; the preset itself is unchanged). */
 function importPreset(): void {
+  for (const m of props.presetPool) rememberName(m.type, m.code, m.name)
   update({ kind: "list", codes: props.presetPool.map((m) => ({ type: m.type, code: m.code })) })
   notice.value = `已导入预设池 ${props.presetPool.length} 个标的（副本，可调整顺序与成员）`
 }
@@ -68,20 +87,18 @@ function setGroup(id: number | ""): void {
   update({ groupId: id === "" ? null : id })
 }
 
-function addEntry(entry: PoolEntry): void {
+/** Append an entry; false (with a notice) when its code is blank or already listed. */
+function addEntry(entry: PoolCandidate): boolean {
   const code = entry.code.trim()
-  if (!code) return
+  if (!code) return false
   if (codeSet.value.has(code)) {
     notice.value = `${code} 已在列表中`
-    return
+    return false
   }
   notice.value = ""
+  rememberName(entry.type, code, entry.name)
   update({ codes: [...model.value.codes, { type: entry.type, code }] })
-}
-
-function addManual(): void {
-  addEntry({ type: manualType.value, code: manualCode.value })
-  manualCode.value = ""
+  return true
 }
 
 function removeAt(i: number): void {
@@ -105,6 +122,7 @@ async function importGroup(): Promise<void> {
   notice.value = ""
   try {
     const members = await listGroupInstruments(importGroupId.value)
+    for (const m of members) rememberName(m.type, m.code, m.name)
     const codes = [...members]
       .sort((a, b) => a.code.localeCompare(b.code))
       .map((m) => ({ type: m.type, code: m.code }))
@@ -115,29 +133,6 @@ async function importGroup(): Promise<void> {
   } finally {
     importing.value = false
   }
-}
-
-// Instrument search for adding entries; the newest query wins.
-let searchGeneration = 0
-watch(query, async (q) => {
-  const generation = ++searchGeneration
-  const text = q.trim()
-  if (text.length < 2) {
-    results.value = []
-    return
-  }
-  try {
-    const page = await listInstrumentPage({ q: text, page_size: 8 })
-    if (generation === searchGeneration) results.value = page.items
-  } catch {
-    if (generation === searchGeneration) results.value = []
-  }
-})
-
-function pick(item: Instrument): void {
-  addEntry({ type: item.type, code: item.code })
-  query.value = ""
-  results.value = []
 }
 </script>
 
@@ -206,40 +201,27 @@ function pick(item: Instrument): void {
 
       <ol v-if="model.codes.length" class="divide-y divide-gray-100 rounded border border-gray-200">
         <li v-for="(entry, i) in model.codes" :key="entry.code" class="flex items-center gap-2 px-3 py-1.5">
-          <span class="w-6 text-xs text-gray-400">{{ i + 1 }}</span>
-          <span class="font-mono">{{ entry.code }}</span>
-          <span class="text-xs text-gray-500">{{ TYPE_LABELS[entry.type] ?? entry.type }}</span>
-          <span class="ml-auto flex gap-1">
+          <span class="w-6 shrink-0 text-xs text-gray-400">{{ i + 1 }}</span>
+          <!-- w-0: a long name must not widen the form's min-content width; on a narrow screen the
+               name wraps under the code instead of being cut to a couple of characters. -->
+          <span class="flex w-0 flex-1 flex-wrap items-baseline gap-x-2">
+            <span class="font-mono">{{ entry.code }}</span>
+            <span
+              :class="nameOf(entry).muted ? 'text-xs text-gray-400' : 'text-gray-700'"
+              :title="nameOf(entry).title"
+            >{{ nameOf(entry).text }}</span>
+          </span>
+          <span class="shrink-0 text-xs text-gray-500">{{ TYPE_LABELS[entry.type] ?? entry.type }}</span>
+          <span class="flex shrink-0 gap-1">
             <button type="button" class="rounded px-1.5 text-gray-500 hover:bg-gray-100 disabled:opacity-30" :disabled="i === 0" title="上移" @click="move(i, -1)">↑</button>
             <button type="button" class="rounded px-1.5 text-gray-500 hover:bg-gray-100 disabled:opacity-30" :disabled="i === model.codes.length - 1" title="下移" @click="move(i, 1)">↓</button>
             <button type="button" class="rounded px-1.5 text-red-500 hover:bg-red-50" title="移除" @click="removeAt(i)">✕</button>
           </span>
         </li>
       </ol>
-      <p v-else class="text-xs text-gray-400">列表为空：搜索添加或从分组导入。</p>
+      <p v-else class="text-xs text-gray-400">列表为空：输入代码或名称添加，或导入预设池/分组。</p>
 
-      <div class="relative">
-        <input v-model="query" type="text" placeholder="搜索代码或名称添加…" class="w-full rounded border border-gray-300 px-3 py-2 text-sm" />
-        <ul v-if="results.length" class="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded border border-gray-200 bg-white py-1 shadow-lg">
-          <li
-            v-for="item in results"
-            :key="`${item.type}:${item.code}`"
-            class="cursor-pointer px-3 py-1.5 hover:bg-blue-50"
-            :class="codeSet.has(item.code) ? 'text-gray-400' : 'text-gray-700'"
-            @mousedown.prevent="pick(item)"
-          >
-            <span class="font-mono">{{ item.code }}</span> {{ item.name }}
-            <span class="text-xs text-gray-400">{{ TYPE_LABELS[item.type] ?? item.type }}</span>
-          </li>
-        </ul>
-      </div>
-      <div class="flex items-center gap-2">
-        <select v-model="manualType" class="rounded border border-gray-300 px-2 py-1.5 text-xs">
-          <option v-for="(label, value) in TYPE_LABELS" :key="value" :value="value">{{ label }}</option>
-        </select>
-        <input v-model="manualCode" type="text" placeholder="或手动输入代码" class="w-40 rounded border border-gray-300 px-2 py-1.5 text-xs" @keydown.enter.prevent="addManual" />
-        <button type="button" class="rounded border border-gray-300 px-2 py-1.5 text-xs text-gray-700" @click="addManual">添加</button>
-      </div>
+      <PoolCodeCombobox :existing="codeSet" :try-add="addEntry" />
     </template>
     <p v-if="notice" class="text-xs text-gray-600">{{ notice }}</p>
   </div>

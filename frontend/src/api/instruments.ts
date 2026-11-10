@@ -49,6 +49,7 @@ export async function listInstruments(type?: InstrumentType): Promise<Instrument
 
 export async function listInstrumentPage(
   query: InstrumentPageQuery = {},
+  signal?: AbortSignal,
 ): Promise<InstrumentPageResponse> {
   const params: Record<string, string | number> = {}
   if (query.type) params.type = query.type
@@ -58,6 +59,7 @@ export async function listInstrumentPage(
   if (query.page_size !== undefined) params.page_size = query.page_size
   const { data } = await client.get<InstrumentPageResponse>("/instruments/page", {
     params,
+    signal,
   })
   return data
 }

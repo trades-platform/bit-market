@@ -17,6 +17,7 @@ import {
   updateInstrument,
 } from "../api/instruments"
 import { fetchQuote } from "../api/quote"
+import { normalizeCode, quoteDomainOf, resolvableCode } from "../utils/instrumentCode"
 import {
   type Group,
   addInstrumentToGroup,
@@ -78,19 +79,6 @@ function validateCode(market: Market | undefined, code: string): string {
   }
 }
 
-// 港股 codes are left-padded with zeros to 5 digits (e.g. 700 -> 00700); 美股
-// codes are upper-cased (e.g. aapl -> AAPL).
-function normalizeCode(type: InstrumentType, code: string): string {
-  const value = code.trim()
-  if (type === "hk_stock" && /^\d+$/.test(value) && value.length < 5) {
-    return value.padStart(5, "0")
-  }
-  if (type === "us_stock") {
-    return value.toUpperCase()
-  }
-  return value
-}
-
 const instruments = ref<Instrument[]>([])
 const groups = ref<Group[]>([])
 // instrument id -> set of group ids it belongs to
@@ -127,29 +115,6 @@ const nameNotFound = ref(false)
 // (code, name) of the last successful auto-fill, to tell an untouched auto-fill
 // (equal) apart from a user-edited name (different) when the code changes.
 const lastAutofill = ref<{ code: string; name: string } | null>(null)
-
-function quoteDomainOf(type: InstrumentType): string | null {
-  if (type === "etf") return "cn_etf"
-  if (type === "cn_stock") return "cn_stock"
-  if (type === "hk_stock") return "hk_stock"
-  if (type === "us_stock") return "us_stock"
-  return null
-}
-
-// Decide whether a raw code is complete enough to resolve, and return the
-// canonical (quote/store) form. A 股/ETF need exactly 6 digits; 港股 accepts
-// 1-5 digits and is zero-padded to 5; 美股 is an alphabetic ticker, upper-cased
-// (the forms the quote backend expects).
-function resolvableCode(type: InstrumentType, raw: string): string | null {
-  const value = raw.trim()
-  if (type === "hk_stock") {
-    return /^\d{1,5}$/.test(value) ? normalizeCode(type, value) : null
-  }
-  if (type === "us_stock") {
-    return /^[A-Za-z.]+$/.test(value) ? normalizeCode(type, value) : null
-  }
-  return /^\d{6}$/.test(value) ? value : null
-}
 
 async function resolveName(code: string, domain: string) {
   nameAbort?.abort()
