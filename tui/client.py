@@ -10,6 +10,7 @@ from __future__ import annotations
 import httpx
 
 from tui.models import Group, Instrument, QuoteSnapshot
+from tui.transport import HTTP_TIMEOUT, async_transport
 
 
 class CloudError(Exception):
@@ -22,22 +23,6 @@ class AuthError(CloudError):
     The client never prompts for new credentials interactively; the caller is
     expected to surface this to the user and exit.
     """
-
-
-#: Re-attempts for *connection establishment* only. The API host drops a sizable
-#: share of inbound SYNs in bursts (measured: handshake fails while ICMP is clean
-#: and an already-established connection keeps serving in ~16ms), so a one-shot
-#: connect regularly times out on an otherwise healthy server. httpcore retries
-#: ConnectError/ConnectTimeout with exponential backoff (0s, 0.5s, 1s, ...) and
-#: never re-sends a request that already went out, so this is safe for every
-#: method, not just idempotent ones.
-CONNECT_RETRIES = 3
-
-#: Split budget rather than one blanket number: the connect leg is short so a
-#: dropped handshake is retried quickly instead of burning the whole budget on a
-#: single silent drop, while the read leg is generous because market endpoints do
-#: real upstream work.
-HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 
 
 def _api_root(api_url: str) -> str:
@@ -58,9 +43,12 @@ class BitMarketClient:
     ) -> None:
         self._root = _api_root(api_url)
         self._owns_client = client is None
+        # One client for the TUI's whole lifetime (built once in ``tui.__main__``),
+        # so its pool keeps connections warm across bursts; see ``tui.transport``
+        # for the keepalive and handshake-retry policy.
         self._client = client or httpx.AsyncClient(
             timeout=HTTP_TIMEOUT if timeout is None else timeout,
-            transport=httpx.AsyncHTTPTransport(retries=CONNECT_RETRIES),
+            transport=async_transport(),
         )
         self._headers = {"Authorization": f"Bearer {token}"}
 

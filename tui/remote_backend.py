@@ -19,7 +19,7 @@ import pandas as pd
 
 from core_data import BackendRegistry, config as core_data_config
 
-from tui.client import CONNECT_RETRIES, HTTP_TIMEOUT
+from tui.transport import HTTP_TIMEOUT, sync_transport
 
 #: Standard quote fields core-data's quote normalisation expects to find.
 _QUOTE_FIELDS = (
@@ -65,9 +65,10 @@ class RemoteBackend:
         self._client = client or httpx.Client(
             timeout=HTTP_TIMEOUT if timeout is None else timeout,
             headers={"Authorization": f"Bearer {token}"},
-            # Same dropped-SYN problem the async client works around; see
-            # ``tui.client.CONNECT_RETRIES``.
-            transport=httpx.HTTPTransport(retries=CONNECT_RETRIES),
+            # Same dropped-SYN problem and pooling policy as the async client;
+            # see ``tui.transport``. Registered once per process, so the pool is
+            # shared by every core-data call that falls through to ``remote``.
+            transport=sync_transport(),
         )
 
     def supported_domains(self) -> pd.DataFrame:
