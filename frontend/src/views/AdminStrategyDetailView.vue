@@ -6,12 +6,12 @@ import { type Group, listGroups } from "../api/groups"
 import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyNavPanel from "../components/strategy/StrategyNavPanel.vue"
+import type { CalendarTab } from "../components/strategy/StrategyReturnCalendar.vue"
 import StrategyPositions from "../components/strategy/StrategyPositions.vue"
 import StrategyRunTable from "../components/strategy/StrategyRunTable.vue"
 import StrategyScoresPanel from "../components/strategy/StrategyScoresPanel.vue"
 import { useStrategies } from "../composables/useStrategies"
 import { useStrategyReplay } from "../composables/useStrategyReplay"
-import type { Granularity } from "../utils/navStats"
 import {
   lastRunClass,
   lastRunText,
@@ -69,7 +69,9 @@ const groupWarning = computed(() => {
 const days = shallowRef<number | null>(null)
 const selectedDate = shallowRef<string | null>(null)
 const hiddenCodes = ref<Set<string>>(new Set())
-const granularity = shallowRef<Granularity>("month")
+const calendarTab = shallowRef<CalendarTab>("daily")
+/** The return calendar's month; null (or one outside the window) shows the latest. */
+const calendarMonth = shallowRef<string | null>(null)
 const windowLabel = computed(() => WINDOWS.find((w) => w.value === days.value)?.label ?? "")
 
 const replayId = computed(() => strategy.value?.id ?? null)
@@ -105,6 +107,7 @@ watch(activeTab, (tab) => (runsMounted.value ||= tab === "runs"), { immediate: t
 watch(replayId, () => {
   selectedDate.value = null
   hiddenCodes.value = new Set()
+  calendarMonth.value = null
   highlight.value = null
 })
 watch(refreshKey, () => void refresh())
@@ -284,7 +287,8 @@ onMounted(async () => {
         <template v-if="replay">
           <StrategyNavPanel
             v-if="activeTab === 'nav'"
-            v-model:granularity="granularity"
+            v-model:calendar-tab="calendarTab"
+            v-model:calendar-month="calendarMonth"
             :replay="replay"
             :base="navBase"
             :window-label="windowLabel"
