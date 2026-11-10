@@ -217,3 +217,35 @@ export function returnSummary(
     worst,
   }
 }
+
+export interface DayCell {
+  date: string
+  day: number
+  /** The day's period; null for a weekday without a stored bar in the window (holiday, outside it). */
+  stat: PeriodStat | null
+}
+
+/**
+ * One month (`YYYY-MM`) as a Monday–Friday grid, one row per week; null pads days outside the month.
+ * Weekends are left out: A-shares never trade on them, so a stored day is always a weekday.
+ */
+export function weekdayGrid(month: string, days: readonly PeriodStat[]): (DayCell | null)[][] {
+  const year = Number(month.slice(0, 4))
+  const monthIndex = Number(month.slice(5, 7)) - 1
+  if (!Number.isInteger(year) || monthIndex < 0 || monthIndex > 11) return []
+  const byDate = new Map(days.map((d) => [d.period, d]))
+  const length = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate()
+  const weeks: (DayCell | null)[][] = []
+  let week: (DayCell | null)[] | null = null
+  for (let day = 1; day <= length; day++) {
+    const weekday = new Date(Date.UTC(year, monthIndex, day)).getUTCDay() // 0 = Sunday
+    if (weekday === 0 || weekday === 6) continue
+    if (!week || weekday === 1) {
+      week = Array<DayCell | null>(5).fill(null)
+      weeks.push(week)
+    }
+    const date = `${month}-${String(day).padStart(2, "0")}`
+    week[weekday - 1] = { date, day, stat: byDate.get(date) ?? null }
+  }
+  return weeks
+}
