@@ -3,15 +3,15 @@
 import type { LocationQuery, LocationQueryValue, RouteLocationNormalized, RouteLocationRaw } from "vue-router"
 
 export const STRATEGY_TABS = [
+  { key: "positions", label: "持仓与订单" },
   { key: "nav", label: "净值曲线" },
   { key: "scores", label: "每日评分" },
-  { key: "positions", label: "持仓与订单" },
   { key: "runs", label: "运行记录" },
 ] as const
 
 export type StrategyTab = (typeof STRATEGY_TABS)[number]["key"]
 
-export const DEFAULT_STRATEGY_TAB: StrategyTab = "nav"
+export const DEFAULT_STRATEGY_TAB: StrategyTab = "positions"
 
 function first(value: LocationQueryValue | LocationQueryValue[] | string | string[] | undefined): string | null {
   const v = Array.isArray(value) ? value[0] : value

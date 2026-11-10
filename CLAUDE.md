@@ -171,8 +171,10 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   given** — create omitting `pool_kind`, or update sending `null`), `group`, `list`.
   Preset members missing from the instruments catalog are kept (type `etf`, preset
   label, derived routing), never dropped. UI: 系统管理 → 策略 (list `/admin/strategies`;
-  each strategy's detail at `/admin/strategies/:id?tab=nav|scores|positions|runs`, opened in a
-  new tab; the legacy `?id=N` redirects there; `frontend/src/components/strategy/`). Strategies never
+  each strategy's detail at `/admin/strategies/:id?tab=positions|nav|scores|runs`, default
+  `positions`, opened in a new tab; the legacy `?id=N` redirects there; the 净值曲线 tab's
+  drawdown and per-day/month/year returns are computed in the browser from the stored history,
+  `frontend/src/utils/navStats.ts`; `frontend/src/components/strategy/`). Strategies never
   appear in `scheduled_jobs`, `/scheduled-jobs/meta` or the 定时任务 tab.
 - **Pure core** `app/services/strategy/momentum/` (port of the source
   `etf_momentum` engine; parity fixtures in `tests/fixtures/momentum/`): scorers →
