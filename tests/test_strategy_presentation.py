@@ -185,6 +185,48 @@ def test_run_result_is_strict_json_and_carries_rows():
     assert code_rows(ev)[0]["code"] in {"A", "B"}
 
 
+def _blend_eval():
+    from app.services.strategy.momentum import Blend, Component, Role
+    from tests.strategy_helpers import daily_frames
+
+    frames = daily_frames(n=120, seed=3)
+    codes = list(frames)
+    slope = {"weights": "quadratic", "annual": 250}
+    signal = Blend((Component("primary", Role("log_slope", 20, slope, minimum=0.0, maximum=3.0)),
+                    Component("secondary", Role("log_slope", 26, slope, minimum=0.0, maximum=10.0), kind="filter"),
+                    Component("efficiency", Role("efficiency", 25), weight=0.375)))
+    config = MomentumConfig("t", "t", signal, top_k=1, hold=MinHold(2, 0))
+    result = replay(config, frames, codes, start_date=frames[codes[0]].index[40], capital=100_000.0,
+                    costs=CostModel(0.0, 0.0, 0.0, 100))
+    return Evaluation(spec=spec(), members=[UniverseMember("etf", c, f"名{c}") for c in codes], trigger="schedule",
+                      started_at=at(15, 30), status="ok", as_of=result.last.date.date(), signal_basis="close",
+                      late=False, today=None, result=result, committed=len(result.days))
+
+
+def test_blend_runs_and_alerts_carry_every_role():
+    ev = _blend_eval()
+    result = build_run_result(ev)
+    assert result["roles"] == ["primary", "secondary", "efficiency"]
+    assert result["role_labels"] == {"primary": "主评分", "secondary": "过滤评分", "efficiency": "效率分量"}
+    row = result["codes"][0]
+    for role in result["roles"]:
+        assert f"{role}_raw" in row and f"{role}_gate" in row
+    payload = {"job_name": JOB_NAME, "job_display_name": "效率轮动", **build_payload(ev)}
+    _, plain, html = render_alert(payload, hit_fields_for(JOB_NAME))
+    assert "效率分量(门控前)" in html and "效率分量(门控前)" in plain
+
+
+def test_two_role_runs_and_alerts_are_unchanged():
+    ev = make_eval([[NAN, NAN], [2, 1], [2, 1], [2, 1]])
+    result = build_run_result(ev)
+    assert result["roles"] == ["primary"]
+    assert {k for k in result["codes"][0] if k.endswith(("_raw", "_gate"))} == {
+        "primary_raw", "secondary_raw", "primary_gate", "secondary_gate"}
+    payload = {"job_name": JOB_NAME, "job_display_name": "黄金轮动", **build_payload(ev)}
+    _, plain, html = render_alert(payload, hit_fields_for(JOB_NAME))
+    assert "效率分量" not in html and "效率分量" not in plain
+
+
 @pytest.mark.parametrize("job_name", ["ma_streak", "boll_band_touch"])
 def test_scheduled_job_presentation_unchanged(job_name):
     from app.services.scheduler.jobs import bootstrap_jobs

@@ -35,11 +35,13 @@ HIT_FIELDS: tuple[HitField, ...] = (
     HitField(key="score", label="门控后得分"),
     HitField(key="primary_raw", label="主评分(门控前)"),
     HitField(key="secondary_raw", label="过滤评分(门控前)"),
+    # Only blend presets record it; both renderers drop a declared column no row carries.
+    HitField(key="efficiency_raw", label="效率分量(门控前)"),
     HitField(key="gate_note", label="门控"),
 )
 register_presentation(JOB_NAME, HIT_FIELDS)
 
-ROLE_LABELS = {"primary": "主评分", "secondary": "过滤评分"}
+ROLE_LABELS = {"primary": "主评分", "secondary": "过滤评分", "efficiency": "效率分量"}
 VERDICT_LABELS = {"below_minimum": "低于下限", "above_maximum": "高于上限", "unavailable": "数据不足", "pass": "通过"}
 REASON_LABELS = {
     "no_bar": "无行情",
@@ -67,10 +69,14 @@ def _num(value: float | None, digits: int = 4) -> float | None:
     return round(float(value), digits)
 
 
-def gate_note(state: CodeState) -> str:
+def gate_note(state: CodeState, excluded: bool = False) -> str:
     for role, verdict in state.verdict.items():
         if verdict != "pass":
             return f"{ROLE_LABELS.get(role, role)}{VERDICT_LABELS.get(verdict, verdict)}"
+    if not state.eligible:
+        # Every gate passed, yet the code was kept out: a blend never admits a code outside the
+        # pool, and its pool-level breadth gate (min_survivors) may blank the whole bar.
+        return "已移出池" if excluded else "合格成员不足(整池持币)"
     if state.eligible and not state.ranked:
         return "得分溢出"
     return "通过"
@@ -235,11 +241,14 @@ def code_rows(ev: Evaluation, day: DayState | None = None) -> list[dict]:
                 "value": _num(s.value, 2),
                 "rank": s.rank,
                 "score": _num(s.score),
+                # Every role's raw score and verdict (a blend has more roles than primary/secondary).
+                **{f"{r}_raw": _num(v) for r, v in s.raw.items()},
+                **{f"{r}_gate": v for r, v in s.verdict.items()},
                 "primary_raw": _num(s.raw.get("primary")),
                 "secondary_raw": _num(s.raw.get("secondary")),
                 "primary_gate": s.verdict.get("primary"),
                 "secondary_gate": s.verdict.get("secondary"),
-                "gate_note": gate_note(s),
+                "gate_note": gate_note(s, s.code in result.excluded),
                 "eligible": s.eligible and s.code not in result.excluded,
                 "target_weight": _num(s.target_weight, 12),
                 "actual_weight": _num(s.actual_weight, 12),
@@ -489,6 +498,9 @@ def build_run_result(ev: Evaluation) -> dict:
             "orders": view["orders"],
             "trades": view["trades"],
             "codes": rows,
+            # The roles this run scored with: each row carries ``<role>_raw`` / ``<role>_gate``.
+            "roles": view["roles"],
+            "role_labels": {r: ROLE_LABELS.get(r, r) for r in view["roles"]},
             "cash": view["cash"],
             "portfolio_value": view["portfolio_value"],
             "nav": view["nav"],

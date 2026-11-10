@@ -82,14 +82,19 @@ export interface Strategy extends StrategyDefinition {
 }
 
 export interface PresetRole {
-  name: "primary" | "secondary"
+  /** "primary" / "secondary"; a blend preset adds its other components (e.g. "efficiency"). */
+  name: string
   label: string
   scorer: string
   n: number
   params: Record<string, unknown>
-  minimum: number
+  /** null when the role has no lower bound (a blend component that only ranks). */
+  minimum: number | null
   /** null when the role has no upper cap. */
   maximum: number | null
+  /** Blend components only: "rank" enters the combined z-sum score with `weight`, "filter" only gates. */
+  kind?: "rank" | "filter"
+  weight?: number
 }
 
 export interface StrategyPreset {
@@ -221,6 +226,9 @@ export interface StrategyRunResult {
   orders?: StrategyOrderRecord[]
   trades?: StrategyTrade[]
   codes?: StrategyCodeRow[]
+  /** The roles scored (each code row carries `<role>_raw` / `<role>_gate`); absent on older runs. */
+  roles?: string[]
+  role_labels?: Record<string, string>
   cash?: number
   portfolio_value?: number
   nav?: number

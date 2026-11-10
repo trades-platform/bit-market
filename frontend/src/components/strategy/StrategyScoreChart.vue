@@ -41,6 +41,12 @@ const legend = computed(() =>
 const roleLabels = computed(() =>
   props.replay.roles.map((r) => props.preset?.roles.find((p) => p.name === r)?.label ?? r),
 )
+/** Where pane `i` sits: 上/下 for the two-role presets (as before), 上/中/下 for three, else numbered. */
+function paneName(i: number): string {
+  const n = roleLabels.value.length
+  if (n <= 3) return (n === 3 ? ["上", "中", "下"] : ["上", "下"])[i]
+  return `第${i + 1}栏`
+}
 
 function fade(hex: string): string {
   const n = parseInt(hex.slice(1), 16)
@@ -87,7 +93,14 @@ function render(): void {
     // Gate thresholds drawn as price lines on an invisible helper series spanning every day,
     // so they stay visible (and in the autoscale) whichever codes are hidden.
     const spec = props.preset?.roles.find((r) => r.name === role)
-    const gates = spec ? [spec.minimum, ...(spec.maximum ? [spec.maximum] : [])] : []
+    // A blend component may have no bounds at all (efficiency): draw only the bounds it has.
+    const bounds = spec
+      ? [
+          ...(spec.minimum !== null ? [{ price: spec.minimum, title: "下限" }] : []),
+          ...(spec.maximum ? [{ price: spec.maximum, title: "上限" }] : []),
+        ]
+      : []
+    const gates = bounds.map((b) => b.price)
     if (gates.length) {
       // Price lines are not part of autoscaling, so the helper reports every gate bound as its range:
       // the upper gate stays on screen with low scores, and with every code hidden.
@@ -107,14 +120,14 @@ function render(): void {
         pane,
       )
       helper.setData(times.map((time) => ({ time, value: gates[0] })))
-      gates.forEach((price, i) =>
+      bounds.forEach(({ price, title }) =>
         helper.createPriceLine({
           price,
           color: "#9ca3af",
           lineStyle: LineStyle.Dashed,
           lineWidth: 1,
           axisLabelVisible: true,
-          title: i === 0 ? "下限" : "上限",
+          title,
         }),
       )
       helpers.push(helper)
@@ -173,7 +186,7 @@ watch([chart, () => props.replay, () => props.preset], render)
 <template>
   <div class="space-y-2">
     <div class="flex flex-wrap items-center gap-3 text-xs">
-      <span class="text-gray-500">上：{{ roleLabels[0] }}<template v-if="roleLabels[1]">　下：{{ roleLabels[1] }}</template>（门控前原始分）</span>
+      <span class="text-gray-500"><template v-for="(label, i) in roleLabels" :key="i">{{ i ? "　" : "" }}{{ paneName(i) }}：{{ label }}</template>（门控前原始分）</span>
       <span class="text-gray-400">● 当日目标　■ 当日持有　淡色 = 未通过门控　虚线 = 门控阈值</span>
       <span v-if="replay.synthesized_last_day" class="rounded bg-purple-100 px-1.5 py-0.5 text-purple-700">
         最后一日 {{ replay.as_of }} 为盘中合成（截至 {{ replay.cutoff }}）
