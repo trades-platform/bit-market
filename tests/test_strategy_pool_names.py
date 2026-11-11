@@ -30,7 +30,7 @@ URL = "/api/v1/strategies/pool-names"
 async def _db():
     await reset_strategy_tables()
     async with async_session() as db:
-        for code in ("159901", "518881", "510300", "588889", "588890"):
+        for code in ("159901", "518881", "510300", "588889", "588890", "513520"):
             for row in (await db.execute(select(Instrument).where(Instrument.code == code))).scalars():
                 await db.delete(row)
         await db.commit()
@@ -80,14 +80,14 @@ async def test_names_come_from_catalog_then_preset_label_then_quote(read_token, 
 
     def fake_quote(codes, market=None, source=None):
         calls.append((list(codes), market, source))
-        return _quote_frame({"512170": "医疗ETF"} if market == "cn_etf" else {})
+        return _quote_frame({"512170": "医疗ETF"} if market == "cn_etf" else {"600036": "招商银行"})
 
     monkeypatch.setattr(runtime, "fetch_quote", fake_quote)
     resp = client.post(
         URL,
         headers=read_token,  # a read-scoped token is enough: nothing is written
         json=_entries(("etf", "159901"), ("etf", "511010"), ("etf", "512170"), ("cn_stock", "600000"),
-                      ("futures", "RB2501"), ("etf", "512170")),
+                      ("cn_stock", "600036"), ("futures", "RB2501"), ("etf", "512170")),
     )
     assert resp.status_code == 200
     assert resp.json()["entries"] == [
@@ -95,10 +95,11 @@ async def test_names_come_from_catalog_then_preset_label_then_quote(read_token, 
         {"type": "etf", "code": "511010", "name": "国债", "status": "ok"},
         {"type": "etf", "code": "512170", "name": "医疗ETF", "status": "ok"},
         {"type": "cn_stock", "code": "600000", "name": None, "status": "not_found"},
+        {"type": "cn_stock", "code": "600036", "name": "招商银行", "status": "ok"},
         {"type": "futures", "code": "RB2501", "name": None, "status": "not_found"},
         {"type": "etf", "code": "512170", "name": "医疗ETF", "status": "ok"},
     ], "in request order; a code nothing names is not_found (futures are never quoted)"
-    assert sorted(calls) == [(["512170"], "cn_etf", None), (["600000"], "cn_stock", None)], (
+    assert sorted(calls) == [(["512170"], "cn_etf", None), (["600000", "600036"], "cn_stock", None)], (
         "one quote batch per route, only for unnamed codes, each code once"
     )
 
@@ -112,7 +113,7 @@ async def test_the_catalog_read_is_the_callers_own(monkeypatch):
     monkeypatch.setattr(runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({}))
     as_a = client.post(URL, headers=await _token(USER), json=_entries(("etf", "510300"), ("etf", "588889")))
     as_b = client.post(URL, headers=await _token(OTHER), json=_entries(("etf", "510300"), ("etf", "588889")))
-    assert [(e["name"], e["status"]) for e in as_a.json()["entries"]] == [("A 的备注名", "ok"), (None, "not_found")], (
+    assert [e["name"] for e in as_a.json()["entries"]] == ["A 的备注名", None], (
         "A sees its own name and never B's private one"
     )
     assert [e["name"] for e in as_b.json()["entries"]] == ["B 的备注名", "B 私有组合备注"]
@@ -156,6 +157,73 @@ async def test_a_failing_route_only_marks_its_own_codes_unavailable(read_token, 
     monkeypatch.setattr(runtime, "fetch_quote", quote)
     resp = client.post(URL, headers=read_token, json=_entries(("etf", "512170"), ("etf", "512171"), ("hk_stock", "00700")))
     assert [e["status"] for e in resp.json()["entries"]] == ["ok", "not_found", "unavailable"]
+
+
+async def test_a_quote_that_answers_for_none_of_its_codes_is_unavailable(read_token, monkeypatch):
+    """core_data's batch quote swallows backend errors and returns an empty frame: that must stay
+    retryable, not become a permanent not_found. Only a code missing beside answered ones is."""
+    import warnings
+
+    from core_data import api as core_api
+
+    class FailingBackend:
+        name = "tencent"
+        supported_operations = frozenset({"quote"})
+
+        def supported_domains(self):
+            return pd.DataFrame({"domain": ["us_stock", "hk_stock", "cn_etf", "cn_stock"], "description": ["x"] * 4})
+
+        def get_quotes(self, codes, *, domain=None):
+            raise TimeoutError("simulated upstream connect timeout")
+
+        def get_quote(self, code, *, domain=None):
+            raise TimeoutError("simulated upstream connect timeout")
+
+    monkeypatch.setattr(core_api.BackendRegistry, "get", classmethod(lambda cls, name: FailingBackend()))
+    monkeypatch.setattr(runtime, "fetch_quote", core_api.get_quote)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resp = client.post(URL, headers=read_token, json=_entries(("us_stock", "MSFT"), ("hk_stock", "00701")))
+    assert [e["status"] for e in resp.json()["entries"]] == ["unavailable", "unavailable"]
+
+    monkeypatch.setattr(runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({}))
+    resp = client.post(URL, headers=read_token, json=_entries(("cn_stock", "600000")))
+    assert resp.json()["entries"][0]["status"] == "unavailable", "an empty frame for a single typed code too"
+
+    monkeypatch.setattr(
+        runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({"600036": "招商银行"})
+    )
+    resp = client.post(URL, headers=read_token, json=_entries(("cn_stock", "600000"), ("cn_stock", "600036")))
+    assert [e["status"] for e in resp.json()["entries"]] == ["not_found", "ok"]
+
+
+async def test_meta_names_the_preset_pool_from_the_callers_catalog_only(monkeypatch):
+    """The editor shows meta's preset-pool names as the caller's own, so they come from the caller's
+    catalog (else the preset label) -- never another user's note. A run still reads everyone's."""
+    a, b = await ensure_user(*USER), await ensure_user(*OTHER)
+    async with async_session() as db:
+        await create_instrument(db, b.id, InstrumentType.ETF, "513520", "B 的私有日经备注")
+    monkeypatch.setattr(runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({}))
+
+    def nikkei(headers) -> str:
+        meta = client.get("/api/v1/strategies/meta", headers=headers).json()
+        pool = next(p["pool"] for p in meta["presets"] if p["key"] == "dual_slope20_26")
+        return next(m["name"] for m in pool if m["code"] == "513520")
+
+    assert nikkei(await _token(USER)) == "日经", "A gets the preset label, not B's note"
+    assert nikkei(await _token(OTHER)) == "B 的私有日经备注"
+    async with async_session() as db:
+        await create_instrument(db, a.id, InstrumentType.ETF, "513520", "A 的日经")
+    assert nikkei(await _token(USER)) == "A 的日经"
+
+    async with async_session() as db:
+        await db.execute(Instrument.__table__.delete().where(Instrument.user_id == a.id, Instrument.code == "513520"))
+        await db.commit()
+        values = check_definition(strategy_values(pool_kind=None, pool_codes=None) | {"pool_kind": "preset"})
+        members = await resolve_pool(db, StrategySpec.from_definition(1, values))
+        assert {m.code: m.name for m in members}["513520"] == "B 的私有日经备注", "a run reads the whole catalog"
+        global_pool = await runtime.preset_pool_members(db, "dual_slope20_26")
+        assert {m.code: m.name for m in global_pool}["513520"] == "B 的私有日经备注"
 
 
 async def test_a_slow_quote_is_abandoned_and_its_slot_freed_when_it_ends(monkeypatch):
