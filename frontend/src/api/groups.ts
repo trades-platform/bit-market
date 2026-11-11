@@ -26,8 +26,8 @@ export async function deleteGroup(id: number): Promise<void> {
   await client.delete(`/groups/${id}`)
 }
 
-export async function listGroupInstruments(groupId: number): Promise<Instrument[]> {
-  const { data } = await client.get<Instrument[]>(`/groups/${groupId}/instruments`)
+export async function listGroupInstruments(groupId: number, signal?: AbortSignal): Promise<Instrument[]> {
+  const { data } = await client.get<Instrument[]>(`/groups/${groupId}/instruments`, { signal })
   return data
 }
 
