@@ -161,8 +161,12 @@ async def get_meta(db: Db, user: CurrentUser):
             "hold": {"min_hold": getattr(preset.hold, "min_hold", 0),
                      "force_sell_rank": getattr(preset.hold, "force_sell_rank", 0)},
             "history": preset.history, "roles": roles,
-            # The default pool (pool_kind = preset), in source order with catalog names where known.
-            "pool": [{"type": m.type, "code": m.code, "name": m.name} for m in await preset_pool_members(db, key)],
+            # The default pool (pool_kind = preset), in source order, named from the caller's own
+            # catalog (else the preset label): the editor shows these names as the caller's.
+            "pool": [
+                {"type": m.type, "code": m.code, "name": m.name}
+                for m in await preset_pool_members(db, key, user_id=user.id)
+            ],
         })
     return {
         "presets": presets,

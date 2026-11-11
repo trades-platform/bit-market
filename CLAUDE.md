@@ -164,12 +164,15 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   (`app/models/strategy.py`), CRUD + validation in `app/crud/strategy.py`
   (`check_definition` is the single validator, re-run on every reconcile and
   execution because rows can be DB-edited), API `/api/v1/strategies`
-  (`app/api/strategy.py`: meta, CRUD, `POST /{id}/run` → 202 `{requested_at}`,
+  (`app/api/strategy.py`: meta (each preset's default pool named from the **caller's own** catalog,
+  else the preset label — the editor shows these names as the caller's; a run of a preset pool still
+  reads the whole catalog), CRUD, `POST /{id}/run` → 202 `{requested_at}`,
   runs list/detail, `GET /{id}/history` — stored days, no fetch, `POST /pool-names` — the list
   editor's display names: the **caller's own** catalog → preset label → quote chain (a run still
   reads the whole catalog), read-only, ≤200 entries, quote bounded to 5 s / 2 concurrent lookups
   off the event loop; each entry has `name` and `status` `ok | not_found | unavailable` (busy /
-  timeout / quote failure: ask again later) `| invalid` (blank or >32 chars, that entry only);
+  timeout / quote failure, or a quote batch that answered for none of its codes — core-data's batch
+  quote turns backend errors into an empty frame: ask again later) `| invalid` (blank or >32 chars, that entry only);
   names never enter `pool_codes`; the editor's name hints use it too, never `/market/quote`). Global (any user sees all); a group pool
   must be the caller's own when chosen. Pool kinds: `preset` (the preset's source
   TOML pool, in source order = tie-break order; **the default when no pool is

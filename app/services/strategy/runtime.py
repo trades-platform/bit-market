@@ -209,10 +209,20 @@ async def resolve_pool(db: AsyncSession, spec: StrategySpec) -> list[UniverseMem
     return await _resolve_entries(db, list(spec.pool_codes), {})
 
 
-async def preset_pool_members(db: AsyncSession, preset_key: str) -> list[UniverseMember]:
-    """A preset's default pool resolved like a run would (catalog names, else the preset label)."""
+async def preset_pool_members(db: AsyncSession, preset_key: str, *, user_id: int | None = None) -> list[UniverseMember]:
+    """A preset's default pool resolved like a run would (catalog names, else the preset label).
+
+    ``user_id`` names the members from that user's catalog only (else the preset label, else the
+    quote chain), so a name shown to them is never another user's note; the editor treats these
+    names as the user's own. Without it the whole catalog is read, as a run does.
+    """
     entries = get_preset(preset_key).pool
-    return await _resolve_entries(db, [(e.type, e.code) for e in entries], {e.code: e.label for e in entries})
+    pool_codes = [(e.type, e.code) for e in entries]
+    labels = {e.code: e.label for e in entries}
+    if user_id is None:
+        return await _resolve_entries(db, pool_codes, labels)
+    members = await _catalog_members(db, pool_codes, labels, user_id=user_id)
+    return await _fill_missing_names(db, _check_identity(members))
 
 
 async def _resolve_entries(
@@ -273,8 +283,8 @@ def _fetch_missing_names(unnamed: list[UniverseMember]) -> dict[str, str]:
 
 
 def _quote_names(unnamed: list[UniverseMember]) -> tuple[dict[str, str], set[str]]:
-    """:func:`_fetch_missing_names`'s names, plus the codes whose quote batch failed outright
-    (as opposed to answering without a name)."""
+    """:func:`_fetch_missing_names`'s names, plus the codes whose quote batch failed: raised, or
+    answered for none of its codes (as opposed to answering for others but not this one)."""
     groups: dict[tuple[str, str | None], list[str]] = {}
     for member in unnamed:
         route = _NAME_QUOTE_ROUTES.get(member.type)
@@ -289,7 +299,12 @@ def _quote_names(unnamed: list[UniverseMember]) -> tuple[dict[str, str], set[str
             logger.debug("strategy.pool_name_quote_failed", market=market, source=source, codes=codes)
             failed.update(codes)
             continue
-        if not isinstance(batch, pd.DataFrame) or batch.empty:
+        # core_data's batch quote swallows backend errors (a warning each) and returns an empty
+        # frame, indistinguishable from "none of these exist". With no strict mode to ask for, a
+        # frame without a single requested code counts as a failure (ask again later); only a code
+        # missing from a frame that answered for others is genuinely not found.
+        if not isinstance(batch, pd.DataFrame) or not any(code in batch.index for code in codes):
+            failed.update(codes)
             continue
         for code in codes:
             if code not in batch.index:
