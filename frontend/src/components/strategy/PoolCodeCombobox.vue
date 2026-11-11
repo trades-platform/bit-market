@@ -29,7 +29,8 @@ export interface PoolCandidate {
 // typed in full -- checked against its type's format and named through the same bounded
 // pool-names lookup as the list rows (never /market/quote). Same look as GroupCombobox; ARIA 1.2
 // combobox/listbox semantics. The list floats in <body> (fixed, flipped above the input when there
-// is more room there) so a scrolling dialog cannot clip it.
+// is more room there) so a scrolling dialog cannot clip it -- and closes once the input itself is
+// scrolled out of sight, by the window or by any clipping ancestor.
 const props = defineProps<{
   /** Codes already in the list (candidates are marked 已添加). */
   existing: ReadonlySet<string>
@@ -40,7 +41,11 @@ const props = defineProps<{
 const SEARCH_DELAY_MS = 250
 const MAX_CANDIDATES = 8
 const LIST_MAX_HEIGHT = 224
-const LIST_MIN_HEIGHT = 96
+/** Below the input unless less than this is left there and more above. */
+const LIST_PREFER_BELOW = 192
+/** Less room than one option on either side: no list at all. */
+const LIST_MIN_HEIGHT = 36
+const BLUR_CLOSE_MS = 120
 
 type Hint =
   | { kind: "idle" }
@@ -75,10 +80,14 @@ const listStyle = shallowRef<Record<string, string>>({})
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let searchController: AbortController | null = null
+let blurTimer: ReturnType<typeof setTimeout> | null = null
 /** Bumped by every new query and by unmounting: an answer for an older one is dropped. */
 let generation = 0
-/** Enter pressed while the current search was still running: confirm once it lands. */
-let confirmPending = false
+/**
+ * Enter pressed while the search for this generation was still running: confirm once it lands.
+ * Withdrawn by Esc, leaving the input and unmounting -- the user no longer asks for it.
+ */
+let confirmFor: number | null = null
 /** The sign-in session the current candidates were found in. */
 let candidatesOrigin: PoolNamesSession = currentPoolNamesSession()
 
@@ -108,7 +117,7 @@ function scheduleSearch(): void {
   const q = text.value.trim()
   generation += 1
   cancelPending()
-  confirmPending = false
+  confirmFor = null
   // Nothing from an older query may be picked or confirmed while the new one runs.
   candidates.value = []
   searched.value = false
@@ -169,8 +178,8 @@ async function search(q: string, preferType: InstrumentType, mine: number): Prom
     }
   }
   if (mine !== generation) return
-  if (confirmPending) {
-    confirmPending = false
+  if (confirmFor === mine) {
+    confirmFor = null
     confirm()
     if (mine !== generation) return
   }
@@ -247,7 +256,7 @@ function highlight(index: number): void {
 function confirm(): void {
   if (!text.value.trim()) return
   if (searching.value) {
-    confirmPending = true
+    confirmFor = generation
     return
   }
   const active = activeIndex.value >= 0 ? candidates.value[activeIndex.value] : undefined
@@ -298,7 +307,9 @@ function onKeydown(ev: KeyboardEvent): void {
   } else if (ev.key === "Enter") {
     ev.preventDefault() // never submits the surrounding form
     confirm()
-  } else if (ev.key === "Escape" && listVisible.value) {
+  } else if (ev.key === "Escape") {
+    confirmFor = null // Esc also takes back an Enter still waiting for its search
+    if (!listVisible.value) return
     ev.preventDefault()
     ev.stopPropagation()
     open.value = false
@@ -306,16 +317,27 @@ function onKeydown(ev: KeyboardEvent): void {
   }
 }
 
+function clearBlurTimer(): void {
+  if (blurTimer) clearTimeout(blurTimer)
+  blurTimer = null
+}
+
+/** Focus, or a click on the already focused input (e.g. after the list closed on scrolling). */
 function onFocus(): void {
+  clearBlurTimer()
   if (text.value.trim()) open.value = true
 }
 
 function onBlur(): void {
-  // Delay so a click on an option registers before the list closes.
-  window.setTimeout(() => {
+  confirmFor = null // leaving the input (or clicking elsewhere) withdraws a pending Enter
+  clearBlurTimer()
+  // Delay so a click on an option registers before the list closes; refocused meanwhile: stay open.
+  blurTimer = setTimeout(() => {
+    blurTimer = null
+    if (input.value && document.activeElement === input.value) return
     open.value = false
     activeIndex.value = -1
-  }, 120)
+  }, BLUR_CLOSE_MS)
 }
 
 function onTypeChange(ev: Event): void {
@@ -324,21 +346,53 @@ function onTypeChange(ev: Event): void {
 }
 
 // --- floating list: fixed in <body>, below the input or flipped above it, height = room left.
+
+/** The part of the viewport `el` can show through: the window cut by every clipping ancestor. */
+function clipRect(el: HTMLElement): { top: number; bottom: number; left: number; right: number } {
+  const clip = { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth }
+  for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+    const style = getComputedStyle(a)
+    if (style.overflowX === "visible" && style.overflowY === "visible") continue
+    const r = a.getBoundingClientRect()
+    const top = r.top + a.clientTop
+    const left = r.left + a.clientLeft
+    clip.top = Math.max(clip.top, top)
+    clip.left = Math.max(clip.left, left)
+    clip.bottom = Math.min(clip.bottom, top + a.clientHeight)
+    clip.right = Math.min(clip.right, left + a.clientWidth)
+  }
+  return clip
+}
+
+function close(): void {
+  open.value = false
+  activeIndex.value = -1
+}
+
 function place(): void {
   const el = input.value
   if (!el) return
   const r = el.getBoundingClientRect()
-  const vh = window.innerHeight
-  if (r.bottom < 0 || r.top > vh) {
-    open.value = false // the input scrolled out of view: do not leave a detached list behind
+  const clip = clipRect(el)
+  const seen =
+    Math.min(r.bottom, clip.bottom) > Math.max(r.top, clip.top) &&
+    Math.min(r.right, clip.right) > Math.max(r.left, clip.left)
+  if (!seen) {
+    close() // the input is out of sight (window or a scrolling dialog): no detached list left behind
     return
   }
+  const vh = window.innerHeight
   const gap = 4
   const margin = 8
   const below = vh - r.bottom - gap - margin
   const above = r.top - gap - margin
-  const down = below >= Math.min(LIST_MAX_HEIGHT, LIST_MIN_HEIGHT * 2) || below >= above
-  const room = Math.max(Math.min(down ? below : above, LIST_MAX_HEIGHT), LIST_MIN_HEIGHT)
+  const down = below >= Math.min(LIST_MAX_HEIGHT, LIST_PREFER_BELOW) || below >= above
+  // Never taller than the room actually left on the chosen side.
+  const room = Math.min(down ? below : above, LIST_MAX_HEIGHT)
+  if (room < LIST_MIN_HEIGHT) {
+    close()
+    return
+  }
   listStyle.value = {
     position: "fixed",
     left: `${Math.round(r.left)}px`,
@@ -369,7 +423,8 @@ watch(
 
 onBeforeUnmount(() => {
   generation += 1 // nothing in flight may act any more (search answer, name lookup, pending Enter)
-  confirmPending = false
+  confirmFor = null
+  clearBlurTimer()
   cancelPending()
   window.removeEventListener("scroll", onViewportChange, true)
   window.removeEventListener("resize", onViewportChange)
@@ -406,6 +461,7 @@ onBeforeUnmount(() => {
           class="w-full rounded border border-gray-300 px-3 py-2 text-sm"
           @keydown="onKeydown"
           @focus="onFocus"
+          @click="onFocus"
           @blur="onBlur"
         />
         <Teleport to="body">
