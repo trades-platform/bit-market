@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, shallowRef, watch } from "vue"
+import { computed, onBeforeUnmount, shallowRef, watch } from "vue"
 import { type Group, listGroupInstruments } from "../../api/groups"
 import type { InstrumentType } from "../../api/instruments"
 import type { PoolEntry, PoolKind } from "../../api/strategies"
-import { poolNameState, poolNamesSession, rememberName, usePoolNames } from "../../composables/usePoolNames"
+import {
+  currentPoolNamesSession,
+  isCurrentPoolNamesSession,
+  poolNameState,
+  poolNamesSession,
+  rememberName,
+  usePoolNames,
+} from "../../composables/usePoolNames"
 import { MAX_POOL_CODE_LENGTH, INSTRUMENT_TYPE_LABELS as TYPE_LABELS } from "../../utils/instrumentCode"
 import GroupCombobox from "../scheduler/GroupCombobox.vue"
 import PoolCodeCombobox, { type PoolCandidate } from "./PoolCodeCombobox.vue"
@@ -19,7 +26,7 @@ export interface PoolValue {
 const props = defineProps<{
   /** The caller's own groups (the only ones that can be chosen). */
   groups: Group[]
-  /** The selected preset's default pool, in source order. */
+  /** The selected preset's default pool, in source order, named for the signed-in user (meta). */
   presetPool: { type: InstrumentType; code: string; name: string }[]
   /** The strategy's current group when it is not the caller's, or deleted: shown read-only. */
   foreignGroup?: { id: number | null; name: string | null; missing: boolean } | null
@@ -29,18 +36,12 @@ const model = defineModel<PoolValue>({ required: true })
 const importGroupId = shallowRef<number | "">("")
 const importing = shallowRef(false)
 const notice = shallowRef("")
-const { resolveNames } = usePoolNames()
+const { resolveNames } = usePoolNames({ share: true })
 
-// Names are display only (pool_codes stays {type, code}). The preset's names are known up front, so
-// an imported preset pool shows them at once; any other entry without a known name — e.g. a saved
-// list being edited — is looked up in one batch.
-watch(
-  () => props.presetPool,
-  (pool) => {
-    for (const m of pool) rememberName(m.type, m.code, m.name)
-  },
-  { immediate: true },
-)
+// Names are display only (pool_codes stays {type, code}). An imported preset pool or group shows the
+// names it came with at once; any other entry without a known name — e.g. a saved list being
+// edited — is looked up (per user) in one batch. The preset pool's names only ever name what was
+// imported from it, as a fallback that never replaces a name the lookup gave.
 watch(
   // A new sign-in session starts with an empty cache: look the names up again.
   () => [model.value.kind, model.value.codes, poolNamesSession()] as const,
@@ -66,7 +67,8 @@ const ownGroupSelected = computed(() =>
 )
 /** Copy the preset's default pool into the list (an editable copy; the preset itself is unchanged). */
 function importPreset(): void {
-  for (const m of props.presetPool) rememberName(m.type, m.code, m.name)
+  const origin = currentPoolNamesSession()
+  for (const m of props.presetPool) rememberName(origin, m.type, m.code, m.name, { weak: true })
   update({ kind: "list", codes: props.presetPool.map((m) => ({ type: m.type, code: m.code })) })
   notice.value = `已导入预设池 ${props.presetPool.length} 个标的（副本，可调整顺序与成员）`
 }
@@ -103,7 +105,7 @@ function addEntry(entry: PoolCandidate): boolean {
     return false
   }
   notice.value = ""
-  rememberName(entry.type, code, entry.name)
+  rememberName(entry.origin, entry.type, code, entry.name)
   update({ codes: [...model.value.codes, { type: entry.type, code }] })
   return true
 }
@@ -122,23 +124,41 @@ function move(i: number, delta: -1 | 1): void {
   update({ codes })
 }
 
+/** The import in flight; aborted when the editor closes, so a late answer changes nothing. */
+let importController: AbortController | null = null
+
+onBeforeUnmount(() => {
+  importController?.abort()
+  importController = null
+})
+
 /** Replace the list with the group's current members, by code — a snapshot that never follows the group. */
 async function importGroup(): Promise<void> {
   if (importGroupId.value === "") return
+  importController?.abort()
+  const controller = new AbortController()
+  importController = controller
+  const origin = currentPoolNamesSession()
+  // Superseded, closed, or signed out meanwhile: drop the answer (names and list alike).
+  const stale = () => importController !== controller || !isCurrentPoolNamesSession(origin)
   importing.value = true
   notice.value = ""
   try {
-    const members = await listGroupInstruments(importGroupId.value)
-    for (const m of members) rememberName(m.type, m.code, m.name)
+    const members = await listGroupInstruments(importGroupId.value, controller.signal)
+    if (stale()) return
+    for (const m of members) rememberName(origin, m.type, m.code, m.name)
     const codes = [...members]
       .sort((a, b) => a.code.localeCompare(b.code))
       .map((m) => ({ type: m.type, code: m.code }))
     update({ codes })
     notice.value = `已导入 ${codes.length} 个标的（快照，之后分组变化不影响列表）`
   } catch {
-    notice.value = "导入分组失败"
+    if (!stale()) notice.value = "导入分组失败"
   } finally {
-    importing.value = false
+    if (importController === controller) {
+      importController = null
+      importing.value = false
+    }
   }
 }
 </script>

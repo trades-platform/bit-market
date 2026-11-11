@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue"
 import { type Instrument, type InstrumentType, listInstrumentPage } from "../../api/instruments"
-import { usePoolNames } from "../../composables/usePoolNames"
+import {
+  type PoolNamesSession,
+  currentPoolNamesSession,
+  isCurrentPoolNamesSession,
+  useInheritedPoolNames,
+} from "../../composables/usePoolNames"
 import {
   INSTRUMENT_TYPE_LABELS,
   MAX_POOL_CODE_LENGTH,
@@ -16,6 +21,8 @@ export interface PoolCandidate {
   type: InstrumentType
   code: string
   name: string | null
+  /** The sign-in session the name was learnt in (see `rememberName`). */
+  origin: PoolNamesSession
 }
 
 // One input for adding pool entries: type ahead over the user's 标的管理 (code or name), or a code
@@ -38,7 +45,7 @@ const LIST_MIN_HEIGHT = 96
 type Hint =
   | { kind: "idle" }
   | { kind: "checking"; code: string }
-  | { kind: "found"; code: string; name: string; source: "catalog" | "lookup" }
+  | { kind: "found"; code: string; name: string; source: "catalog" | "lookup"; origin: PoolNamesSession }
   | { kind: "notfound"; code: string }
   | { kind: "failed"; code: string }
   | { kind: "unsupported" }
@@ -49,7 +56,8 @@ const listId = `${id}-list`
 const hintId = `${id}-hint`
 const optionId = (i: number) => `${id}-opt-${i}`
 
-const { lookupName } = usePoolNames()
+// The editor's own consumer when inside one: an unavailable name is asked once per editor mount.
+const { lookupName } = useInheritedPoolNames()
 
 const input = ref<HTMLInputElement | null>(null)
 const text = shallowRef("")
@@ -67,9 +75,12 @@ const listStyle = shallowRef<Record<string, string>>({})
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let searchController: AbortController | null = null
+/** Bumped by every new query and by unmounting: an answer for an older one is dropped. */
 let generation = 0
 /** Enter pressed while the current search was still running: confirm once it lands. */
 let confirmPending = false
+/** The sign-in session the current candidates were found in. */
+let candidatesOrigin: PoolNamesSession = currentPoolNamesSession()
 
 const typedCode = computed(() => poolCodeOf(type.value, text.value))
 /** The candidate row for exactly the typed code, if the search returned it. */
@@ -138,13 +149,16 @@ watch(type, () => {
 async function search(q: string, preferType: InstrumentType, mine: number): Promise<void> {
   const controller = new AbortController()
   searchController = controller
+  const origin = currentPoolNamesSession()
   try {
     const page = await listInstrumentPage(
       { q, page_size: MAX_CANDIDATES, sort: "relevance", prefer_type: preferType },
       controller.signal,
     )
     if (mine !== generation) return
-    candidates.value = page.items
+    // Found under a previous sign-in: those are someone else's catalog rows.
+    candidates.value = isCurrentPoolNamesSession(origin) ? page.items : []
+    candidatesOrigin = origin
   } catch {
     if (mine !== generation) return
     candidates.value = []
@@ -167,7 +181,7 @@ async function search(q: string, preferType: InstrumentType, mine: number): Prom
 async function describeTyped(mine: number): Promise<void> {
   const exact = exactCandidate.value
   if (exact) {
-    hint.value = { kind: "found", code: exact.code, name: exact.name, source: "catalog" }
+    hint.value = { kind: "found", code: exact.code, name: exact.name, source: "catalog", origin: candidatesOrigin }
     return
   }
   if (
@@ -189,10 +203,15 @@ async function describeTyped(mine: number): Promise<void> {
     return
   }
   const lookupType = type.value
+  const origin = currentPoolNamesSession()
   hint.value = { kind: "checking", code }
   const state = await lookupName({ type: lookupType, code })
   if (mine !== generation || typedCode.value !== code || type.value !== lookupType) return
-  if (state?.status === "ok") hint.value = { kind: "found", code, name: state.name, source: "lookup" }
+  if (!isCurrentPoolNamesSession(origin)) {
+    hint.value = { kind: "idle" }
+    return
+  }
+  if (state?.status === "ok") hint.value = { kind: "found", code, name: state.name, source: "lookup", origin }
   else if (state?.status === "missing") hint.value = { kind: "notfound", code }
   else hint.value = { kind: "failed", code }
 }
@@ -206,7 +225,7 @@ function reset(): void {
 
 function pick(item: Instrument): void {
   type.value = item.type
-  if (props.tryAdd({ type: item.type, code: item.code, name: item.name || null })) {
+  if (props.tryAdd({ type: item.type, code: item.code, name: item.name || null, origin: candidatesOrigin })) {
     reset()
   } else {
     open.value = false
@@ -257,8 +276,9 @@ function confirm(): void {
     return
   }
   const current = hint.value
-  const name = current.kind === "found" && current.code === code ? current.name : null
-  if (props.tryAdd({ type: type.value, code, name })) reset()
+  const known = current.kind === "found" && current.code === code ? current : null
+  const origin = known ? known.origin : currentPoolNamesSession()
+  if (props.tryAdd({ type: type.value, code, name: known?.name ?? null, origin })) reset()
 }
 
 function move(delta: 1 | -1): void {
@@ -348,6 +368,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  generation += 1 // nothing in flight may act any more (search answer, name lookup, pending Enter)
+  confirmPending = false
   cancelPending()
   window.removeEventListener("scroll", onViewportChange, true)
   window.removeEventListener("resize", onViewportChange)
@@ -432,7 +454,7 @@ onBeforeUnmount(() => {
         <span class="text-gray-400">{{ hint.source === "catalog" ? "（标的管理）" : "" }}</span>
       </template>
       <span v-else-if="hint.kind === 'notfound'" class="text-amber-700">未找到 {{ hint.code }} 的名称，仍可添加</span>
-      <span v-else-if="hint.kind === 'failed'" class="text-amber-700">名称暂时查询不到，仍可添加 {{ hint.code }}</span>
+      <span v-else-if="hint.kind === 'failed'" class="text-amber-700">暂时查不到名称，仍可添加 {{ hint.code }}</span>
       <span v-else-if="hint.kind === 'unsupported'" class="text-gray-400">该类型无法查询名称，仍可添加</span>
       <span v-else-if="hint.kind === 'invalid'" class="text-red-600">{{ hint.message }}</span>
     </p>
