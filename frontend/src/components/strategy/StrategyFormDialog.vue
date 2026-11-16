@@ -42,7 +42,7 @@ const form = reactive({
   preset: source?.preset ?? props.meta.presets[0]?.key ?? "",
   start_date: source?.start_date ?? defaultStart(),
   initial_capital: source?.initial_capital ?? 100_000,
-  commission_rate: source?.commission_rate ?? defaults.commission_rate ?? 0.00015,
+  commission_rate: source?.commission_rate ?? defaults.commission_rate ?? 0.000085,
   min_commission: source?.min_commission ?? defaults.min_commission ?? 0,
   slippage_rate: source?.slippage_rate ?? defaults.slippage_rate ?? 0.001,
   lot_size: source?.lot_size ?? defaults.lot_size ?? 100,

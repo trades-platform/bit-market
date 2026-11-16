@@ -39,7 +39,7 @@ FIELDS: dict[str, Any] = {
     "pool_id": None,
     "start_date": None,
     "initial_capital": None,
-    "commission_rate": 0.00015,
+    "commission_rate": 0.000085,
     "min_commission": 0.0,
     "slippage_rate": 0.001,
     "lot_size": 100,

@@ -37,7 +37,7 @@ class Strategy(Base):
     pool_codes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
     initial_capital: Mapped[float] = mapped_column(Float, nullable=False)
-    commission_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.00015)
+    commission_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.000085)
     min_commission: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     slippage_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.001)
     lot_size: Mapped[int] = mapped_column(Integer, nullable=False, default=100)

@@ -90,7 +90,7 @@ def _fails(field: str, **overrides):
 def test_defaults():
     data = check_definition(strategy_values())
     assert (data["commission_rate"], data["min_commission"], data["slippage_rate"], data["lot_size"]) == (
-        0.00015, 0.0, 0.001, 100)
+        0.000085, 0.0, 0.001, 100)
     assert data["fill_price"] == "close" and data["signal_time"] == "close"
     assert data["alert_enabled"] is False and data["alert_mode"] == "every" and data["channels"] == ["db"]
     assert data["enabled"] is True and data["trigger_kind"] == "fixed_time"
