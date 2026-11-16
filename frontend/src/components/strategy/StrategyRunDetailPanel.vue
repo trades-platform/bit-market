@@ -41,6 +41,7 @@ const dayRows = computed<DayRow[]>(() =>
   codes.value.map((c) => ({
     code: c.code,
     name: c.name,
+    type: c.type,
     raw: roles.value.map((r) => roleValue<number>(c, `${r}_raw`)),
     verdicts: roles.value.map((r) => roleValue<string>(c, `${r}_gate`)),
     score: c.score,

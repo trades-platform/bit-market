@@ -31,12 +31,15 @@ const dayRows = computed<DayRow[]>(() => {
   const view = props.replay
   const i = dayIndex.value
   if (i < 0) return []
-  const names = new Map(view.members.map((m) => [m.code, m.name]))
+  const members = new Map(view.members.map((m) => [m.code, m]))
   return view.codes.map((code) => {
     const s = view.series[code]
+    const member = members.get(code)
     return {
       code,
-      name: names.get(code) ?? "",
+      name: member?.name ?? "",
+      type: member?.type,
+      market: member?.market,
       raw: view.roles.map((r) => (s[`${r}_raw`][i] as number | null) ?? null),
       verdicts: view.roles.map((r) => (s[`${r}_gate`][i] as string | null) ?? null),
       score: s.score[i],

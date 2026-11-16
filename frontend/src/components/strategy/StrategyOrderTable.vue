@@ -2,6 +2,7 @@
 import { computed } from "vue"
 import type { StrategyCodeRow } from "../../api/strategies"
 import { fmtMoney, fmtNum, fmtShares } from "../../utils/strategyFormat"
+import CodeLink from "./CodeLink.vue"
 
 // The orders of one decision: side, shares (filled / requested when partial), price, amount, status.
 // A close-mode order still waiting for the next session shows the estimate's price and amount.
@@ -29,7 +30,7 @@ function statusClass(status: string | null): string {
     </thead>
     <tbody>
       <tr v-for="r in orders" :key="r.code" class="border-t border-gray-100">
-        <td class="py-1"><span class="font-mono">{{ r.code }}</span> {{ r.name }}</td>
+        <td class="py-1"><CodeLink :code="r.code" :name="r.name" :type="r.type" /></td>
         <td>{{ r.action }}</td>
         <td>{{ r.order_side ?? "—" }}</td>
         <td>

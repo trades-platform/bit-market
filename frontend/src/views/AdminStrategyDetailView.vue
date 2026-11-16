@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router"
 import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
 import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
 import { type StrategyPool, listStrategyPools } from "../api/strategyPools"
+import ChartOverlay from "../components/chart/ChartOverlay.vue"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyNavPanel from "../components/strategy/StrategyNavPanel.vue"
 import type { CalendarTab } from "../components/strategy/StrategyReturnCalendar.vue"
@@ -337,5 +338,6 @@ onMounted(async () => {
       @refresh-pools="loadPools"
       @close="editing = false"
     />
+    <ChartOverlay />
   </div>
 </template>

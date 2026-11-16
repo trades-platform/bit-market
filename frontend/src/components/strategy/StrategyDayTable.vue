@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import { fmtMoney, fmtNum, fmtShares, fmtWeight, VERDICT_LABELS } from "../../utils/strategyFormat"
+import CodeLink from "./CodeLink.vue"
 
 export interface DayRow {
   code: string
   name: string
+  type?: string
+  market?: string | null
   raw: (number | null)[]
   verdicts: (string | null)[]
   score: number | null
@@ -119,7 +122,7 @@ function rankClass(r: DayRow): string {
       </thead>
       <tbody>
         <tr v-for="r in rows" :key="r.code" class="border-t border-gray-100" :class="r.target ? 'bg-blue-50/50' : ''">
-          <td class="px-2 py-1"><span class="font-mono">{{ r.code }}</span> {{ r.name }}</td>
+          <td class="px-2 py-1"><CodeLink :code="r.code" :name="r.name" :type="r.type" :market="r.market" /></td>
           <td
             v-for="(value, i) in r.raw"
             :key="`raw-${i}`"

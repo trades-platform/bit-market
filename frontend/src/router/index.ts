@@ -139,6 +139,12 @@ const routes: RouteRecordRaw[] = [
     ],
   },
   {
+    path: "/chart/:code",
+    name: "chart",
+    component: () => import("../views/ChartView.vue"),
+    meta: { title: "行情" },
+  },
+  {
     path: "/:pathMatch(.*)*",
     name: "not-found",
     component: () => import("../views/NotFoundView.vue"),

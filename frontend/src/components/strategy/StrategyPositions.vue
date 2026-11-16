@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue"
 import type { ReplayView } from "../../api/strategies"
+import CodeLink from "./CodeLink.vue"
 import StrategyOrderTable from "./StrategyOrderTable.vue"
 import { fmtMoney, fmtNum, fmtPct, fmtShares, fmtWeight, OUTCOME_LABELS } from "../../utils/strategyFormat"
 
@@ -18,6 +19,11 @@ const targetCash = computed(() => props.view.target_cash_weight[last.value] ?? 0
 const actualCash = computed(() => props.view.actual_cash_weight[last.value] ?? 0)
 const returnSinceStart = computed(() => summary.value.nav - 1)
 const estimated = computed(() => orders.value.some((r) => r.order_estimated))
+const markets = computed(() => new Map(props.view.members.map((m) => [m.code, m.market])))
+
+function marketOf(code: string): string | null {
+  return markets.value.get(code) ?? null
+}
 
 </script>
 
@@ -58,8 +64,8 @@ const estimated = computed(() => orders.value.some((r) => r.order_estimated))
         <table class="w-full text-sm">
           <tbody>
             <tr v-for="r in targets" :key="r.code" class="border-t border-gray-100">
-              <td class="py-1 font-mono">{{ r.code }}</td>
-              <td class="py-1">{{ r.name }}</td>
+              <td class="py-1"><CodeLink :code="r.code" :name="r.name" :type="r.type" :market="marketOf(r.code)" part="code" /></td>
+              <td class="py-1"><CodeLink :code="r.code" :name="r.name" :type="r.type" :market="marketOf(r.code)" part="name" /></td>
               <td class="py-1 text-right">{{ fmtPct(r.target_weight_pct) }}</td>
             </tr>
             <tr v-if="targets.length === 0" class="border-t border-gray-100">
@@ -84,7 +90,7 @@ const estimated = computed(() => orders.value.some((r) => r.order_estimated))
           </thead>
           <tbody>
             <tr v-for="r in positions" :key="r.code" class="border-t border-gray-100">
-              <td class="py-1"><span class="font-mono">{{ r.code }}</span> {{ r.name }}</td>
+              <td class="py-1"><CodeLink :code="r.code" :name="r.name" :type="r.type" :market="marketOf(r.code)" /></td>
               <td>{{ fmtShares(r.shares) }}</td>
               <td>{{ fmtNum(r.average_cost) }}</td>
               <td>{{ fmtNum(r.price) }}</td>
