@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, useTemplateRef, watch } from "vue"
+import { computed, shallowRef, useTemplateRef, watch } from "vue"
 import {
   LineSeries,
   LineStyle,
@@ -15,7 +15,7 @@ import {
 } from "lightweight-charts"
 import type { ReplayView, StrategyPreset } from "../../api/strategies"
 import { useLightweightChart } from "../../composables/useLightweightChart"
-import { codeColors } from "../../utils/strategyFormat"
+import { codeColors, fmtNum } from "../../utils/strategyFormat"
 
 // Raw (pre-gate) primary and secondary scores per code in two panes, with the gate thresholds,
 // faded gated-out points, target-day (●) and held-day (■) markers; clicking selects a day.
@@ -68,10 +68,52 @@ function onClick(param: MouseEventParams<Time>): void {
   if (date) emit("select-date", date)
 }
 
+interface HoverRow {
+  code: string
+  name: string
+  color: string
+  raw: (number | null)[]
+  passed: boolean[]
+  target: boolean
+  held: boolean
+}
+/** The hovered day's visible codes (highest first-role score first) and where to draw the box. */
+const hover = shallowRef<{ date: string; rows: HoverRow[]; x: number; y: number; flip: boolean } | null>(null)
+
+function onMove(param: MouseEventParams<Time>): void {
+  const date = dateOf(param.time)
+  const i = date ? props.replay.dates.indexOf(date) : -1
+  if (!param.point || i < 0) {
+    hover.value = null
+    return
+  }
+  const { replay } = props
+  const rows = replay.codes
+    .filter((code) => !hidden.value.has(code))
+    .map((code) => {
+      const s = replay.series[code]
+      return {
+        code,
+        name: names.value.get(code) ?? "",
+        color: colors.value.get(code)!,
+        raw: replay.roles.map((r) => (s[`${r}_raw`][i] as number | null) ?? null),
+        passed: replay.roles.map((r) => s[`${r}_gate`][i] === "pass"),
+        target: !!s.target[i],
+        held: !!s.held[i],
+      }
+    })
+    .sort((a, b) => (b.raw[0] ?? -Infinity) - (a.raw[0] ?? -Infinity))
+  const width = host.value?.clientWidth ?? 0
+  hover.value = { date: date!, rows, x: param.point.x, y: param.point.y, flip: param.point.x > width / 2 }
+}
+
 const { chart } = useLightweightChart(
   host,
   { rightPriceScale: { visible: true }, timeScale: { borderVisible: false }, crosshair: { mode: 0 } },
-  (c) => c.subscribeClick(onClick),
+  (c) => {
+    c.subscribeClick(onClick)
+    c.subscribeCrosshairMove(onMove)
+  },
 )
 
 function clear(c: IChartApi): void {
@@ -195,7 +237,45 @@ watch([chart, () => props.replay, () => props.preset], render)
       </span>
       <span v-if="selectedDate" class="ml-auto text-gray-600">选中：{{ selectedDate }}</span>
     </div>
-    <div ref="host" class="h-[26rem] w-full" />
+    <div class="relative">
+      <div ref="host" class="h-[26rem] w-full" @mouseleave="hover = null" />
+      <div
+        v-if="hover && hover.rows.length"
+        class="pointer-events-none absolute z-10 rounded border border-gray-200 bg-white/95 px-2 py-1.5 text-xs shadow-md"
+        :style="{
+          top: `${Math.max(hover.y - 20, 0)}px`,
+          ...(hover.flip ? { right: `calc(100% - ${hover.x - 16}px)` } : { left: `${hover.x + 16}px` }),
+        }"
+      >
+        <p class="mb-1 font-medium text-gray-700">{{ hover.date }}</p>
+        <table>
+          <thead class="text-gray-400">
+            <tr>
+              <th class="pr-2 text-left font-normal">标的</th>
+              <th v-for="label in roleLabels" :key="label" class="px-1 text-right font-normal">{{ label }}</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in hover.rows" :key="r.code">
+              <td class="whitespace-nowrap pr-2">
+                <span class="mr-1 inline-block h-2 w-2 rounded-sm" :style="{ backgroundColor: r.color }" />
+                <span class="font-mono">{{ r.code }}</span> {{ r.name }}
+              </td>
+              <td
+                v-for="(value, j) in r.raw"
+                :key="j"
+                class="px-1 text-right tabular-nums"
+                :class="value === null ? 'text-gray-300' : r.passed[j] ? 'text-gray-800' : 'text-gray-400'"
+              >
+                {{ value === null ? "—" : fmtNum(value, 3) }}
+              </td>
+              <td class="whitespace-nowrap pl-1 text-gray-500">{{ r.target ? "●" : "" }}{{ r.held ? "■" : "" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
     <div class="flex flex-wrap gap-2 text-xs">
       <button
         v-for="item in legend"
