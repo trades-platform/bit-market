@@ -15,7 +15,7 @@ import {
 } from "lightweight-charts"
 import type { ReplayView, StrategyPreset } from "../../api/strategies"
 import { useLightweightChart } from "../../composables/useLightweightChart"
-import { codeColor } from "../../utils/strategyFormat"
+import { codeColors } from "../../utils/strategyFormat"
 
 // Raw (pre-gate) primary and secondary scores per code in two panes, with the gate thresholds,
 // faded gated-out points, target-day (●) and held-day (■) markers; clicking selects a day.
@@ -36,8 +36,9 @@ let helpers: ISeriesApi<"Line">[] = []
 const markerCache = new Map<string, SeriesMarker<Time>[]>()
 
 const names = computed(() => new Map(props.replay.members.map((m) => [m.code, m.name])))
+const colors = computed(() => codeColors(props.replay.codes))
 const legend = computed(() =>
-  props.replay.codes.map((code, i) => ({ code, name: names.value.get(code) ?? "", color: codeColor(i) })),
+  props.replay.codes.map((code) => ({ code, name: names.value.get(code) ?? "", color: colors.value.get(code)! })),
 )
 const roleLabels = computed(() =>
   props.replay.roles.map((r) => props.preset?.roles.find((p) => p.name === r)?.label ?? r),
@@ -135,8 +136,8 @@ function render(): void {
     }
   })
 
-  replay.codes.forEach((code, index) => {
-    const color = codeColor(index)
+  replay.codes.forEach((code) => {
+    const color = colors.value.get(code)!
     const series = replay.series[code]
     const lines = replay.roles.map((role, pane) => {
       const raw = series[`${role}_raw`] as (number | null)[]

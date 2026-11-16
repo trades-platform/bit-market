@@ -86,9 +86,38 @@ export function lastRunClass(s: Strategy): string {
 /** Distinct, readable colours for per-code chart lines. */
 export const CODE_COLORS = [
   "#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#4b5563",
-  "#65a30d", "#ea580c", "#0d9488", "#9333ea",
+  "#65a30d", "#ea580c", "#0d9488", "#9333ea", "#0284c7", "#c026d3", "#a16207", "#be123c",
+  "#1e3a8a", "#164e63",
 ]
 
-export function codeColor(index: number): string {
-  return CODE_COLORS[index % CODE_COLORS.length]
+/** Seeds the hash so the presets' ETFs (and 510300/510500/159949) all get different colours. */
+const CODE_COLOR_SEED = 3786
+
+/** A code's palette slot from the code alone (FNV-1a + murmur3 finaliser). */
+function codeSlot(code: string): number {
+  let h = (0x811c9dc5 ^ CODE_COLOR_SEED) >>> 0
+  for (let i = 0; i < code.length; i++) h = Math.imul(h ^ code.charCodeAt(i), 0x01000193)
+  h ^= h >>> 16
+  h = Math.imul(h, 0x85ebca6b)
+  h ^= h >>> 13
+  h = Math.imul(h, 0xc2b2ae35)
+  h ^= h >>> 16
+  return (h >>> 0) % CODE_COLORS.length
+}
+
+/**
+ * Colours for the codes of one chart: each code keeps its own colour in every strategy; only a
+ * code whose colour is already taken in this chart moves to the next free one (codes taken in
+ * code order, so the same set always gets the same colours).
+ */
+export function codeColors(codes: readonly string[]): Map<string, string> {
+  const used = new Set<number>()
+  const out = new Map<string, string>()
+  for (const code of [...codes].sort()) {
+    let slot = codeSlot(code)
+    for (let i = 0; i < CODE_COLORS.length && used.has(slot); i++) slot = (slot + 1) % CODE_COLORS.length
+    used.add(slot)
+    out.set(code, CODE_COLORS[slot])
+  }
+  return out
 }
