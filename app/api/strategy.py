@@ -1,7 +1,7 @@
 """Admin endpoints for managed momentum strategies (design D12).
 
 Reads need an authenticated caller; writes need write scope. Strategies are global (like
-scheduled jobs); a group pool must belong to the caller when it is chosen. The history view reads
+scheduled jobs), and so are the strategy pools they run on. The history view reads
 the stored daily states (design D18); the web process never computes a strategy.
 """
 
@@ -18,8 +18,9 @@ from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import strategy as strategy_crud
 from app.crud.exceptions import ValidationError
-from app.models.instrument import Group, InstrumentType
-from app.models.strategy import Strategy, StrategyRun
+from app.crud.strategy_pool import pool_members
+from app.models.instrument import InstrumentType
+from app.models.strategy import Strategy, StrategyPool, StrategyRun
 from app.models.user import User
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.strategy.momentum import PRESETS
@@ -38,8 +39,7 @@ class StrategyCreate(BaseModel):
     name: Any = None
     preset: Any = None
     pool_kind: Any = None
-    group_id: Any = None
-    pool_codes: Any = None
+    pool_id: Any = None
     start_date: Any = None
     initial_capital: Any = None
     commission_rate: Any = None
@@ -82,7 +82,7 @@ def _run_summary(run: StrategyRun | None) -> dict | None:
 
 
 async def _strategy_out(db: AsyncSession, row: Strategy, user: User, last_run: StrategyRun | None = None) -> dict:
-    group = await db.get(Group, row.group_id) if row.group_id is not None else None
+    pool = await db.get(StrategyPool, row.pool_id) if row.pool_id is not None else None
     return {
         "id": row.id,
         **{field: getattr(row, field) for field in strategy_crud.FIELDS},
@@ -92,9 +92,9 @@ async def _strategy_out(db: AsyncSession, row: Strategy, user: User, last_run: S
         "created_by": row.created_by,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
-        "group_name": group.name if group is not None else None,
-        "group_owned": bool(group is not None and group.user_id == user.id),
-        "group_missing": row.pool_kind == "group" and group is None,
+        "pool_name": pool.name if pool is not None else None,
+        "pool_size": len(await pool_members(db, pool.id)) if pool is not None else None,
+        "pool_missing": row.pool_kind == "pool" and pool is None,
         "last_run": _run_summary(last_run),
     }
 

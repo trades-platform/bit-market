@@ -4,8 +4,8 @@ import { type PoolEntry, type PoolEntryName, resolvePoolNames } from "../api/str
 import { useAuthStore } from "../stores/auth"
 
 /**
- * Display names for strategy pool entries. Names are presentation only: they never enter
- * `pool_codes`, which stays `{type, code}`.
+ * Display names for strategy pool entries. Names are presentation only: they are never stored
+ * (a pool member stays `{type, code}`).
  *
  * One cache per signed-in session (the names come partly from that user's own catalog), keyed by
  * `type:code`, bounded to {@link CAPACITY} entries. Names already known (an imported preset pool or

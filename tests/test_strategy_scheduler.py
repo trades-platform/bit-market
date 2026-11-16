@@ -28,6 +28,7 @@ from tests.strategy_helpers import (
     daily_frames,
     fixed_clock,
     insert_strategy,
+    make_pool,
     reset_strategy_tables,
 )
 
@@ -355,7 +356,7 @@ async def test_restart_after_commit_is_not_rerun_and_nothing_is_resent(channels)
 
 async def test_one_failing_strategy_does_not_affect_another():
     good = await insert_strategy(name="good")
-    bad = await insert_strategy(name="bad", pool_codes=[{"type": "etf", "code": c} for c in ("510300", "588000")])
+    bad = await insert_strategy(name="bad", pool_id=await make_pool(["510300", "588000"]))
     run = runner()
     await asyncio.gather(run.run(bad, "schedule"), run.run(good, "schedule"))
     (b,) = await runs(bad)
@@ -499,14 +500,14 @@ async def test_buildable_but_forbidden_db_edits_are_not_scheduled(edit):
 @pytest.mark.parametrize(
     "edit",
     [
-        {"pool_codes": [{"code": 510300}]},
-        {"pool_codes": "510300"},
+        {"pool_kind": "list"},
+        {"pool_kind": "pool", "pool_id": None},
         {"lot_size": "abc"},
         {"lot_size": 0},
         {"commission_rate": -1},
         {"preset": "gone"},
     ],
-    ids=["pool-entry", "pool-string", "lot-text", "lot-zero", "negative-commission", "unknown-preset"],
+    ids=["legacy-pool-kind", "pool-without-id", "lot-text", "lot-zero", "negative-commission", "unknown-preset"],
 )
 async def test_malformed_definitions_record_an_error_run(owner_headers, edit):
     good = await insert_strategy(name="good")

@@ -11,19 +11,20 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.crud.exceptions import ValidationError
-from app.models.instrument import Group, InstrumentType
-from app.models.strategy import DEFAULT_TRIGGER_PARAMS, Strategy, StrategyDay, StrategyRun
+from app.crud.strategy_pool import pool_members
+from app.models.strategy import DEFAULT_TRIGGER_PARAMS, Strategy, StrategyDay, StrategyPool, StrategyRun
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.scheduler.triggers import build_trigger, parse_clock
 from app.services.strategy.momentum import PRESETS, ConfigurationError, CostModel, validate_cutoff
 
 MARKET_TZ = "Asia/Shanghai"
 #: ``preset`` (the preset's default pool, D19) is the default when no pool kind is given.
-POOL_KINDS = ("preset", "group", "list")
+POOL_KINDS = ("preset", "pool")
 FILL_PRICES = ("close", "open")
 ALERT_MODES = ("every", "on_orders")
 TRIGGER_KIND = "fixed_time"
@@ -35,8 +36,7 @@ FIELDS: dict[str, Any] = {
     "name": None,
     "preset": None,
     "pool_kind": "preset",
-    "group_id": None,
-    "pool_codes": [],
+    "pool_id": None,
     "start_date": None,
     "initial_capital": None,
     "commission_rate": 0.00015,
@@ -56,12 +56,11 @@ FIELDS: dict[str, Any] = {
 _REQUIRED = ("name", "preset", "start_date", "initial_capital")
 
 #: Fields whose change discards the stored paper account (design D18). Name, alert, schedule and
-#: enabled edits keep it; so do membership changes of a group pool.
+#: enabled edits keep it; so do membership changes of a pool.
 RESET_FIELDS = (
     "preset",
     "pool_kind",
-    "group_id",
-    "pool_codes",
+    "pool_id",
     "start_date",
     "initial_capital",
     "commission_rate",
@@ -73,12 +72,21 @@ RESET_FIELDS = (
 )
 
 
+_LEGACY_POOL_FIELDS = ("group_id", "pool_codes")
+
+
 def book_key(values) -> str:
     """sha256 of the reset-relevant definition (a mapping or an object with those attributes)."""
-    get = values.get if isinstance(values, dict) else lambda name: getattr(values, name)
+    get = values.get if isinstance(values, dict) else lambda name: getattr(values, name, None)
     canonical = {}
-    for name in RESET_FIELDS:
-        value = get(name)
+    # Hashed as before pools existed (legacy fields included, no pool_id when unset), so a preset
+    # strategy's stored days stay valid; a migrated pool strategy's days are re-keyed. The legacy
+    # fields are read only for a legacy kind, so a stale leftover can never change a key.
+    legacy = get("pool_kind") in ("group", "list")
+    for name in (*RESET_FIELDS, *_LEGACY_POOL_FIELDS):
+        value = get(name) if legacy or name not in _LEGACY_POOL_FIELDS else None
+        if name == "pool_id" and value is None:
+            continue
         if isinstance(value, date):
             value = value.isoformat()
         elif isinstance(value, float) and value.is_integer():
@@ -139,38 +147,15 @@ def _check_schedule(signal_time: str, trigger_kind: str, params: Any) -> dict:
     return dict(params)
 
 
-def _check_pool(values: dict, top_k: int) -> tuple[int | None, list[dict]]:
+def _check_pool(values: dict) -> int | None:
     kind = _choice("pool_kind", values["pool_kind"], POOL_KINDS)
     if kind == "preset":
         # The pool is read from the preset at run time; nothing is stored (D19).
-        return None, []
-    if kind == "group":
-        group_id = values.get("group_id")
-        if isinstance(group_id, bool) or not isinstance(group_id, int):
-            _fail("group_id", "a group pool needs a group id")
-        return group_id, []
-    codes = values.get("pool_codes")
-    if not isinstance(codes, list) or not codes:
-        _fail("pool_codes", "a list pool needs at least one entry")
-    valid_types = {t.value for t in InstrumentType}
-    seen: dict[str, list[str]] = {}
-    out = []
-    for entry in codes:
-        if not isinstance(entry, dict) or not isinstance(entry.get("code"), str) or not entry["code"].strip():
-            _fail("pool_codes", 'each entry must be {"type": ..., "code": ...}')
-        type_value = entry.get("type")
-        if not isinstance(type_value, str) or type_value not in valid_types:
-            _fail("pool_codes", f"unknown instrument type {type_value!r} for {entry['code']}")
-        code = entry["code"].strip()
-        seen.setdefault(code, []).append(type_value)
-        out.append({"type": type_value, "code": code})
-    duplicates = {c: t for c, t in seen.items() if len(t) > 1}
-    if duplicates:
-        listed = "; ".join(f"{c} ({', '.join(t)})" for c, t in duplicates.items())
-        _fail("pool_codes", f"标的池中代码重复: {listed}; 请保留一个")
-    if len(out) < top_k:
-        _fail("pool_codes", f"the preset needs top_k = {top_k} but the list has {len(out)} entries")
-    return None, out
+        return None
+    pool_id = values.get("pool_id")
+    if isinstance(pool_id, bool) or not isinstance(pool_id, int):
+        _fail("pool_id", "a pool strategy needs a pool id")
+    return pool_id
 
 
 def _number(field: str, value: Any) -> float:
@@ -182,7 +167,7 @@ def _number(field: str, value: Any) -> float:
 def check_definition(values: dict) -> dict:
     """Validate and normalise a full strategy definition (no database access).
 
-    Group ownership and name uniqueness need a session and are checked by the callers.
+    Pool existence and name uniqueness need a session and are checked by the callers.
     """
     for field in _REQUIRED:
         if values.get(field) in (None, ""):
@@ -195,8 +180,7 @@ def check_definition(values: dict) -> dict:
         _fail("name", "must be a non-empty string of at most 255 characters")
     out["name"] = name.strip()
     _choice("preset", out["preset"], tuple(PRESETS))
-    top_k = PRESETS[out["preset"]].top_k
-    out["group_id"], out["pool_codes"] = _check_pool(out, top_k)
+    out["pool_id"] = _check_pool(out)
     start = out["start_date"]
     if isinstance(start, str):
         try:
@@ -264,14 +248,30 @@ async def _check_db_rules(db: AsyncSession, values: dict, *, user_id: int, curre
     clash = await db.scalar(select(Strategy.id).where(Strategy.name == values["name"]))
     if clash is not None and (current is None or clash != current.id):
         _fail("name", f"a strategy named {values['name']!r} already exists")
-    if values["pool_kind"] != "group":
+    if values["pool_kind"] != "pool":
         return
-    unchanged = current is not None and current.pool_kind == "group" and current.group_id == values["group_id"]
+    pool = await db.get(StrategyPool, values["pool_id"])
+    if pool is None:
+        _fail("pool_id", f"strategy pool {values['pool_id']} does not exist")
+    unchanged = (
+        current is not None
+        and (current.pool_kind, current.pool_id, current.preset) == ("pool", values["pool_id"], values["preset"])
+    )
     if unchanged:
         return
-    group = await db.get(Group, values["group_id"])
-    if group is None or group.user_id != user_id:
-        _fail("group_id", f"group {values['group_id']} does not exist or does not belong to you")
+    top_k = PRESETS[values["preset"]].top_k
+    count = len(await pool_members(db, pool.id))
+    if count < top_k:
+        _fail("pool_id", f"the preset needs top_k = {top_k} but pool {pool.name!r} has {count} entries")
+
+
+async def _commit(db: AsyncSession) -> None:
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # The checks above raced a concurrent write (pool deleted, name taken).
+        await db.rollback()
+        raise ValidationError("pool_id: 标的池已被删除或策略名称冲突, 请刷新后重试") from exc
 
 
 async def create_strategy(db: AsyncSession, values: dict, *, user_id: int) -> Strategy:
@@ -279,7 +279,7 @@ async def create_strategy(db: AsyncSession, values: dict, *, user_id: int) -> St
     await _check_db_rules(db, data, user_id=user_id, current=None)
     strategy = Strategy(**data, created_by=user_id)
     db.add(strategy)
-    await db.commit()
+    await _commit(db)
     await db.refresh(strategy)
     return strategy
 
@@ -292,10 +292,11 @@ async def update_strategy(db: AsyncSession, strategy: Strategy, changes: dict, *
     reset = book_key(data) != book_key(strategy)
     for field, value in data.items():
         setattr(strategy, field, value)
+    strategy.group_id, strategy.pool_codes = None, []
     if reset:
         # A reset-relevant edit discards the paper account in the same transaction (D18).
         await db.execute(delete(StrategyDay).where(StrategyDay.strategy_id == strategy.id))
-    await db.commit()
+    await _commit(db)
     await db.refresh(strategy)
     return strategy
 

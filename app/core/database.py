@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -67,6 +68,9 @@ async def init_db() -> None:
     if _is_sqlite:
         async with engine.begin() as conn:
             await conn.run_sync(_add_missing_columns)
+    from app.crud.strategy_pool import migrate_legacy_pools
+
+    await migrate_legacy_pools(async_session)
 
 
 def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
@@ -79,6 +83,7 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
     additions = {
         "scheduled_jobs": {"run_requested_at": "DATETIME"},
         "instruments": {"market": "VARCHAR(32)"},
+        "strategies": {"pool_id": "INTEGER REFERENCES strategy_pools(id) ON DELETE RESTRICT"},
         "strategy_runs": {
             "run_kind": "VARCHAR(16)",
             "days_committed": "INTEGER",
@@ -95,7 +100,14 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
         existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
         for name, ddl_type in columns.items():
             if name not in existing:
-                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+                try:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+                except OperationalError as exc:
+                    # Another process starting at the same moment added it first.
+                    if "duplicate column" not in str(exc):
+                        raise
+    # create_all builds a model's indexes only with a new table; an added column needs its own.
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_strategies_pool_id ON strategies (pool_id)")
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

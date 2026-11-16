@@ -337,7 +337,7 @@ def notes(ev: Evaluation, day: DayState | None = None, adjustments=()) -> list[s
         out.append("数据晚于起始窗口(上市较晚): " + "、".join(ev.late_start))
     removed = [m.code for m in ev.extras]
     if removed:
-        out.append("已移出分组、仍持有(不参与排名, 按规则卖出): " + "、".join(removed))
+        out.append("已移出标的池、仍持有(不参与排名, 按规则卖出): " + "、".join(removed))
     for a in adjustments:
         out.append(f"前复权调整: {a['code']} 于 {a['date']} 价格 {a['old']:.4f} → {a['new']:.4f}, 持股 × {a['factor']:.6f}")
     if live and ev.late:

@@ -21,6 +21,7 @@ from tests.strategy_helpers import (
     ensure_user,
     fixed_clock,
     insert_strategy,
+    make_pool,
     reset_strategy_tables,
     strategy_values,
 )
@@ -128,7 +129,7 @@ def test_create_read_update_delete(owner):
     assert resp.status_code == 201, resp.text
     created = resp.json()
     sid = created["id"]
-    assert created["name"] == "S1" and created["group_missing"] is False and created["last_run"] is None
+    assert created["name"] == "S1" and created["pool_missing"] is False and created["last_run"] is None
     assert client.get("/api/v1/strategies", headers=owner).json()[0]["id"] == sid
     resp = client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"name": "S2", "top_k": 1})
     assert resp.status_code == 200 and resp.json()["name"] == "S2"
@@ -142,7 +143,7 @@ def test_create_read_update_delete(owner):
 @pytest.mark.parametrize(
     ("field", "value"),
     [("preset", {}), ("pool_kind", []), ("alert_mode", {"x": 1}), ("signal_time", ["14:50"]),
-     ("pool_codes", [{"type": {}, "code": "510300"}]), ("trigger_params", {"time": {}})],
+     ("pool_id", "510300"), ("trigger_params", {"time": {}})],
 )
 async def test_invalid_json_types_are_field_422s(owner, field, value):
     resp = client.post("/api/v1/strategies", headers=owner, json={**_body(), field: value})
@@ -216,27 +217,36 @@ async def test_strategies_never_appear_among_scheduled_jobs(owner):
     assert meta.status_code == 200 and "momentum_strategy" not in json.dumps(meta.json())
 
 
-async def test_group_fields(owner, other):
-    from app.crud.group import create_group
-    from app.models.instrument import Group, InstrumentType
+async def test_pool_fields_and_pool_api(owner, other, read_token):
+    body = {"name": "我的池", "members": [{"type": "etf", "code": c} for c in ("510300", "159915", "518880")]}
+    assert client.post("/api/v1/strategy-pools", headers=read_token, json=body).status_code == 403
+    resp = client.post("/api/v1/strategy-pools", headers=owner, json=body)
+    assert resp.status_code == 201, resp.text
+    pool = resp.json()
+    assert [m["code"] for m in pool["members"]] == ["510300", "159915", "518880"] and pool["used_by"] == []
+    assert client.post("/api/v1/strategy-pools", headers=owner, json=body).status_code == 409
+    bad = {"name": "x", "members": [{"type": "etf", "code": "1"}, {"type": "etf", "code": "1"}]}
+    resp = client.post("/api/v1/strategy-pools", headers=owner, json=bad)
+    assert resp.status_code == 422 and resp.json()["detail"].startswith("members")
 
-    user = await ensure_user(*OWNER)
-    async with async_session() as db:
-        group = await create_group(db, user.id, "我的ETF", InstrumentType.ETF)
-        group_id = group.id
-    resp = client.post("/api/v1/strategies", headers=owner,
-                       json=_body(pool_kind="group", group_id=group_id, pool_codes=[]))
+    resp = client.post("/api/v1/strategies", headers=owner, json=_body(pool_kind="pool", pool_id=pool["id"]))
     assert resp.status_code == 201, resp.text
     sid = resp.json()["id"]
-    mine = client.get(f"/api/v1/strategies/{sid}", headers=owner).json()
-    assert (mine["group_name"], mine["group_owned"], mine["group_missing"]) == ("我的ETF", True, False)
+    # Pools are global: another user sees the name and may edit the members.
     theirs = client.get(f"/api/v1/strategies/{sid}", headers=other).json()
-    assert (theirs["group_name"], theirs["group_owned"]) == ("我的ETF", False)
-    async with async_session() as db:
-        await db.delete(await db.get(Group, group_id))
-        await db.commit()
-    gone = client.get(f"/api/v1/strategies/{sid}", headers=owner).json()
-    assert (gone["group_id"], gone["group_name"], gone["group_missing"]) == (None, None, True)
+    assert (theirs["pool_id"], theirs["pool_name"], theirs["pool_missing"]) == (pool["id"], "我的池", False)
+    resp = client.put(f"/api/v1/strategy-pools/{pool['id']}", headers=other,
+                      json={"name": "改名", "members": [{"type": "etf", "code": "518880"}]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["members"] == [{"type": "etf", "code": "518880"}]
+    assert resp.json()["used_by"] == [{"id": sid, "name": "S1"}]
+    assert client.get(f"/api/v1/strategies/{sid}", headers=owner).json()["pool_name"] == "改名"
+
+    resp = client.delete(f"/api/v1/strategy-pools/{pool['id']}", headers=owner)
+    assert resp.status_code == 409 and "S1" in resp.json()["detail"]
+    assert client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"pool_kind": "preset"}).status_code == 200
+    assert client.delete(f"/api/v1/strategy-pools/{pool['id']}", headers=owner).status_code == 204
+    assert client.get(f"/api/v1/strategy-pools/{pool['id']}", headers=owner).status_code == 404
 
 
 # --------------------------------------------------------------------------- stored history (4.6, 8.4)
@@ -292,3 +302,29 @@ async def test_history_reads_no_market_data(owner, monkeypatch):
 
     monkeypatch.setattr(runtime.ProviderMarketData, "daily", boom)
     assert client.get(f"/api/v1/strategies/{sid}/history", headers=owner).status_code == 200
+
+
+async def test_pool_api_reads_permissions_404s_and_nulls(owner, read_token):
+    pool_id = await make_pool(["510300", "159915"], name="读池")
+    assert client.get("/api/v1/strategy-pools").status_code == 401
+    listed = client.get("/api/v1/strategy-pools", headers=read_token)
+    assert listed.status_code == 200
+    assert {p["name"]: [m["code"] for m in p["members"]] for p in listed.json()}["读池"] == ["510300", "159915"]
+    one = client.get(f"/api/v1/strategy-pools/{pool_id}", headers=read_token)
+    assert one.status_code == 200 and one.json()["name"] == "读池"
+    assert client.put(f"/api/v1/strategy-pools/{pool_id}", headers=read_token, json={"name": "x"}).status_code == 403
+    assert client.delete(f"/api/v1/strategy-pools/{pool_id}", headers=read_token).status_code == 403
+    for method in ("GET", "PUT", "DELETE"):
+        resp = client.request(method, "/api/v1/strategy-pools/999999", headers=owner,
+                              json={"name": "x"} if method == "PUT" else None)
+        assert resp.status_code == 404, (method, resp.text)
+    # An explicit null is refused, an omitted field is kept.
+    for body in ({"name": None}, {"members": None}):
+        resp = client.put(f"/api/v1/strategy-pools/{pool_id}", headers=owner, json=body)
+        assert resp.status_code == 422, (body, resp.text)
+    resp = client.post("/api/v1/strategy-pools", headers=owner, json={"name": "空", "members": None})
+    assert resp.status_code == 422 and resp.json()["detail"].startswith("members")
+    resp = client.post("/api/v1/strategy-pools", headers=owner, json={"name": "空"})
+    assert resp.status_code == 201 and resp.json()["members"] == []
+    resp = client.put(f"/api/v1/strategy-pools/{pool_id}", headers=owner, json={"name": "读池2"})
+    assert resp.status_code == 200 and [m["code"] for m in resp.json()["members"]] == ["510300", "159915"]

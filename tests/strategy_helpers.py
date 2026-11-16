@@ -101,13 +101,34 @@ async def reset_strategy_tables():
     from app.core.database import async_session, init_db
     from app.models.instrument import Group, Instrument, InstrumentGroupLink
     from app.models.scheduled_job import Alert
-    from app.models.strategy import Strategy, StrategyDay, StrategyRun
+    from app.models.strategy import Strategy, StrategyDay, StrategyPool, StrategyPoolMember, StrategyRun
 
     await init_db()
     async with async_session() as db:
-        for model in (StrategyDay, StrategyRun, Strategy, Alert, InstrumentGroupLink, Group, Instrument):
+        for model in (StrategyDay, StrategyRun, Strategy, StrategyPoolMember, StrategyPool, Alert,
+                      InstrumentGroupLink, Group, Instrument):
             await db.execute(delete(model))
         await db.commit()
+    DEFAULT_POOL["id"] = await make_pool(CODES, name="默认池")
+
+
+#: The pool ``strategy_values`` runs on (all of ``CODES``), re-created by ``reset_strategy_tables``.
+DEFAULT_POOL = {"id": 1}
+
+
+async def make_pool(codes, *, name: str | None = None, type_: str = "etf") -> int:
+    """A strategy pool of ``codes`` (``(type, code)`` pairs or bare codes of ``type_``), in order."""
+    from app.core.database import async_session
+    from app.models.strategy import StrategyPool, StrategyPoolMember
+
+    entries = [c if isinstance(c, tuple) else (type_, c) for c in codes]
+    async with async_session() as db:
+        pool = StrategyPool(name=name or f"pool-{'-'.join(c for _, c in entries)}")
+        db.add(pool)
+        await db.flush()
+        db.add_all(StrategyPoolMember(pool_id=pool.id, position=i, type=t, code=c) for i, (t, c) in enumerate(entries))
+        await db.commit()
+        return pool.id
 
 
 async def ensure_user(username: str, password: str = "password123456"):
@@ -125,8 +146,8 @@ def strategy_values(**overrides) -> dict:
     values = {
         "name": "S1",
         "preset": "dual_slope20_26",
-        "pool_kind": "list",
-        "pool_codes": [{"type": "etf", "code": c} for c in CODES],
+        "pool_kind": "pool",
+        "pool_id": DEFAULT_POOL["id"],
         "start_date": (pd.Timestamp(TODAY) - pd.offsets.BDay(40)).date(),
         "initial_capital": 100_000.0,
         "trigger_params": {"time": "15:30:00", "days": "weekdays"},

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue"
 import type { EmailConfig } from "../../api/emailConfigs"
-import type { Group } from "../../api/groups"
 import type { Strategy, StrategyDefinition, StrategyMeta, StrategyTriggerParams } from "../../api/strategies"
+import type { StrategyPool } from "../../api/strategyPools"
 import TriggerParamsEditor from "../scheduler/TriggerParamsEditor.vue"
 import StrategyPoolEditor, { type PoolValue } from "./StrategyPoolEditor.vue"
 
@@ -10,13 +10,13 @@ import StrategyPoolEditor, { type PoolValue } from "./StrategyPoolEditor.vue"
 // server's field message back through `serverError`).
 const props = defineProps<{
   meta: StrategyMeta
-  groups: Group[]
+  pools: StrategyPool[]
   emailConfigs: EmailConfig[]
   initial?: Strategy | null
   saving?: boolean
   serverError?: string
 }>()
-const emit = defineEmits<{ save: [definition: StrategyDefinition]; close: [] }>()
+const emit = defineEmits<{ save: [definition: StrategyDefinition]; close: []; refreshPools: [] }>()
 
 const CLOSE_TRIGGER_TIME = "15:30:00"
 const LAST_CUTOFF_FIRE = "14:59:59"
@@ -54,8 +54,7 @@ const form = reactive({
 })
 const pool = ref<PoolValue>({
   kind: source?.pool_kind ?? "preset",
-  groupId: source?.group_id ?? null,
-  codes: source ? source.pool_codes.map((e) => ({ ...e })) : [],
+  poolId: source?.pool_id ?? null,
 })
 const signalMode = ref<"close" | "cutoff">(source && source.signal_time !== "close" ? "cutoff" : "close")
 const cutoff = ref(source && source.signal_time !== "close" ? source.signal_time : "14:50")
@@ -87,11 +86,6 @@ function onPresetEscape(event: KeyboardEvent) {
 function onPresetFocusOut(event: FocusEvent) {
   if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) presetOpen.value = false
 }
-const foreignGroup = computed(() =>
-  source && source.pool_kind === "group" && (!source.group_owned || source.group_missing)
-    ? { id: source.group_id, name: source.group_name, missing: source.group_missing }
-    : null,
-)
 const emailSelected = computed(() => form.channels.includes("email"))
 
 // Propose a schedule time whenever the signal time changes (the operator can still edit it).
@@ -116,8 +110,7 @@ function submit(): void {
     name: form.name.trim(),
     preset: form.preset,
     pool_kind: pool.value.kind,
-    group_id: pool.value.kind === "group" ? pool.value.groupId : null,
-    pool_codes: pool.value.kind === "list" ? pool.value.codes : [],
+    pool_id: pool.value.kind === "pool" ? pool.value.poolId : null,
     start_date: form.start_date,
     initial_capital: Number(form.initial_capital),
     commission_rate: Number(form.commission_rate),
@@ -154,7 +147,7 @@ function submit(): void {
       <div class="max-h-[75vh] space-y-5 overflow-y-auto px-5 py-4 text-sm">
         <p class="rounded bg-amber-50 px-3 py-2 text-xs text-amber-800">
           修改预设、标的池、资金、费用、整手、成交价、起始日或信号时间会清空已保存的模拟账户，下次运行从起始日重新回放；
-          所用分组的成员变化不会清空（移出但仍持有的标的按规则卖出）。模拟盘按前复权价格计算
+          所用标的池的成员变化不会清空（移出但仍持有的标的按规则卖出）。模拟盘按前复权价格计算
           （股数为复权口径，分红视为再投资，除权后历史股数/现金可能小幅变化），非实际账户持仓。
         </p>
 
@@ -202,9 +195,10 @@ function submit(): void {
           <legend class="px-1 text-gray-700">标的池</legend>
           <StrategyPoolEditor
             v-model="pool"
-            :groups="groups"
+            :pools="pools"
             :preset-pool="preset?.pool ?? []"
-            :foreign-group="foreignGroup"
+            :missing-pool-id="source?.pool_missing ? source.pool_id : null"
+            @refresh="emit('refreshPools')"
           />
         </fieldset>
 

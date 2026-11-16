@@ -5,7 +5,7 @@ Sources (read-only): ``quant-strategies/backtest/strategies/etf_momentum/dual_sl
 (``dual_slope_rsrs_top2``, ``dual_slope_rsrs_defend``) and ``dual_slope_eff.toml`` (seven of its
 nine variants, see below), all on the ``cross_asset`` base (cash when nothing qualifies). Each
 preset carries its TOML ``codes`` as its default pool, in TOML order (the tie-break order), used when
-a strategy's ``pool_kind`` is ``preset`` (design D19); a group or list overrides it. Exchange
+a strategy's ``pool_kind`` is ``preset`` (design D19); a strategy pool overrides it. Exchange
 suffixes are dropped: bit-market identities are ``(type, code)``. Labels and help may describe the
 default pool but never historical periods.
 
@@ -198,7 +198,7 @@ PRESETS: dict[str, MomentumConfig] = {
         top_k=1,
         hold=MinHold(2, 0),
         help="主评分 25 日加权对数斜率须在 (0, 5), RSRS(25) z 值须 > 0.1; 前 1 全仓。"
-        "默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债; 改用分组或列表时国债不会自动加入。",
+        "默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债; 改用自定义标的池时国债不会自动加入。",
         pool=_POOL_DEFEND,
     ),
     **{p.key: p for p in _EFF_PRESETS},

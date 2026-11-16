@@ -23,6 +23,7 @@ from app.api.screening import router as screening_router
 from app.api.trend_state import router as trend_state_router
 from app.api.sector_sync import router as sector_sync_router
 from app.api.strategy import router as strategy_router
+from app.api.strategy_pool import router as strategy_pool_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -48,3 +49,4 @@ api_router.include_router(pat_router)
 api_router.include_router(preferences_router)
 api_router.include_router(relative_strength_router)
 api_router.include_router(strategy_router)
+api_router.include_router(strategy_pool_router)

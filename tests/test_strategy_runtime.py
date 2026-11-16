@@ -21,8 +21,8 @@ from tests.strategy_helpers import (
     FakeMarketData,
     at,
     daily_frames,
-    ensure_user,
     fixed_clock,
+    make_pool,
     minute_frame,
     reset_strategy_tables,
     strategy_values,
@@ -70,36 +70,31 @@ async def db_setup():
     yield
 
 
-async def test_list_pool_keeps_order_and_routes_markets(db_setup):
+async def test_pool_keeps_order_routes_markets_and_follows_edits(db_setup):
     from app.core.database import async_session
+    from app.crud.strategy_pool import get_pool, update_pool
 
-    s = spec(pool_codes=[{"type": "etf", "code": "518880"}, {"type": "futures", "code": "AU8888"},
-                         {"type": "etf", "code": "159915"}])
+    pool_id = await make_pool([("etf", "518880"), ("futures", "AU8888"), ("etf", "159915")])
+    s = spec(pool_id=pool_id)
     async with async_session() as db:
         pool = await resolve_pool(db, s)
-    assert [m.code for m in pool] == ["518880", "AU8888", "159915"]
-    assert pool[1].market and pool[1].market.startswith("cn_future")
+        assert [m.code for m in pool] == ["518880", "AU8888", "159915"]
+        assert pool[1].market and pool[1].market.startswith("cn_future")
+        await update_pool(db, await get_pool(db, pool_id), {"members": [{"type": "etf", "code": "159915"}]})
+        assert [m.code for m in await resolve_pool(db, s)] == ["159915"], "a run reads the pool live"
 
 
-async def test_group_pool_is_ordered_by_code_and_deleted_group_fails(db_setup):
+async def test_deleted_or_empty_pool_fails(db_setup):
     from app.core.database import async_session
-    from app.crud.group import add_instrument_to_group, create_group
-    from app.crud.instrument import create_instrument
-    from app.models.instrument import Group, InstrumentType
+    from app.crud.strategy_pool import delete_pool, get_pool
 
-    user = await ensure_user("runtime-user")
+    pool_id = await make_pool([], name="empty")
     async with async_session() as db:
-        group = await create_group(db, user.id, "pool", InstrumentType.ETF)
-        for code in ("518880", "159915", "510300"):
-            inst = await create_instrument(db, user.id, InstrumentType.ETF, code, f"N{code}")
-            await add_instrument_to_group(db, user.id, group, inst.id)
-        s = spec(pool_kind="group", group_id=group.id, pool_codes=[])
-        pool = await resolve_pool(db, s)
-        assert [m.code for m in pool] == ["159915", "510300", "518880"]
-        await db.delete(await db.get(Group, group.id))
-        await db.commit()
-        with pytest.raises(StrategyRunError, match="分组已删除"):
-            await resolve_pool(db, s)
+        with pytest.raises(StrategyRunError, match="标的池为空"):
+            await resolve_pool(db, spec(pool_id=pool_id))
+        await delete_pool(db, await get_pool(db, pool_id))
+        with pytest.raises(StrategyRunError, match="标的池已删除"):
+            await resolve_pool(db, spec(pool_id=pool_id))
 
 
 def test_duplicate_codes_fail_listing_each_occurrence():

@@ -18,7 +18,7 @@ from app.main import app
 from app.models.instrument import Instrument, InstrumentType
 from app.services.strategy import runtime
 from app.services.strategy.runtime import StrategySpec, resolve_pool
-from tests.strategy_helpers import ensure_user, reset_strategy_tables, strategy_values
+from tests.strategy_helpers import ensure_user, make_pool, reset_strategy_tables, strategy_values
 
 client = TestClient(app)
 USER = ("poolnames", "poolnamespw1234")
@@ -125,7 +125,7 @@ async def test_a_run_still_reads_the_whole_catalog(monkeypatch):
     async with async_session() as db:
         await create_instrument(db, a.id, InstrumentType.ETF, "588890", "A 录入的名字")
     monkeypatch.setattr(runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({}))
-    values = strategy_values(pool_kind="list", pool_codes=[{"type": "etf", "code": "588890"}])
+    values = strategy_values(pool_id=await make_pool(["588890"]))
     async with async_session() as db:
         members = await resolve_pool(db, StrategySpec.from_definition(1, check_definition(values)))
     assert members[0].name == "A 录入的名字"
@@ -219,7 +219,7 @@ async def test_meta_names_the_preset_pool_from_the_callers_catalog_only(monkeypa
     async with async_session() as db:
         await db.execute(Instrument.__table__.delete().where(Instrument.user_id == a.id, Instrument.code == "513520"))
         await db.commit()
-        values = check_definition(strategy_values(pool_kind=None, pool_codes=None) | {"pool_kind": "preset"})
+        values = check_definition(strategy_values(pool_kind="preset"))
         members = await resolve_pool(db, StrategySpec.from_definition(1, values))
         assert {m.code: m.name for m in members}["513520"] == "B 的私有日经备注", "a run reads the whole catalog"
         global_pool = await runtime.preset_pool_members(db, "dual_slope20_26")

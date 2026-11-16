@@ -2,8 +2,8 @@
 import { computed, onMounted, ref, shallowRef, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { type EmailConfig, listEmailConfigs } from "../api/emailConfigs"
-import { type Group, listGroups } from "../api/groups"
 import { type StrategyDefinition, strategyErrorMessage } from "../api/strategies"
+import { type StrategyPool, listStrategyPools } from "../api/strategyPools"
 import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyNavPanel from "../components/strategy/StrategyNavPanel.vue"
 import type { CalendarTab } from "../components/strategy/StrategyReturnCalendar.vue"
@@ -57,13 +57,13 @@ const waiting = computed(() => notice.value?.phase === "waiting")
 const highlightRunId = computed(() =>
   highlight.value && highlight.value.strategyId === strategyId.value ? highlight.value.runId : parseId(route.query.run),
 )
-const groupWarning = computed(() => {
-  const s = strategy.value
-  if (!s || s.pool_kind !== "group") return ""
-  if (s.group_missing) return "分组已删除：请编辑策略，改选本人分组或改用列表。"
-  if (!s.group_owned) return `分组「${s.group_name ?? s.group_id}」非本人分组：修改标的池需改选本人分组或改用列表。`
-  return ""
-})
+const poolWarning = computed(() =>
+  strategy.value?.pool_missing
+    ? "标的池已删除：请编辑策略，重新选择标的池。"
+    : strategy.value?.pool_size === 0
+      ? "标的池为空：请在「标的池」中添加标的。"
+      : "",
+)
 
 // Page-level view state, so switching tabs (which unmounts the charts) loses neither.
 const days = shallowRef<number | null>(null)
@@ -123,15 +123,21 @@ watch(
   ([name]) => (document.title = name ? `${name} · 策略详情` : "策略详情"),
 )
 
-const groups = ref<Group[]>([])
+const pools = ref<StrategyPool[]>([])
 const emailConfigs = ref<EmailConfig[]>([])
 const editing = shallowRef(false)
 const saving = shallowRef(false)
 const formError = shallowRef("")
 
+function loadPools(): void {
+  listStrategyPools().then((list) => (pools.value = list), () => {})
+}
+
 function openEdit(): void {
   formError.value = ""
   editing.value = true
+  // Pools may have been edited on the 标的池 tab since this page loaded.
+  loadPools()
 }
 
 async function submit(definition: StrategyDefinition): Promise<void> {
@@ -161,9 +167,9 @@ async function start(): Promise<void> {
 
 onMounted(async () => {
   await start()
-  // Form sources; a failure only limits the form (no group picker / email configs).
-  const [g, e] = await Promise.allSettled([listGroups(), listEmailConfigs()])
-  if (g.status === "fulfilled") groups.value = g.value
+  // Form sources; a failure only limits the form (no pool picker / email configs).
+  const [p, e] = await Promise.allSettled([listStrategyPools(), listEmailConfigs()])
+  if (p.status === "fulfilled") pools.value = p.value
   if (e.status === "fulfilled") emailConfigs.value = e.value
 })
 </script>
@@ -219,7 +225,7 @@ onMounted(async () => {
           <div class="flex gap-1"><dt class="text-gray-400">预设</dt><dd class="text-gray-700">{{ presetLabel(meta.presets, strategy.preset) }}</dd></div>
           <div class="flex gap-1">
             <dt class="text-gray-400">标的池</dt>
-            <dd :class="strategy.group_missing ? 'text-red-600' : 'text-gray-700'">{{ poolText(strategy, meta.presets) }}</dd>
+            <dd :class="strategy.pool_missing || strategy.pool_size === 0 ? 'text-red-600' : 'text-gray-700'">{{ poolText(strategy, meta.presets) }}</dd>
           </div>
           <div class="flex gap-1"><dt class="text-gray-400">信号</dt><dd class="text-gray-700">{{ signalTimeLabel(strategy.signal_time) }}</dd></div>
           <div class="flex gap-1"><dt class="text-gray-400">起始日</dt><dd class="text-gray-700">{{ strategy.start_date }}</dd></div>
@@ -249,7 +255,7 @@ onMounted(async () => {
         </router-link>
         <button type="button" class="ml-auto text-xs opacity-70 hover:opacity-100" @click="dismissRunNow(strategy.id)">关闭</button>
       </p>
-      <p v-if="groupWarning" class="rounded bg-amber-50 px-3 py-2 text-sm text-amber-800">{{ groupWarning }}</p>
+      <p v-if="poolWarning" class="rounded bg-amber-50 px-3 py-2 text-sm text-amber-800">{{ poolWarning }}</p>
 
       <nav class="flex flex-wrap items-end gap-1 border-b border-gray-200" aria-label="策略详情">
         <router-link
@@ -321,12 +327,13 @@ onMounted(async () => {
     <StrategyFormDialog
       v-if="editing && meta && strategy"
       :meta="meta"
-      :groups="groups"
+      :pools="pools"
       :email-configs="emailConfigs"
       :initial="strategy"
       :saving="saving"
       :server-error="formError"
       @save="submit"
+      @refresh-pools="loadPools"
       @close="editing = false"
     />
   </div>

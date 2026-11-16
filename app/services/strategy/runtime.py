@@ -26,9 +26,11 @@ from core_data import get_quote as fetch_quote
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.instrument import Group, Instrument
+from app.crud.strategy_pool import pool_members
+from app.models.instrument import Instrument
+from app.models.strategy import StrategyPool
 from app.services.market_routing import market_for
-from app.services.scheduler.universe import UniverseMember, resolve_universe
+from app.services.scheduler.universe import UniverseMember
 from app.services.strategy.momentum import (
     PRESETS,
     BookState,
@@ -73,8 +75,7 @@ class StrategySpec:
     name: str
     preset: str
     pool_kind: str
-    group_id: int | None
-    pool_codes: tuple[tuple[str, str], ...]
+    pool_id: int | None
     start_date: date
     initial_capital: float
     commission_rate: float
@@ -98,8 +99,7 @@ class StrategySpec:
             name=data["name"],
             preset=data["preset"],
             pool_kind=data["pool_kind"],
-            group_id=data["group_id"],
-            pool_codes=tuple((e["type"], e["code"]) for e in data["pool_codes"]),
+            pool_id=data["pool_id"],
             start_date=data["start_date"],
             initial_capital=data["initial_capital"],
             commission_rate=data["commission_rate"],
@@ -119,8 +119,7 @@ class StrategySpec:
             {
                 "preset": self.preset,
                 "pool_kind": self.pool_kind,
-                "group_id": self.group_id,
-                "pool_codes": [{"type": t, "code": c} for t, c in self.pool_codes],
+                "pool_id": self.pool_id,
                 "start_date": self.start_date,
                 "initial_capital": self.initial_capital,
                 "commission_rate": self.commission_rate,
@@ -149,8 +148,7 @@ class StrategySpec:
             {
                 "preset": self.preset,
                 "pool_kind": self.pool_kind,
-                "group_id": self.group_id,
-                "pool_codes": [{"type": t, "code": c} for t, c in self.pool_codes],
+                "pool_id": self.pool_id,
                 "start_date": self.start_date,
                 "initial_capital": self.initial_capital,
                 "commission_rate": self.commission_rate,
@@ -194,19 +192,16 @@ def _check_identity(members: list[UniverseMember]) -> list[UniverseMember]:
 
 
 async def resolve_pool(db: AsyncSession, spec: StrategySpec) -> list[UniverseMember]:
-    """The strategy's pool: the preset's default pool or the stored list, in their order, or a
-    group's current members ordered by code."""
-    if spec.pool_kind == "group":
-        if spec.group_id is None or await db.get(Group, spec.group_id) is None:
-            raise StrategyRunError("分组已删除: 请重新选择分组或改用列表")
-        members = await resolve_universe(db, group_id=spec.group_id)
-        return _check_identity(sorted(members, key=lambda m: (m.code, m.type)))
+    """The strategy's pool: the preset's default pool, or a strategy pool's current members, in
+    their order."""
     if spec.pool_kind == "preset":
         entries = get_preset(spec.preset).pool
         if not entries:
-            raise StrategyRunError(f"预设 {spec.preset} 没有默认标的池: 请选择分组或列表")
+            raise StrategyRunError(f"预设 {spec.preset} 没有默认标的池: 请选择标的池")
         return await _resolve_entries(db, [(e.type, e.code) for e in entries], {e.code: e.label for e in entries})
-    return await _resolve_entries(db, list(spec.pool_codes), {})
+    if spec.pool_id is None or await db.get(StrategyPool, spec.pool_id) is None:
+        raise StrategyRunError("标的池已删除: 请重新选择标的池")
+    return await _resolve_entries(db, await pool_members(db, spec.pool_id), {})
 
 
 async def preset_pool_members(db: AsyncSession, preset_key: str, *, user_id: int | None = None) -> list[UniverseMember]:

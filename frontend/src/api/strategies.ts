@@ -4,8 +4,8 @@ import type { JobHitField } from "./scheduledJobs"
 
 /** A managed momentum strategy (design D9/D12). Timestamps are naive UTC; dates are market dates. */
 
-/** `preset`: the preset's default pool (the default when no pool is given). */
-export type PoolKind = "preset" | "group" | "list"
+/** `preset`: the preset's default pool (the default when no pool is given); `pool`: a strategy pool. */
+export type PoolKind = "preset" | "pool"
 export type FillPrice = "close" | "open"
 export type AlertMode = "every" | "on_orders"
 export type RunTrigger = "schedule" | "manual"
@@ -43,8 +43,7 @@ export interface StrategyDefinition {
   name: string
   preset: string
   pool_kind: PoolKind
-  group_id: number | null
-  pool_codes: PoolEntry[]
+  pool_id: number | null
   start_date: string
   initial_capital: number
   commission_rate: number
@@ -82,10 +81,10 @@ export interface Strategy extends StrategyDefinition {
   created_by: number | null
   created_at: string | null
   updated_at: string | null
-  group_name: string | null
-  /** The caller owns the strategy's group (only then can it be kept when editing). */
-  group_owned: boolean
-  group_missing: boolean
+  pool_name: string | null
+  /** Member count of the strategy pool (null for a preset pool). */
+  pool_size: number | null
+  pool_missing: boolean
   last_run: StrategyRunSummary | null
 }
 

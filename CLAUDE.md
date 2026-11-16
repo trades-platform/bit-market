@@ -173,10 +173,15 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   off the event loop; each entry has `name` and `status` `ok | not_found | unavailable` (busy /
   timeout / quote failure, or a quote batch that answered for none of its codes — core-data's batch
   quote turns backend errors into an empty frame: ask again later) `| invalid` (blank or >32 chars, that entry only);
-  names never enter `pool_codes`; the editor's name hints use it too, never `/market/quote`). Global (any user sees all); a group pool
-  must be the caller's own when chosen. Pool kinds: `preset` (the preset's source
+  names are never stored; the editor's name hints use it too, never `/market/quote`). Global (any user sees all).
+  Pool kinds: `preset` (the preset's source
   TOML pool, in source order = tie-break order; **the default when no pool is
-  given** — create omitting `pool_kind`, or update sending `null`), `group`, `list`.
+  given** — create omitting `pool_kind`, or update sending `null`) and `pool` (`pool_id` → a
+  **strategy pool**: `strategy_pools` / `strategy_pool_members`, `app/crud/strategy_pool.py`, API
+  `/api/v1/strategy-pools` — global, uniquely named, ordered members = tie-break order, read live
+  at each run; a pool in use cannot be deleted (409); UI tab 标的池 on the 策略 page). The old
+  `group` / `list` kinds are converted at startup (`migrate_legacy_pools`, run by `init_db`) into
+  same-named pools, re-keying the stored days so the accounts survive.
   Preset members missing from the instruments catalog are kept (type `etf`, preset
   label, derived routing), never dropped. UI: 系统管理 → 策略 (list `/admin/strategies`;
   each strategy's detail at `/admin/strategies/:id?tab=positions|nav|scores|runs`, default
@@ -217,7 +222,7 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   and (before today or run ≥ 15:00); cutoff mode today only by a run at the cutoff
   (fills final, never re-settled), earlier runs are previews. Nothing new →
   `run_kind=preview`. Edits of preset/pool/costs/lot/fill/capital/start/signal
-  (`crud.strategy.RESET_FIELDS` → `book_key`) delete the days; group membership
+  (`crud.strategy.RESET_FIELDS` → `book_key`) delete the days; pool membership
   changes don't (removed-but-held codes stay, unranked, and are sold). A changed
   前复权 close at the stored reference date rescales held shares (old/new).
 - **Timing.** `signal_time="close"`: compute after the close, orders fill at the

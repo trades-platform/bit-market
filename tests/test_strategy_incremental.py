@@ -26,6 +26,7 @@ from tests.strategy_helpers import (
     ensure_user,
     fixed_clock,
     insert_strategy,
+    make_pool,
     minute_frame,
     reset_strategy_tables,
 )
@@ -255,21 +256,10 @@ async def test_edit_while_computing_stores_nothing():
     assert [comparable(d) for d in await stored_days(sid)] == before
 
 
-async def test_group_member_removed_while_held_is_sold_without_reset():
-    from app.crud.group import add_instrument_to_group, create_group
-    from app.crud.instrument import create_instrument
-    from app.models.instrument import InstrumentGroupLink, InstrumentType
+async def test_pool_member_removed_while_held_is_sold_without_reset():
+    from app.crud.strategy_pool import get_pool, update_pool
 
-    user = await ensure_user("roundfive", "roundfivepw123")
-    async with async_session() as db:
-        group = await create_group(db, user.id, "轮动", InstrumentType.ETF)
-        ids = {}
-        for code in CODES:
-            inst = await create_instrument(db, user.id, InstrumentType.ETF, code, f"N{code}")
-            ids[code] = inst.id
-            await add_instrument_to_group(db, user.id, group, inst.id)
-        gid = group.id
-    sid = await insert_strategy(pool_kind="group", group_id=gid, pool_codes=[])
+    sid = await insert_strategy()
     day = next(d for d in DATES[-30:-3] if True)
     await run_on(sid, day)
     held = [c for c, q in (await stored_days(sid))[-1].state["qty"].items() if q]
@@ -277,9 +267,9 @@ async def test_group_member_removed_while_held_is_sold_without_reset():
         pytest.skip("the synthetic panel holds nothing on this day")
     gone = held[0]
     async with async_session() as db:
-        await db.execute(InstrumentGroupLink.__table__.delete().where(
-            InstrumentGroupLink.group_id == gid, InstrumentGroupLink.instrument_id == ids[gone]))
-        await db.commit()
+        pool_id = (await db.get(Strategy, sid)).pool_id
+        await update_pool(db, await get_pool(db, pool_id),
+                          {"members": [{"type": "etf", "code": c} for c in CODES if c != gone]})
     next_day = DATES[DATES.index(day) + 1]
     after_day = DATES[DATES.index(day) + 2]
     run_id, _ = await run_on(sid, next_day)
@@ -287,7 +277,7 @@ async def test_group_member_removed_while_held_is_sold_without_reset():
     assert run.run_kind == "advance", "a membership change keeps the account"
     row = {r["code"]: r for r in run.result["codes"]}[gone]
     assert row["rank"] is None and row["eligible"] is False
-    assert any("已移出分组" in n for n in run.result["notes"])
+    assert any("已移出标的池" in n for n in run.result["notes"])
     await run_on(sid, after_day)
     last = (await stored_days(sid))[-1]
     assert not last.state["qty"].get(gone), "sold by the normal rule"
@@ -542,3 +532,26 @@ async def test_fractional_adjusted_shares_are_kept_in_views_and_history():
 
     history = build_history_view(sid, [d.view for d in await stored_days(sid)])
     assert history["series"][code]["shares"][-1] == qty
+
+
+async def test_reordering_the_pool_keeps_the_account_and_switching_pools_resets_it():
+    from app.crud.strategy_pool import get_pool, update_pool
+
+    sid = await insert_strategy()
+    day = DATES[-6]
+    await run_on(sid, day)
+    kept = len(await stored_days(sid))
+    async with async_session() as db:
+        row = await db.get(Strategy, sid)
+        await update_pool(db, await get_pool(db, row.pool_id),
+                          {"members": [{"type": "etf", "code": c} for c in reversed(CODES)]})
+    run_id, _ = await run_on(sid, DATES[-5])
+    assert (await get_run(run_id)).run_kind == "advance", "a new tie-break order keeps the account"
+    assert len(await stored_days(sid)) == kept + 1
+
+    other = await make_pool(CODES, name="另一个池")
+    async with async_session() as db:
+        await update_strategy(db, await db.get(Strategy, sid), {"pool_id": other}, user_id=None)
+    assert await stored_days(sid) == [], "another pool is a reset-relevant edit"
+    run_id, _ = await run_on(sid, DATES[-4])
+    assert (await get_run(run_id)).run_kind == "bootstrap"

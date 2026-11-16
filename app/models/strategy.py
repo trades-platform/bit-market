@@ -25,9 +25,12 @@ class Strategy(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     preset: Mapped[str] = mapped_column(String(64), nullable=False)
-    # 'preset' (the preset's default pool, D19), 'group' (resolved live at each run) or 'list'
-    # (ordered snapshot of (type, code) entries).
+    # 'preset' (the preset's default pool, D19) or 'pool' (a strategy pool, read live at each run).
     pool_kind: Mapped[str] = mapped_column(String(8), nullable=False, default="preset")
+    pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("strategy_pools.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    # Legacy 'group' / 'list' pools: emptied when strategy_pool.migrate_legacy_pools converts them.
     group_id: Mapped[int | None] = mapped_column(
         ForeignKey("groups.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -55,6 +58,33 @@ class Strategy(Base):
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StrategyPool(Base):
+    """A named, ordered instrument list strategies run on (global, like strategies)."""
+
+    __tablename__ = "strategy_pools"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StrategyPoolMember(Base):
+    """One pool entry; ``position`` is the tie-break order of the momentum ranking."""
+
+    __tablename__ = "strategy_pool_members"
+    __table_args__ = (UniqueConstraint("pool_id", "code", name="uq_strategy_pool_members_pool_code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pool_id: Mapped[int] = mapped_column(
+        ForeignKey("strategy_pools.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    code: Mapped[str] = mapped_column(String(32), nullable=False)
 
 
 class StrategyRun(Base):

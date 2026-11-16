@@ -23,6 +23,7 @@ from tests.strategy_helpers import (
     daily_frames,
     ensure_user,
     fixed_clock,
+    make_pool,
     reset_strategy_tables,
     strategy_values,
 )
@@ -40,7 +41,7 @@ async def _db():
 
 def preset_values(**overrides):
     values = strategy_values(**overrides)
-    for key in ("pool_kind", "pool_codes"):
+    for key in ("pool_kind", "pool_id"):
         if key not in overrides:
             values.pop(key)
     return values
@@ -56,18 +57,18 @@ def spec_of(data, sid=1) -> StrategySpec:
 def test_omitted_or_null_pool_kind_means_preset():
     for values in (preset_values(), preset_values(pool_kind=None)):
         data = check_definition(values)
-        assert (data["pool_kind"], data["pool_codes"], data["group_id"]) == ("preset", [], None)
+        assert (data["pool_kind"], data["pool_id"]) == ("preset", None)
 
 
 async def test_update_null_pool_kind_switches_to_preset_and_omission_keeps_the_pool():
     user = await ensure_user("roundsix", "roundsixpw1234")
     async with async_session() as db:
         row = await create_strategy(db, strategy_values(), user_id=user.id)
-        assert row.pool_kind == "list"
+        assert row.pool_kind == "pool"
         row = await update_strategy(db, row, {"name": "renamed"}, user_id=user.id)
-        assert row.pool_kind == "list", "an update that omits the pool keeps it (PUT is partial)"
+        assert row.pool_kind == "pool", "an update that omits the pool keeps it (PUT is partial)"
         row = await update_strategy(db, row, {"pool_kind": None}, user_id=user.id)
-        assert row.pool_kind == "preset" and row.pool_codes == []
+        assert row.pool_kind == "preset" and row.pool_id is None
 
 
 def test_preset_change_is_a_reset_relevant_edit():
@@ -123,10 +124,7 @@ async def test_list_pool_fills_missing_names_off_the_quote_chain(monkeypatch):
             return _quote_frame({"511010": "国债ETF", "518880": "黄金ETF"})
 
         monkeypatch.setattr(runtime, "fetch_quote", fake_quote)
-        values = preset_values(
-            pool_kind="list",
-            pool_codes=[{"type": "etf", "code": c} for c in ("159915", "518880", "511010")],
-        )
+        values = preset_values(pool_kind="pool", pool_id=await make_pool(["159915", "518880", "511010"]))
         members = await resolve_pool(db, spec_of(check_definition(values)))
 
     names = {m.code: m.name for m in members}
@@ -155,9 +153,7 @@ async def test_quote_chain_failure_leaves_the_pool_untouched(monkeypatch):
             raise RuntimeError("no backend")
 
         monkeypatch.setattr(runtime, "fetch_quote", boom)
-        values = preset_values(
-            pool_kind="list", pool_codes=[{"type": "etf", "code": c} for c in ("518880", "511010")]
-        )
+        values = preset_values(pool_kind="pool", pool_id=await make_pool(["518880", "511010"]))
         members = await resolve_pool(db, spec_of(check_definition(values)))
 
     assert all(m.name == "" for m in members), "a failing quote chain keeps the empty names"
@@ -177,7 +173,7 @@ async def test_hk_pool_names_route_through_tencent(monkeypatch):
 
     monkeypatch.setattr(runtime, "fetch_quote", fake_quote)
     async with async_session() as db:
-        values = preset_values(pool_kind="list", pool_codes=[{"type": "hk_stock", "code": "00700"}])
+        values = preset_values(pool_kind="pool", pool_id=await make_pool([("hk_stock", "00700")]))
         members = await resolve_pool(db, spec_of(check_definition(values)))
     assert calls == [(["00700"], "hk_stock", "tencent")], "the hk/us quote is pinned to tencent"
     assert members[0].name == "腾讯控股" and members[0].market == "hk_stock"
@@ -260,10 +256,10 @@ async def test_api_create_without_a_pool_uses_the_preset_pool():
     body["start_date"] = body["start_date"].isoformat()
     resp = client.post("/api/v1/strategies", headers=_login(), json=body)
     assert resp.status_code == 201, resp.text
-    assert resp.json()["pool_kind"] == "preset" and resp.json()["pool_codes"] == []
+    assert resp.json()["pool_kind"] == "preset" and resp.json()["pool_id"] is None
     sid = resp.json()["id"]
     resp = client.put(f"/api/v1/strategies/{sid}", headers=_login(),
-                      json={"pool_kind": "list", "pool_codes": [{"type": "etf", "code": c} for c in SEVEN[:3]]})
-    assert resp.status_code == 200 and resp.json()["pool_kind"] == "list"
-    resp = client.put(f"/api/v1/strategies/{sid}", headers=_login(), json={"pool_kind": None, "pool_codes": None})
+                      json={"pool_kind": "pool", "pool_id": await make_pool(SEVEN[:3])})
+    assert resp.status_code == 200 and resp.json()["pool_kind"] == "pool"
+    resp = client.put(f"/api/v1/strategies/{sid}", headers=_login(), json={"pool_kind": None, "pool_id": None})
     assert resp.status_code == 200 and resp.json()["pool_kind"] == "preset"

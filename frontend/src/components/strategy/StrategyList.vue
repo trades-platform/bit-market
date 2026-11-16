@@ -61,7 +61,7 @@ function waiting(s: Strategy): boolean {
               </router-link>
             </td>
             <td class="px-3 py-2 text-gray-600">{{ presetLabel(presets, s.preset) }}</td>
-            <td class="px-3 py-2" :class="s.group_missing ? 'text-red-600' : 'text-gray-600'">{{ poolText(s, presets) }}</td>
+            <td class="px-3 py-2" :class="s.pool_missing || s.pool_size === 0 ? 'text-red-600' : 'text-gray-600'">{{ poolText(s, presets) }}</td>
             <td class="px-3 py-2 text-gray-600">{{ s.start_date }}</td>
             <td class="px-3 py-2 text-gray-600">{{ signalTimeLabel(s.signal_time) }}</td>
             <td class="px-3 py-2" :class="lastRunClass(s)">{{ lastRunText(s) }}</td>

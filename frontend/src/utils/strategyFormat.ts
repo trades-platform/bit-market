@@ -63,9 +63,8 @@ export function presetLabel(presets: readonly StrategyPreset[] | undefined, key:
 
 export function poolText(s: Strategy, presets: readonly StrategyPreset[]): string {
   if (s.pool_kind === "preset") return `预设池 ${presets.find((p) => p.key === s.preset)?.pool.length ?? "?"} 只`
-  if (s.pool_kind === "list") return `列表 ${s.pool_codes.length} 只`
-  if (s.group_missing) return "分组已删除"
-  return `分组 ${s.group_name ?? `#${s.group_id}`}${s.group_owned ? "" : "（非本人分组）"}`
+  if (s.pool_missing) return "标的池已删除"
+  return `标的池 ${s.pool_name ?? `#${s.pool_id}`} · ${s.pool_size ?? "?"} 只`
 }
 
 export function lastRunText(s: Strategy): string {

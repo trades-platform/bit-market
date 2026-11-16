@@ -10,7 +10,14 @@ from sqlalchemy import select, text
 
 from app.crud.exceptions import ValidationError
 from app.crud.strategy import FIELDS, check_definition, create_strategy, market_today, update_strategy
-from tests.strategy_helpers import at, ensure_user, insert_strategy, reset_strategy_tables, strategy_values
+from tests.strategy_helpers import (
+    at,
+    ensure_user,
+    insert_strategy,
+    make_pool,
+    reset_strategy_tables,
+    strategy_values,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -45,32 +52,29 @@ def market_today_dt():
     return at(7, 0)
 
 
-async def test_group_deletion_sets_null_and_strategy_deletion_cascades_runs_but_keeps_alerts():
+async def test_pool_in_use_is_kept_and_strategy_deletion_cascades_runs_but_keeps_alerts():
     from app.core.database import async_session
-    from app.crud.group import create_group
-    from app.models.instrument import Group, InstrumentType
+    from app.crud.exceptions import ConflictError
+    from app.crud.strategy_pool import delete_pool, get_pool
     from app.models.scheduled_job import Alert
-    from app.models.strategy import Strategy, StrategyRun
+    from app.models.strategy import Strategy, StrategyPoolMember, StrategyRun
 
     user = await ensure_user("crud-user")
     async with async_session() as db:
-        group = await create_group(db, user.id, "g", InstrumentType.ETF)
-        group_id = group.id
-        strategy = await create_strategy(db, strategy_values(pool_kind="group", group_id=group_id, pool_codes=[]),
-                                         user_id=user.id)
-        sid = strategy.id
+        strategy = await create_strategy(db, strategy_values(), user_id=user.id)
+        sid, pool_id = strategy.id, strategy.pool_id
         db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=market_today_dt(), status="ok"))
         db.add(Alert(job_id=None, payload={"job_name": "momentum_strategy", "strategy_id": sid}))
         await db.commit()
-        await db.delete(await db.get(Group, group_id))
-        await db.commit()
-        db.expire_all()
-        refreshed = await db.get(Strategy, sid)
-        assert refreshed is not None and refreshed.group_id is None
-        await db.delete(refreshed)
+        with pytest.raises(ConflictError, match="S1"):
+            await delete_pool(db, await get_pool(db, pool_id))
+        await db.delete(await db.get(Strategy, sid))
         await db.commit()
         assert (await db.execute(select(StrategyRun))).scalars().all() == []
         assert len((await db.execute(select(Alert))).scalars().all()) == 1
+        await delete_pool(db, await get_pool(db, pool_id))
+        assert await get_pool(db, pool_id) is None
+        assert (await db.execute(select(StrategyPoolMember))).scalars().all() == []
 
 
 # --------------------------------------------------------------------------- 3.2 validation
@@ -101,17 +105,31 @@ def test_unknown_preset():
     assert "dual_slope20_26" in _fails("preset", preset="nope")
 
 
-def test_list_pool_rules():
-    _fails("pool_codes", pool_codes=[])
-    _fails("pool_codes", pool_codes=[{"type": "nope", "code": "1"}])
-    msg = _fails("pool_codes", pool_codes=[{"type": "etf", "code": "159915"}, {"type": "cn_stock", "code": "159915"}])
+def _member_fails(members) -> str:
+    from app.crud.strategy_pool import check_members
+
+    with pytest.raises(ValidationError) as err:
+        check_members(members)
+    assert str(err.value).startswith("members"), str(err.value)
+    return str(err.value)
+
+
+def test_pool_member_rules():
+    from app.crud.strategy_pool import check_members
+
+    assert check_members([]) == []
+    assert check_members([{"type": "etf", "code": " 510300 "}]) == [{"type": "etf", "code": "510300"}]
+    _member_fails("510300")
+    _member_fails([{"type": "nope", "code": "1"}])
+    _member_fails([{"type": "etf", "code": "1" * 33}])
+    msg = _member_fails([{"type": "etf", "code": "159915"}, {"type": "cn_stock", "code": "159915"}])
     assert "159915 (etf, cn_stock)" in msg
-    msg = _fails("pool_codes", preset="dual_slope_rsrs_top2", pool_codes=[{"type": "etf", "code": "1"}])
-    assert "top_k = 2" in msg
 
 
-def test_group_pool_needs_an_id():
-    _fails("group_id", pool_kind="group", group_id=None, pool_codes=[])
+def test_pool_strategy_needs_an_id():
+    _fails("pool_id", pool_id=None)
+    _fails("pool_kind", pool_kind="list")
+    _fails("pool_kind", pool_kind="group")
 
 
 def test_start_date_not_in_future():
@@ -172,30 +190,68 @@ def test_alert_settings():
     assert data["alert_params"] == {"email_config": "ops", "email_to": ["a@x", "b@x"]}
 
 
-async def test_db_rules_name_uniqueness_and_group_ownership():
+async def test_db_rules_name_uniqueness_pool_existence_and_size():
+    from sqlalchemy import delete
+
     from app.core.database import async_session
-    from app.crud.group import create_group
-    from app.models.instrument import InstrumentType
+    from app.crud.strategy_pool import update_pool
+    from app.models.strategy import StrategyPool, StrategyPoolMember
 
     owner = await ensure_user("owner-user")
     other = await ensure_user("other-user")
+    small = await make_pool(["510300"], name="small")
     async with async_session() as db:
-        group = await create_group(db, owner.id, "mine", InstrumentType.ETF)
         await create_strategy(db, strategy_values(), user_id=owner.id)
         with pytest.raises(ValidationError, match="^name"):
             await create_strategy(db, strategy_values(), user_id=owner.id)
-        with pytest.raises(ValidationError, match="^group_id"):
-            await create_strategy(db, strategy_values(name="S2", pool_kind="group", group_id=group.id, pool_codes=[]),
-                                  user_id=other.id)
-        mine = await create_strategy(db, strategy_values(name="S3", pool_kind="group", group_id=group.id,
-                                                         pool_codes=[]), user_id=owner.id)
-        # Another user may edit a global strategy as long as the pool is left alone...
+        with pytest.raises(ValidationError, match="^pool_id"):
+            await create_strategy(db, strategy_values(name="S2", pool_id=small + 1000), user_id=owner.id)
+        with pytest.raises(ValidationError, match="^pool_id") as err:
+            await create_strategy(db, strategy_values(name="S2", preset="dual_slope_rsrs_top2", pool_id=small),
+                                  user_id=owner.id)
+        msg = str(err.value)
+        assert "top_k = 2" in msg and "small" in msg
+        # Pools are global: another user may run a strategy on any pool and edit it.
+        mine = await create_strategy(db, strategy_values(name="S3"), user_id=owner.id)
         updated = await update_strategy(db, mine, {"initial_capital": 5e5}, user_id=other.id)
         assert updated.initial_capital == 5e5
-        # ...but cannot point it at a group they do not own.
-        g2 = await create_group(db, owner.id, "second", InstrumentType.ETF)
-        with pytest.raises(ValidationError, match="^group_id"):
-            await update_strategy(db, mine, {"group_id": g2.id}, user_id=other.id)
+        two = await make_pool(["510300", "159915"], name="two")
+        top2 = await create_strategy(db, strategy_values(name="T2", preset="dual_slope_rsrs_top2", pool_id=two),
+                                     user_id=owner.id)
+        # A pool in use cannot be edited below what its strategies need (top_k, at least one)...
+        with pytest.raises(ValidationError, match="^members.*T2.*2 只"):
+            await update_pool(db, await db.get(StrategyPool, two), {"members": [{"type": "etf", "code": "510300"}]})
+        with pytest.raises(ValidationError, match="^members.*S3"):
+            await update_pool(db, await db.get(StrategyPool, mine.pool_id), {"members": []})
+        # ...but one shrunk behind the API (a DB edit) does not block unrelated edits of the strategy.
+        await db.execute(delete(StrategyPoolMember).where(StrategyPoolMember.pool_id == two,
+                                                          StrategyPoolMember.code == "159915"))
+        await db.commit()
+        updated = await update_strategy(db, top2, {"name": "T2b"}, user_id=other.id)
+        assert updated.name == "T2b"
+        with pytest.raises(ValidationError, match="^pool_id.*top_k = 2"):
+            await update_strategy(db, updated, {"pool_id": small}, user_id=other.id)
+
+
+async def test_pool_name_conflicts_are_409s_even_when_the_check_races(monkeypatch):
+    from app.core.database import async_session
+    from app.crud import strategy_pool as pools
+    from app.crud.exceptions import ConflictError
+
+    await make_pool(["510300"], name="taken")
+    other = await make_pool(["510300"], name="other")
+    async with async_session() as db:
+        with pytest.raises(ConflictError):
+            await pools.update_pool(db, await pools.get_pool(db, other), {"name": "taken"})
+
+        async def never_taken(*_a, **_k):
+            return False
+
+        monkeypatch.setattr(pools, "_name_taken", never_taken)
+        with pytest.raises(ConflictError, match="taken"):
+            await pools.update_pool(db, await pools.get_pool(db, other), {"name": "taken"})
+        with pytest.raises(ConflictError, match="taken"):
+            await pools.create_pool(db, {"name": "taken", "members": []}, user_id=None)
 
 
 # --------------------------------------------------------------------------- review B1 #8
@@ -204,7 +260,7 @@ async def test_db_rules_name_uniqueness_and_group_ownership():
 _WRONG_TYPES = ({}, {"a": 1}, [], [1, 2], 1.5, True)
 
 
-@pytest.mark.parametrize("field", [f for f in FIELDS if f != "group_id"])
+@pytest.mark.parametrize("field", list(FIELDS))
 @pytest.mark.parametrize("value", _WRONG_TYPES, ids=repr)
 def test_wrong_json_types_are_field_errors_never_crashes(field, value):
     try:
@@ -215,9 +271,9 @@ def test_wrong_json_types_are_field_errors_never_crashes(field, value):
 
 @pytest.mark.parametrize("key", ["type", "code"])
 @pytest.mark.parametrize("value", [{}, [], 1, None], ids=repr)
-def test_wrong_pool_entry_types_are_pool_code_errors(key, value):
+def test_wrong_pool_entry_types_are_member_errors(key, value):
     entry = {"type": "etf", "code": "510300", key: value}
-    _fails("pool_codes", pool_codes=[entry, {"type": "etf", "code": "510500"}])
+    _member_fails([entry, {"type": "etf", "code": "510500"}])
 
 
 @pytest.mark.parametrize("field", ["preset", "pool_kind", "fill_price", "signal_time", "alert_mode", "trigger_kind"])
@@ -268,3 +324,101 @@ async def test_sequential_run_now_requests_advance_the_stamp(monkeypatch):
             assert await crud.request_run(db, row) == stamp
     async with async_session() as db:
         assert (await db.get(Strategy, sid)).run_requested_at == stamps[-1]
+
+
+# --------------------------------------------------------------------------- legacy pools
+
+
+async def test_legacy_group_and_list_strategies_migrate_to_pools_keeping_their_days():
+    from app.core.database import async_session
+    from app.crud.group import add_instrument_to_group, create_group
+    from app.crud.instrument import create_instrument
+    from app.crud.strategy import book_key
+    from app.crud.strategy_pool import migrate_legacy_pools, pool_members
+    from app.models.instrument import InstrumentType
+    from app.models.strategy import Strategy, StrategyDay, StrategyPool
+
+    user = await ensure_user("legacy-user")
+    preset_id = await insert_strategy(name="P", pool_kind="preset")
+    await make_pool([], name="L")  # the list strategy's name is taken: its pool gets a suffix
+    async with async_session() as db:
+        group = await create_group(db, user.id, "g", InstrumentType.ETF)
+        for code in ("518880", "159915"):
+            inst = await create_instrument(db, user.id, InstrumentType.ETF, code, f"N{code}")
+            await add_instrument_to_group(db, user.id, group, inst.id)
+        base = {k: v for k, v in check_definition(strategy_values(pool_kind="preset")).items() if k != "name"}
+        rows = {
+            "L": Strategy(**base | {"pool_kind": "list", "pool_codes": [{"type": "etf", "code": "510300"},
+                                                                       {"type": "etf", "code": "159915"}]},
+                          name="L"),
+            "G": Strategy(**base | {"pool_kind": "group", "group_id": group.id}, name="G"),
+        }
+        db.add_all(rows.values())
+        await db.flush()
+        old_keys = {name: book_key(row) for name, row in rows.items()}
+        old_keys["P"] = book_key(await db.get(Strategy, preset_id))
+        for sid in (rows["L"].id, rows["G"].id, preset_id):
+            name = next(n for n, r in rows.items() if r.id == sid) if sid != preset_id else "P"
+            db.add(StrategyDay(strategy_id=sid, date=date(2026, 1, 5), book_key=old_keys[name], nav=1.0,
+                               portfolio_value=1.0, cash=1.0, state={}, view={}))
+        await db.commit()
+        ids = {name: row.id for name, row in rows.items()} | {"P": preset_id}
+
+    assert await migrate_legacy_pools(async_session) == 2
+    assert await migrate_legacy_pools(async_session) == 0, "idempotent"
+    async with async_session() as db:
+        for name, members in (("L", [("etf", "510300"), ("etf", "159915")]),
+                              ("G", [("etf", "159915"), ("etf", "518880")])):
+            row = await db.get(Strategy, ids[name])
+            assert (row.pool_kind, row.group_id, row.pool_codes) == ("pool", None, [])
+            assert await pool_members(db, row.pool_id) == members
+            day = await db.scalar(select(StrategyDay).where(StrategyDay.strategy_id == row.id))
+            assert day.book_key == book_key(row) != old_keys[name], "the account is kept under the new key"
+        assert (await db.get(StrategyPool, (await db.get(Strategy, ids["L"])).pool_id)).name == "L (2)"
+        preset_day = await db.scalar(select(StrategyDay).where(StrategyDay.strategy_id == ids["P"]))
+        assert preset_day.book_key == old_keys["P"] == book_key(await db.get(Strategy, ids["P"]))
+
+
+async def test_migration_drops_malformed_entries_and_never_blocks_startup(monkeypatch):
+    from app.core.database import async_session
+    from app.crud import strategy_pool as pools
+    from app.models.strategy import Strategy
+
+    base = {k: v for k, v in check_definition(strategy_values(pool_kind="preset")).items() if k != "name"}
+    async with async_session() as db:
+        dirty = Strategy(**base | {"pool_kind": "list", "pool_codes": [
+            {"type": "etf", "code": " 510300 "}, "159915", {"type": "nope", "code": "1"}, {"code": "2"}]},
+            name="x" * 255)
+        broken = Strategy(**base | {"pool_kind": "list", "pool_codes": "510300"}, name="broken")
+        db.add_all([dirty, broken])
+        await db.commit()
+        ids = (dirty.id, broken.id)
+
+    real = pools._migrate_one
+
+    async def failing_for_broken(db, sid):
+        if sid == ids[1]:
+            raise RuntimeError("boom")
+        return await real(db, sid)
+
+    monkeypatch.setattr(pools, "_migrate_one", failing_for_broken)
+    assert await pools.migrate_legacy_pools(async_session) == 1, "one bad row is skipped, not raised"
+    async with async_session() as db:
+        row = await db.get(Strategy, ids[0])
+        assert row.pool_kind == "pool" and await pools.pool_members(db, row.pool_id) == [("etf", "510300")]
+        assert (await pools.get_pool(db, row.pool_id)).name == "x" * 255, "a free full-length name is kept"
+        assert (await db.get(Strategy, ids[1])).pool_kind == "list"
+    monkeypatch.setattr(pools, "_migrate_one", real)
+    assert await pools.migrate_legacy_pools(async_session) == 1, "an unparseable list migrates to an empty pool"
+
+
+def test_book_key_ignores_stale_legacy_fields_of_current_kinds():
+    from types import SimpleNamespace
+
+    from app.crud.strategy import FIELDS, book_key
+
+    data = check_definition(strategy_values())
+    row = SimpleNamespace(**{f: data[f] for f in FIELDS}, group_id=7, pool_codes=[{"type": "etf", "code": "1"}])
+    assert book_key(row) == book_key(data)
+    legacy = SimpleNamespace(**vars(row) | {"pool_kind": "list", "pool_id": None})
+    assert book_key(legacy) != book_key(vars(legacy) | {"pool_codes": []})
