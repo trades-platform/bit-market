@@ -8,7 +8,7 @@ It imports ``backtest`` from ``/home/jenkins/code/quant-strategies`` (override w
 ``QUANT_STRATEGIES_ROOT``) and never modifies it. Outputs (gzip JSON, next to this file):
 
 - ``scorers.json.gz``: seeded OHLC panels and the source's ``log_slope`` / ``rsrs_momentum``
-  values, plus the gated ``dual_momentum`` scores of the four presets.
+  values, plus the gated ``dual_momentum`` scores of the presets in ``PRESET_PARAMS``.
 - ``parity.json.gz``: engine scenarios — inputs, run configuration, and the source engine's
   per-bar targets, equity, positions, order records (with the target weight captured from
   ``Broker.submit``, which the result table does not export) and trades.
@@ -28,6 +28,7 @@ import json
 import math
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +42,7 @@ import backtest as bt
 from backtest.data.resample import minutes_to_cutoff
 from backtest.event import broker as broker_module
 from backtest.strategies.etf_momentum import ETFMomentumStrategy
+from backtest.strategies.etf_momentum.registry import get_strategy
 from backtest.strategies.etf_momentum.scoring import Bars, get_scorer
 from backtest.strategies.etf_momentum.spec import HoldRule, MomentumSpec
 
@@ -61,6 +63,13 @@ PRESET_PARAMS = {
         {"primary": {"scorer": "log_slope", "n": 25, "minimum": 0.0, "maximum": 5.0, "params": SLOPE},
          "secondary": {"scorer": "rsrs_momentum", "n": 25, "minimum": 0.1}}, 1, 75),
 }
+#: The dual_slope_rsrs variants run straight from the source registry (its TOML: hold rule and
+#: policy included, not a transcription); their signal must equal the PRESET_PARAMS one.
+RSRS_SPECS = {k: get_strategy(k) for k in ("dual_slope_rsrs_top2", "dual_slope_rsrs_defend",
+                                           "dual_slope_rsrs_defend_hyst")}
+PRESET_PARAMS["dual_slope_rsrs_defend_hyst"] = PRESET_PARAMS["dual_slope_rsrs_defend"]
+for _key, _spec in RSRS_SPECS.items():
+    assert _spec.params == PRESET_PARAMS[_key][0] and _spec.top_k == PRESET_PARAMS[_key][1], _key
 
 
 # ----------------------------------------------------------------------------- encoding
@@ -170,6 +179,8 @@ broker_module.Broker.fill = _capturing_fill
 
 
 def source_spec(preset: str, codes):
+    if preset in RSRS_SPECS:
+        return replace(RSRS_SPECS[preset], codes=tuple(codes), t_plus_zero=())
     params, top_k, _ = PRESET_PARAMS[preset]
     return MomentumSpec(key="fixture", name="fixture", codes=tuple(codes), scorer="dual_momentum", n=None,
                         params=params, top_k=top_k, hold=HoldRule(min_hold=2, force_sell_rank=0),
@@ -300,7 +311,9 @@ def scorer_goldens():
 def coverage(scenarios):
     flags = {k: False for k in (
         "buy", "exit", "all_cash", "half_top2", "no_bar", "invalid_fee_retry", "insufficient_cash",
-        "partial", "protected_retention", "long_hold", "trim_gap", "alternating", "ends_on_rotation")}
+        "partial", "protected_retention", "long_hold", "trim_gap", "alternating", "ends_on_rotation",
+        "hysteresis_keeps")}
+    by_name = {sc["name"]: sc for sc in scenarios}
     for sc in scenarios:
         src, cfg = sc["source"], sc["config"]
         orders = src["orders"]
@@ -341,6 +354,9 @@ def coverage(scenarios):
         if last and all(o["reasons"] == ["end_of_data"] for o in last) and \
                 any(o["value"] == 0 for o in last) and any(o["value"] > 0 for o in last):
             flags["ends_on_rotation"] = True
+        twin = by_name.get(sc["name"].replace("_hyst", ""))
+        if cfg["preset"] == "dual_slope_rsrs_defend_hyst" and twin is not None:
+            flags["hysteresis_keeps"] |= src["targets"] != twin["source"]["targets"]
     missing = [k for k, v in flags.items() if not v]
     assert not missing, f"fixtures do not cover: {missing}"
     return flags
@@ -407,6 +423,7 @@ def main():
     p3 = random_panel(303, five, 280, dropped=("D", 0.04))
     start3 = p3["A"].index[110]
     scenarios.append(scenario("rsrs_defend", p3, five, "dual_slope_rsrs_defend", start3))
+    scenarios.append(scenario("rsrs_defend_hyst", p3, five, "dual_slope_rsrs_defend_hyst", start3))
     p4 = random_panel(404, five, 220)
     start4 = p4["A"].index[60]
     scenarios.append(scenario("p2018_small_capital", p4, five, "dual_slope20_26_p2018", start4,

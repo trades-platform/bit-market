@@ -2,7 +2,8 @@
 
 Sources (read-only): ``quant-strategies/backtest/strategies/etf_momentum/dual_slope20_26.toml``
 (``dual_slope20_26``, ``dual_slope20_26_p2018``), ``dual_slope_rsrs.toml``
-(``dual_slope_rsrs_top2``, ``dual_slope_rsrs_defend``) and ``dual_slope_eff.toml`` (seven of its
+(``dual_slope_rsrs_top2``, ``dual_slope_rsrs_defend``, ``dual_slope_rsrs_defend_hyst``) and
+``dual_slope_eff.toml`` (seven of its
 nine variants, see below), all on the ``cross_asset`` base (cash when nothing qualifies). Each
 preset carries its TOML ``codes`` as its default pool, in TOML order (the tie-break order), used when
 a strategy's ``pool_kind`` is ``preset`` (design D19); a strategy pool overrides it. Exchange
@@ -39,7 +40,7 @@ from app.services.strategy.momentum.errors import ConfigurationError
 from app.services.strategy.momentum.hold import MinHold
 from app.services.strategy.momentum.policy import RsrsCashBuffer
 from app.services.strategy.momentum.replay import MomentumConfig, PoolEntry
-from app.services.strategy.momentum.selection import WaveletBreadth
+from app.services.strategy.momentum.selection import RatioHysteresis, WaveletBreadth
 from app.services.strategy.momentum.signal import Blend, Component, DualMomentum, Role
 
 _SLOPE = {"weights": "quadratic", "annual": 250}
@@ -183,9 +184,9 @@ PRESETS: dict[str, MomentumConfig] = {
             secondary=Role("rsrs_momentum", 20, minimum=0.1),
         ),
         top_k=2,
-        hold=MinHold(2, 0),
-        help="主评分 22 日加权对数斜率须在 (0, 5), RSRS(20) z 值须 > 0.1; 前 2 各 50%, 只 1 只达标时另一半持币。"
-        "默认池 7 只: 黄金、纳指、创业板、德国、石油LOF、豆粕、日经。",
+        hold=MinHold(1, 0),
+        help="主评分 22 日加权对数斜率须在 (0, 5), RSRS(20) z 值须 > 0.1; 前 2 各 50%, 只 1 只达标时另一半持币; "
+        "最短持有 1 根 (即无最短持有保护)。默认池 7 只: 黄金、纳指、创业板、德国、石油LOF、豆粕、日经。",
         pool=_POOL7,
     ),
     "dual_slope_rsrs_defend": MomentumConfig(
@@ -197,8 +198,22 @@ PRESETS: dict[str, MomentumConfig] = {
         ),
         top_k=1,
         hold=MinHold(2, 0),
-        help="主评分 25 日加权对数斜率须在 (0, 5), RSRS(25) z 值须 > 0.1; 前 1 全仓。"
+        help="主评分 25 日加权对数斜率须在 (0, 5), RSRS(25) z 值须 > 0.1; 前 1 全仓; 最短持有 2 根。"
         "默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债; 改用自定义标的池时国债不会自动加入。",
+        pool=_POOL_DEFEND,
+    ),
+    "dual_slope_rsrs_defend_hyst": MomentumConfig(
+        key="dual_slope_rsrs_defend_hyst",
+        label="25 斜率 + RSRS · 防守 · 相对滞后换仓",
+        signal=DualMomentum(
+            primary=Role("log_slope", 25, _SLOPE, minimum=0.0, maximum=5.0),
+            secondary=Role("rsrs_momentum", 25, minimum=0.1),
+        ),
+        top_k=1,
+        hold=MinHold(2, 0),
+        selection=RatioHysteresis(margin_ratio=0.15),
+        help="与 25 斜率 + RSRS · 防守相同, 另加相对滞后换仓: 在位者分数落后第一名不超过 15% (相对 |最高分|) "
+        "就不换仓。默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债。",
         pool=_POOL_DEFEND,
     ),
     **{p.key: p for p in _EFF_PRESETS},

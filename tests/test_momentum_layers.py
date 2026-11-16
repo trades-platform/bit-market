@@ -275,6 +275,7 @@ SOURCE_POOLS = {
     "dual_slope20_26_p2018": ["518880", "513100", "159915", "513030", "162719"],
     "dual_slope_rsrs_top2": ["518880", "513100", "159915", "513030", "162719", "159985", "513520"],
     "dual_slope_rsrs_defend": ["518880", "159985", "513100", "159915", "511010"],
+    "dual_slope_rsrs_defend_hyst": ["518880", "159985", "513100", "159915", "511010"],
     **{k: ["518880", "513100", "159915", "513030", "162719", "159985", "513520"]
        for k in ("dual_slope_eff375", "dual_slope_eff375_rsrs_buffer", "dual_slope_eff375_rsrs_buffer_loose",
                  "dual_slope_eff375_ms2", "dual_slope_eff375_wb", "dual_slope_eff375_b")},
@@ -330,3 +331,24 @@ def test_default_pools_match_the_source_tomls_when_available():
 def test_unknown_preset():
     with pytest.raises(ConfigurationError):
         get_preset("nope")
+
+
+def test_ratio_hysteresis_keeps_an_incumbent_within_the_margin():
+    from app.services.strategy.momentum.selection import RatioHysteresis, SelectionContext, ranked
+
+    rule = RatioHysteresis(margin_ratio=0.15)
+
+    def pick(scores: dict, previous=(), protected=(), budget=1):
+        series = pd.Series(scores, dtype=float)
+        return rule.select(SelectionContext(ranked(series), frozenset(protected), budget, tuple(previous), series))
+
+    assert pick({"A": 1.0, "B": 0.9}, previous=["B"]) == ("B",), "0.9 >= 1.0 - 0.15"
+    assert pick({"A": 1.0, "B": 0.8}, previous=["B"]) == ("A",), "outside the margin: the best takes the seat"
+    assert pick({"A": -1.0, "B": -1.1}, previous=["B"]) == ("B",), "the margin is relative to |best|"
+    assert pick({"A": 1.0, "B": 0.5}, previous=["B"], protected=["B"]) == ("B",), "protected keeps its seat"
+    assert pick({"A": 1.0, "B": 0.9, "C": 0.95}, previous=["B"], budget=2) == ("B", "A"), "vacancy by rank"
+    assert pick({"A": float("nan")}) == ()
+    RatioHysteresis(margin_ratio=0)  # zero keeps only an incumbent tied at the top
+    for bad in (-0.1, float("inf"), True, "0.1"):
+        with pytest.raises(ConfigurationError):
+            RatioHysteresis(margin_ratio=bad)

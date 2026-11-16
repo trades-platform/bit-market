@@ -3,7 +3,8 @@
 ``ranked`` ports the source ``ranked`` (finite scores only, descending, ties stable on pool
 order). ``TopK`` ports ``_pinned_first``: protected members first, the best others fill the
 remaining slots, and the result is reported in rank order. ``WaveletBreadth`` ports the source
-``WaveletBreadthPolicy`` membership logic (its weights are the equal policy's).
+``WaveletBreadthPolicy`` membership logic and ``RatioHysteresis`` the ``RatioHysteresisPolicy`` one
+(both weigh as the equal policy does).
 
 A rule may also define ``rank_scores(scores, market) -> Series`` — ranking scores replacing the
 signal's for the order the rule sees (it must keep exactly the finite set) — and ``preload``, the
@@ -60,6 +61,39 @@ def pinned_first(order: Sequence[str], pinned, budget: int) -> tuple[str, ...]:
     kept = [s for s in order if s in pinned][:budget]
     chosen = {*kept, *[s for s in order if s not in kept][: budget - len(kept)]}
     return tuple(s for s in order if s in chosen)
+
+
+@dataclass(frozen=True)
+class RatioHysteresis:
+    """Incumbent priority with a relative margin (the source ``RatioHysteresisPolicy``): a previous
+    member whose score is within ``margin_ratio`` of the best finite score (against ``|best|``)
+    keeps its seat, protected members keep theirs regardless, vacancies fill by rank."""
+
+    margin_ratio: float
+
+    def __post_init__(self) -> None:
+        m = self.margin_ratio
+        if isinstance(m, bool) or not isinstance(m, (int, float)) or not math.isfinite(m) or m < 0:
+            raise ConfigurationError(f"margin_ratio must be a finite non-negative number, got {m!r}")
+        object.__setattr__(self, "margin_ratio", float(m))
+
+    def select(self, ctx: SelectionContext) -> tuple[str, ...]:
+        order = ctx.order
+        if not order:
+            return ()
+        best = float(ctx.scores[order[0]])
+        floor = best - self.margin_ratio * abs(best)
+        # The previous equal-weight target is the source's book of positive weights.
+        seats = {s for s in ctx.previous_target if s in order and float(ctx.scores[s]) >= floor}
+        seats |= {s for s in order if s in ctx.protected}
+        members = [s for s in order if s in seats]
+        for s in order:
+            if len(members) == ctx.budget:
+                break
+            if s not in seats:
+                members.append(s)
+                seats.add(s)
+        return tuple(members)
 
 
 def _fraction(name: str, value) -> float:
