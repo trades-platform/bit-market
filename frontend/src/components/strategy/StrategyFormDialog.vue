@@ -71,6 +71,22 @@ const recipientsText = ref(
 
 const signalTime = computed(() => (signalMode.value === "close" ? "close" : cutoff.value))
 const preset = computed(() => props.meta.presets.find((p) => p.key === form.preset) ?? null)
+const presetOpen = ref(false)
+
+function choosePreset(key: string) {
+  form.preset = key
+  presetOpen.value = false
+}
+
+function onPresetEscape(event: KeyboardEvent) {
+  if (!presetOpen.value) return
+  event.stopPropagation()
+  presetOpen.value = false
+}
+
+function onPresetFocusOut(event: FocusEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) presetOpen.value = false
+}
 const foreignGroup = computed(() =>
   source && source.pool_kind === "group" && (!source.group_owned || source.group_missing)
     ? { id: source.group_id, name: source.group_name, missing: source.group_missing }
@@ -147,13 +163,39 @@ function submit(): void {
             <span class="text-gray-700">名称</span>
             <input v-model="form.name" required maxlength="255" class="mt-1 w-full rounded border border-gray-300 px-3 py-2" />
           </label>
-          <label class="block">
+          <div class="block">
             <span class="text-gray-700">预设</span>
-            <select v-model="form.preset" class="mt-1 w-full rounded border border-gray-300 px-3 py-2">
-              <option v-for="p in meta.presets" :key="p.key" :value="p.key">{{ p.label }}</option>
-            </select>
+            <div class="relative mt-1" @focusout="onPresetFocusOut" @keydown.escape="onPresetEscape">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-2 rounded border border-gray-300 bg-white px-3 py-2 text-left"
+                @click="presetOpen = !presetOpen"
+              >
+                <span class="truncate">
+                  {{ preset?.label ?? form.preset }}
+                  <span class="ml-1 text-xs text-gray-400">{{ form.preset }}</span>
+                </span>
+                <span class="text-gray-400">▾</span>
+              </button>
+              <ul
+                v-if="presetOpen"
+                class="absolute z-10 mt-1 max-h-64 w-full overflow-y-auto rounded border border-gray-200 bg-white py-1 shadow-lg"
+              >
+                <li v-for="p in meta.presets" :key="p.key">
+                  <button
+                    type="button"
+                    class="block w-full px-3 py-1.5 text-left"
+                    :class="p.key === form.preset ? 'bg-blue-50 text-blue-700' : 'hover:bg-gray-100'"
+                    @click="choosePreset(p.key)"
+                  >
+                    {{ p.label }}
+                    <span class="ml-1 text-xs text-gray-400">{{ p.key }}</span>
+                  </button>
+                </li>
+              </ul>
+            </div>
             <span v-if="preset" class="mt-1 block text-xs text-gray-500">{{ preset.help }}（持仓 {{ preset.top_k }} 只）</span>
-          </label>
+          </div>
         </div>
 
         <fieldset class="rounded border border-gray-200 p-3">
