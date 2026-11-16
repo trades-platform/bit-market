@@ -285,6 +285,8 @@ export interface StrategyRunPage {
 /** Per-code daily series of the replay; every array is aligned with `ReplayView.dates`. */
 export interface ReplayCodeSeries {
   shares: number[]
+  /** Per share incl. buy fees (4 decimals), while held. */
+  average_cost: (number | null)[]
   actual_weight: (number | null)[]
   target_weight: (number | null)[]
   score: (number | null)[]

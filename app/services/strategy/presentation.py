@@ -511,7 +511,10 @@ def build_run_result(ev: Evaluation) -> dict:
     )
 
 
-_SERIES_KEYS = ("shares", "actual_weight", "target_weight", "score", "rank", "eligible", "target", "protected", "held")
+_SERIES_KEYS = (
+    "shares", "actual_weight", "target_weight", "score", "rank", "eligible", "target", "protected", "held",
+    "average_cost",
+)
 
 
 def build_history_view(strategy_id: int, views: list[dict]) -> dict | None:

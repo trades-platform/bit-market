@@ -86,7 +86,14 @@ function tone(value: number | null | undefined): string {
         </span>
       </div>
 
-      <StrategyNavChart :dates="replay.dates" :nav="replay.nav" :trades="replay.trades" :drawdown="drawdown" />
+      <StrategyNavChart
+        :dates="replay.dates"
+        :nav="replay.nav"
+        :trades="replay.trades"
+        :drawdown="drawdown"
+        :replay="replay"
+        :base="base"
+      />
       <p v-if="replay.synthesized_last_day" class="text-xs text-purple-700">
         末日 {{ replay.as_of }} 为盘中合成（截至 {{ replay.cutoff }}）的已入账净值，已计入回撤与收益统计。
       </p>
