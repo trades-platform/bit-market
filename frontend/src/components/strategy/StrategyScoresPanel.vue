@@ -10,6 +10,12 @@ const props = defineProps<{ replay: ReplayView; preset: StrategyPreset | null }>
 const selectedDate = defineModel<string | null>("selectedDate", { required: true })
 const hidden = defineModel<Set<string>>("hidden", { required: true })
 
+const rankOnly = computed(() =>
+  props.replay.roles.map((r) => {
+    const role = props.preset?.roles.find((p) => p.name === r)
+    return !!role && role.minimum === null && role.maximum === null
+  }),
+)
 const roleLabels = computed(() =>
   props.replay.roles.map((r) => props.preset?.roles.find((p) => p.name === r)?.label ?? r),
 )
@@ -73,6 +79,7 @@ const daySynthesized = computed(
       :cash="dayCash"
       :role-labels="roleLabels"
       :top-k="preset?.top_k ?? 0"
+      :rank-only="rankOnly"
       :synthesized="daySynthesized"
     />
   </div>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue"
-import type { StrategyCodeRow, StrategyRunResult } from "../../api/strategies"
+import type { StrategyCodeRow, StrategyPreset, StrategyRunResult } from "../../api/strategies"
 import { fmtMoney, fmtPct, fmtShares, fmtWeight } from "../../utils/strategyFormat"
 import StrategyDayTable, { type DayCash, type DayRow } from "./StrategyDayTable.vue"
 import StrategyOrderTable from "./StrategyOrderTable.vue"
@@ -8,7 +8,7 @@ import StrategyOrderTable from "./StrategyOrderTable.vue"
 // The stored detail of one run — what was signalled at run time, which can differ from a later
 // replay of that day (cutoff runs): target book, actual positions, orders, and every code's raw
 // scores, verdicts, flags, weights and shares. Rendered from the run alone, never from the replay.
-const props = defineProps<{ result: StrategyRunResult }>()
+const props = defineProps<{ result: StrategyRunResult; presets?: StrategyPreset[] }>()
 
 const ROLE_LABELS: Record<string, string> = { primary: "主评分", secondary: "过滤评分", efficiency: "效率分量" }
 
@@ -25,6 +25,14 @@ const roles = computed<string[]>(() =>
       : ["primary"],
 )
 const roleLabels = computed(() => roles.value.map((r) => props.result.role_labels?.[r] ?? ROLE_LABELS[r] ?? r))
+/** Roles with neither bound in the preset the run used (its gate always passes). */
+const rankOnly = computed(() => {
+  const preset = props.presets?.find((p) => p.key === props.result.config?.preset)
+  return roles.value.map((r) => {
+    const role = preset?.roles.find((p) => p.name === r)
+    return !!role && role.minimum === null && role.maximum === null
+  })
+})
 /** `<role>_raw` / `<role>_gate` of one row (every role's, not just primary/secondary). */
 function roleValue<T>(c: StrategyCodeRow, key: string): T | null {
   return ((c as unknown as Record<string, unknown>)[key] as T | undefined) ?? null
@@ -86,6 +94,7 @@ const cash = computed<DayCash>(() => {
         :rows="dayRows"
         :cash="cash"
         :role-labels="roleLabels"
+        :rank-only="rankOnly"
         :synthesized="!!result.today"
       />
     </template>

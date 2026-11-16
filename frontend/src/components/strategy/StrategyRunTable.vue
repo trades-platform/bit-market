@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from "vue"
-import type { StrategyRun, StrategyRunDetail } from "../../api/strategies"
+import type { StrategyPreset, StrategyRun, StrategyRunDetail } from "../../api/strategies"
 import { formatLocalDateTime } from "../../utils/datetime"
 import { ALERT_STATUS_LABELS, OUTCOME_LABELS, RUN_STATUS_LABELS, TRIGGER_LABELS, fmtNum } from "../../utils/strategyFormat"
 import StrategyRunDetailPanel from "./StrategyRunDetailPanel.vue"
@@ -13,6 +13,7 @@ const props = defineProps<{
   hasMore: boolean
   loading: boolean
   highlightRunId: number | null
+  presets?: StrategyPreset[]
 }>()
 const emit = defineEmits<{ "load-more": []; expand: [runId: number] }>()
 
@@ -121,7 +122,7 @@ function channelText(run: StrategyRun): string {
               <td colspan="9" class="px-2 py-2 text-xs">
                 <p v-if="detailErrors[run.id]" class="text-red-600">{{ detailErrors[run.id] }}</p>
                 <p v-else-if="!details[run.id]" class="text-gray-500">加载中…</p>
-                <StrategyRunDetailPanel v-else :result="details[run.id].result" />
+                <StrategyRunDetailPanel v-else :result="details[run.id].result" :presets="presets" />
               </td>
             </tr>
           </template>

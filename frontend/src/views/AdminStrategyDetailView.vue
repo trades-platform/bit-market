@@ -318,6 +318,7 @@ onMounted(async () => {
           :has-more="hasMoreRuns"
           :loading="runsLoading"
           :highlight-run-id="highlightRunId"
+          :presets="meta.presets"
           @load-more="loadMoreRuns"
           @expand="loadDetail"
         />
