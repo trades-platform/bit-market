@@ -26,6 +26,12 @@ import { ALL_INTERVALS } from "../components/chart/intervals"
 import { formatLocalDateTime } from "../utils/datetime"
 import { futuresMarket } from "../utils/futures"
 import { strategyDetailRoute } from "../utils/strategyRoutes"
+import {
+  SUMMARY_SOURCE_LABELS,
+  TREND_DIRECTION_LABELS,
+  TREND_DIVERGENCE_LABELS,
+  TREND_STRENGTH_LABELS,
+} from "../utils/trendInsight"
 
 const alerts = ref<Alert[]>([])
 const loading = ref(false)
@@ -123,20 +129,13 @@ const BAND_LABELS: Record<string, string> = { upper: "上轨", lower: "下轨" }
 // parameter value, which is not what a reader wants to see.
 const SIDE_LABELS: Record<string, string> = { below: "下方", above: "上方" }
 // Stored label values of the trend brief job (trend_insight_brief), keyed by
-// payload key; mirrors the email renderer's table.
-const TREND_LABELS: Record<string, string> = {
-  up: "向上",
-  down: "向下",
-  short_up_long_down: "短上长下",
-  short_down_long_up: "短下长上",
-  unknown: "未知",
-}
+// payload key; shared with the 趋势小结 page so both read the same.
 const ENUM_LABELS: Record<string, Record<string, string>> = {
-  trend: TREND_LABELS,
-  prev_trend: TREND_LABELS,
-  trend_strength: { strong: "偏强", normal: "中性", weak: "偏弱", unknown: "未知" },
-  trend_divergence: { bearish: "顶背离", bullish: "底背离", none: "无", unknown: "未知" },
-  summary_source: { llm: "LLM", rules: "规则", rules_fallback: "规则(LLM回退)", panel: "多智能体" },
+  trend: TREND_DIRECTION_LABELS,
+  prev_trend: TREND_DIRECTION_LABELS,
+  trend_strength: TREND_STRENGTH_LABELS,
+  trend_divergence: TREND_DIVERGENCE_LABELS,
+  summary_source: SUMMARY_SOURCE_LABELS,
 }
 
 // Reuses the chart's interval table so a timeframe reads the same everywhere

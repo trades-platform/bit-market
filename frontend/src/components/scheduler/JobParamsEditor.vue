@@ -75,6 +75,14 @@ function parseNumber(raw: string, type: string): number {
         <option v-for="opt in field.options" :key="opt.value" :value="opt.value">
           {{ opt.label }}
         </option>
+        <!-- A stored value meta no longer offers (e.g. panel, hidden from non-panel admins) still shows. -->
+        <option
+          v-if="asString(field.name) && !field.options?.some((o) => o.value === asString(field.name))"
+          :value="asString(field.name)"
+          disabled
+        >
+          {{ asString(field.name) }}（当前值）
+        </option>
       </select>
 
       <!-- bool -->

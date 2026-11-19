@@ -127,6 +127,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: "访问令牌" },
       },
       {
+        path: "trend-insight",
+        name: "admin-trend-insight",
+        component: () => import("../views/AdminTrendInsightView.vue"),
+        meta: { title: "趋势小结" },
+      },
+      {
         // Futures sync now lives under the 期货 sub-tab of 标的管理.
         path: "futures-sync",
         redirect: { name: "admin-instruments" },

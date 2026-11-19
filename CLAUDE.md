@@ -203,6 +203,21 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     wait `trend_insight_queue_wait_s` → 503 + `Retry-After`. One 45 s deadline
     covers admission waits + fetch + summary (504). 422 bad params / unusable
     preset; `insufficient` is a 200.
+    Frontend: 系统管理 → 趋势小结 (`/admin/trend-insight`,
+    `AdminTrendInsightView.vue`, any logged-in user like the other admin pages)
+    renders this endpoint; it offers only the summarizers/panels `/meta` sends
+    (panel only to panel admins), its market list is hardcoded from
+    `app/core/markets.py` (meta does not serve one), and cancelling only stops
+    the browser's wait. On submit it finishes the 自选 lookup for the typed code
+    and takes code **and** type from one own row (several types → the user must
+    confirm one; a failed lookup only proceeds with an explicit market); any
+    spelling of `meta` typed by hand is refused (it would hit `/meta`). Controls
+    freeze while a request runs and each result shows the query it answers (a
+    cancelled request keeps the previous one, marked 上次结果). A 503 locks retry
+    until an absolute deadline (Retry-After, bounded 0–120 s) and only for the
+    congested phase (`(llm)`/`(panel)` leave rules usable). Pure helpers (labels
+    shared with the alert feed, error wording, Retry-After/scope, `recent`
+    columns→rows) live in `frontend/src/utils/trendInsight.ts`.
 
 ## Trend panel (多 agent 讨论, `summarizer=panel`)
 
