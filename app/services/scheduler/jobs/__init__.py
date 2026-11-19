@@ -10,6 +10,7 @@ from app.services.scheduler.jobs import cache_a_share_klines as _cache_a_share_k
 from app.services.scheduler.jobs import ma_cross_streak as _ma_cross_streak  # noqa: F401
 from app.services.scheduler.jobs import ma_proximity_scan as _ma_proximity_scan  # noqa: F401
 from app.services.scheduler.jobs import ma_streak as _ma_streak  # noqa: F401
+from app.services.scheduler.jobs import trend_insight as _trend_insight  # noqa: F401
 from app.services.scheduler.jobs import trend_streak_scan as _trend_streak_scan  # noqa: F401
 
 

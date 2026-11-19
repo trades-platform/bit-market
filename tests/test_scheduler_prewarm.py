@@ -307,3 +307,16 @@ async def test_one_code_under_two_routings_is_warmed_under_each():
 
     routings = {m for call in cache.markets for m in call.values()}
     assert routings == {None, "us_stock"}
+
+
+async def test_trend_insight_brief_is_not_warmed():
+    """It reads deeper than the warm depth and caps its universe after resolving it, so
+    warming would fetch twice (or for a run that then refuses); it fetches on its own."""
+    gid = await _seed_group("trend", ["600000"])
+    await _add(job_name="trend_insight_brief", code=None, params={"group_id": gid})
+    await _add(job_name="trend_insight_brief", code="600519")
+    cache = _FakeCache()
+    prewarmer = KlinePrewarmer(cache)
+    assert await prewarmer.upcoming(now=NOW) == {}
+    await prewarmer.run(now=NOW)
+    assert cache.calls == []

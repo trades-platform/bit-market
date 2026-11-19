@@ -20,10 +20,11 @@ from app.api.preferences import router as preferences_router
 from app.api.relative_strength import router as relative_strength_router
 from app.api.scheduled_job import router as scheduled_job_router
 from app.api.screening import router as screening_router
-from app.api.trend_state import router as trend_state_router
 from app.api.sector_sync import router as sector_sync_router
 from app.api.strategy import router as strategy_router
 from app.api.strategy_pool import router as strategy_pool_router
+from app.api.trend_insight import router as trend_insight_router
+from app.api.trend_state import router as trend_state_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
@@ -34,6 +35,7 @@ api_router.include_router(group_router)
 api_router.include_router(holding_router)
 api_router.include_router(screening_router)
 api_router.include_router(trend_state_router)
+api_router.include_router(trend_insight_router)
 api_router.include_router(ma_proximity_router)
 api_router.include_router(analysis_router)
 api_router.include_router(conversations_router)

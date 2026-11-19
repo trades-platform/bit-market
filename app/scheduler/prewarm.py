@@ -30,6 +30,7 @@ from sqlalchemy import select
 from app.core.database import async_session
 from app.models.scheduled_job import ScheduledJob
 from app.services.scheduler.cache import KlineCache
+from app.services.scheduler.jobs.trend_insight import JOB_NAME as TREND_INSIGHT_JOB
 from app.services.scheduler.triggers import DEFAULT_TZ, build_trigger
 from app.services.scheduler.universe import resolve_universe
 
@@ -40,6 +41,12 @@ logger = structlog.get_logger(__name__)
 LOOKAHEAD_SECONDS = 35
 #: Bars to bulk-load per ``(code, frequency)`` (generous so most indicators fit).
 PREWARM_BARS = 300
+#: Jobs left to their own fetch. ``trend_insight_brief`` reads ``required_bars + 40`` (363 for
+#: ``d1_default``) -- deeper than ``PREWARM_BARS``, so a warmed entry never satisfies it and the job
+#: would fetch twice -- and enforces its 100-instrument ceiling only after resolving the universe,
+#: so warming an oversized group would spend the shared budget on a run that then refuses to
+#: analyse. Skipped until the warm protocol learns per-job depth and limits.
+_UNWARMED_JOBS = frozenset({TREND_INSIGHT_JOB})
 
 
 def _bounded_target(job: ScheduledJob) -> dict[str, Any] | None:
@@ -58,6 +65,8 @@ def _bounded_target(job: ScheduledJob) -> dict[str, Any] | None:
     catalogue by design, so handing it an untargeted row would warm every
     instrument known to the system every ``LOOKAHEAD_SECONDS``.
     """
+    if job.job_name in _UNWARMED_JOBS:
+        return None
     if job.code:
         return {"code": str(job.code)}
     params = job.params or {}

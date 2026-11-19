@@ -129,6 +129,65 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     instrument without a second lookup (and after it is deleted).
     The last bar is used as fetched, complete or not; wait for a closed bar with a
     positive `windowed` `offset` instead.
+  - `trend_insight_brief` — trend scores (slope/efficiency/RSRS + their history
+    percentiles) and deterministic direction labels from
+    `app/services/trend_insight/`, plus a summary. `profile` must read the job's
+    frequency (`d1_default` = `1d`); `summarizer` is `llm` (default; preset
+    `provider_id`, empty = the default preset) or `rules`. `notify=on_change`
+    (default) reports only instruments whose `labels.direction_changed` (stateless,
+    re-derived from the bars like boll's `new_touch`); `always` reports every one.
+    The LLM is spent only on reported instruments (concurrency 2). No usable
+    provider → every summary falls back to rules with a note; a failed fetch is a
+    note, never a failed run. Nothing reported → null payload. Failures are noted
+    in the payload when there is one; a silent run records its diagnostics in the
+    run `state` (`failed`/`no_data`/`errors` + `first_failure`). ≤100 instruments
+    (codes checked on save, a group/scope at run time). Save and run share one
+    strict target parser (`codes` = list of `(type, code)`, positive `group_id`,
+    known `scope_type`, `""` = unset, an explicit target required; `provider_id`
+    a positive int); the email channel's `email_config` (name) / `email_to`
+    (addresses; `""` is an invalid address, `[]` = unset) are accepted explicitly — the save layer has no generic
+    channel-param mechanism, other unknown keys are refused. The pre-warmer skips
+    this job (it reads ~363 bars and caps its universe only after resolving it).
+    One reported instrument
+    is a flat payload with `headline`=summary headline, `notes`=[summary text, …];
+    several use `matched` hits. Hit keys are `trend`/`prev_trend`/
+    `trend_strength`/`trend_divergence`/`*_pct`/`summary_*` (not `direction`,
+    which `ma_cross_streak` already uses); both renderers map their enum labels.
+    REST twin: `GET /api/v1/trend-insight/meta` (profiles, LLM presets,
+    summarizers) and `GET /api/v1/trend-insight/{code}?profile=&summarizer=rules|llm
+    &provider_id=&recent=&detail=&type=&market=` — bars via
+    `MarketDataProvider.fetch_one` (the paced tickflow budget, never `/market/*`;
+    unlike screening's best-effort batch it keeps per-source failures, so empty →
+    404 and every source failing → 502, fallback success → 200; an auto-routed
+    `hk_stock`/`us_stock` walks core-data's route source by source, so an empty
+    first source does not hide a later one). Routing: own row's stored market →
+    `market` (cn_stock/cn_etf/cn_index + the 板块/期货 domains of
+    `app/core/markets.py`) → `type` (legacy hint) → `cn_stock`, echoed as
+    top-level `market` and in `brief.subject`. The name comes only from the
+    **caller's own** row **in the analysed domain** (an own stock `000001` never
+    names `?market=cn_index`). An explicit `market` is strict: tickflow's resolver
+    falls back to its cross-universe table when the requested universe lacks the
+    code, so a code missing from that domain's table counts as not found there
+    (→ 404 unless the fallback has it) instead of returning another asset — an
+    **empty** domain table is a miss too, a table that fails to load is that
+    source's failure; a stock-only prefix (60/68/002/003/300/301/43/83/87/920) is
+    never read as `cn_index` by a source that cannot check. The implicit `cn_stock`
+    default stays lenient. Responses carry `identity` (top level and
+    `brief.subject`): `verified` only when the serving source's own domain table
+    (tickflow's) holds the code; `unverified` + `identity_note` otherwise (TDX
+    fallback trusts the requested domain — ETF and stock share its protocol — or
+    the lenient route's code is not in that table). **Known limits:** the strict
+    check trusts core-data's in-process table snapshot (no TTL check), so a new
+    listing or a partial universe response can 404 an explicit market until a
+    restart / cache refresh; `CN_Index_BJ` is not part of `cn_index` here. Admission per phase, per process:
+    a fetch slot (`trend_insight_max_concurrent`=4) only around the fetch, on the
+    endpoint's own pool of that many threads (closed at shutdown), freed when the
+    worker thread ends — a request past the ceiling (504) leaves it held until
+    then; an LLM slot (`trend_insight_max_concurrent_llm`=2) only around the
+    summary, never while holding a fetch slot. Queue `trend_insight_max_queue`,
+    wait `trend_insight_queue_wait_s` → 503 + `Retry-After`. One 45 s deadline
+    covers admission waits + fetch + summary (504). 422 bad params / unusable
+    preset; `insufficient` is a 200.
 - **Market routing (why a futures alert used to report nothing).** A kline read
   reaches the right backend only if it carries a `markets` hint: `cn_future*` →
   nanhua, 板块 domains → tdx, `hk_stock`/`us_stock` → no pinned source (let
@@ -151,7 +210,10 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   attempt inside that provider call (SDK retries, core-data's retry round, name
   lookups). If the store is unreachable nothing is admitted locally: strategy
   runs/replays fail (`RateLimitUnavailable`), screening skips the chunk. The
-  provider uses `screening_fetch_chunk_size` (default 50) so one request carries
+  single-code `fetch_one` (trend-insight REST) prepays the same way, per
+  attempted source, so a failure with zero HTTP (code absent from the cached
+  universe, backend init failure, strict-domain mismatch) still spends one unit.
+  The provider uses `screening_fetch_chunk_size` (default 50) so one request carries
   many codes. Without pacing it bursts past the cap and `core_data` drops codes
   as "no data" (recovered slowly via the tdx fallback) — the root cause of slow
   large-universe screens. **Known gap:** chart/quote endpoints

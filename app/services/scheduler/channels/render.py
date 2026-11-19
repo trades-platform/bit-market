@@ -43,6 +43,18 @@ _BAND_LABELS = {"upper": "上轨", "lower": "下轨"}
 #: Which side of a moving average a streak was counted on. Stored as the job's
 #: parameter value, which is not what a reader wants to see.
 _SIDE_LABELS = {"below": "下方", "above": "上方"}
+#: Stored label values of the trend brief job (``trend_insight_brief``), keyed by payload key.
+_TREND_LABELS = {
+    "up": "向上", "down": "向下", "short_up_long_down": "短上长下",
+    "short_down_long_up": "短下长上", "unknown": "未知",
+}
+_ENUM_LABELS: dict[str, dict[str, str]] = {
+    "trend": _TREND_LABELS,
+    "prev_trend": _TREND_LABELS,
+    "trend_strength": {"strong": "偏强", "normal": "中性", "weak": "偏弱", "unknown": "未知"},
+    "trend_divergence": {"bearish": "顶背离", "bullish": "底背离", "none": "无", "unknown": "未知"},
+    "summary_source": {"llm": "LLM", "rules": "规则", "rules_fallback": "规则(LLM回退)", "panel": "多智能体"},
+}
 
 #: Payload keys shown by the row's own columns (code/name) or by the header, so
 #: the generic fallback never repeats them.
@@ -70,6 +82,8 @@ def _format(key: str, value: Any) -> str:
         return _SIDE_LABELS.get(str(value), str(value))
     if key == "frequency":
         return _FREQ_LABELS.get(str(value), str(value))
+    if key in _ENUM_LABELS:
+        return _ENUM_LABELS[key].get(str(value), str(value))
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, int):

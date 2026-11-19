@@ -8,6 +8,7 @@ reported as ``skipped`` rather than raised, so one bad code never fails a run.
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +18,11 @@ from typing import Callable, Protocol
 import pandas as pd
 import structlog
 
-from core_data import Adjust, Frequency, batch_klines
+from core_data import Adjust, Frequency, batch_klines, get_kline
+from core_data.config import config as core_data_config
+from core_data.errors import BackendError, CodeNotFoundError, CoreDataError, NoAvailableBackendError
+from core_data.registry import BackendRegistry, backend_domains
+from core_data.resolver import symbol_resolver
 
 from app.core.markets import SECTOR_DOMAINS
 from app.core import tickflow_admission
@@ -85,6 +90,58 @@ _CHUNK_SIZE = 50
 #: gated by the rate limiter, so at the cap workers mostly wait on the limiter
 #: rather than the pool; this only bounds peak thread count.
 _MAX_WORKERS = 8
+
+
+class KlineFetchError(RuntimeError):
+    """Every backend tried for one code failed (as opposed to answering empty)."""
+
+
+def _is_not_found(exc: CoreDataError) -> bool:
+    """An unknown code is an answer ("no such instrument"), not a backend fault."""
+    if isinstance(exc, CodeNotFoundError):
+        return True
+    if isinstance(exc, NoAvailableBackendError) and exc.errors:
+        return all(
+            isinstance(e.original if isinstance(e, BackendError) else e, CodeNotFoundError)
+            for e in exc.errors.values()
+        )
+    return False
+
+
+def _domain_check(source: str, code: str, market: str) -> bool | None:
+    """Whether *source* can prove *code* belongs to *market*'s domain.
+
+    ``True``: the code is in the source's own table for that domain. ``False``: the source
+    keeps a table for the domain and the code is not in it -- **an empty table included**
+    (tickflow's ``_resolve_code`` would otherwise fall back to its merged cross-universe
+    table, and core-data tags the result with the requested domain, so another asset's
+    bars would look like the one asked for). ``None``: the source has no such table for
+    the domain, so it cannot verify. A table that fails to load raises (that source's
+    failure). The table is the backend's memoised one; loading it is the first attempt of
+    the current admission.
+    """
+    backend = BackendRegistry.get(source)
+    domain_map = getattr(backend, "_get_domain_code_map", None)
+    canonical, domain = symbol_resolver.resolve(code, market)
+    if not callable(domain_map) or domain not in backend_domains(backend):
+        return None
+    return canonical in domain_map(domain)
+
+
+#: Exchange code prefixes only ever assigned to stocks (SH 60/68, SZ 002/003/300/301, BJ 43/83/87/920),
+#: never to an index -- a source that cannot verify a ``cn_index`` request would read them as the stock.
+_STOCK_ONLY_CODE = re.compile(r"^(?:60|68|002|003|300|301|43|83|87|920)\d+$")
+
+Identity = tuple[str, str]  # ("verified" | "unverified", short note)
+
+
+def _identity(verdict: bool | None, source: str | None, market: str | None) -> Identity:
+    name = source or "auto"
+    if verdict:
+        return "verified", f"代码在 {name} 的 {market} 代码表中"
+    if verdict is False:
+        return "unverified", f"代码不在 {name} 的 {market} 代码表中，数据可能属于其他品种"
+    return "unverified", f"数据来自 {name}，按请求域 {market or '默认'} 取数，未能核实品种"
 
 
 class _BatchFetch(Protocol):
@@ -224,6 +281,116 @@ class MarketDataProvider:
         data = {code: df for code, df in data.items() if df is not None and not df.empty}
         skipped = [code for code in codes if code not in data]
         return data, skipped
+
+    def fetch_one(
+        self,
+        code: str,
+        min_bars: int = 60,
+        freq: str | None = None,
+        *,
+        market: str | None = None,
+        strict_market: bool = False,
+    ) -> pd.DataFrame | None:
+        """One code, keeping the difference between "empty" and "failed".
+
+        :meth:`fetch` is best-effort -- core-data warns-and-skips a failed code, so
+        a backend outage and a code with no bars both come back as ``skipped``.
+        A single-instrument caller must tell them apart, so this asks core-data's
+        single-code ``get_kline`` one backend at a time along the same route as
+        :meth:`fetch`: the market's primary source through its rate limiter
+        (strict: an unreachable admission store fails), then the CN-equity
+        fallback; an auto-routed market (``hk_stock`` / ``us_stock``) walks
+        core-data's route for the domain source by source, so an empty first
+        source does not hide a later one with bars. Returns the frame; ``None``
+        when some backend answered and none had bars (or the code is unknown);
+        raises :class:`KlineFetchError` when every attempted backend failed.
+
+        ``strict_market``: the caller named ``market`` explicitly, so a backend
+        that would resolve the code in another domain (tickflow falls back to its
+        cross-universe table when the requested universe lacks the code -- e.g.
+        stock ``600519`` asked as ``cn_index``) counts as "not found there"
+        instead of returning another instrument's bars (see :func:`_domain_check`;
+        an empty domain table is a miss too). A backend without a domain table is
+        trusted, except that a stock-only code prefix is never read as a
+        ``cn_index``. A returned frame carries ``attrs["identity"]`` =
+        ``("verified" | "unverified", note)``: verified only when the serving
+        source's domain table holds the code.
+        Admission is prepaid per attempted source, as in :meth:`fetch`, so an
+        attempt that ends before any HTTP (unknown code, backend init failure,
+        domain mismatch) still spends one unit of the shared budget. No cache.
+        """
+        freq = freq or self._freq
+        start = self._lookback_start(min_bars, freq)
+        failures: list[str] = []
+        answered = False
+        for source in self._one_code_sources(code, market):
+            try:
+                df = self._get_one(code, freq, start, source, market, strict_market)
+            except RateLimitUnavailable as exc:
+                failures.append(f"{source or 'auto'}: {exc}")
+                continue
+            except CoreDataError as exc:
+                if _is_not_found(exc):
+                    answered = True
+                else:
+                    failures.append(str(exc))
+                continue
+            except Exception as exc:  # noqa: BLE001 - any backend fault is this code's failure
+                failures.append(f"{source or 'auto'}: {type(exc).__name__}: {exc}")
+                continue
+            answered = True
+            if df is not None and not df.empty:
+                return df
+        if answered or not failures:
+            return None
+        raise KlineFetchError("; ".join(failures))
+
+    def _one_code_sources(self, code: str, market: str | None) -> list[str | None]:
+        primary = self._source_for_market(market)
+        if primary is None:
+            try:
+                _, domain = symbol_resolver.resolve(code, market)
+                route = list(core_data_config.get_route(domain))
+            except Exception:  # noqa: BLE001 - let get_kline report the unresolvable code
+                route = []
+            return list(route) or [None]
+        sources: list[str | None] = [primary]
+        if (fallback := self._fallback_source_for_market(market)) is not None:
+            sources.append(fallback)
+        return sources
+
+    def _get_one(
+        self, code: str, freq: str, start: datetime, source: str | None, market: str | None, strict: bool
+    ) -> pd.DataFrame | None:
+        def call() -> pd.DataFrame | None:
+            verdict: bool | None = None
+            if strict and source and market:
+                verdict = _domain_check(source, code, market)
+                if verdict is False:
+                    raise CodeNotFoundError(code)
+                if verdict is None and market == "cn_index" and _STOCK_ONLY_CODE.match(code):
+                    raise CodeNotFoundError(code)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                df = get_kline(code, freq, market=market, start=start, adjust=self._adjust, source=source)
+            if df is not None and not df.empty:
+                if not strict and source and market:
+                    try:  # a label only: the lenient path's behaviour is unchanged
+                        verdict = _domain_check(source, code, market)
+                    except Exception:  # noqa: BLE001
+                        verdict = None
+                df.attrs["identity"] = _identity(verdict, source, market)
+            return df
+
+        limiter = self._rate_limiters.get(source) if source else None
+        if limiter is None:
+            return call()
+        limiter.acquire()
+        with admission_scope(limiter) as scope:
+            df = call()
+        if scope.unavailable is not None:
+            raise scope.unavailable
+        return df
 
     def fetch_since(
         self,

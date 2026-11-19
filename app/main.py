@@ -106,9 +106,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     finally:
         # Tear down the screening process pool so reloads/shutdowns don't leak
         # the forkserver and its worker processes.
+        from app.api.trend_insight import shutdown_executor
         from app.core.parallel import shutdown_pool
 
         shutdown_pool()
+        shutdown_executor()
 
 
 def create_app() -> FastAPI:

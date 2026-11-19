@@ -133,6 +133,16 @@ class Settings(BaseSettings):
     # process-local window let N processes jointly exceed it. See
     # app/core/rate_limit.py (SharedSlidingWindowRateLimiter).
     rate_limit_db_path: str = "data/rate-limit.db"
+    # ``GET /trend-insight/{code}`` admission (per process). A fetch slot is held
+    # until the worker thread actually ends -- not when the request times out --
+    # so retries after a 504 are refused rather than piling up threads. LLM
+    # summaries get their own, smaller budget. A request waits at most
+    # ``trend_insight_queue_wait_s`` behind at most ``trend_insight_max_queue``
+    # others, then gets 503 + Retry-After.
+    trend_insight_max_concurrent: int = 4
+    trend_insight_max_concurrent_llm: int = 2
+    trend_insight_max_queue: int = 8
+    trend_insight_queue_wait_s: float = 5.0
     # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
     # the per-instrument indicator compute. Same trade-off as screening: the
     # compute is GIL-bound, so a process pool is the only way to use the cores.
