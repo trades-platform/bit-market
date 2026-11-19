@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import delete
 
+import app.services.scheduler.jobs.trend_insight as jobmod
 from app.core.config import get_settings
 from app.core.database import async_session, init_db
 from app.crud import llm_provider as provider_crud
@@ -18,6 +19,7 @@ from app.crud.user import create_user
 from app.models.instrument import Group, Instrument, InstrumentGroupLink
 from app.models.llm_provider import LlmProvider
 from app.models.user import User
+from app.services import trend_panel
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.channels.presentation import hit_fields_for
 from app.services.scheduler.channels.render import render_alert
@@ -30,6 +32,8 @@ from app.services.scheduler.jobs.trend_insight import (
     validate,
 )
 from app.services.scheduler.registry import job_registry
+from app.services.trend_insight import Summary
+from app.services.trend_insight import panel as panel_core
 from tests.services.trend_insight.helpers import load_bars
 
 bootstrap_jobs()
@@ -116,7 +120,7 @@ async def test_on_change_reports_only_changed_and_spends_the_llm_only_on_them():
     payload = out["payload"]
     # One reported instrument: the flat shape, headed by its summary.
     assert payload["code"] == "A" and payload["name"] == "甲"
-    assert payload["headline"] == "模型标题" and payload["notes"][0] == "模型正文"
+    assert payload["headline"] == "甲 · 模型标题" and payload["notes"][0] == "模型正文"
     assert payload["summary_source"] == "llm"
     assert payload["prev_trend"] != payload["trend"]
     assert (payload["scanned"], payload["matched_count"]) == (2, 1)
@@ -282,7 +286,7 @@ async def test_run_uses_the_same_normalised_target():
     [
         ({"code": "A", "profile": "nope"}, "`profile`"),
         ({"code": "A", "frequency": "60m"}, "frequency"),
-        ({"code": "A", "summarizer": "panel"}, "`summarizer`"),
+        ({"code": "A", "summarizer": "committee"}, "`summarizer`"),
         ({"code": "A", "notify": "sometimes"}, "`notify`"),
         ({"code": "A", "provider_id": 0}, "`provider_id`"),
         ({}, "requires"),
@@ -341,3 +345,152 @@ async def test_two_long_names_differing_past_the_cut_get_distinct_alert_subjects
         assert f"({code})" in payload["headline"]
         subjects.append(render_alert(payload, hit_fields_for(JOB_NAME))[0])
     assert subjects[0] != subjects[1]
+
+
+# ---- panel (stage 2b) -----------------------------------------------------------------------
+
+PANEL_PRESET = panel_core.PanelPreset.from_mapping(
+    {"id": "deep", "label": "深度", "coordinator": {"kind": "copilot"},
+     "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]}
+)
+
+
+def _panel_config(monkeypatch, *, enabled=True, preset_enabled=True):
+    preset = PANEL_PRESET if preset_enabled else panel_core.PanelPreset.from_mapping(
+        {"id": "deep", "label": "深度", "enabled": False, "coordinator": {"kind": "copilot"},
+         "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]})
+    config = trend_panel.PanelConfig(panel_core.PanelLimits(enabled=enabled), {"deep": preset})
+    monkeypatch.setattr(trend_panel, "panel_config", lambda: config)
+
+
+class FakePanel:
+    def __init__(self, source="panel", reason=None):
+        self.source, self.reason, self.seen = source, reason, []
+
+    async def summarize(self, brief):
+        self.seen.append(brief.subject.code)
+        return Summary("讨论标题", "讨论正文", self.source, model="panel:deep",
+                       fallback_reason=self.reason, dissent="质疑者存疑" if self.source == "panel" else None)
+
+
+@pytest.mark.parametrize("enabled, preset_enabled, panel_id, message", [
+    (False, True, "deep", "disabled (trend_panel_limits"),
+    (True, True, None, "`panel_id` is required"),
+    (True, True, "nope", "unknown panel preset"),
+    (True, False, "deep", "is disabled"),
+    (True, True, 3, "`panel_id` must be"),
+])
+def test_validate_panel_rejects(monkeypatch, enabled, preset_enabled, panel_id, message):
+    _panel_config(monkeypatch, enabled=enabled, preset_enabled=preset_enabled)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        validate(code="A", frequency="1d", summarizer="panel", panel_id=panel_id)
+
+
+def test_validate_panel_accepts_a_usable_preset(monkeypatch):
+    _panel_config(monkeypatch)
+    assert validate(code="A", frequency="1d", summarizer="panel", panel_id="deep")["panel"] is PANEL_PRESET
+    # panel_id is ignored unless the panel is picked.
+    assert validate(code="A", frequency="1d", panel_id="nope")["panel"] is None
+
+
+async def test_panel_only_for_flagged_instruments_the_rest_use_the_llm(monkeypatch):
+    _panel_config(monkeypatch)
+    fake = FakePanel()
+
+    async def make(db, preset, **kw):
+        assert preset is PANEL_PRESET
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    await _provider()
+    out = await _run(FakeKline({"A": CHANGED, "B": STEADY}), codes=_codes("A", "B"), notify="always",
+                     summarizer="panel", panel_id="deep")
+    hits = {h["code"]: h for h in out["payload"]["matched"]}
+    assert fake.seen == ["A"]
+    assert (hits["A"]["summary_source"], hits["B"]["summary_source"]) == ("panel", "llm")
+    assert hits["A"]["summary_dissent"] == "质疑者存疑"
+    assert "A：讨论正文（分歧：质疑者存疑）" in out["payload"]["notes"]
+
+
+async def test_unusable_panel_degrades_with_a_note(monkeypatch):
+    _panel_config(monkeypatch)
+
+    async def make(db, preset, **kw):
+        raise panel_core.ConfigurationError("polyagent is not installed")
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    payload = out["payload"]
+    assert payload["summary_source"] == "rules"
+    assert any(n.startswith("讨论小结(panel deep)不可用") for n in payload["notes"])
+    assert any(n.startswith("LLM 不可用，非讨论标的") for n in payload["notes"])
+
+
+async def test_a_failed_discussion_is_noted(monkeypatch):
+    _panel_config(monkeypatch)
+    fake = FakePanel("rules_fallback", "timeout")
+
+    async def make(db, preset, **kw):
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    assert out["payload"]["summary_source"] == "rules_fallback"
+    assert any("讨论小结失败（timeout）" in n for n in out["payload"]["notes"])
+
+
+async def test_panel_calls_are_serial_within_a_run(monkeypatch):
+    import asyncio
+
+    _panel_config(monkeypatch)
+    active = peak = 0
+
+    class Slow(FakePanel):
+        async def summarize(self, brief):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return await super().summarize(brief)
+
+    async def make(db, preset, **kw):
+        return Slow()
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED, "B": CHANGED, "C": CHANGED}), codes=_codes("A", "B", "C"),
+                     summarizer="panel", panel_id="deep")
+    assert out["payload"]["matched_count"] == 3 and peak == 1
+
+
+async def test_an_all_panel_run_never_resolves_the_plain_llm(monkeypatch):
+    """No provider configured, every instrument goes to the panel: no "LLM 不可用" note."""
+    _panel_config(monkeypatch)
+    resolved = []
+    real = jobmod._make_summarizer
+
+    async def spy(*a, **kw):
+        resolved.append(a)
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(jobmod, "_make_summarizer", spy)
+
+    async def make(db, preset, **kw):
+        return FakePanel()
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    assert out["payload"]["summary_source"] == "panel" and resolved == []
+    assert not any("LLM 不可用" in n for n in out["payload"]["notes"])
+
+
+async def test_a_panel_member_that_fails_to_start_degrades_the_instrument(monkeypatch):
+    _panel_config(monkeypatch)
+
+    async def make(db, preset, **kw):
+        return FakePanel("rules_fallback", "start_failed")
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    assert out["payload"]["summary_source"] == "rules_fallback"
+    assert any("讨论小结失败（start_failed）" in n for n in out["payload"]["notes"])

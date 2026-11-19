@@ -86,6 +86,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     bootstrap_jobs()
     bootstrap_channels()
 
+    # A bad panel preset is a startup error, never silently skipped.
+    from app.services.trend_panel import validate_panel_config
+
+    validate_panel_config()
+
     data_dir = Path("data")
     data_dir.mkdir(exist_ok=True)
 
@@ -108,9 +113,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # the forkserver and its worker processes.
         from app.api.trend_insight import shutdown_executor
         from app.core.parallel import shutdown_pool
+        from app.services.trend_panel import shutdown_panel_executor
 
         shutdown_pool()
         shutdown_executor()
+        shutdown_panel_executor()
 
 
 def create_app() -> FastAPI:

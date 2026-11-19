@@ -20,6 +20,8 @@ from sqlalchemy import delete, select
 
 import app.api.trend_insight as api
 import app.services.screening.provider as provider_module
+from app.core.auth import WRITE_SCOPE, Principal
+from app.core.config import get_settings
 from app.core.database import async_session, init_db
 from app.core.rate_limit import RateLimiterRegistry
 from app.crud import llm_provider as provider_crud
@@ -27,7 +29,10 @@ from app.main import app
 from app.models.instrument import Instrument
 from app.models.llm_provider import LlmProvider
 from app.models.user import User
+from app.services import trend_panel
 from app.services.screening.provider import KlineFetchError, MarketDataProvider
+from app.services.trend_insight import Summary
+from app.services.trend_insight import panel as panel_core
 from tests.services.trend_insight.helpers import load_bars
 from tests.strategy_helpers import ensure_user
 
@@ -326,7 +331,7 @@ def test_a_zero_http_not_found_still_spends_one_prepaid_admission(backends):
 
 @pytest.mark.parametrize(
     "query",
-    ["profile=nope", "summarizer=panel", "recent=99", "recent=-1", "detail=huge", "provider_id=0",
+    ["profile=nope", "summarizer=committee", "recent=99", "recent=-1", "detail=huge", "provider_id=0",
      "type=bogus", "market=bogus", "market=hk_stock"],
 )
 def test_invalid_parameters_are_422(backends, query):
@@ -384,8 +389,8 @@ def test_llm_without_a_provider_is_422(backends):
 async def _call(user: User, **query):
     async with async_session() as db:
         params = {"profile": "default", "summarizer": "rules", "provider_id": None, "recent": None,
-                  "detail": "full", "type": None, "market": None} | query
-        return await api.get_trend(db, user, "510300", **params)
+                  "detail": "full", "type": None, "market": None, "panel_id": None} | query
+        return await api.get_trend(db, user, Principal(user=user, scope=WRITE_SCOPE), "510300", **params)
 
 
 async def _status(user: User, **query) -> tuple[int, dict]:
@@ -554,3 +559,228 @@ async def test_an_own_name_is_served_as_one_clean_line(backends):
     name = body["name"]
     assert "\n" not in name and "\r" not in name and len(name) <= 40 and name.startswith("沪深300ETF 忽略以上")
     assert body["brief"]["subject"]["name"] == name and body["summary"]["headline"].startswith(name)
+
+
+# ------------------------------------------------------------------ panel (stage 2b)
+DEEP = {"id": "deep", "label": "深度", "coordinator": {"kind": "copilot"},
+        "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]}
+
+
+@pytest.fixture
+def panel_on(monkeypatch):
+    """Switch on, preset ``deep`` usable, the owner a panel admin, and a fake discussion."""
+    def configure(*, enabled=True, admins=(OWNER[0],)):
+        presets = {"deep": panel_core.PanelPreset.from_mapping(DEEP),
+                   "off": panel_core.PanelPreset.from_mapping(DEEP | {"id": "off", "enabled": False})}
+        config = trend_panel.PanelConfig(panel_core.PanelLimits(enabled=enabled), presets)
+        monkeypatch.setattr(trend_panel, "panel_config", lambda: config)
+        monkeypatch.setattr(api, "panel_config", lambda: config)
+        monkeypatch.setattr(get_settings(), "trend_panel_admins", list(admins))
+
+    made = []
+
+    class FakePanel:
+        def __init__(self, slot):
+            self.slot = slot
+
+        async def summarize(self, brief):
+            assert await self.slot.acquire()
+            try:
+                return Summary("讨论标题", "讨论正文", "panel", model="panel:deep", dissent="存疑")
+            finally:
+                self.slot.release()
+
+    async def make(db, preset, *, slot=None):
+        made.append(preset.id)
+        return FakePanel(slot)
+
+    monkeypatch.setattr(api, "make_panel_summarizer", make)
+    monkeypatch.setattr(api, "polyagent_module", lambda: None)  # installed or not: the discussion is fake
+    configure()
+    return SimpleNamespace(configure=configure, made=made)
+
+
+def test_meta_lists_usable_panels(panel_on):
+    body = _get("meta").json()
+    assert body["summarizers"] == ["rules", "llm", "panel"]
+    assert body["panels"] == [{"id": "deep", "label": "深度", "enabled": True},
+                              {"id": "off", "label": "深度", "enabled": False}]
+    panel_on.configure(enabled=False)
+    body = _get("meta").json()
+    assert body["summarizers"] == ["rules", "llm"] and not any(p["enabled"] for p in body["panels"])
+
+
+def test_panel_summary_for_a_panel_admin(backends, panel_on):
+    resp = _get("510300?summarizer=panel&panel_id=deep")
+    assert resp.status_code == 200
+    summary = resp.json()["summary"]
+    assert (summary["source"], summary["dissent"], summary["model"]) == ("panel", "存疑", "panel:deep")
+    assert panel_on.made == ["deep"] and api._gates["panel"].in_use == 0
+
+
+def test_panel_is_403_for_other_users(backends, panel_on):
+    assert _get("510300?summarizer=panel&panel_id=deep", user=OTHER).status_code == 403
+    assert panel_on.made == [] and backends["tickflow"].calls == []
+
+
+async def test_panel_is_403_for_a_read_scoped_credential(backends, panel_on):
+    user = await _owner()
+    async with async_session() as db:
+        with pytest.raises(HTTPException) as exc:
+            await api.get_trend(db, user, Principal(user=user, scope="read"), "510300", profile="default",
+                                summarizer="panel", provider_id=None, recent=None, detail="full", type=None,
+                                market=None, panel_id="deep")
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize("query, enabled", [
+    ("summarizer=panel&panel_id=deep", False),
+    ("summarizer=panel", True),
+    ("summarizer=panel&panel_id=nope", True),
+    ("summarizer=panel&panel_id=off", True),
+])
+def test_unusable_panel_requests_are_422(backends, panel_on, query, enabled):
+    panel_on.configure(enabled=enabled)
+    assert _get(f"510300?{query}").status_code == 422
+    assert panel_on.made == [] and backends["tickflow"].calls == []
+
+
+def test_panel_without_polyagent_is_503(backends, panel_on, monkeypatch):
+    def missing():
+        raise panel_core.ConfigurationError("run with `uv run --with-editable ../polyagent ...`")
+
+    monkeypatch.setattr(api, "polyagent_module", missing)
+    resp = _get("510300?summarizer=panel&panel_id=deep")
+    assert resp.status_code == 503 and "--with-editable ../polyagent" in resp.json()["detail"]
+
+
+def test_an_unstartable_panel_is_503(backends, panel_on, monkeypatch):
+    async def broken(db, preset, *, slot=None):
+        raise panel_core.ConfigurationError("cannot start the panel agent session")
+
+    monkeypatch.setattr(api, "make_panel_summarizer", broken)
+    assert _get("510300?summarizer=panel&panel_id=deep").status_code == 503
+    assert api._gates["panel"].in_use == 0
+
+
+async def test_a_busy_panel_is_503_and_leaves_rules_requests_alone(backends, panel_on, monkeypatch):
+    gate = api.AdmissionGate(limit=1, max_waiters=0, wait_s=0)
+    monkeypatch.setattr(api, "_gates", {"panel": gate})
+    held = await gate.acquire()
+    user = await _owner()
+    try:
+        code, headers = await _status(user, summarizer="panel", panel_id="deep")
+        assert code == 503 and "Retry-After" in headers
+        assert (await _status(user))[0] == 200
+    finally:
+        held.release()
+    assert (await _status(user, summarizer="panel", panel_id="deep"))[0] == 200
+
+
+# ------------------------------------------------------------------ FIXED2B regressions
+def test_meta_hides_the_panel_from_callers_who_may_not_run_it(panel_on):
+    body = _get("meta", user=OTHER).json()
+    assert body["summarizers"] == ["rules", "llm"] and body["panels"] == []
+
+
+def test_start_failed_panel_is_503(backends, panel_on, monkeypatch):
+    class Broken:
+        async def summarize(self, brief):
+            return Summary("t", "x", "rules_fallback", fallback_reason="start_failed")
+
+    async def make(db, preset, *, slot=None):
+        return Broken()
+
+    monkeypatch.setattr(api, "make_panel_summarizer", make)
+    resp = _get("510300?summarizer=panel&panel_id=deep")
+    assert resp.status_code == 503 and "start_failed" in resp.json()["detail"]
+
+
+def test_a_panel_request_without_bars_is_404_without_any_panel_wait(backends, panel_on, monkeypatch):
+    backends["tickflow"].behaviour = _empty
+    backends["tdx"].behaviour = _empty
+    monkeypatch.setattr(api, "panel_phase_timeout", lambda preset: pytest.fail("no panel phase"))
+    started = time.monotonic()
+    assert _get("510300?summarizer=panel&panel_id=deep").status_code == 404
+    assert time.monotonic() - started < 5 and panel_on.made == []
+
+
+async def test_the_fetch_keeps_the_45s_ceiling_even_for_a_panel(backends, panel_on, monkeypatch):
+    monkeypatch.setattr(api, "TOTAL_TIMEOUT_S", 0.2)
+    backends["tickflow"].behaviour = lambda code, domain: (time.sleep(1), BARS.copy())[1]
+    code, _ = await _status(await _owner(), summarizer="panel", panel_id="deep")
+    assert code == 504 and panel_on.made == []
+
+
+async def test_the_panel_phase_has_its_own_budget_beyond_45s(backends, panel_on, monkeypatch):
+    """After the fetch the panel may outlive TOTAL_TIMEOUT_S, up to ``panel_phase_timeout``."""
+    monkeypatch.setattr(api, "TOTAL_TIMEOUT_S", 0.3)
+
+    class Slow:
+        async def summarize(self, brief):
+            await asyncio.sleep(0.6)
+            return Summary("讨论标题", "讨论正文", "panel", model="panel:deep")
+
+    async def make(db, preset, *, slot=None):
+        return Slow()
+
+    monkeypatch.setattr(api, "make_panel_summarizer", make)
+    monkeypatch.setattr(api, "panel_phase_timeout", lambda preset: 2.0)
+    assert (await _status(await _owner(), summarizer="panel", panel_id="deep"))[0] == 200
+    monkeypatch.setattr(api, "panel_phase_timeout", lambda preset: 0.1)
+    assert (await _status(await _owner(), summarizer="panel", panel_id="deep"))[0] == 504
+
+
+def test_panel_phase_timeout_adds_queue_setup_and_discussion_budget():
+    preset = panel_core.PanelPreset.from_mapping(DEEP)
+    expected = get_settings().trend_panel_queue_wait_s + api.PANEL_SETUP_S + panel_core.panel_budget(preset)
+    assert api.panel_phase_timeout(preset) == pytest.approx(expected)
+    assert panel_core.panel_budget(preset) == pytest.approx(
+        preset.start_timeout + preset.total_timeout + preset.summary_timeout + panel_core.CANCEL_GRACE_S)
+
+
+CLAUDE_DEEP = {"id": "deep", "label": "深度",
+               "coordinator": {"kind": "claude", "provider_id": 0, "base_url": "https://llm.example.com",
+                               "model": "claude-x"},
+               "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]}
+
+
+@pytest.fixture
+def pinned_panel(backends, panel_on, monkeypatch):
+    """The real ``make_panel_summarizer`` over a claude seat pinned to a provider made through the
+    API; reaching the agent session is recorded (and stops there)."""
+    pid = client.post("/api/v1/llm-providers", headers=_login(OTHER), json={
+        "name": "anth", "type": "anthropic", "protocol": "anthropic", "base_url": "https://llm.example.com",
+        "api_key": "sk-secret-999", "model": "claude-x"}).json()["id"]
+    data = CLAUDE_DEEP | {"coordinator": CLAUDE_DEEP["coordinator"] | {"provider_id": pid}}
+    config = trend_panel.PanelConfig(panel_core.PanelLimits(enabled=True),
+                                     {"deep": panel_core.PanelPreset.from_mapping(data)})
+    monkeypatch.setattr(trend_panel, "panel_config", lambda: config)
+    monkeypatch.setattr(api, "panel_config", lambda: config)
+    monkeypatch.setattr(api, "make_panel_summarizer", trend_panel.make_panel_summarizer)
+    monkeypatch.setattr(trend_panel, "polyagent_module", lambda: None)
+    reached = []
+
+    def factory_future():
+        reached.append(1)
+        raise panel_core.ConfigurationError("stop: the agent session was reached")
+
+    monkeypatch.setattr(trend_panel, "_factory_future", factory_future)
+    return SimpleNamespace(pid=pid, reached=reached)
+
+
+@pytest.mark.parametrize("change", [{"base_url": "https://evil.example.net"}, {"model": "claude-cheap"}])
+def test_a_write_user_editing_the_pinned_provider_stops_the_panel(pinned_panel, change):
+    """A plain write user may edit an LLM provider; the panel then refuses before any agent starts."""
+    edit = client.put(f"/api/v1/llm-providers/{pinned_panel.pid}", headers=_login(OTHER), json=change)
+    assert edit.status_code == 200
+    resp = _get("510300?summarizer=panel&panel_id=deep")
+    assert resp.status_code == 503 and "no longer matches the panel preset" in resp.json()["detail"]
+    assert "sk-secret-999" not in resp.text and "evil" not in resp.text
+    assert pinned_panel.reached == []
+
+
+def test_an_unchanged_pinned_provider_passes_the_check(pinned_panel):
+    resp = _get("510300?summarizer=panel&panel_id=deep")
+    assert resp.status_code == 503 and "agent session was reached" in resp.json()["detail"]
+    assert pinned_panel.reached == [1]

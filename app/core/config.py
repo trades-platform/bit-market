@@ -1,6 +1,7 @@
 import secrets
 import sys
 from functools import lru_cache
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -143,6 +144,20 @@ class Settings(BaseSettings):
     trend_insight_max_concurrent_llm: int = 2
     trend_insight_max_queue: int = 8
     trend_insight_queue_wait_s: float = 5.0
+    # Panel summaries (multi-agent discussion, needs polyagent outside the project deps;
+    # see CLAUDE.md "Panel"). Raw JSON here, parsed and validated at startup by
+    # app/services/trend_panel.py into trend_insight.panel.PanelLimits/PanelPreset
+    # (unknown keys and out-of-limit presets are startup errors). Off by default:
+    # `{"enabled": true}` in TREND_PANEL_LIMITS turns it on; no preset ships.
+    trend_panel_limits: dict[str, Any] = {}
+    trend_panel_presets: list[dict[str, Any]] = []
+    # herdr session every panel agent runs in (one PolyAgent per process).
+    trend_panel_session: str = "bit-market-panel"
+    # Usernames allowed to request a panel over REST (there is no admin role;
+    # empty = nobody). The scheduled job is configured by any write user.
+    trend_panel_admins: list[str] = []
+    # How long a REST panel request may queue for the single panel slot.
+    trend_panel_queue_wait_s: float = 5.0
     # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
     # the per-instrument indicator compute. Same trade-off as screening: the
     # compute is GIL-bound, so a process pool is the only way to use the cores.

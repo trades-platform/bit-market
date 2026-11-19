@@ -26,6 +26,12 @@ handed to this endpoint's own bounded worker pool, and the worker frees it when 
 refused (503 + Retry-After) instead of stacking threads. An LLM slot (a smaller budget) is taken
 only right before the summary, after the fetch slot is gone. Both waits count against the same
 45 s deadline as the work.
+
+``summarizer=panel&panel_id=<preset>`` (a multi-agent discussion, see CLAUDE.md "Panel") is for the
+usernames in ``trend_panel_admins`` with a write-scoped credential only, behind the
+``trend_panel_limits.enabled`` master switch. It has its own gate (one discussion per process, the
+slot held until the discussion thread ends). The fetch keeps the 45 s ceiling; the panel phase gets
+its own deadline only after a successful fetch. ``/meta`` lists panel options only to those callers.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_user
+from app.core.auth import Principal, get_current_principal, get_current_user
 from app.core.config import get_settings
 from app.core.crypto import EncryptionError
 from app.core.database import get_db
@@ -53,6 +59,7 @@ from app.models.instrument import Instrument, InstrumentType
 from app.models.user import User
 from app.services.market_routing import market_for
 from app.services.screening.provider import MarketDataProvider
+from app.services.strategy.momentum.errors import ConfigurationError
 from app.services.trend_insight import (
     PROFILES,
     FetchResult,
@@ -69,11 +76,14 @@ from app.services.trend_insight import (
     resolve_profile,
     result_from_kline,
 )
+from app.services.trend_insight.panel import PanelPreset, panel_budget, polyagent_module
+from app.services.trend_panel import make_panel_summarizer, panel_access_problem, panel_config, usable_preset
 
 router = APIRouter(prefix="/trend-insight", tags=["trend-insight"])
 
 Db = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentPrincipal = Annotated[Principal, Depends(get_current_principal)]
 
 SUMMARIZERS = ("rules", "llm")
 #: Ceiling on admission waits + fetch + compute + optional LLM call; the catalog lookup is outside it.
@@ -163,15 +173,24 @@ class AdmissionGate:
 _gates: dict[str, AdmissionGate] = {}
 
 
-def _gate(kind: Literal["fetch", "llm"]) -> AdmissionGate:
+#: One panel discussion per process; at most this many requests wait for it.
+PANEL_MAX_QUEUE = 1
+
+GateKind = Literal["fetch", "llm", "panel"]
+
+
+def _gate(kind: GateKind) -> AdmissionGate:
     if kind not in _gates:
         s = get_settings()
-        limit = s.trend_insight_max_concurrent if kind == "fetch" else s.trend_insight_max_concurrent_llm
-        _gates[kind] = AdmissionGate(limit, s.trend_insight_max_queue, s.trend_insight_queue_wait_s)
+        if kind == "panel":
+            _gates[kind] = AdmissionGate(1, PANEL_MAX_QUEUE, s.trend_panel_queue_wait_s)
+        else:
+            limit = s.trend_insight_max_concurrent if kind == "fetch" else s.trend_insight_max_concurrent_llm
+            _gates[kind] = AdmissionGate(limit, s.trend_insight_max_queue, s.trend_insight_queue_wait_s)
     return _gates[kind]
 
 
-async def _admit(kind: Literal["fetch", "llm"]) -> Ticket:
+async def _admit(kind: GateKind) -> Ticket:
     gate = _gate(kind)
     ticket = await gate.acquire()
     if ticket is None:
@@ -310,13 +329,81 @@ async def _summarize(report: TrendReport, summ: Summarizer, *, llm: bool) -> Tre
             ticket.release()
 
 
+class _TicketSlot:
+    """A panel admission ticket as the summarizer's slot: claimed when the discussion starts,
+    released by the worker when its thread ends."""
+
+    def __init__(self, ticket: Ticket) -> None:
+        self._ticket = ticket
+
+    async def acquire(self) -> bool:
+        return self._ticket.start()
+
+    def release(self) -> None:
+        self._ticket.release()
+
+
+def _panel_preset(principal: Principal, panel_id: str | None) -> PanelPreset:
+    """403 unless the caller may run a panel; 422 for an unusable preset; 503 if not installed."""
+    if (problem := panel_access_problem(principal)) is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=problem)
+    try:
+        preset = usable_preset(panel_id)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    try:
+        polyagent_module()
+    except ConfigurationError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return preset
+
+
+#: A panel that could not run here at all is a 503 (like herdr being unavailable), not a 200
+#: rules fallback: member CLIs failed to start, or a seat's provider row was edited/disabled.
+_PANEL_UNAVAILABLE = {
+    "start_failed": "the panel's agent CLIs failed to start",
+    "provider_mismatch": "a panel seat's LLM provider no longer matches its preset",
+    "provider_error": "a panel seat's LLM provider is unavailable",
+}
+#: Panel phase allowance on top of the discussion budget: the slot wait plus starting the session.
+PANEL_SETUP_S = 60.0
+
+
+def panel_phase_timeout(preset: PanelPreset) -> float:
+    """The panel phase's own deadline, granted only once the fetch (under the 45 s ceiling) is done."""
+    return get_settings().trend_panel_queue_wait_s + PANEL_SETUP_S + panel_budget(preset)
+
+
+async def _panel_summary(db: AsyncSession, report: TrendReport, preset: PanelPreset) -> TrendReport:
+    """The panel phase: a panel slot (503 when taken), held by the discussion thread until it ends."""
+    ticket = await _admit("panel")
+    try:
+        try:
+            summ = await make_panel_summarizer(db, preset, slot=_TicketSlot(ticket))
+        except ConfigurationError as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        out = await _summarize(report, summ, llm=False)
+    finally:
+        ticket.release_unstarted()
+    reason = out.summary.fallback_reason if out.summary is not None else None
+    if reason in _PANEL_UNAVAILABLE:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"{_PANEL_UNAVAILABLE[reason]} ({reason})")
+    return out
+
+
 @router.get("/meta")
-async def get_meta(db: Db, user: CurrentUser):
+async def get_meta(db: Db, principal: CurrentPrincipal):
+    """Panel options (a ``panel`` summarizer, the presets) only for callers allowed to run one."""
     providers = await list_providers(db)
+    config = panel_config()
+    allowed = panel_access_problem(principal) is None
+    usable = {p.id for p in config.usable()} if allowed else set()
     return {
         "profiles": [{"name": p.name, "label": p.name, "freq": p.freq} for p in PROFILES.values()],
         "providers": [{"id": p.id, "name": p.name, "enabled": bool(p.enabled)} for p in providers],
-        "summarizers": list(SUMMARIZERS),
+        "summarizers": [*SUMMARIZERS, *(["panel"] if usable else [])],
+        "panels": ([{"id": p.id, "label": p.label, "enabled": p.id in usable} for p in config.presets.values()]
+                   if allowed else []),
     }
 
 
@@ -324,10 +411,12 @@ async def get_meta(db: Db, user: CurrentUser):
 async def get_trend(
     db: Db,
     user: CurrentUser,
+    principal: CurrentPrincipal,
     code: Annotated[str, Path(min_length=1, max_length=32, pattern=r"^[\w.\-:]+$")],
     profile: str = "default",
-    summarizer: Literal["rules", "llm"] = "rules",
+    summarizer: Literal["rules", "llm", "panel"] = "rules",
     provider_id: Annotated[int | None, Query(ge=1)] = None,
+    panel_id: Annotated[str | None, Query(max_length=32)] = None,
     recent: Annotated[int | None, Query(ge=0, le=MAX_RECENT)] = None,
     detail: Literal["full", "compact", "labels"] = "full",
     type: InstrumentType | None = None,
@@ -343,6 +432,12 @@ async def get_trend(
     bars for the code (in the explicit ``market``, if given); 502 when every backend failed;
     503 (+ Retry-After) when busy; 504 past the 45 s ceiling (admission waits included).
     ``insufficient`` (too little history for a direction) is a 200.
+
+    ``summarizer=panel`` needs ``panel_id`` and a panel admin (403 otherwise; 422 for a disabled
+    switch or preset; 503 when polyagent/herdr/the preset's provider is unusable or no longer matches
+    its pinned address/model, the member CLIs fail to start, or the slot is taken). The fetch keeps
+    the 45 s ceiling; only then does the panel phase get its own deadline
+    (:func:`panel_phase_timeout`: slot wait + setup + start/discussion/summary budgets + grace).
     """
     prof = _profile(profile)
     if market is not None and market not in MARKETS:
@@ -350,6 +445,7 @@ async def get_trend(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"unsupported market {market!r}; accepted: {', '.join(sorted(MARKETS))}",
         )
+    preset = _panel_preset(principal, panel_id) if summarizer == "panel" else None
     summ: Summarizer = RulesSummarizer()
     if summarizer == "llm":
         try:
@@ -367,7 +463,10 @@ async def get_trend(
         source = ProviderBarsSource(_provider(), prof.freq, strict_market=strict)
         report = await asyncio.wait_for(analyze_trend(subject, source, prof), remaining())
         if report.brief is not None and report.status in ("ok", "insufficient"):
-            report = await asyncio.wait_for(_summarize(report, summ, llm=summarizer == "llm"), remaining())
+            if preset is not None:  # the panel's own budget starts only after a successful fetch
+                report = await asyncio.wait_for(_panel_summary(db, report, preset), panel_phase_timeout(preset))
+            else:
+                report = await asyncio.wait_for(_summarize(report, summ, llm=summarizer == "llm"), remaining())
     except TimeoutError as exc:
         raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, detail="trend analysis timed out") from exc
 

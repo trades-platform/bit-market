@@ -24,7 +24,9 @@ if TYPE_CHECKING:
 
 SummarySource = Literal["rules", "llm", "panel", "rules_fallback"]
 FallbackReason = Literal[
-    "parse_error", "stance_mismatch", "unknown_number", "unsupported_number", "provider_error", "timeout"
+    "parse_error", "stance_mismatch", "unknown_number", "unsupported_number", "provider_error", "timeout",
+    # panel only (panel.py)
+    "prompt_too_large", "discussion_failed", "cancelled", "start_failed", "provider_mismatch",
 ]
 
 
@@ -45,6 +47,7 @@ class Summary:
             "source": self.source,
             "model": self.model,
             "fallback_reason": self.fallback_reason,
+            "dissent": self.dissent,
         }
 
 

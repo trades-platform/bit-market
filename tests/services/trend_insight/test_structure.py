@@ -20,6 +20,9 @@ THIRD_PARTY_ALLOWED = {"numpy", "pandas"}
 SUMMARIZE_LAZY = {"app.services.ai_insight.chat_model.make_chat_model",
                   "langchain_core.messages.HumanMessage", "langchain_core.messages.SystemMessage"}
 SUMMARIZE_TYPE_ONLY = {"app.crud.llm_provider.ResolvedProvider"}
+#: panel.py only: the optional ``polyagent`` package, inside a function body (never at import).
+PANEL_LAZY_PREFIX = "polyagent"
+PANEL_TYPE_ONLY = {"app.crud.llm_provider.ResolvedProvider"}
 
 Scope = str  # "top" (module level, also inside a module-level if/try/with) | "lazy" | "type_checking"
 
@@ -154,12 +157,16 @@ def _allowed(path_name: str, name: str, scope: Scope) -> bool:
     if path_name == "summarize.py":
         return (scope == "lazy" and name in SUMMARIZE_LAZY) or (
             scope == "type_checking" and name in SUMMARIZE_TYPE_ONLY)
+    if path_name == "panel.py":
+        return (scope == "lazy" and _under(name, (PANEL_LAZY_PREFIX,))) or (
+            scope == "type_checking" and name in PANEL_TYPE_ONLY)
     return False
 
 
 def _violations(path_name: str, imports: list[tuple[str, Scope]]) -> list[str]:
     """Allowlist: the standard library, numpy/pandas, the package itself, three momentum modules,
-    and summarize.py's lazy LLM / type-only provider imports. Everything else is a violation."""
+    summarize.py's lazy LLM / type-only provider imports and panel.py's lazy ``polyagent`` imports.
+    Everything else is a violation."""
     return [f"{path_name} imports {name} ({scope})" for name, scope in imports
             if not _allowed(path_name, name, scope)]
 
@@ -303,14 +310,31 @@ def test_guard_rebinding_and_dynamic_imports_are_refused(source):
     ("import openai\n", "app.services.trend_insight.summarize", "summarize.py"),
     ("def f():\n    import anthropic\n", "app.services.trend_insight.summarize", "summarize.py"),
     ("import sqlalchemy\n", "app.services.trend_insight.ports", "ports.py"),
+    # polyagent: panel.py only, and only inside a function
+    ("import polyagent\n", "app.services.trend_insight.panel", "panel.py"),
+    ("from polyagent import Discussion\n", "app.services.trend_insight.panel", "panel.py"),
+    ("try:\n    import polyagent\nexcept ImportError:\n    pass\n", "app.services.trend_insight.panel",
+     "panel.py"),
+    ("def f():\n    import polyagent\n", "app.services.trend_insight.summarize", "summarize.py"),
+    ("def f():\n    from polyagent import Discussion\n", "app.services.trend_insight.app", "app.py"),
+    ("def f():\n    from app.services.trend_panel import panel_config\n", "app.services.trend_insight.panel",
+     "panel.py"),
+    ("from app.crud.llm_provider import ResolvedProvider\n", "app.services.trend_insight.panel", "panel.py"),
 ])
 def test_gemini_bypass_forms_are_caught(source, module, where):
     assert _violations(where, _imports_src(source, module, False))
 
 
+def test_panel_lazy_polyagent_imports_pass():
+    source = ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+              "    from app.crud.llm_provider import ResolvedProvider\n"
+              "def f():\n    import polyagent\n    from polyagent import Discussion\n")
+    assert _violations("panel.py", _imports_src(source, "app.services.trend_insight.panel", False)) == []
+
+
 def test_importing_the_package_loads_no_llm_or_infrastructure():
     code = (
-        "import sys, app.services.trend_insight; "
+        "import sys, app.services.trend_insight, app.services.trend_insight.panel; "
         "bad = sorted(k for k in sys.modules if k.startswith(('langchain', 'app.services.ai_insight', "
         "'app.services.scheduler', 'app.api', 'polyagent', 'sqlalchemy'))); print(bad)"
     )

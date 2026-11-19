@@ -260,7 +260,7 @@ async def test_the_declaration_reaches_clients_through_meta():
     """Other consumers must be able to read the same declaration the email uses."""
     from app.api.scheduled_job import get_meta
 
-    meta = await get_meta(user=None)  # the handler does not use the caller
+    meta = await get_meta(principal=None)  # an anonymous caller only loses the panel choices
     by_name = {j.name: j for j in meta.job_names}
 
     boll = by_name["boll_band_touch"]

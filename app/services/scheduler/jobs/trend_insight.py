@@ -21,6 +21,7 @@ so a silent run still shows a backend outage.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -51,6 +52,8 @@ from app.services.trend_insight import (
     result_from_kline,
 )
 from app.services.trend_insight.brief import stamp
+from app.services.trend_insight.panel import PanelPreset
+from app.services.trend_panel import make_panel_summarizer, panel_config, usable_preset
 
 JOB_NAME = "trend_insight_brief"
 #: Universe ceiling: every reported instrument may cost one LLM call.
@@ -66,7 +69,19 @@ _PROFILE_OPTIONS = tuple(
 _SUMMARIZER_OPTIONS = (
     ParamOption(value="llm", label="LLM 小结"),
     ParamOption(value="rules", label="规则小结"),
+    ParamOption(value="panel", label="多 agent 讨论(panel)"),
 )
+
+
+def _panel_options() -> tuple[ParamOption, ...]:
+    """Usable presets at import (the form's choices); ``validate`` re-checks the live config."""
+    try:
+        return tuple(ParamOption(value=p.id, label=p.label) for p in panel_config().usable())
+    except Exception:  # noqa: BLE001 - a bad config fails startup on its own (validate_panel_config)
+        return ()
+
+
+_PANEL_OPTIONS = _panel_options()
 _NOTIFY_OPTIONS = (
     ParamOption(value="on_change", label="方向变化时"),
     ParamOption(value="always", label="每次全发"),
@@ -185,6 +200,7 @@ def validate(
     profile: str = "default",
     summarizer: str = "llm",
     provider_id: int | None = None,
+    panel_id: str | None = None,
     notify: str = "on_change",
     group_id: int | None = None,
     scope_type: str | None = None,
@@ -202,6 +218,9 @@ def validate(
     summarizer = _choice("summarizer", summarizer, _SUMMARIZERS)
     notify = _choice("notify", notify, _NOTIFIES)
     provider = _positive_int("provider_id", provider_id)
+    if panel_id not in (None, "") and not isinstance(panel_id, str):
+        raise ValueError(f"`panel_id` must be a panel preset id (got {panel_id!r})")
+    panel = usable_preset(panel_id) if summarizer == "panel" else None
     _email_params(email_config, email_to)
 
     single = code.strip() if isinstance(code, str) else code
@@ -219,6 +238,7 @@ def validate(
         "profile": prof,
         "summarizer": summarizer,
         "provider_id": provider,
+        "panel": panel,
         "notify": notify,
         "target": {"code": str(single)} if single else {
             "scope_type": scope, "group_id": group, "codes": target_codes,
@@ -232,8 +252,68 @@ async def _make_summarizer(ctx: JobContext, kind: str, provider_id: int | None) 
     try:
         provider = await resolve_provider(ctx.db, provider_id)
     except Exception as exc:  # noqa: BLE001 - no usable provider degrades every summary to rules
+        if kind == "panel":
+            return RulesSummarizer(), f"LLM 不可用，非讨论标的改用规则小结：{_clip(str(exc))}"
         return RulesSummarizer(), f"LLM 不可用，全部改用规则小结：{_clip(str(exc))}"
     return LlmSummarizer(provider, timeout_s=LLM_TIMEOUT_S), None
+
+
+def _panel_worthy(brief: TrendBrief) -> bool:
+    """A panel is spent only where the rules flag something: a changed direction or a divergence."""
+    return brief.labels.direction_changed or brief.labels.divergence in ("bearish", "bullish")
+
+
+class _LazyPlain:
+    """The non-panel summarizer of a panel run, resolved on first use: the provider lookup (and its
+    "LLM 不可用" note) happens only if some instrument actually takes the plain branch."""
+
+    def __init__(self, ctx: JobContext, provider_id: int | None, db_lock: asyncio.Lock, notes: list[str]) -> None:
+        self._ctx, self._provider_id, self._db_lock, self._notes = ctx, provider_id, db_lock, notes
+        self._inner: Summarizer | None = None
+        self._init = asyncio.Lock()
+
+    async def summarize(self, brief: TrendBrief) -> Summary:
+        async with self._init:
+            if self._inner is None:
+                async with self._db_lock:
+                    self._inner, note = await _make_summarizer(self._ctx, "panel", self._provider_id)
+                if note:
+                    self._notes.append(note)
+        return await self._inner.summarize(brief)
+
+
+class _PanelRouted:
+    """Panel for the flagged briefs, one at a time within the run; the plain summarizer otherwise."""
+
+    def __init__(self, panel: Summarizer, plain: Summarizer) -> None:
+        self._panel, self._plain, self._lock = panel, plain, asyncio.Lock()
+
+    async def summarize(self, brief: TrendBrief) -> Summary:
+        if not _panel_worthy(brief):
+            return await self._plain.summarize(brief)
+        async with self._lock:
+            return await self._panel.summarize(brief)
+
+
+async def _with_panel(
+    ctx: JobContext, preset: PanelPreset, plain: Summarizer, db_lock: asyncio.Lock,
+) -> tuple[Summarizer, str | None]:
+    try:
+        panel = await make_panel_summarizer(ctx.db, preset, db_lock=db_lock)
+    except Exception as exc:  # noqa: BLE001 - an unusable panel degrades to the plain summary
+        return plain, f"讨论小结(panel {preset.id})不可用，改用普通小结：{_clip(str(exc))}"
+    return _PanelRouted(panel, plain), None
+
+
+def _panel_notes(reports: list[TrendReport], notify: str) -> list[str]:
+    out = []
+    for r in reports:
+        s = r.summary
+        if (_notified(r.brief, notify) and s is not None and s.source == "rules_fallback"
+                and (s.model or "").startswith("panel:")):
+            who = f"{r.subject.code} {display_label(r.subject.name)}".strip()
+            out.append(f"{who}：讨论小结失败（{s.fallback_reason}），改用规则小结")
+    return out
 
 
 def _hit(report: TrendReport, member_type: str, freq: str) -> dict[str, Any]:
@@ -263,6 +343,8 @@ def _hit(report: TrendReport, member_type: str, freq: str) -> dict[str, Any]:
             "summary_text": summary.text,
             "summary_source": summary.source,
         }
+        if summary.dissent:
+            hit["summary_dissent"] = summary.dissent
         if summary.fallback_reason:
             hit["fallback_reason"] = summary.fallback_reason
     return hit
@@ -273,6 +355,16 @@ def _failure_note(report: TrendReport) -> str:
     if report.status == "no_data":
         return f"{who}：无行情数据" + (f"（{report.error}）" if report.error else "")
     return f"{who}：取数/计算失败（{_clip(report.error or 'unknown')}）"
+
+
+def _with_subject(headline: str, subject: Subject) -> str:
+    """A single-instrument alert's headline names its instrument (an LLM/panel headline is told not
+    to repeat it; the rules headline already opens with it)."""
+    label = display_label(subject.name, subject.code)
+    starts = [t for t in (label, one_line(subject.name), subject.code) if t]
+    if any(headline.startswith(t) for t in starts):
+        return headline
+    return f"{label} · {headline}"
 
 
 def _payload(
@@ -287,14 +379,15 @@ def _payload(
         hit, summary = hits[0], reported[0].summary
         flat = dict(hit)
         if summary is not None:
-            flat["headline"] = summary.headline
-            notes = [summary.text, *notes]
+            flat["headline"] = _with_subject(summary.headline, reported[0].subject)
+            notes = [summary.text, *([f"分歧：{summary.dissent}"] if summary.dissent else []), *notes]
         return {**flat, "notes": notes, "scanned": len(reports), "matched_count": 1}
     for r in reported:
         if r.summary is not None:
             name = display_label(r.subject.name)
             who = f"{name}（{r.subject.code}）" if name else r.subject.code
-            notes.append(f"{who}：{r.summary.text}")
+            dissent = f"（分歧：{r.summary.dissent}）" if r.summary.dissent else ""
+            notes.append(f"{who}：{r.summary.text}{dissent}")
     return {"matched": hits, "scanned": len(reports), "matched_count": len(hits), "notes": notes}
 
 
@@ -324,13 +417,23 @@ def _payload(
             type="enum",
             default="llm",
             options=_SUMMARIZER_OPTIONS,
-            help="llm=由 LLM 依据确定性简报撰写(校验失败回落规则);rules=规则模板。",
+            help=(
+                "llm=由 LLM 依据确定性简报撰写(校验失败回落规则);rules=规则模板;"
+                "panel=多 agent 讨论(仅方向改变或出现背离的标的,其余用 LLM/规则;需启用的讨论预设)。"
+            ),
         ),
         ParamField(
             name="provider_id",
             label="LLM 预设 ID",
             type="int",
-            help="留空使用默认 LLM 预设;仅 summarizer=llm 时使用。",
+            help="留空使用默认 LLM 预设;summarizer=llm 时使用,panel 时用于非讨论标的。",
+        ),
+        ParamField(
+            name="panel_id",
+            label="讨论预设",
+            type="enum",
+            options=_PANEL_OPTIONS,
+            help="summarizer=panel 时必填:运维在配置中定义并启用的讨论预设。",
         ),
         ParamField(
             name="notify",
@@ -377,6 +480,7 @@ async def trend_insight_brief(
     profile: str = "default",
     summarizer: str = "llm",
     provider_id: int | None = None,
+    panel_id: str | None = None,
     notify: str = "on_change",
     group_id: int | None = None,
     scope_type: str | None = None,
@@ -384,8 +488,8 @@ async def trend_insight_brief(
     **_: Any,
 ) -> dict[str, Any]:
     checked = validate(
-        code=code, frequency=frequency, profile=profile, summarizer=summarizer,
-        provider_id=provider_id, notify=notify, group_id=group_id, scope_type=scope_type, codes=codes,
+        code=code, frequency=frequency, profile=profile, summarizer=summarizer, provider_id=provider_id,
+        panel_id=panel_id, notify=notify, group_id=group_id, scope_type=scope_type, codes=codes,
     )
     freq, notify = checked["freq"], checked["notify"]
     members = await resolve_universe(ctx.db, **checked["target"])
@@ -398,12 +502,20 @@ async def trend_insight_brief(
     if len(subjects) > MAX_INSTRUMENTS:
         raise ValueError(f"the universe holds {len(subjects)} instruments; at most {MAX_INSTRUMENTS}")
 
-    inner, note = await _make_summarizer(ctx, checked["summarizer"], checked["provider_id"])
+    notes: list[str] = []
+    if checked["panel"] is not None:
+        db_lock = asyncio.Lock()  # the plain branch and the panel's provider re-checks share ctx.db
+        inner: Summarizer = _LazyPlain(ctx, checked["provider_id"], db_lock, notes)
+        inner, panel_note = await _with_panel(ctx, checked["panel"], inner, db_lock)
+        notes += [panel_note] if panel_note else []
+    else:
+        inner, note = await _make_summarizer(ctx, checked["summarizer"], checked["provider_id"])
+        notes += [note] if note else []
     reports = await analyze_trends(
         subjects, KlineBarsSource(ctx.kline, freq), checked["profile"],
         summarizer=_NotifiedOnly(inner, notify), summarize_concurrency=SUMMARIZE_CONCURRENCY,
     )
-    payload = _payload(reports, types, freq, notify, [note] if note else [])
+    payload = _payload(reports, types, freq, notify, notes + _panel_notes(reports, notify))
     return {"state": _run_state(reports, payload), "payload": payload}
 
 

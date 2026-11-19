@@ -133,7 +133,10 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     percentiles) and deterministic direction labels from
     `app/services/trend_insight/`, plus a summary. `profile` must read the job's
     frequency (`d1_default` = `1d`); `summarizer` is `llm` (default; preset
-    `provider_id`, empty = the default preset) or `rules`. `notify=on_change`
+    `provider_id`, empty = the default preset), `rules`, or `panel` (+ `panel_id`;
+    see "Trend panel" below — only instruments with a changed direction or a
+    bearish/bullish divergence get a discussion, one at a time, the rest the LLM /
+    rules; a failed discussion is that instrument's `rules_fallback` plus a note). `notify=on_change`
     (default) reports only instruments whose `labels.direction_changed` (stateless,
     re-derived from the bars like boll's `new_touch`); `always` reports every one.
     The LLM is spent only on reported instruments (concurrency 2). Instrument
@@ -166,8 +169,8 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     `trend_strength`/`trend_divergence`/`*_pct`/`summary_*` (not `direction`,
     which `ma_cross_streak` already uses); both renderers map their enum labels.
     REST twin: `GET /api/v1/trend-insight/meta` (profiles, LLM presets,
-    summarizers) and `GET /api/v1/trend-insight/{code}?profile=&summarizer=rules|llm
-    &provider_id=&recent=&detail=&type=&market=` — bars via
+    summarizers, panels) and `GET /api/v1/trend-insight/{code}?profile=&summarizer=rules|llm|panel
+    &provider_id=&panel_id=&recent=&detail=&type=&market=` — bars via
     `MarketDataProvider.fetch_one` (the paced tickflow budget, never `/market/*`;
     unlike screening's best-effort batch it keeps per-source failures, so empty →
     404 and every source failing → 502, fallback success → 200; an auto-routed
@@ -200,6 +203,114 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     wait `trend_insight_queue_wait_s` → 503 + `Retry-After`. One 45 s deadline
     covers admission waits + fetch + summary (504). 422 bad params / unusable
     preset; `insufficient` is a 200.
+
+## Trend panel (多 agent 讨论, `summarizer=panel`)
+
+- **What.** `app/services/trend_insight/panel.py` (`PanelSummarizer`) hands the same
+  deterministic brief to a read-only multi-agent discussion (`polyagent`: a
+  coordinator plus roles, default `trend` 趋势派 / `risk` 风控派 / `skeptic` 质疑者)
+  and returns `stance/headline/body/dissent`. The result passes the **same**
+  `validate_llm_output` check as the LLM (stance == `labels.direction`, number
+  whitelist, field caps; `dissent` ≤800) → `source="panel"` + `dissent` + `usage`;
+  the panel additionally caps `headline` ≤30 and `body` ≤400 (over → `parse_error`);
+  anything else → `rules_fallback` with `fallback_reason` `prompt_too_large`
+  (brief over `max_prompt_bytes` ≤ 32768, polyagent's own cap; nothing started) /
+  `start_failed` (a member CLI did not start) / `provider_mismatch` /
+  `provider_error` / `discussion_failed` / `cancelled` / `timeout` (incl.
+  `budget_exhausted`) / the validation reasons.
+  For deep, occasional analysis only: one discussion costs minutes and several
+  agent sessions.
+- **Not a project dependency.** `polyagent` is not in `pyproject.toml`/`uv.lock`
+  (a path source would break `uv sync` on machines without `../polyagent`). Where
+  `../polyagent` exists, run with it layered on:
+  `uv run --with-editable ../polyagent python -m app.scheduler` (uvicorn likewise),
+  or `uv pip install -e ../polyagent` (a later `uv sync` removes it again). Only
+  `panel.py` imports it, inside functions — without it a panel request is a 503 / the job
+  notes it and degrades, everything else is unaffected.
+- **Config** (`app/core/config.py`, env JSON): `TREND_PANEL_LIMITS` (`enabled`
+  master switch, **default false**; `max_roles` 4, `max_rounds` 3, timeout
+  ceilings, `max_concurrent` 1, `max_prompt_bytes`, `allowed_kinds`
+  copilot/claude) and `TREND_PANEL_PRESETS` (none by default). Both are parsed and
+  `validate_preset`-checked at startup (web lifespan and scheduler) — an invalid
+  preset fails startup with the reason, never skipped. `TREND_PANEL_ADMINS`
+  (usernames allowed to request a panel over REST), `TREND_PANEL_SESSION` (the
+  herdr session name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, not `default`),
+  `TREND_PANEL_QUEUE_WAIT_S` (finite, 0–60). Types, finiteness and ranges are
+  checked with the preset/field named (no bare `TypeError`). Example (not enabled
+  by default):
+  ```bash
+  TREND_PANEL_LIMITS='{"enabled": true}'
+  TREND_PANEL_ADMINS='["alice"]'
+  TREND_PANEL_PRESETS='[{"id": "deep", "label": "三方讨论",
+    "coordinator": {"kind": "copilot"},
+    "roles": [{"name": "trend", "agent": {"kind": "copilot"}},
+              {"name": "risk", "agent": {"kind": "claude", "provider_id": 3,
+                 "base_url": "https://llm.example.com", "model": "claude-sonnet"}},
+              {"name": "skeptic", "agent": {"kind": "copilot", "model": "gpt-5"}}],
+    "max_rounds": 2, "total_timeout": 600}]'
+  ```
+  A seat is `kind` copilot|claude (+ optional `model`); claude needs
+  `provider_id` of an enabled **anthropic-protocol** LLM preset (its key is reused
+  via `ClaudeProvider.compatible`, never stored again — read-only claude needs a
+  non-official endpoint) **plus the pinned `base_url` and `model`**: any write user
+  may edit an LLM provider, so the row's address/model must equal the preset's
+  pinned values — checked at build time and again before every discussion; a
+  mismatch refuses the discussion (REST 503 / job degrades, no request sent, the
+  key never in the message). Changing that provider means changing the preset too.
+  The pinned `base_url` is checked at startup by polyagent's rule (http(s), a host,
+  no user info / query / fragment). Every seconds field is ≤86400 (range-checked
+  before conversion) and a preset's whole panel budget (start + total + summary +
+  30 s grace) must be ≤3600 s — otherwise startup fails naming the preset/field. Requests only ever name a preset id; kind, model, cwd,
+  env and policy are never taken from a request. Policy is always `READ_ONLY`.
+- **Who may run one.** One rule, `trend_panel.panel_access_problem`: a
+  write-scoped credential of a user in `trend_panel_admins` (the app has no admin
+  role). REST and the scheduled-job API share it: creating, updating (incl.
+  switching a job to `summarizer=panel`), enabling, disabling, running now or
+  deleting a `trend_insight_brief` job whose params pick the panel — or a parent
+  whose enabled `after_job` descendant does — is 403 for anyone else (viewing stays
+  open; other jobs are unaffected). `/scheduled-jobs/meta` drops the `panel`
+  summarizer option and the `panel_id` options for them. **Queued manual runs are
+  not inherited:** a write that makes a job's chain run a panel (create/update/enable
+  of a panel job, or of a parent's panel descendant) clears the pending
+  `run_requested_at` on the job, its ancestors and descendants; `/run` re-checks
+  after stamping. A panel admin must press 运行 again.
+- **Entry points.** Job: `summarizer=panel` + `panel_id` (options = usable presets
+  at scheduler start; save/run require the switch on and the preset to exist and
+  be enabled); the plain LLM provider (and its "LLM 不可用" note) is resolved only
+  once an instrument actually takes the plain branch. REST:
+  `summarizer=panel&panel_id=` → 403 per the rule above, 422 for switch off /
+  unknown or disabled preset, 503 when polyagent / the agent session / a claude
+  provider is unavailable or mismatched, a member failed to start (`start_failed`),
+  or the panel gate (one discussion per process, one waiter,
+  `trend_panel_queue_wait_s`) is taken. Deadlines: the fetch keeps the 45 s
+  ceiling (no bars → 404 at once); only then the panel phase gets queue wait +
+  60 s setup + `start_timeout + total_timeout + summary_timeout` + 30 s cancel
+  grace. `/meta` lists `panels` and adds `panel` to `summarizers` only for callers
+  who may run one and only when one is usable. The chat tool `get_trend_brief`
+  never uses a panel.
+- **Worker lifecycle.** The polyagent factory is built once (single flight, its
+  own thread; a thread that cannot start ends that flight so the next call retries;
+  an orphan `cleanup()` once per process — it only reaps members that already died:
+  members still alive after a crash need a manual
+  `PolyAgent.cleanup(discussion_id=...)`). Discussions run on a
+  dedicated pool (`max_concurrent` workers, shut down with the app/scheduler); the
+  slot/ticket is released by the worker thread's `finally` — after
+  `cleanup(discussion_id=...)` on a fixed pool (2 threads, backlog 8; a full pool
+  drops it with a `trend_panel.cleanup_dropped` warning naming the discussion id;
+  the worker waits ≤30 s, a hung cleanup keeps its pool thread, never a new one;
+  failure only warns) and removal of the
+  discussion's private 0700 temp dir — whether the caller returned, timed out,
+  was cancelled or its loop closed; late exceptions are consumed.
+- **Security premise (host).** `read_only` is the agents' own tool policy, **not OS
+  isolation**. Run the web/scheduler process as a dedicated low-privilege UID with
+  its own HOME, never shared with any `full_auto` agent: a separate herdr session
+  does not isolate user-level hooks, MCP servers, plugins, approval records or shell
+  start-up files, and copilot cannot disable user hooks. That user's login shell
+  must be bash/sh/dash (zsh/ksh break the environment preparation and can echo
+  credentials). Inject only the credentials the agents need. Each discussion runs
+  in its own empty private temp dir (no `.mcp.json` / repo config). The brief's
+  name cleaning reduces prompt injection; it is not a sandbox. Requires herdr plus
+  logged-in `copilot` / `claude` CLIs on that host.
 - **Market routing (why a futures alert used to report nothing).** A kline read
   reaches the right backend only if it carries a `markets` hint: `cn_future*` →
   nanhua, 板块 domains → tdx, `hk_stock`/`us_stock` → no pinned source (let

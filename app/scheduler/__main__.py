@@ -31,6 +31,7 @@ from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
 from app.services.scheduler.runner import JobRuntime, run_job
+from app.services.trend_panel import validate_panel_config
 
 logger = structlog.get_logger(__name__)
 
@@ -55,6 +56,7 @@ async def _run() -> None:
 
     bootstrap_jobs()
     bootstrap_channels()
+    validate_panel_config()  # a bad panel preset is a startup error, never silently skipped
 
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(TIMEZONE))
     kline = KlineCache(ttl_seconds=KLINE_CACHE_TTL_SECONDS)
@@ -137,8 +139,10 @@ async def _run() -> None:
         # Reap the scan-jobs process pool (the web app tears down its own via
         # the lifespan; the scheduler is a separate process and must do it here).
         from app.core.parallel import shutdown_pool
+        from app.services.trend_panel import shutdown_panel_executor
 
         shutdown_pool()
+        shutdown_panel_executor()
         logger.info("scheduler.stopped")
 
 
