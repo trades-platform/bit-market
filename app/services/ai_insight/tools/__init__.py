@@ -7,6 +7,7 @@ registry). Tools are grouped by namespace module:
 - ``indicator`` — compute_indicator (sma / ma_angle / Bollinger %B)
 - ``analysis``  — get_quant_score, list_trend_states, list_ma_proximity_states
 - ``scope``     — list_groups, list_holdings
+- ``trend``     — get_trend_brief
 
 Adding a tool is a new module here plus one import below; the agent loop and the
 LLM client are untouched.
@@ -30,6 +31,7 @@ from app.services.ai_insight.tools import analysis as _analysis  # noqa: E402,F4
 from app.services.ai_insight.tools import market as _market  # noqa: E402,F401
 from app.services.ai_insight.tools import indicator as _indicator  # noqa: E402,F401
 from app.services.ai_insight.tools import scope as _scope  # noqa: E402,F401
+from app.services.ai_insight.tools import trend as _trend  # noqa: F401
 
 # Re-export executors used directly by tests.
 from app.services.ai_insight.tools.analysis import (  # noqa: E402
@@ -45,6 +47,7 @@ from app.services.ai_insight.tools.market import (  # noqa: E402
     _get_quote,
 )
 from app.services.ai_insight.tools.scope import _list_groups, _list_holdings  # noqa: E402
+from app.services.ai_insight.tools.trend import _get_trend_brief
 
 __all__ = [
     "REGISTRY",
@@ -64,4 +67,5 @@ __all__ = [
     "_list_ma_proximity_states",
     "_list_groups",
     "_list_holdings",
+    "_get_trend_brief",
 ]

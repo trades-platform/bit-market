@@ -1,0 +1,247 @@
+"""Turning a deterministic brief into a short narrative: rules template or a single LLM call.
+
+The LLM never decides the direction: its ``stance`` must equal ``labels.direction`` and every
+number it writes must appear in the brief (:func:`validate_llm_output`). Any failure falls back to
+the rules summary with a recorded reason; nothing is retried.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from app.services.trend_insight.brief import TrendBrief, excerpt, scan_numbers
+from app.services.trend_insight.labels import DIRECTION_TEXT, DIVERGENCE_TEXT, STRENGTH_TEXT
+
+if TYPE_CHECKING:
+    from app.crud.llm_provider import ResolvedProvider
+
+SummarySource = Literal["rules", "llm", "panel", "rules_fallback"]
+FallbackReason = Literal[
+    "parse_error", "stance_mismatch", "unknown_number", "unsupported_number", "provider_error", "timeout"
+]
+
+
+@dataclass(frozen=True)
+class Summary:
+    headline: str
+    text: str
+    source: SummarySource
+    model: str | None = None
+    fallback_reason: str | None = None
+    usage: Mapping[str, int] | None = None
+    dissent: str | None = None
+
+    def to_jsonable(self) -> dict:
+        return {
+            "headline": self.headline,
+            "text": self.text,
+            "source": self.source,
+            "model": self.model,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
+class Summarizer(Protocol):
+    async def summarize(self, brief: TrendBrief) -> Summary: ...
+
+
+def _who(brief: TrendBrief) -> str:
+    return brief.subject.name or brief.subject.code
+
+
+class RulesSummarizer:
+    """Deterministic template: the label line as headline, the reasons as text."""
+
+    async def summarize(self, brief: TrendBrief) -> Summary:
+        lab = brief.labels
+        parts = [DIRECTION_TEXT[lab.direction]]
+        if lab.strength != "unknown":
+            parts.append(f"强弱{STRENGTH_TEXT[lab.strength]}")
+        if lab.divergence in ("bearish", "bullish"):
+            parts.append(DIVERGENCE_TEXT[lab.divergence])
+        if lab.direction_changed:
+            parts.append("方向较上一根改变")
+        return Summary(headline=f"{_who(brief)} · {'，'.join(parts)}", text="；".join(lab.reasons) + "。",
+                       source="rules")
+
+
+class LlmOutputError(ValueError):
+    def __init__(self, reason: FallbackReason, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _parse_json(raw: str) -> dict:
+    text = _FENCE.sub("", (raw or "").strip())
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise LlmOutputError("parse_error", "no JSON object in the model output") from None
+        try:
+            data = json.loads(text[start:end + 1])
+        except json.JSONDecodeError as exc:
+            raise LlmOutputError("parse_error", f"invalid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise LlmOutputError("parse_error", "model output is not a JSON object")
+    return data
+
+
+def validate_llm_output(raw: str | Mapping[str, Any], brief: TrendBrief) -> dict:
+    """The parsed ``{"stance","headline","body"[,"dissent"]}``; raises :class:`LlmOutputError`.
+
+    ``stance`` must equal the brief's direction label; every number in headline, body and dissent
+    must be one the brief rendered (:meth:`TrendBrief.allowed_numbers`).
+    """
+    data = dict(raw) if isinstance(raw, Mapping) else _parse_json(raw)
+    for key in ("stance", "headline", "body"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise LlmOutputError("parse_error", f"field {key!r} missing or empty")
+    dissent = data.get("dissent")
+    if dissent is not None and not isinstance(dissent, str):
+        raise LlmOutputError("parse_error", "field 'dissent' must be a string or null")
+    if data["stance"].strip() != brief.labels.direction:
+        raise LlmOutputError(
+            "stance_mismatch", f"stance {excerpt(data['stance'])!r} != direction {brief.labels.direction!r}"
+        )
+    allowed = brief.allowed_numbers()
+    found: list[str] = []
+    unsupported: list[str] = []
+    for f in ("headline", "body", "dissent"):
+        toks, bad = scan_numbers(data.get(f) or "")
+        found += toks
+        unsupported += bad
+    if unsupported:
+        raise LlmOutputError("unsupported_number", f"unsupported numbers: {', '.join(unsupported[:5])}")
+    unknown = sorted({n for n in found if n not in allowed})
+    if unknown:
+        raise LlmOutputError(
+            "unknown_number", f"numbers not in the brief: {', '.join(excerpt(n) for n in unknown[:5])}"
+        )
+    return data
+
+
+SYSTEM_PROMPT = """你是行情趋势小结撰写助手。用户会给出一份由程序计算的确定性趋势简报（brief）。
+要求：
+1. 只依据 brief 写作，不得引入 brief 之外的任何数字、日期或事实；引用数字时照抄 brief 中的写法。数字一律用阿拉伯数字（不要写成中文数字，如“九万八千”“百分之八十”），负数保留负号。
+2. 方向结论已由规则确定，不可改判：stance 必须原样等于 brief 中“方向”后的英文标签（up / down / short_up_long_down / short_down_long_up / unknown）。
+3. 不给买卖建议，不预测价格。
+4. 只输出一个 JSON 对象，不要任何其他文字：
+{"stance": "<方向英文标签>", "headline": "<不超过30字的标题>", "body": "<不超过400字的正文>"}"""
+
+
+def _text_of(content: Any) -> str:
+    """The text of a chat reply's content; malformed content raises ``parse_error``.
+
+    A string is the text; a list joins its string items and ``text`` blocks (whose ``text`` must be
+    a string) and skips other typed blocks (reasoning, tool use). Anything else is malformed.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise LlmOutputError("parse_error", f"unexpected reply content type {type(content).__name__}")
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, Mapping):
+            if block.get("type", "text") != "text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise LlmOutputError("parse_error", "text block without a string 'text'")
+            parts.append(text)
+        else:
+            raise LlmOutputError("parse_error", f"unexpected content block {type(block).__name__}")
+    return "".join(parts)
+
+
+def _usage_of(message: Any) -> dict[str, int] | None:
+    """Token usage if the reply carries a readable one; optional metadata, never an error."""
+    try:
+        usage = getattr(message, "usage_metadata", None)
+        if not usage:
+            return None
+        return {
+            str(k): int(v) for k, v in dict(usage).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class LlmSummarizer:
+    """One ``ainvoke`` per brief (no tools), validated, falling back to rules on any failure."""
+
+    def __init__(
+        self,
+        provider: ResolvedProvider,
+        *,
+        max_tokens: int = 800,
+        timeout_s: float = 60.0,
+        max_retries: int = 2,
+        model_factory: Callable[..., Any] | None = None,
+        fallback: Summarizer | None = None,
+    ) -> None:
+        self._provider = provider
+        self._max_tokens = max_tokens
+        self._timeout_s = timeout_s
+        self._max_retries = max_retries
+        self._factory = model_factory
+        self._fallback = fallback or RulesSummarizer()
+        self._model: Any = None
+
+    @property
+    def model_name(self) -> str | None:
+        return getattr(self._provider, "model", None)
+
+    def _chat_model(self) -> Any:
+        if self._model is None:
+            factory = self._factory
+            if factory is None:
+                from app.services.ai_insight.chat_model import make_chat_model
+
+                factory = make_chat_model
+            self._model = factory(self._provider, max_tokens=self._max_tokens, max_retries=self._max_retries)
+        return self._model
+
+    async def _fallback_with(self, brief: TrendBrief, reason: FallbackReason, usage=None) -> Summary:
+        base = await self._fallback.summarize(brief)
+        return replace(base, source="rules_fallback", model=self.model_name, fallback_reason=reason, usage=usage)
+
+    async def summarize(self, brief: TrendBrief) -> Summary:
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        messages = [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=brief.to_prompt())]
+        try:
+            model = self._chat_model()
+            reply = await asyncio.wait_for(model.ainvoke(messages), timeout=self._timeout_s)
+        except TimeoutError:
+            return await self._fallback_with(brief, "timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - any provider failure degrades to the rules summary
+            return await self._fallback_with(brief, "provider_error")
+        usage = _usage_of(reply)
+        try:
+            data = validate_llm_output(_text_of(getattr(reply, "content", reply)), brief)
+        except LlmOutputError as exc:
+            return await self._fallback_with(brief, exc.reason, usage)
+        except Exception:  # noqa: BLE001 - any malformed reply degrades to the rules summary
+            return await self._fallback_with(brief, "parse_error", usage)
+        return Summary(
+            headline=data["headline"].strip(),
+            text=data["body"].strip(),
+            source="llm",
+            model=self.model_name,
+            usage=usage,
+        )

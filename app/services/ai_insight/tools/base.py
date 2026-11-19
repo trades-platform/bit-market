@@ -71,6 +71,11 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]
     executor: Callable[..., Awaitable[dict[str, Any]]]
+    #: Optional ``(ctx, arguments) -> int``: the instruments a call will actually read, charged
+    #: against the request's code budget before execution. Default: ``len(arguments["codes"])``.
+    #: It must only read the arguments and the context; an exception or anything but a
+    #: non-negative ``int`` refuses the call.
+    count_codes: Callable[[ToolContext, dict[str, Any]], int] | None = None
 
 
 #: Process-wide registry of tools, in registration order.

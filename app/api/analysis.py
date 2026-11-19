@@ -112,29 +112,33 @@ async def ai_analysis(
         )
         answer_parts: list[str] = []
         completed = False
-        async for event in run_agent(
-            provider=provider,
-            owned=owned,
-            cache=cache,
-            messages=messages,
-            max_tool_rounds=settings.max_tool_rounds,
-            tool_timeout=float(settings.tool_timeout_seconds),
-            max_tokens=settings.max_tokens,
-            session=db,
-            user_id=user.id,
-            max_total_tool_calls=settings.max_total_tool_calls,
-            max_codes_across_calls=settings.max_codes_across_calls,
-            tool_wall_clock_seconds=float(settings.tool_wall_clock_seconds),
-            mode=conversation.mode,
-            max_retries=settings.max_retries,
-        ):
-            if event["event"] == "token":
-                answer_parts.append(str(event["data"].get("text", "")))
-            elif event["event"] == "done":
-                completed = True
-            elif event["event"] == "error":
-                completed = False
-            yield _sse(event)
+        try:
+            async for event in run_agent(
+                provider=provider,
+                owned=owned,
+                cache=cache,
+                messages=messages,
+                max_tool_rounds=settings.max_tool_rounds,
+                tool_timeout=float(settings.tool_timeout_seconds),
+                max_tokens=settings.max_tokens,
+                session=db,
+                user_id=user.id,
+                max_total_tool_calls=settings.max_total_tool_calls,
+                max_codes_across_calls=settings.max_codes_across_calls,
+                tool_wall_clock_seconds=float(settings.tool_wall_clock_seconds),
+                mode=conversation.mode,
+                max_retries=settings.max_retries,
+            ):
+                if event["event"] == "token":
+                    answer_parts.append(str(event["data"].get("text", "")))
+                elif event["event"] == "done":
+                    completed = True
+                elif event["event"] == "error":
+                    completed = False
+                yield _sse(event)
+        finally:
+            # Cancel fetches still queued so a finished or dropped stream sends no more requests.
+            await cache.aclose()
 
         # Persist only a completed turn pair; a stream that errored before a
         # final answer leaves the stored thread unchanged.

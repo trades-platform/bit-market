@@ -170,6 +170,22 @@ def _n_codes(args: dict[str, Any]) -> int:
     return len(codes) if isinstance(codes, list) else 0
 
 
+def _effective_codes(name: str, args: dict[str, Any], ctx: ToolContext) -> int | None:
+    """Instruments a call will read: the tool's own count (e.g. a default owned scope) if it
+    declares one, else the length of its ``codes`` argument. ``None`` when a declared count
+    fails or is not a non-negative ``int`` (``bool`` excluded) -- the call is then refused."""
+    spec = REGISTRY.get(name)
+    if spec is None or spec.count_codes is None:
+        return _n_codes(args)
+    try:
+        n = spec.count_codes(ctx, args)
+    except Exception:  # noqa: BLE001 - a failing count refuses the call
+        return None
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        return None
+    return n
+
+
 def _emit_usage(writer: Any, message: Any) -> None:
     """Forward a model turn's token usage as an internal ``usage`` stream event."""
     usage = getattr(message, "usage_metadata", None)
@@ -210,12 +226,14 @@ def build_graph(
         for call in ai.tool_calls:
             name, args, call_id = call["name"], call.get("args", {}), call["id"]
             writer({"event": "tool_call", "data": {"name": name, "arguments": args}})
-            n = _n_codes(args)
+            n = None if calls_made >= max_total_tool_calls else _effective_codes(name, args, ctx)
             if calls_made >= max_total_tool_calls:
                 stop = "tool_call_cap"
                 out: dict[str, Any] = {
                     "error": "tool-call budget reached; answer from gathered data"
                 }
+            elif n is None:
+                out = {"error": "could not count the instruments of this call; call refused"}
             elif codes_used + n > max_codes_across_calls:
                 stop = "codes_cap"
                 out = {"error": "code budget reached; answer from gathered data"}

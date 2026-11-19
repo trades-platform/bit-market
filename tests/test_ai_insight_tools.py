@@ -36,6 +36,7 @@ CATALOG = {
     "list_ma_proximity_states",
     "list_groups",
     "list_holdings",
+    "get_trend_brief",
 }
 
 
