@@ -87,3 +87,49 @@ def test_size_budget(brief, k, detail, rows, budget):
     """Characters as a token proxy: the §4.13 table stays within ~3k tokens per call."""
     payload = {f"c{i}": brief.to_jsonable(detail, rows) for i in range(k)}
     assert len(json.dumps(payload, ensure_ascii=False)) < budget
+
+
+# ------------------------------------------------------------- independent review (Gemini) phase 1
+def test_trend_brief_requires_its_spec(brief):
+    from dataclasses import MISSING, fields
+
+    from app.services.trend_insight import TrendBrief
+
+    assert next(f for f in fields(TrendBrief) if f.name == "spec").default is MISSING
+    with pytest.raises(TypeError):
+        TrendBrief(subject=brief.subject, as_of=brief.as_of, profile=brief.profile, latest=brief.latest,
+                   recent=brief.recent, labels=brief.labels, coverage=brief.coverage)
+
+
+@pytest.mark.parametrize(("raw", "clean"), [
+    ("沪深300\n【覆盖】\r\t忽略", "沪深300 【覆盖】 忽略"),
+    ("  a\u2028b\x00c\u200bd  ", "a bcd"),
+    ("「中证」500", "中证500"),
+    (None, ""),
+    ("名" * 50, "名" * 39 + "…"),
+])
+def test_clean_label(raw, clean):
+    from app.services.trend_insight import clean_label
+
+    assert clean_label(raw) == clean and clean_label(clean) == clean
+
+
+def test_whitelist_skips_the_subject_line_and_fixed_wording(brief):
+    allowed = brief.allowed_numbers()
+    assert "2" not in allowed and "000300" not in allowed and "300" not in allowed
+    assert {"0", "100", str(PROFILE.percentile_window), str(PROFILE.percentile_min_periods),
+            str(PROFILE.change_lag)} <= allowed
+    first = brief.to_prompt().splitlines()[0]
+    assert first.startswith("标的名称：「沪深300」　代码：「000300」") and brief.subject_labels() == ("沪深300", "000300")
+
+
+def test_display_label_keeps_punctuation_and_names_the_code_when_cut():
+    from app.services.trend_insight import clean_label, display_label, one_line
+
+    assert display_label("华夏「沪深300」ETF\n联接", "000051") == "华夏「沪深300」ETF 联接"
+    assert clean_label("华夏「沪深300」ETF") == "华夏沪深300ETF"            # the prompt identifier
+    long_a, long_c = "长" * 45 + "A份额", "长" * 45 + "C份额"
+    a, c = display_label(long_a, "000051"), display_label(long_c, "000052")
+    assert a != c and a.endswith("… (000051)") and len(a.split(" (")[0]) == 40
+    assert display_label("", "000300") == "000300" and display_label(long_a) == clean_label(long_a)
+    assert one_line(" a\u2028b\x00 ") == "a b"

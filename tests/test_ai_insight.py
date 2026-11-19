@@ -494,3 +494,63 @@ def test_ai_analysis_streams_events(monkeypatch):
     assert "event: token" in body
     assert "event: done" in body
     assert json.loads(body.split("event: token\ndata: ")[1].split("\n\n")[0])["text"] == "你好"
+
+
+@pytest.mark.parametrize("how", ["done", "error", "drop"])
+async def test_ai_analysis_stream_always_closes_its_cache(monkeypatch, how):
+    """The SSE generator's ``finally`` closes the request cache on a normal end, an error inside the
+    stream, and a client drop (Starlette closes the body iterator)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.api import analysis as analysis_api
+    from app.core.database import async_session
+    from app.crud.user import get_user_by_username
+    from app.models.instrument import Instrument
+
+    closed: list[str] = []
+
+    class SpyCache:
+        async def aclose(self):
+            closed.append(how)
+
+    async def ok(session, provider_id=None):
+        return SimpleNamespace(system_prompt="", protocol="openai")
+
+    async def fake_agent(**kwargs):
+        assert isinstance(kwargs["cache"], SpyCache)
+        yield {"event": "token", "data": {"text": "你好"}}
+        if how == "error":
+            raise RuntimeError("agent blew up")
+        if how == "drop":
+            await asyncio.Event().wait()                      # the client leaves while this waits
+        yield {"event": "done", "data": {"rounds": 1, "tools_used": []}}
+
+    monkeypatch.setattr(analysis_api, "MarketDataCache", SpyCache)
+    monkeypatch.setattr(analysis_api, "resolve_provider", ok)
+    monkeypatch.setattr(analysis_api, "run_agent", fake_agent)
+    async with async_session() as db:
+        user = await get_user_by_username(db, USER[0])
+        db.add(Instrument(user_id=user.id, type="etf", code="510300", name="沪深300"))
+        await db.commit()
+        body = analysis_api.AiAnalysisRequest(instrument_ids=[], messages=[{"role": "user", "content": "hi"}])
+        resp = await analysis_api.ai_analysis(body, db=db, user=user)
+        stream = resp.body_iterator
+        assert "event: conversation" in await anext(stream)
+        assert "event: token" in await anext(stream)
+        assert closed == []
+        if how == "done":
+            assert "event: done" in await anext(stream)
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+        elif how == "error":
+            with pytest.raises(RuntimeError, match="blew up"):
+                await anext(stream)
+        else:
+            pending = asyncio.ensure_future(anext(stream))
+            await asyncio.sleep(0.01)
+            pending.cancel()                                   # the server cancels the send on disconnect
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await stream.aclose()
+    assert closed == [how]

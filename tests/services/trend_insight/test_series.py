@@ -55,3 +55,29 @@ def test_result_from_kline():
     assert bad.status == "error" and "open" in bad.detail
     ok = result_from_kline(_df(idx, [1, 2]))
     assert ok.status == "ok" and len(ok.bars.close) == 2
+
+
+# ------------------------------------------------------------- independent review (Gemini) phase 1
+def test_nat_timestamps_and_infinite_prices_are_missing_bars():
+    from app.services.trend_insight import Subject, compute, label, make_brief, resolve_profile
+
+    idx = pd.DatetimeIndex(["2024-01-01", pd.NaT, "2024-01-03", "2024-01-02", "2024-01-04"])
+    df = _df(idx, [1, 2, 3, 4, 5])
+    df.loc[df.index[2], "high"] = np.inf
+    df.loc[df.index[4], "low"] = -np.inf
+    bars = bars_from_kline(df)
+    assert list(bars.close.index.strftime("%m-%d")) == ["01-01", "01-02"]
+    assert bars.close.index.notna().all() and np.isfinite(bars.high.to_numpy()).all()
+    frame = compute(bars, resolve_profile("default"))
+    brief = make_brief(frame, label(frame), subject=Subject("X"))
+    assert brief.recent["date"][-1] == "2024-01-02"
+
+
+def test_string_inf_and_non_numeric_prices_are_dropped_not_errors():
+    idx = pd.bdate_range("2024-01-01", periods=3)
+    df = _df(idx, [1, 2, 3]).astype(object)
+    df.loc[idx[0], "close"] = "inf"
+    df.loc[idx[1], "open"] = "x"
+    assert list(bars_from_kline(df).close["x"]) == [3.0]
+    assert result_from_kline(_df(idx, [1, 2, 3]).assign(close="x")).status == "no_data"
+    assert result_from_kline(_df(pd.DatetimeIndex([pd.NaT, pd.NaT]), [1, 2])).status == "no_data"

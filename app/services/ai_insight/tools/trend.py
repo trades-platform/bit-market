@@ -24,6 +24,7 @@ from app.services.trend_insight import (
     Subject,
     TrendProfile,
     analyze_trends,
+    clean_label,
     profile_names,
     resolve_profile,
     result_from_kline,
@@ -38,7 +39,6 @@ _BUDGET: tuple[tuple[int, str, int], ...] = ((2, "full", 15), (5, "compact", 10)
 MAX_OUTPUT_CHARS = 8000
 #: Market codes: letters/digits (any script), ``.``, ``_``, ``-``, ``:``; at most 32 characters.
 _CODE = re.compile(r"[\w.\-:]{1,32}")
-_MAX_NAME = 40
 _MAX_ERROR = 200
 _ARGS = frozenset({"codes", "profile", "recent"})
 
@@ -96,12 +96,18 @@ def _codes(ctx: ToolContext, codes: Any) -> tuple[list[str], int]:
 
 
 def _count_codes(ctx: ToolContext, args: dict[str, Any]) -> int:
-    """Instruments the call reads: the same effective list as the executor (0 when the arguments
-    are invalid -- the executor then rejects them before any fetch)."""
+    """Instruments the call reads: the same effective list as the executor, after the executor's
+    whole argument check (0 when any argument is invalid -- the executor then rejects the call
+    before any fetch, so a bad call neither spends the code budget nor trips its cap)."""
+    if not isinstance(args, Mapping):
+        return 0
+    extra = {k: v for k, v in args.items() if k not in _ARGS}
     try:
-        return len(_codes(ctx, args.get("codes", _OMIT))[0])
+        wanted = _checked(ctx, args.get("codes", _OMIT), args.get("profile", _OMIT),
+                          args.get("recent", _OMIT), extra)[0]
     except ToolError:
         return 0
+    return len(wanted)
 
 
 def _profile(value: Any) -> TrendProfile:
@@ -133,7 +139,7 @@ def _render(
     results = {}
     for r in reports:
         item = r.to_jsonable(detail, rows)
-        item["name"] = _clip(item["name"], _MAX_NAME)
+        item["name"] = clean_label(item["name"])
         item["error"] = _clip(item["error"], _MAX_ERROR)
         results[r.subject.code] = item
     out: dict[str, Any] = {
@@ -163,7 +169,11 @@ async def _get_trend_brief(
         raise ToolError(_clip(str(exc), _MAX_ERROR_MSG)) from None
 
 
-async def _brief(ctx: ToolContext, codes: Any, profile: Any, recent: Any, extra: dict) -> dict[str, Any]:
+def _checked(
+    ctx: ToolContext, codes: Any, profile: Any, recent: Any, extra: Mapping[str, Any]
+) -> tuple[list[str], int, TrendProfile, int]:
+    """Every argument check of a call, shared by the executor and :func:`_count_codes`:
+    ``(effective codes, owned codes left out, profile, recent)``; raises :class:`ToolError`."""
     if extra:
         raise ToolError(f"unknown argument(s); allowed: {', '.join(sorted(_ARGS))}")
     wanted, omitted = _codes(ctx, codes)
@@ -171,7 +181,12 @@ async def _brief(ctx: ToolContext, codes: Any, profile: Any, recent: Any, extra:
     asked = _recent(recent)
     if prof.freq is None:
         raise ToolError("the profile has no bar period")
-    subjects = [Subject(c, ctx.owned.get(c, "")) for c in wanted]
+    return wanted, omitted, prof, asked
+
+
+async def _brief(ctx: ToolContext, codes: Any, profile: Any, recent: Any, extra: dict) -> dict[str, Any]:
+    wanted, omitted, prof, asked = _checked(ctx, codes, profile, recent, extra)
+    subjects = [Subject(c, clean_label(ctx.owned.get(c, ""))) for c in wanted]
     reports = await analyze_trends(subjects, CacheBarsSource(ctx.cache, prof.freq), prof)
 
     detail, rows = _budget(len(reports), asked)

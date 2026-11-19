@@ -122,13 +122,17 @@ def compute(bars: Bars, profile: TrendProfile) -> TrendFrame:
 
 
 def round_sig(x: float, sig: int = 3) -> float | None:
-    """``x`` to ``sig`` significant digits; NaN -> None; infinities pass through."""
+    """``x`` to ``sig`` significant digits; NaN -> None; infinities pass through, and a value that
+    rounds past the largest double (``1.796e308``) becomes the infinity of its sign."""
     if x is None or math.isnan(x):
         return None
     if math.isinf(x) or x == 0:
         return float(x) + 0.0
     digits = sig - 1 - math.floor(math.log10(abs(x)))
-    return round(float(x), digits) + 0.0
+    try:
+        return round(float(x), digits) + 0.0
+    except OverflowError:
+        return math.copysign(math.inf, x)
 
 
 def pct100(p: float) -> int | None:

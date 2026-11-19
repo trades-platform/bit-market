@@ -92,7 +92,8 @@ def _divergence(close: np.ndarray, short: np.ndarray, i: int, lookback: int) -> 
     if i < lookback:
         return "unknown"
     prev_c, prev_s = close[i - lookback:i], short[i - lookback:i]
-    if np.isnan(prev_c).any() or np.isnan(prev_s).any() or math.isnan(close[i]) or math.isnan(short[i]):
+    if not (np.isfinite(prev_c).all() and np.isfinite(prev_s).all()
+            and math.isfinite(close[i]) and math.isfinite(short[i])):
         return "unknown"
     bearish = close[i] >= prev_c.max() and short[i] < prev_s.max()
     bullish = close[i] <= prev_c.min() and short[i] > prev_s.min()

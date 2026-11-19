@@ -181,3 +181,12 @@ def test_prompt_snapshot_first_valid_and_nan_recovery():
         "- 强弱：unknown（未知）",
         "- 背离：unknown（未知，回看 20 根）",
     ]
+
+
+def test_divergence_is_unknown_on_non_finite_inputs():
+    from app.services.trend_insight.labels import _divergence
+
+    close = np.array([1.0, 2.0, 3.0, 4.0])
+    assert _divergence(close, np.array([1.0, 2.0, 1.0, 0.5]), 3, 3) == "bearish"
+    assert _divergence(close, np.array([1.0, np.inf, 1.0, 0.5]), 3, 3) == "unknown"
+    assert _divergence(close, np.array([1.0, 2.0, 1.0, -np.inf]), 3, 3) == "unknown"

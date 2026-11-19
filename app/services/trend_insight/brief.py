@@ -24,22 +24,28 @@ from app.services.trend_insight.labels import (
     STRENGTH_TEXT,
     Labels,
 )
-from app.services.trend_insight.ports import Subject
+from app.services.trend_insight.ports import Subject, clean_label
 from app.services.trend_insight.profile import TrendProfile
 
 Detail = Literal["full", "compact", "labels"]
 DETAILS: tuple[str, ...] = ("full", "compact", "labels")
 _CLOSE_SIG = 5
-# A sign is unary only after a non-identifier character: a CJK character counts as a boundary
-# (``为-0.4`` is negative) while ``slope20-60`` is a range. A leading point (``.5``) is a number.
+# A sign is unary only after a non-identifier character: a CJK character or a closing bracket
+# counts as a boundary (``为-0.4``, ``(slope20)-0.4`` are negative) while ``slope20-60`` is a range.
+# A leading point (``.5``) is a number. Dates are typed tokens matched whole against the brief's
+# dates (never split into two integers): ``2024-08-09`` / ``2024年8月9日``, ``2024-08`` / ``2024年8月``,
+# a zero-padded ``07-28`` and ``7月28日``. A zero-padded month-day shape followed by a window unit
+# (``05-20根``) is a range of two numbers; so is any other ``a-b`` (``20-60日``).
 _TOKEN = re.compile(
     r"""
     (?<!\d)(?P<y>\d{4})[-/.年](?P<m>\d{1,2})[-/.月](?P<d>\d{1,2})(?!\d)日?
         (?:[ T]?(?P<hh>\d{1,2}):(?P<mi>\d{2})(?!\d))?
     | (?<!\d)(?P<ym_y>\d{4})年(?P<ym_m>\d{1,2})月(?!\d)
+    | (?<![\d.\-/])(?P<ymh_y>\d{4})-(?P<ymh_m>0[1-9]|1[0-2])(?![\d.\-/:]|\s*[根天])
     | (?<!\d)(?P<md_m>\d{1,2})月(?P<md_d>\d{1,2})[日号]
+    | (?<![\d.\-/])(?P<mmdd_m>0[1-9]|1[0-2])-(?P<mmdd_d>0[1-9]|[12]\d|3[01])(?![\d.\-/:]|\s*[根天])
     | (?<![\d:])(?P<th>\d{1,2}):(?P<tm>\d{2})(?![\d:])
-    | (?P<num>(?P<sign>(?<![A-Za-z0-9_.%)\]])[-+]|负)?
+    | (?P<num>(?P<sign>(?<![A-Za-z0-9_.%])[-+]|负)?
         (?:(?P<int>\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.(?P<frac>\d+))?|(?<!\d)\.(?P<lead>\d+))
         (?:[eE](?P<exp>[-+]?\d+))?)
       (?P<pct>\s*%)?
@@ -53,10 +59,13 @@ MAX_NUMBER_EXPONENT = 400
 _POSITIONAL_MAX = 40
 _EXCERPT = 20
 # Chinese numerals (the prompt asks for Arabic digits). Unsupported where they spell a value:
-# ``百分之八十``, a decimal ``九点五``, ``…万/亿``, or an integer in a value context (a unit after it --
-# 元/块/倍/%/点/分 -- or a value word before it: 价/收盘/斜率/分位/值…). A window count
-# (``二十根``, ``二百五十日``) becomes an ordinary token checked against the brief. Single ``一``/``两``
-# are words (一致、一直、上一根、两者), never numbers; so is ``十分``.
+# ``百分之八十``, a decimal ``九点五``, any magnitude with ``万/亿`` (``三万``, ``百亿``, ``千万``), every
+# multi-character numeral (``三千``, ``二千八百``, ``三十五个``), a year spelt digit by digit (``二〇二九年``)
+# and a single numeral with a unit after it (元/块/倍/%/点/分; ``一``/``两`` only before 元/块/倍/% or a day
+# count 天/日/个交易日, ``第一天`` excepted) or a value word before it (价/收盘/斜率/分位/值…). The one
+# exception is a window count (``二十根``, ``二百五十日``): an ordinary token checked against the brief.
+# Otherwise single ``一``/``两`` are words (一致、一直、上一根、两者), so are ``十分``, ``二者``, a run led
+# by ``万``/``亿`` (``万一``) and the adverb ``千万`` before 留意/不要/别/注意/小心.
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
               "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000}
@@ -64,10 +73,19 @@ _CN_D = "".join(_CN_DIGITS)
 _CN_RUN = re.compile(rf"(?P<pct>百分之)?(?P<n>[{_CN_D}十百千万亿]+(?:点[{_CN_D}]+)?)")
 _CN_WINDOW = "根日天"
 _CN_UNIT_AFTER = "元块倍%点分"
+_CN_WORD_UNIT_AFTER = "元块倍%"
+_CN_WORD_DAYS = ("天", "日", "个交易日")
+_CN_YEAR_DIGITS = "〇零一二三四五六七八九"
+_QIANWAN_ADVERB = ("留意", "不要", "别", "注意", "小心")
 _CN_VALUE_BEFORE = re.compile(
     r"(?:价|收盘|开盘|最高|最低|斜率|分位|效率|RSRS|值|涨幅|跌幅|收益)"
     r"(?:为|是|约|在|报|达|处于|位于|仅|:)?\s*$"
 )
+# Every dash-like character (U+2010-2015, minus, small/full-width hyphen-minus) next to a digit or
+# point is "-"; a doubled em dash ``——`` is Chinese punctuation, not a sign.
+_DASHES = "\u2010-\u2015\u2212\ufe58\ufe63\uff0d"
+_DASH = re.compile(rf"[{_DASHES}](?=[\d.])|(?<=\d)[{_DASHES}]")
+_PUNCT_DASH = re.compile(r"[\u2014\u2015]{2,}")
 # A full-width comma is a thousands separator only inside a valid 3-digit grouping.
 _FW_GROUPS = re.compile(r"(?<![0-9０-９])[0-9０-９]{1,3}(?:，[0-9０-９]{3})+(?![0-9０-９])")
 
@@ -159,7 +177,8 @@ def scan_numbers(text: str) -> tuple[list[str], list[str]]:
     """``(tokens, unsupported)`` of ``text``; see :func:`extract_numbers`. ``unsupported`` holds
     short excerpts (<= 20 chars) of numbers that cannot be compared exactly."""
     grouped = _FW_GROUPS.sub(lambda m: m.group().replace("，", ","), text or "")
-    folded = unicodedata.normalize("NFKC", grouped.replace("\uff0c", "、")).replace("\u2212", "-")
+    folded = unicodedata.normalize("NFKC", grouped.replace("\uff0c", "、"))
+    folded = _DASH.sub("-", _PUNCT_DASH.sub("；", folded))
     out: list[str] = []
     bad: list[str] = []
     for m in _TOKEN.finditer(folded):
@@ -167,10 +186,12 @@ def scan_numbers(text: str) -> tuple[list[str], list[str]]:
             tok = f"{m['y']}-{int(m['m']):02d}-{int(m['d']):02d}"
             if m["hh"]:
                 tok += f" {int(m['hh']):02d}:{m['mi']}"
-        elif m["ym_y"]:
-            tok = f"{m['ym_y']}-{int(m['ym_m']):02d}"
+        elif m["ym_y"] or m["ymh_y"]:
+            tok = f"{m['ym_y'] or m['ymh_y']}-{int(m['ym_m'] or m['ymh_m']):02d}"
         elif m["md_m"]:
             tok = f"{int(m['md_m']):02d}-{int(m['md_d']):02d}"
+        elif m["mmdd_m"]:
+            tok = f"{m['mmdd_m']}-{m['mmdd_d']}"
         elif m["th"]:
             tok = f"{int(m['th']):02d}:{m['tm']}"
         else:
@@ -186,15 +207,23 @@ def scan_numbers(text: str) -> tuple[list[str], list[str]]:
                 tok += "%"
         out.append(tok)
     for m in _CN_RUN.finditer(folded):
-        n, after = m["n"], folded[m.end():m.end() + 1]
+        n, rest = m["n"], folded[m.end():]
+        after, before = rest[:1], folded[m.start() - 1:m.start()]
         value = _cn_int(n)
-        if m["pct"] or "点" in n or (n[0] in _CN_D + "十" and ("万" in n or "亿" in n)):
-            bad.append(excerpt(m.group()))
-        elif n in ("一", "两") or (n == "十" and after == "分") or value is None:
+        if n == "千万" and rest.startswith(_QIANWAN_ADVERB):
             continue
-        elif after and after in _CN_WINDOW and folded[m.start() - 1:m.start()] != "月":
+        if m["pct"] or "点" in n or (n[0] not in "万亿" and ("万" in n or "亿" in n)) or (
+                after == "年" and len(n) >= 2 and all(c in _CN_YEAR_DIGITS for c in n)):
+            bad.append(excerpt(m.group()))
+        elif n in ("一", "两"):
+            if (after and after in _CN_WORD_UNIT_AFTER) or (rest.startswith(_CN_WORD_DAYS) and before != "第"):
+                bad.append(excerpt(m.group() + after))
+        elif (n == "十" and after == "分") or (n == "二" and after == "者") or value is None:
+            continue
+        elif after and after in _CN_WINDOW and before != "月":
             out.append(str(value))
-        elif (after and after in _CN_UNIT_AFTER) or _CN_VALUE_BEFORE.search(folded[max(0, m.start() - 8):m.start()]):
+        elif len(n) >= 2 or (after and after in _CN_UNIT_AFTER) \
+                or _CN_VALUE_BEFORE.search(folded[max(0, m.start() - 8):m.start()]):
             bad.append(excerpt(m.group()))
     return out, bad
 
@@ -202,9 +231,10 @@ def scan_numbers(text: str) -> tuple[list[str], list[str]]:
 def extract_numbers(text: str) -> list[str]:
     """Canonical number tokens of ``text``, compared whole by the LLM whitelist.
 
-    Full-width forms are folded (NFKC; U+2212 is a minus). Dates and times stay one token (``2024-08-09``,
-    ``2024-08-09 10:30``, ``2024-08``, ``08-09``, ``10:30``); a number keeps its sign (also right
-    after a CJK character) and is keyed losslessly by ``(sign, digits, exponent)`` -- thousands
+    Full-width forms are folded (NFKC; any dash next to a digit is a minus). Dates and times stay one
+    typed token (``2024-08-09``, ``2024-08-09 10:30``, ``2024年8月`` / ``2024-08`` -> ``2024-08``, ``08-09``,
+    ``8月9日`` -> ``08-09``, ``10:30``); a number keeps its sign (also right after a CJK character or
+    a closing bracket) and is keyed losslessly by ``(sign, digits, exponent)`` -- thousands
     separators, a leading point and exponents included, so ``1,234.50`` and ``1.2345e3`` are both
     ``1234.5``, ``.5`` is ``0.5``, ``1e-2`` is ``0.01``, ``负0.4`` is ``-0.4``; a trailing ``%``
     is kept (``80%``). A full-width comma groups thousands only in a valid 3-digit grouping
@@ -223,6 +253,8 @@ def _date_parts(tok: str) -> list[str]:
 
 
 _DATE_TOKEN = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?")
+#: Fixed wording numbers the narrative may quote: 0 (the sign boundary) and 100 (the percentile scale).
+_FIXED_NUMBERS = ("0", "100")
 
 
 def _jsonable(v):
@@ -251,7 +283,7 @@ class TrendBrief:
     recent: Mapping[str, tuple]
     labels: Labels
     coverage: Mapping[str, str]
-    spec: TrendProfile = field(repr=False, compare=False, default=None)  # type: ignore[assignment]
+    spec: TrendProfile = field(repr=False, compare=False)
 
     # ---------------------------------------------------------------- JSON
     def _recent_columns(self, detail: Detail) -> list[str]:
@@ -277,18 +309,31 @@ class TrendBrief:
         return out
 
     # ---------------------------------------------------------------- prompt
+    def subject_labels(self) -> tuple[str, str]:
+        """``(name, code)`` as quoted in the prompt (cleaned; the name may be empty)."""
+        return clean_label(self.subject.name), clean_label(self.subject.code)
+
+    def _header(self) -> str:
+        name, code = clean_label(self.subject.name), clean_label(self.subject.code)
+        who = f"标的名称：「{name}」　代码：「{code}」" if name else f"标的代码：「{code}」"
+        return f"{who}　截至：{stamp(self.as_of)}　口径：{self.profile}"
+
+    def _explanation(self) -> str:
+        spec = self.spec
+        return (
+            "口径说明：窗口单位为根 K 线；斜率=加权对数回归斜率年化后乘 R²；效率=位移×路径效率；"
+            "RSRS=高低点回归斜率的 z 分数。数值只看正负，不设原值阈值。"
+            f"分位=当前值在自身最近 {spec.percentile_window} 根中的中位秩分位（0-100，"
+            f"样本少于 {spec.percentile_min_periods} 根时无分位），相对自身历史，单边市中会漂移；"
+            f"变化=与 {spec.change_lag} 根前之差；同号根数=截至当根连续同号的根数。"
+        )
+
     def to_prompt(self) -> str:
+        return "\n".join([self._header(), self._explanation(), *self._structured_lines()])
+
+    def _structured_lines(self) -> list[str]:
         spec, lab = self.spec, self.labels
-        name = f"{self.subject.name}（{self.subject.code}）" if self.subject.name else self.subject.code
         lines = [
-            f"标的：{name}　截至：{stamp(self.as_of)}　口径：{self.profile}",
-            (
-                "口径说明：窗口单位为根 K 线；斜率=加权对数回归斜率年化后乘 R²；效率=位移×路径效率；"
-                "RSRS=高低点回归斜率的 z 分数。数值只看正负，不设原值阈值。"
-                f"分位=当前值在自身最近 {spec.percentile_window} 根中的中位秩分位（0-100，"
-                f"样本少于 {spec.percentile_min_periods} 根时无分位），相对自身历史，单边市中会漂移；"
-                f"变化=与 {spec.change_lag} 根前之差；同号根数=截至当根连续同号的根数。"
-            ),
             "指标："
             + "；".join(f"{i.key}={i.display}（{i.scorer}，n={i.n}，"
                        f"{'短期' if i.role == 'short' else '长期' if i.role == 'long' else '佐证'}）"
@@ -318,12 +363,23 @@ class TrendBrief:
             for r in range(len(self.recent["date"])):
                 cells = [self.recent[c][r] if c == "date" else num_str(self.recent[c][r]) for c in cols]
                 lines.append("| " + " | ".join(cells) + " |")
-        return "\n".join(lines)
+        return lines
 
     def allowed_numbers(self) -> frozenset[str]:
-        """The LLM whitelist: every token the prompt renders (signed values, windows, whole dates),
-        the year / year-month / month-day / time of those dates, and ``<p>%`` for percentiles only."""
-        allowed = set(extract_numbers(self.to_prompt()))
+        """The LLM whitelist: every token of the prompt's structured lines (signed values, windows,
+        whole dates), the as-of date, the explanation's parameters, the year / year-month / month-day /
+        time of those dates, ``<p>%`` for percentiles only, and :data:`_FIXED_NUMBERS`.
+
+        The subject line is never scanned: a name like ``中证1000ETF`` or an injected ``99999`` never
+        whitelists its digits (only a headline that *opens* with the name or code may carry them, see
+        :func:`~.summarize.validate_llm_output`), nor is the explanation's fixed wording (``R²`` is no
+        ``2``)."""
+        spec = self.spec
+        allowed = set(extract_numbers("\n".join(self._structured_lines())))
+        allowed.add(stamp(self.as_of))
+        allowed.update(extract_numbers(
+            f"{spec.percentile_window} {spec.percentile_min_periods} {spec.change_lag}"))
+        allowed.update(_FIXED_NUMBERS)
         for tok in list(allowed):
             if _DATE_TOKEN.fullmatch(tok):
                 allowed.update(_date_parts(tok))

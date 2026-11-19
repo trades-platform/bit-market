@@ -63,6 +63,8 @@ from app.services.trend_insight import (
     TrendProfile,
     TrendReport,
     analyze_trend,
+    display_label,
+    one_line,
     profile_names,
     resolve_profile,
     result_from_kline,
@@ -268,7 +270,7 @@ async def _subject(
     )
     if type_ is not None:
         stmt = stmt.where(Instrument.type == type_.value)
-    rows = [(str(t), str(n or ""), _domain_of(str(t), code, m), m) for t, n, m in
+    rows = [(str(t), one_line(n), _domain_of(str(t), code, m), m) for t, n, m in
             (await db.execute(stmt.order_by(Instrument.id))).all()]
     if (stored := next((r for r in rows if r[3]), None)) is not None and (
         market is None or not any(r[2] == market for r in rows)
@@ -374,9 +376,10 @@ async def get_trend(
     if report.status == "error" and report.brief is None:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=report.error or "trend analysis failed")
     body = report.to_jsonable(detail, recent)
+    body["name"] = display_label(subject.name)
     identity, note = source.identity.get(code, ("unverified", "来源未标注品种身份"))
     body |= {"market": subject.market, "identity": identity, "identity_note": note}
     if body["brief"] is not None:
-        body["brief"]["subject"] = {"code": subject.code, "name": subject.name, "market": subject.market,
+        body["brief"]["subject"] = {"code": subject.code, "name": body["name"], "market": subject.market,
                                     "identity": identity, "identity_note": note}
     return body

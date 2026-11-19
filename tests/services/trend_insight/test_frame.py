@@ -130,3 +130,12 @@ def test_rolling_percentile_edges():
     assert pct[2] == pytest.approx((1 + 0.5 * 2) / 3)        # inf ranks highest, ties split
     pct, n = rolling_percentile([], 5, 1)
     assert pct.size == 0 and n.size == 0
+
+
+def test_round_sig_overflow_becomes_infinity():
+    import math
+
+    from app.services.trend_insight.frame import round_sig
+
+    assert round_sig(1.796e308) == math.inf and round_sig(-1.7976931348623157e308) == -math.inf
+    assert round_sig(1.794e308) == 1.79e308

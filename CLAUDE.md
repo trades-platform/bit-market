@@ -136,7 +136,19 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     `provider_id`, empty = the default preset) or `rules`. `notify=on_change`
     (default) reports only instruments whose `labels.direction_changed` (stateless,
     re-derived from the bars like boll's `new_touch`); `always` reports every one.
-    The LLM is spent only on reported instruments (concurrency 2). No usable
+    The LLM is spent only on reported instruments (concurrency 2). Instrument
+    names are operator-edited: the prompt gets `trend_insight.clean_label` (one
+    line, no 「」, ≤40 chars) quoted as 「」 identifier text; headlines, hits and
+    mail subjects show `display_label` (one line, punctuation kept, a name cut at
+    40 gains ` (code)` so two share classes never share a subject). Name/code
+    digits are never in the LLM number whitelist; the only exemption is the name
+    or code opening the headline (NFKC, digit boundary kept) — a body that repeats
+    them falls back to rules. Dates are typed tokens (YYYY-MM-DD, MM-DD, YYYY-MM,
+    X月Y日, YYYY年M月[D日]) matched whole against the brief's dates. This number
+    check is a **best-effort** guard: it catches structurally recognisable
+    numbers/dates/signs, not every invented value in free prose. An LLM reply
+    over the field caps (headline one `splitlines()` line ≤80, body ≤1200) falls
+    back to rules. No usable
     provider → every summary falls back to rules with a note; a failed fetch is a
     note, never a failed run. Nothing reported → null payload. Failures are noted
     in the payload when there is one; a silent run records its diagnostics in the

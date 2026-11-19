@@ -44,6 +44,8 @@ from app.services.trend_insight import (
     TrendBrief,
     TrendReport,
     analyze_trends,
+    display_label,
+    one_line,
     profile_names,
     resolve_profile,
     result_from_kline,
@@ -241,7 +243,7 @@ def _hit(report: TrendReport, member_type: str, freq: str) -> dict[str, Any]:
     hit: dict[str, Any] = {
         "code": report.subject.code,
         "type": member_type,
-        "name": report.subject.name,
+        "name": display_label(report.subject.name),
         "frequency": freq,
         "as_of": stamp(brief.as_of),
         "profile": brief.profile,
@@ -267,7 +269,7 @@ def _hit(report: TrendReport, member_type: str, freq: str) -> dict[str, Any]:
 
 
 def _failure_note(report: TrendReport) -> str:
-    who = f"{report.subject.code} {report.subject.name}".strip()
+    who = f"{report.subject.code} {display_label(report.subject.name)}".strip()
     if report.status == "no_data":
         return f"{who}：无行情数据" + (f"（{report.error}）" if report.error else "")
     return f"{who}：取数/计算失败（{_clip(report.error or 'unknown')}）"
@@ -290,7 +292,8 @@ def _payload(
         return {**flat, "notes": notes, "scanned": len(reports), "matched_count": 1}
     for r in reported:
         if r.summary is not None:
-            who = f"{r.subject.name}（{r.subject.code}）" if r.subject.name else r.subject.code
+            name = display_label(r.subject.name)
+            who = f"{name}（{r.subject.code}）" if name else r.subject.code
             notes.append(f"{who}：{r.summary.text}")
     return {"matched": hits, "scanned": len(reports), "matched_count": len(hits), "notes": notes}
 
@@ -391,7 +394,7 @@ async def trend_insight_brief(
     for m in members:
         if m.code not in types:
             types[m.code] = m.type
-            subjects.append(Subject(m.code, m.name, m.market))
+            subjects.append(Subject(m.code, one_line(m.name), m.market))
     if len(subjects) > MAX_INSTRUMENTS:
         raise ValueError(f"the universe holds {len(subjects)} instruments; at most {MAX_INSTRUMENTS}")
 

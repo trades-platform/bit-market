@@ -10,7 +10,15 @@ from app.services.trend_insight.app import FETCH_MARGIN, TrendReport, analyze_tr
 from app.services.trend_insight.brief import DETAILS, TrendBrief, extract_numbers, make_brief
 from app.services.trend_insight.frame import TrendFrame, compute, rolling_percentile
 from app.services.trend_insight.labels import Labels, label
-from app.services.trend_insight.ports import BarsSource, FetchResult, Subject, result_from_kline
+from app.services.trend_insight.ports import (
+    BarsSource,
+    FetchResult,
+    Subject,
+    clean_label,
+    display_label,
+    one_line,
+    result_from_kline,
+)
 from app.services.trend_insight.profile import (
     PROFILES,
     Indicator,
@@ -49,10 +57,13 @@ __all__ = [
     "analyze_trend",
     "analyze_trends",
     "bars_from_kline",
+    "clean_label",
     "compute",
+    "display_label",
     "extract_numbers",
     "label",
     "make_brief",
+    "one_line",
     "profile_names",
     "resolve_profile",
     "result_from_kline",

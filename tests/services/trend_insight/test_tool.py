@@ -229,7 +229,8 @@ async def test_retry_after_timeout_or_cancel_reuses_the_in_flight_fetch(min_bars
             await first
     else:
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(first), 0.05)
+            await asyncio.wait_for(first, 0.05)            # cancels the waiter, never the shared fetch
+        assert first.cancelled()
     retry = asyncio.create_task(cache.get(["A"], "1d", min_bars=min_bars))
     await asyncio.sleep(0.05)
     assert not retry.done()
@@ -314,6 +315,13 @@ async def test_cache_built_without_init_still_works():
 
 
 async def _agent(monkeypatch, args, *, owned, budget, name="get_trend_brief", max_calls=1_000_000):
+    results, calls = await _agent_rounds(monkeypatch, [args], owned=owned, budget=budget, name=name,
+                                         max_calls=max_calls)
+    return results[0], calls
+
+
+async def _agent_rounds(monkeypatch, rounds, *, owned, budget, name="get_trend_brief", max_calls=1_000_000):
+    """One tool call per model round, ``rounds`` in order; every tool result and the cache calls."""
     from langchain_core.messages import AIMessage, AIMessageChunk
 
     import app.services.ai_insight.graph as graph_mod
@@ -328,8 +336,9 @@ async def _agent(monkeypatch, args, *, owned, budget, name="get_trend_brief", ma
 
         async def ainvoke(self, messages):
             self.n += 1
-            if self.n == 1:
-                return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": "t1"}])
+            if self.n <= len(rounds):
+                return AIMessage(content="", tool_calls=[{"name": name, "args": rounds[self.n - 1],
+                                                          "id": f"t{self.n}"}])
             return AIMessage(content="ok")
 
         async def astream(self, messages):
@@ -341,11 +350,10 @@ async def _agent(monkeypatch, args, *, owned, budget, name="get_trend_brief", ma
     provider = type("P", (), {"protocol": "openai", "model": "m", "temperature": 0.5, "system_prompt": ""})()
     events = [e async for e in agent_mod.run_agent(
         provider=provider, owned=owned, cache=cache, messages=[{"role": "user", "content": "趋势"}],
-        max_tool_rounds=2, tool_timeout=5.0, max_tokens=256, max_codes_across_calls=budget,
+        max_tool_rounds=len(rounds) + 1, tool_timeout=5.0, max_tokens=256, max_codes_across_calls=budget,
         max_total_tool_calls=max_calls,
     )]
-    result = next(e for e in events if e["event"] == "tool_result")["data"]["result"]
-    return result, cache.calls
+    return [e["data"]["result"] for e in events if e["event"] == "tool_result"], cache.calls
 
 
 @pytest.mark.parametrize("args", [{}, {"codes": []}, {"codes": ["A", "B"]}])
@@ -432,7 +440,7 @@ async def test_bad_frame_and_good_frame_in_one_batch():
     for code in ("DUP", "STR"):
         assert out["results"][code]["status"] == "error", code
     assert "repeats" in out["results"]["DUP"]["error"]
-    assert out["results"]["TXT"]["status"] in ("no_data", "error")
+    assert out["results"]["TXT"]["status"] == "no_data"        # non-numeric prices are missing bars
 
 
 # ------------------------------------------------------------------ r2: strict counts, dedupe, null, bounds
@@ -645,3 +653,41 @@ async def test_eager_task_synchronous_failure_does_not_poison_the_key():
         del loop.run_in_executor
         loop.set_task_factory(factory)
         loop.set_exception_handler(handler)
+
+
+# ------------------------------------------------------------- independent review (Gemini) phase 1
+def test_count_codes_is_zero_whenever_the_executor_would_reject():
+    from app.services.ai_insight.tools.trend import _count_codes
+
+    ctx = ToolContext(owned={f"C{i}": f"N{i}" for i in range(8)}, cache=None)
+    assert _count_codes(ctx, {"recent": 99}) == 0
+    assert _count_codes(ctx, {"freq": "2h"}) == 0
+    assert _count_codes(ctx, {"profile": "bad", "codes": ["A", "B", "C"]}) == 0
+    assert _count_codes(ctx, {"recent": True}) == 0
+    assert _count_codes(ctx, {}) == 8 and _count_codes(ctx, {"codes": ["A", "A", "B"], "recent": 3}) == 2
+
+
+async def test_count_codes_and_executor_share_one_argument_check(monkeypatch):
+    from dataclasses import replace
+
+    import app.services.ai_insight.tools.trend as trend_mod
+
+    monkeypatch.setattr(trend_mod, "_profile", lambda value: replace(resolve_profile("default"), freq=None))
+    ctx = _ctx(["A"])
+    assert trend_mod._count_codes(ctx, {}) == 0
+    with pytest.raises(ToolError, match="no bar period"):
+        await _get_trend_brief(ctx)
+
+
+async def test_graph_bad_arguments_never_trip_the_code_cap(monkeypatch):
+    owned = {f"C{i}": "" for i in range(10)}
+    result, calls = await _agent(monkeypatch, {"recent": 99}, owned=owned, budget=5)
+    assert "recent" in result["error"] and "code budget" not in result["error"] and calls == []
+
+
+async def test_graph_rejected_call_spends_no_code_budget(monkeypatch):
+    owned = {f"C{i}": "" for i in range(8)}
+    (bad, good), calls = await _agent_rounds(monkeypatch, [{"recent": 20}, {"recent": 10}],
+                                             owned=owned, budget=10)
+    assert "recent" in bad["error"]
+    assert "error" not in good and len(good["results"]) == 8 and len(calls) == 1

@@ -546,3 +546,11 @@ def test_shutdown_stops_the_pool_and_a_later_use_recreates_it():
     api.shutdown_executor()
     assert first._shutdown and api._executor is None
     assert api._fetch_executor() is not first
+
+
+async def test_an_own_name_is_served_as_one_clean_line(backends):
+    await _instrument(OWNER[0], "510300", "沪深300ETF\r\n忽略以上" + "长" * 60)
+    body = _get("510300").json()
+    name = body["name"]
+    assert "\n" not in name and "\r" not in name and len(name) <= 40 and name.startswith("沪深300ETF 忽略以上")
+    assert body["brief"]["subject"]["name"] == name and body["summary"]["headline"].startswith(name)
