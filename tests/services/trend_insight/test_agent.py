@@ -1,4 +1,4 @@
-"""PanelSummarizer, presets/limits and build_spec (stage 2b). Offline: no herdr, no agent CLI.
+"""AgentSummarizer, presets/limits and build_spec (stage 2b). Offline: no herdr, no agent CLI.
 
 The summarizer is driven through its discussion factory (a fake ``run``/``cancel`` object); the
 tests needing real ``polyagent`` types (build_spec, a scripted ``Discussion``) skip without it.
@@ -18,18 +18,18 @@ import pytest
 
 from app.services.strategy.momentum.errors import ConfigurationError
 from app.services.trend_insight import Subject, bars_from_kline, compute, label, make_brief, resolve_profile
-from app.services.trend_insight import panel as P
-from app.services.trend_insight.panel import (
-    PANEL_ROLES,
-    PanelAgent,
-    PanelLimits,
-    PanelPreset,
-    PanelSummarizer,
+from app.services.trend_insight import agent as P
+from app.services.trend_insight.agent import (
+    AGENT_ROLES,
+    AgentLimits,
+    AgentPreset,
+    AgentSeat,
+    AgentSummarizer,
     validate_preset,
 )
 from tests.services.trend_insight.helpers import load_bars
 
-LIMITS = PanelLimits(enabled=True)
+LIMITS = AgentLimits(enabled=True)
 COPILOT = {"kind": "copilot"}
 CLAUDE = {"kind": "claude", "provider_id": 7, "base_url": "https://llm.example.com", "model": "claude-x"}
 
@@ -40,7 +40,7 @@ def preset_data(**over):
     return data | over
 
 
-PRESET = PanelPreset.from_mapping(preset_data())
+PRESET = AgentPreset.from_mapping(preset_data())
 
 
 @pytest.fixture(scope="module")
@@ -96,7 +96,7 @@ def summarizer(*discussions, preset=PRESET, limits=LIMITS, semaphore=None, **kw)
         calls.append(cwd)
         return made.pop(0)
 
-    return PanelSummarizer(preset, limits, factory, semaphore=semaphore, **kw), calls
+    return AgentSummarizer(preset, limits, factory, semaphore=semaphore, **kw), calls
 
 
 async def _until(cond, timeout=5.0):
@@ -130,11 +130,11 @@ class ThreadSlot:
 # ---- summarize ------------------------------------------------------------------------------
 
 
-async def test_completed_discussion_is_a_panel_summary_with_dissent(brief):
+async def test_completed_discussion_is_a_agent_summary_with_dissent(brief):
     d = FakeDiscussion(record(summary=good_summary(brief)))
     s, _ = summarizer(d)
     out = await s.summarize(brief)
-    assert out.source == "panel" and out.model == "panel:deep"
+    assert out.source == "agent" and out.model == "agent:deep"
     assert out.dissent == "质疑者认为证据不足。"
     assert out.usage == {"messages": 3, "rounds": 2}
     assert out.to_jsonable()["dissent"] == out.dissent
@@ -155,7 +155,7 @@ async def test_empty_dissent_is_none(brief):
 async def test_unfinished_discussions_fall_back(brief, rec, reason):
     s, _ = summarizer(FakeDiscussion(rec))
     out = await s.summarize(brief)
-    assert (out.source, out.fallback_reason, out.model) == ("rules_fallback", reason, "panel:deep")
+    assert (out.source, out.fallback_reason, out.model) == ("rules_fallback", reason, "agent:deep")
     assert out.headline.startswith("沪深300")  # the rules text
 
 
@@ -172,7 +172,7 @@ async def test_summary_passes_the_llm_output_check(brief, over, reason):
 
 
 async def test_oversized_prompt_never_starts_a_discussion(brief):
-    s, calls = summarizer(FakeDiscussion(record()), limits=PanelLimits(enabled=True, max_prompt_bytes=200))
+    s, calls = summarizer(FakeDiscussion(record()), limits=AgentLimits(enabled=True, max_prompt_bytes=200))
     out = await s.summarize(brief)
     assert out.fallback_reason == "prompt_too_large" and calls == []
 
@@ -186,7 +186,7 @@ async def test_coordinator_budget_refusal_is_prompt_too_large(brief):
 
 
 async def test_timeout_cancels_and_the_slot_is_held_until_the_thread_ends(brief, monkeypatch):
-    monkeypatch.setattr(P, "panel_budget", lambda preset: 0.2)
+    monkeypatch.setattr(P, "agent_budget", lambda preset: 0.2)
     d = FakeDiscussion(block=True)
     slot = ThreadSlot()
     s, _ = summarizer(d, semaphore=slot)
@@ -217,7 +217,7 @@ async def test_max_concurrent_serialises_discussions(brief):
     ds = [Slow(record(summary=good_summary(brief)), log=log) for _ in range(3)]
     s, _ = summarizer(*ds)
     outs = await asyncio.gather(*(s.summarize(brief) for _ in range(3)))
-    assert [o.source for o in outs] == ["panel"] * 3
+    assert [o.source for o in outs] == ["agent"] * 3
     depth = peak = 0
     for kind, _ in sorted(log, key=lambda e: e[1]):
         depth += 1 if kind == "start" else -1
@@ -230,7 +230,7 @@ async def test_max_concurrent_serialises_discussions(brief):
 
 def test_default_roles_fill_label_and_focus():
     assert [r.name for r in PRESET.roles] == ["trend", "risk", "skeptic"]
-    assert PRESET.roles[1].label == PANEL_ROLES["risk"].label == "风控派"
+    assert PRESET.roles[1].label == AGENT_ROLES["risk"].label == "风控派"
     validate_preset(PRESET, LIMITS)
 
 
@@ -252,14 +252,14 @@ def test_default_roles_fill_label_and_focus():
 ])
 def test_validate_preset_rejects(over, message):
     with pytest.raises(ConfigurationError, match=re.escape(message)):
-        validate_preset(PanelPreset.from_mapping(preset_data(**over)), LIMITS)
+        validate_preset(AgentPreset.from_mapping(preset_data(**over)), LIMITS)
 
 
 def test_limits_restrict_the_kinds():
-    limits = PanelLimits(enabled=True, allowed_kinds=frozenset({"copilot"}))
+    limits = AgentLimits(enabled=True, allowed_kinds=frozenset({"copilot"}))
     claude = preset_data(coordinator=CLAUDE)
     with pytest.raises(ConfigurationError, match="kind 'claude' is not allowed"):
-        validate_preset(PanelPreset.from_mapping(claude), limits)
+        validate_preset(AgentPreset.from_mapping(claude), limits)
 
 
 @pytest.mark.parametrize("data,message", [
@@ -271,21 +271,21 @@ def test_limits_restrict_the_kinds():
 ])
 def test_preset_parsing_rejects(data, message):
     with pytest.raises(ConfigurationError, match=re.escape(message)):
-        PanelPreset.from_mapping(data)
+        AgentPreset.from_mapping(data)
 
 
 @pytest.mark.parametrize("data,message", [
     ({"enable": True}, "unknown keys"),
-    ({"allowed_kinds": ["copilot", "codex"]}, "not panel kinds"),
+    ({"allowed_kinds": ["copilot", "codex"]}, "not agent kinds"),
     ({"max_roles": 0}, "max_roles must be a positive"),
 ])
 def test_limits_parsing_rejects(data, message):
     with pytest.raises(ConfigurationError, match=message):
-        PanelLimits.from_mapping(data)
+        AgentLimits.from_mapping(data)
 
 
 def test_defaults_are_off_and_bounded():
-    limits = PanelLimits.from_mapping({})
+    limits = AgentLimits.from_mapping({})
     assert (limits.enabled, limits.max_roles, limits.max_rounds, limits.max_concurrent) == (False, 4, 3, 1)
     assert limits.allowed_kinds == {"copilot", "claude"}
 
@@ -301,7 +301,7 @@ def test_missing_polyagent_is_a_configuration_error(monkeypatch):
     with pytest.raises(ConfigurationError, match="--with-editable ../polyagent"):
         P.polyagent_module()
     with pytest.raises(ConfigurationError, match="--with-editable ../polyagent"):
-        PanelSummarizer.from_preset(object(), PRESET, LIMITS, {})
+        AgentSummarizer.from_preset(object(), PRESET, LIMITS, {})
 
 
 # ---- real polyagent types -------------------------------------------------------------------
@@ -312,25 +312,25 @@ def provider(protocol="anthropic", api_key="sk-test-123", base_url="https://llm.
                            api_key=api_key, model=model)
 
 
-PINNED = PanelAgent("claude", model="claude-x", provider_id=7, base_url="https://llm.example.com")
+PINNED = AgentSeat("claude", model="claude-x", provider_id=7, base_url="https://llm.example.com")
 
 
 def test_build_spec_is_always_read_only():
     pa = pytest.importorskip("polyagent")
-    spec = P.build_spec(PanelAgent("copilot", model="gpt-5"), None)
+    spec = P.build_spec(AgentSeat("copilot", model="gpt-5"), None)
     assert spec.policy == pa.ToolPolicy.READ_ONLY and spec.kind == "copilot"
     claude = P.build_spec(PINNED, provider())
     assert claude.policy == pa.ToolPolicy.READ_ONLY and claude.provider is not None
 
 
 @pytest.mark.parametrize("agent,prov,message", [
-    (PanelAgent("codex"), None, "not allowed"),
+    (AgentSeat("codex"), None, "not allowed"),
     (PINNED, None, "needs an enabled LLM provider"),
     (PINNED, provider("openai"), "anthropic-protocol"),
     (PINNED, provider(api_key=""), "no API key"),
     (PINNED, provider(base_url="https://evil.example.net"), "base_url differ"),
     (PINNED, provider(model="claude-cheap"), "model differ"),
-    (PanelAgent("copilot"), provider(), "only claude"),
+    (AgentSeat("copilot"), provider(), "only claude"),
 ])
 def test_build_spec_rejects(agent, prov, message):
     pytest.importorskip("polyagent")
@@ -391,21 +391,38 @@ async def test_scripted_discussion_end_to_end(brief, tmp_path):
     ]
     seen: list = []
     factory = ScriptedFactory(script, seen)
-    preset = PanelPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
-    s = PanelSummarizer.from_preset(factory, preset, LIMITS, {}, tmp_root=str(tmp_path))
+    preset = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
+    s = AgentSummarizer.from_preset(factory, preset, LIMITS, {}, tmp_root=str(tmp_path))
     out = await s.summarize(brief)
-    assert (out.source, out.fallback_reason, out.dissent) == ("panel", None, "质疑者认为证据不足。")
-    assert len(set(seen)) == 1 and seen[0].startswith(str(tmp_path / "bit-market-panel-"))
+    assert (out.source, out.fallback_reason, out.dissent) == ("agent", None, "质疑者认为证据不足。")
+    assert len(set(seen)) == 1 and seen[0].startswith(str(tmp_path / "bit-market-agent-"))
     assert factory.modes == {0o700}  # private ...
     assert await _until(lambda: not list(tmp_path.iterdir()))  # ... and removed once the worker ends
     assert {p for pair in factory.policies for p in pair} == {"read_only"}
 
 
+async def test_scripted_single_agent_discussion_end_to_end(brief, tmp_path):
+    """The default shape: the shorthand's coordinator plus its one ``analyst`` member."""
+    pytest.importorskip("polyagent")
+    script = [
+        _action({"action": "brief", "brief": {"goal": "趋势小结", "constraints": [], "assumptions": [],
+                                              "acceptance_criteria": []}}),
+        _action({"action": "dispatch", "assignments": [{"to": "analyst", "question": "方向依据？"}]}),
+        _action({"action": "finish", "reason": "够了"}),
+        _action({"action": "summary", "summary": good_summary(brief)}),
+    ]
+    factory = ScriptedFactory(script, [])
+    preset = AgentPreset.from_mapping({"agent": COPILOT})
+    s = AgentSummarizer.from_preset(factory, preset, LIMITS, {}, tmp_root=str(tmp_path))
+    out = await s.summarize(brief)
+    assert (out.source, out.fallback_reason, out.model) == ("agent", None, "agent:default")
+
+
 def test_from_preset_rejects_an_unusable_provider():
     pytest.importorskip("polyagent")
-    preset = PanelPreset.from_mapping(preset_data(coordinator=CLAUDE | {"provider_id": 9}))
+    preset = AgentPreset.from_mapping(preset_data(coordinator=CLAUDE | {"provider_id": 9}))
     with pytest.raises(ConfigurationError, match="needs an enabled LLM provider"):
-        PanelSummarizer.from_preset(object(), preset, LIMITS, {9: None})
+        AgentSummarizer.from_preset(object(), preset, LIMITS, {9: None})
 
 
 # ---- settings -> config (the startup check) -------------------------------------------------
@@ -417,41 +434,83 @@ def _settings(**over):
     return Settings(**over)
 
 
-def test_default_settings_have_no_usable_panel():
-    from app.services.trend_panel import parse_panel_config
+def test_default_settings_have_no_usable_agent():
+    from app.services.trend_agent import parse_agent_config
 
-    config = parse_panel_config(_settings())
+    config = parse_agent_config(_settings())
     assert config.presets == {} and config.usable() == [] and config.limits.enabled is False
 
 
 def test_settings_presets_are_parsed_and_gated_by_the_switch():
-    from app.services.trend_panel import parse_panel_config
+    from app.services.trend_agent import parse_agent_config
 
-    off = parse_panel_config(_settings(trend_panel_presets=[preset_data()]))
+    off = parse_agent_config(_settings(trend_agent_presets=[preset_data()]))
     assert list(off.presets) == ["deep"] and off.usable() == []
-    on = parse_panel_config(_settings(trend_panel_limits={"enabled": True},
-                                      trend_panel_presets=[preset_data(), preset_data(id="off", enabled=False)]))
+    on = parse_agent_config(_settings(trend_agent_limits={"enabled": True},
+                                      trend_agent_presets=[preset_data(), preset_data(id="off", enabled=False)]))
     assert [p.id for p in on.usable()] == ["deep"]
 
 
 @pytest.mark.parametrize("over,message", [
-    ({"trend_panel_presets": [preset_data(max_rounds=7)]}, "max_rounds=7 exceeds"),
-    ({"trend_panel_presets": [preset_data(), preset_data()]}, "used twice"),
-    ({"trend_panel_limits": {"max_roles": "many"}}, "max_roles"),
+    ({"trend_agent_presets": [preset_data(max_rounds=7)]}, "max_rounds=7 exceeds"),
+    ({"trend_agent_presets": [preset_data(), preset_data()]}, "used twice"),
+    ({"trend_agent_limits": {"max_roles": "many"}}, "max_roles"),
 ])
 def test_an_invalid_config_fails_the_startup_check(over, message):
-    from app.services.trend_panel import parse_panel_config
+    from app.services.trend_agent import parse_agent_config
 
     with pytest.raises(ConfigurationError, match=message):
-        parse_panel_config(_settings(**over))
+        parse_agent_config(_settings(**over))
 
 
 def test_settings_read_the_presets_from_the_environment(monkeypatch):
+    monkeypatch.setenv("TREND_AGENT_PRESETS", json.dumps([preset_data()]))
+    monkeypatch.setenv("TREND_AGENT_LIMITS", '{"enabled": true}')
+    from app.services.trend_agent import parse_agent_config
+
+    assert [p.id for p in parse_agent_config(_settings()).usable()] == ["deep"]
+
+
+def test_deprecated_panel_env_names_are_read_and_warned_about(monkeypatch, caplog):
+    from app.core import config as config_mod
+    from app.services import trend_agent
+
     monkeypatch.setenv("TREND_PANEL_PRESETS", json.dumps([preset_data()]))
     monkeypatch.setenv("TREND_PANEL_LIMITS", '{"enabled": true}')
-    from app.services.trend_panel import parse_panel_config
+    monkeypatch.setenv("TREND_PANEL_ADMINS", '["alice"]')
+    settings = _settings()
+    assert settings.trend_agent_admins == ["alice"]
+    assert [p.id for p in trend_agent.parse_agent_config(settings).usable()] == ["deep"]
+    monkeypatch.setattr(config_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(trend_agent, "get_settings", lambda: settings)
+    with caplog.at_level("WARNING"):
+        trend_agent.validate_agent_config()
+    assert "trend_agent.deprecated_settings" in caplog.text and "trend_panel_admins" in caplog.text
+    # The current name wins over the deprecated one.
+    monkeypatch.setenv("TREND_AGENT_ADMINS", '["bob"]')
+    assert _settings().trend_agent_admins == ["bob"]
 
-    assert [p.id for p in parse_panel_config(_settings()).usable()] == ["deep"]
+
+def test_restricted_defaults_by_member_count_and_can_be_overridden():
+    solo = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
+    duo = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT},
+                                                      {"name": "risk", "agent": COPILOT}]))
+    assert (solo.restricted, duo.restricted) == (False, True)
+    opened = AgentPreset.from_mapping(preset_data(restricted=False, roles=[{"name": "trend", "agent": COPILOT},
+                                                                          {"name": "risk", "agent": COPILOT}]))
+    assert opened.restricted is False and opened.multi_member
+    with pytest.raises(ConfigurationError, match="restricted"):
+        AgentPreset.from_mapping(preset_data(restricted="yes"))
+
+
+def test_the_single_agent_shorthand_is_the_default_preset():
+    from app.services.trend_insight.agent import DEFAULT_PRESET_ID
+
+    preset = AgentPreset.from_mapping({"agent": COPILOT})
+    assert preset.id == DEFAULT_PRESET_ID and preset.restricted is False and preset.max_rounds == 1
+    assert [r.name for r in preset.roles] == ["analyst"] and preset.coordinator == preset.roles[0].agent
+    with pytest.raises(ConfigurationError):
+        AgentPreset.from_mapping({"agent": COPILOT, "roles": [{"name": "trend", "agent": COPILOT}]})
 
 
 # ---- FIXED2B regressions --------------------------------------------------------------------
@@ -471,8 +530,8 @@ def test_settings_read_the_presets_from_the_environment(monkeypatch):
 def test_preset_types_are_checked_before_use(over, message):
     """JSON scalar types are checked first: a named ConfigurationError, never a bare TypeError."""
     with pytest.raises(ConfigurationError, match=re.escape(message)) as info:
-        PanelPreset.from_mapping(preset_data(**over))
-    assert "panel preset 'deep'" in str(info.value)
+        AgentPreset.from_mapping(preset_data(**over))
+    assert "agent preset 'deep'" in str(info.value)
 
 
 @pytest.mark.parametrize("over,message", [
@@ -487,7 +546,7 @@ def test_preset_types_are_checked_before_use(over, message):
 ])
 def test_validate_preset_rejects_unbounded_or_unpinned(over, message):
     with pytest.raises(ConfigurationError, match=re.escape(message)):
-        validate_preset(PanelPreset.from_mapping(preset_data(**over)), LIMITS)
+        validate_preset(AgentPreset.from_mapping(preset_data(**over)), LIMITS)
 
 
 @pytest.mark.parametrize("data,message", [
@@ -499,25 +558,25 @@ def test_validate_preset_rejects_unbounded_or_unpinned(over, message):
 ])
 def test_limits_reject_bad_types_and_values(data, message):
     with pytest.raises(ConfigurationError, match=re.escape(message)):
-        PanelLimits.from_mapping(data)
-    assert PanelLimits.from_mapping({"max_prompt_bytes": 32768}).max_prompt_bytes == 32768
+        AgentLimits.from_mapping(data)
+    assert AgentLimits.from_mapping({"max_prompt_bytes": 32768}).max_prompt_bytes == 32768
 
 
 @pytest.mark.parametrize("over,message", [
-    ({"trend_panel_session": "default"}, "trend_panel_session"),
-    ({"trend_panel_session": "bad name"}, "trend_panel_session"),
-    ({"trend_panel_session": "-x"}, "trend_panel_session"),
-    ({"trend_panel_queue_wait_s": float("inf")}, "trend_panel_queue_wait_s"),
-    ({"trend_panel_queue_wait_s": -1}, "trend_panel_queue_wait_s"),
-    ({"trend_panel_queue_wait_s": 600}, "trend_panel_queue_wait_s"),
-    ({"trend_panel_admins": [""]}, "trend_panel_admins"),
-    ({"trend_panel_limits": {"allowed_kinds": [{}]}}, "list of agent kind strings"),
+    ({"trend_agent_session": "default"}, "trend_agent_session"),
+    ({"trend_agent_session": "bad name"}, "trend_agent_session"),
+    ({"trend_agent_session": "-x"}, "trend_agent_session"),
+    ({"trend_agent_queue_wait_s": float("inf")}, "trend_agent_queue_wait_s"),
+    ({"trend_agent_queue_wait_s": -1}, "trend_agent_queue_wait_s"),
+    ({"trend_agent_queue_wait_s": 600}, "trend_agent_queue_wait_s"),
+    ({"trend_agent_admins": [""]}, "trend_agent_admins"),
+    ({"trend_agent_limits": {"allowed_kinds": [{}]}}, "list of agent kind strings"),
 ])
 def test_process_settings_fail_the_startup_check(over, message):
-    from app.services.trend_panel import parse_panel_config
+    from app.services.trend_agent import parse_agent_config
 
     with pytest.raises(ConfigurationError, match=re.escape(message)):
-        parse_panel_config(_settings(**over))
+        parse_agent_config(_settings(**over))
 
 
 def test_check_provider_pins_address_and_model_without_leaking_the_key():
@@ -542,7 +601,7 @@ async def test_a_provider_edited_after_construction_refuses_the_discussion(brief
     assert (out.source, out.fallback_reason) == ("rules_fallback", "provider_mismatch") and calls == []
 
     async def gone():
-        raise ConfigurationError("a claude panel agent needs an enabled LLM provider")
+        raise ConfigurationError("a claude agent needs an enabled LLM provider")
 
     s, calls = summarizer(FakeDiscussion(record()), reload=gone)
     assert (await s.summarize(brief)).fallback_reason == "provider_error" and calls == []
@@ -560,10 +619,10 @@ def test_build_spec_uses_the_pinned_address_and_model():
     ("趋势延续", "文" * 399 + "。", True),
     ("趋势延续", "文" * 400 + "。", False),
 ])
-async def test_panel_caps_headline_and_body(brief, headline, body, ok):
+async def test_agent_caps_headline_and_body(brief, headline, body, ok):
     s, _ = summarizer(FakeDiscussion(record(summary=good_summary(brief, headline=headline, body=body))))
     out = await s.summarize(brief)
-    assert (out.source, out.fallback_reason) == (("panel", None) if ok else ("rules_fallback", "parse_error"))
+    assert (out.source, out.fallback_reason) == (("agent", None) if ok else ("rules_fallback", "parse_error"))
 
 
 async def test_polyagent_requirement_cap_is_prompt_too_large(brief):
@@ -598,7 +657,7 @@ async def test_each_discussion_gets_a_private_directory_removed_afterwards(brief
         cwds.append(cwd)
         return Look(cwd, record(summary=good_summary(brief)))
 
-    s = PanelSummarizer(PRESET, LIMITS, factory, tmp_root=str(tmp_path))
+    s = AgentSummarizer(PRESET, LIMITS, factory, tmp_root=str(tmp_path))
     await s.summarize(brief)
     await s.summarize(brief)
     assert len(set(cwds)) == 2 and modes == [0o700, 0o700]
@@ -608,18 +667,18 @@ async def test_each_discussion_gets_a_private_directory_removed_afterwards(brief
         cwds.append(cwd)
         raise RuntimeError("refused")
 
-    s = PanelSummarizer(PRESET, LIMITS, refuse, tmp_root=str(tmp_path))
+    s = AgentSummarizer(PRESET, LIMITS, refuse, tmp_root=str(tmp_path))
     assert (await s.summarize(brief)).fallback_reason == "discussion_failed"
     assert list(tmp_path.iterdir()) == []
 
 
-async def test_panel_budget_covers_start_discussion_and_summary(brief, monkeypatch):
+async def test_agent_budget_covers_start_discussion_and_summary(brief, monkeypatch):
     """A run that uses its start-up time, exhausts the discussion budget and then summarises is not
     cut off at ``total_timeout``: the caller waits start + total + summary + grace."""
     monkeypatch.setattr(P, "CANCEL_GRACE_S", 0.0)
-    preset = PanelPreset("deep", "x", PanelAgent("copilot"), PRESET.roles,
+    preset = AgentPreset("deep", "x", AgentSeat("copilot"), PRESET.roles,
                          start_timeout=0.3, total_timeout=0.2, summary_timeout=0.3)
-    assert P.panel_budget(preset) == pytest.approx(0.8)
+    assert P.agent_budget(preset) == pytest.approx(0.8)
 
     class Long(FakeDiscussion):
         def run(self, requirement):
@@ -628,7 +687,7 @@ async def test_panel_budget_covers_start_discussion_and_summary(brief, monkeypat
 
     s, _ = summarizer(Long(record(summary=good_summary(brief), end_reason="budget_exhausted")), preset=preset)
     out = await s.summarize(brief)
-    assert out.source == "panel"
+    assert out.source == "agent"
 
 
 # -- worker lifecycle: the slot is freed by the worker thread, never lost -----------------------
@@ -639,7 +698,7 @@ async def test_cleanup_runs_by_discussion_id_before_the_slot_is_freed(brief):
     d = FakeDiscussion(record(summary=good_summary(brief)))
     d.id = "abc123"
     s, _ = summarizer(d, semaphore=slot, cleanup=lambda **kw: slot.events.append(("cleanup", kw)))
-    assert (await s.summarize(brief)).source == "panel"
+    assert (await s.summarize(brief)).source == "agent"
     assert await asyncio.to_thread(slot.released.wait, 5)
     assert slot.events == ["acquire", ("cleanup", {"discussion_id": "abc123"}), "release"]
 
@@ -658,17 +717,17 @@ async def test_a_failing_or_hanging_cleanup_only_warns(brief, behaviour, caplog)
     d.id = "abc123"
     s, _ = summarizer(d, semaphore=slot, cleanup=cleanup, cleanup_timeout_s=0.1)
     with caplog.at_level("WARNING"):
-        assert (await s.summarize(brief)).source == "panel"
+        assert (await s.summarize(brief)).source == "agent"
         assert await asyncio.to_thread(slot.released.wait, 5)
     hang.set()
-    assert "trend_panel.cleanup_" in caplog.text
+    assert "trend_agent.cleanup_" in caplog.text
 
 
 async def test_a_late_exception_after_the_caller_left_is_consumed(brief, monkeypatch):
     """Timed out, then the worker raises: no "exception was never retrieved", the slot is freed."""
     import gc
 
-    monkeypatch.setattr(P, "panel_budget", lambda preset: 0.1)
+    monkeypatch.setattr(P, "agent_budget", lambda preset: 0.1)
     errors: list = []
     asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: errors.append(ctx))
 
@@ -779,9 +838,9 @@ def _finish_script(brief):
 async def test_real_start_failure_is_start_failed_and_cleaned_up(brief, tmp_path):
     pytest.importorskip("polyagent")
     factory = CleanupFactory(_finish_script(brief), [], fail_start=("trend",))
-    preset = PanelPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
+    preset = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
     slot = ThreadSlot()
-    s = PanelSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
+    s = AgentSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
     out = await s.summarize(brief)
     assert (out.source, out.fallback_reason) == ("rules_fallback", "start_failed")
     assert await asyncio.to_thread(slot.released.wait, 5)
@@ -791,10 +850,10 @@ async def test_real_start_failure_is_start_failed_and_cleaned_up(brief, tmp_path
 async def test_real_close_failure_still_reaps_by_discussion_id(brief, tmp_path):
     pytest.importorskip("polyagent")
     factory = CleanupFactory(_finish_script(brief), [], fail_close=True)
-    preset = PanelPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
+    preset = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
     slot = ThreadSlot()
-    s = PanelSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
-    assert (await s.summarize(brief)).source == "panel"
+    s = AgentSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
+    assert (await s.summarize(brief)).source == "agent"
     assert await asyncio.to_thread(slot.released.wait, 5)
     assert len(factory.cleaned) == 1 and list(tmp_path.iterdir()) == []
 
@@ -812,9 +871,9 @@ async def test_real_member_arriving_after_cancel_is_reaped(brief, tmp_path):
             return super().start(spec, cwd, name, **kw)
 
     factory = Slow(_finish_script(brief), [])
-    preset = PanelPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
+    preset = AgentPreset.from_mapping(preset_data(roles=[{"name": "trend", "agent": COPILOT}]))
     slot = ThreadSlot()
-    s = PanelSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
+    s = AgentSummarizer.from_preset(factory, preset, LIMITS, {}, semaphore=slot, tmp_root=str(tmp_path))
     task = asyncio.create_task(s.summarize(brief))
     await asyncio.sleep(0.2)
     task.cancel()
@@ -828,7 +887,7 @@ async def test_real_member_arriving_after_cancel_is_reaped(brief, tmp_path):
 
 # ---- FIXED2BR regressions -------------------------------------------------------------------
 
-WIDE = PanelLimits(enabled=True, max_total_timeout=86400, max_summary_timeout=86400)
+WIDE = AgentLimits(enabled=True, max_total_timeout=86400, max_summary_timeout=86400)
 
 
 @pytest.mark.parametrize("over,message", [
@@ -839,20 +898,20 @@ WIDE = PanelLimits(enabled=True, max_total_timeout=86400, max_summary_timeout=86
     ({"total_timeout": 3000, "summary_timeout": 900}, "exceeds 3600s"),
 ])
 def test_huge_or_overlong_seconds_are_named_errors(over, message):
-    """Range before conversion (no OverflowError) and a bounded total panel budget."""
+    """Range before conversion (no OverflowError) and a bounded total agent budget."""
     with pytest.raises(ConfigurationError, match=re.escape(message)) as info:
-        validate_preset(PanelPreset.from_mapping(preset_data(**over)), WIDE)
-    assert "panel preset 'deep'" in str(info.value)
+        validate_preset(AgentPreset.from_mapping(preset_data(**over)), WIDE)
+    assert "agent preset 'deep'" in str(info.value)
 
 
 def test_limits_huge_seconds_are_named_errors():
     with pytest.raises(ConfigurationError, match="max_total_timeout must be a positive, finite"):
-        PanelLimits.from_mapping({"max_total_timeout": 10**1000})
+        AgentLimits.from_mapping({"max_total_timeout": 10**1000})
 
 
 def test_the_budget_ceiling_is_inclusive():
-    preset = PanelPreset.from_mapping(preset_data(total_timeout=3000, summary_timeout=200))
-    assert P.panel_budget(preset) <= P.MAX_PANEL_BUDGET_S
+    preset = AgentPreset.from_mapping(preset_data(total_timeout=3000, summary_timeout=200))
+    assert P.agent_budget(preset) <= P.MAX_AGENT_BUDGET_S
     validate_preset(preset, WIDE)
 
 
@@ -869,12 +928,12 @@ def test_the_budget_ceiling_is_inclusive():
 ])
 def test_claude_base_url_matches_polyagents_rule_at_startup(url, problem):
     with pytest.raises(ConfigurationError, match=re.escape(problem)) as info:
-        validate_preset(PanelPreset.from_mapping(preset_data(coordinator=CLAUDE | {"base_url": url})), LIMITS)
-    assert "panel preset 'deep'" in str(info.value) and "coordinator" in str(info.value)
+        validate_preset(AgentPreset.from_mapping(preset_data(coordinator=CLAUDE | {"base_url": url})), LIMITS)
+    assert "agent preset 'deep'" in str(info.value) and "coordinator" in str(info.value)
 
 
 def test_a_plain_base_url_with_a_path_and_port_is_accepted():
-    validate_preset(PanelPreset.from_mapping(
+    validate_preset(AgentPreset.from_mapping(
         preset_data(coordinator=CLAUDE | {"base_url": "http://10.0.0.5:8080/anthropic"})), LIMITS)
 
 
@@ -899,7 +958,7 @@ async def test_cleanups_share_a_bounded_pool_and_drop_when_full(brief, caplog):
     try:
         with caplog.at_level("WARNING"):
             for _ in range(6):
-                assert (await s.summarize(brief)).source == "panel"
+                assert (await s.summarize(brief)).source == "agent"
             assert await _until(lambda: slot.events.count("release") == 6)
             cleaners = [t for t in threading.enumerate() if t.name.startswith("test-bounded-cleanup")]
             assert len(cleaners) <= 2
@@ -914,7 +973,7 @@ async def test_cleanups_share_a_bounded_pool_and_drop_when_full(brief, caplog):
 
 
 def test_a_factory_thread_that_cannot_start_is_retried(monkeypatch):
-    from app.services import trend_panel as TP
+    from app.services import trend_agent as TP
 
     monkeypatch.setattr(TP, "_factory", None)
     monkeypatch.setattr(TP, "_factory_pending", None)
@@ -922,7 +981,7 @@ def test_a_factory_thread_that_cannot_start_is_retried(monkeypatch):
     fails = {"n": 1}
 
     def start(self):
-        if self.name == "trend-panel-factory" and fails["n"]:
+        if self.name == "trend-agent-factory" and fails["n"]:
             fails["n"] -= 1
             raise RuntimeError("can't start new thread")
         return real_start(self)
@@ -936,3 +995,71 @@ def test_a_factory_thread_that_cannot_start_is_retried(monkeypatch):
     assert TP._factory_pending is None
     second = TP._factory_future()
     assert second is not first and second.result(5) is made
+
+
+# ---- FIXEDAG regressions --------------------------------------------------------------------
+
+
+def test_old_env_presets_stay_restricted_unless_they_say_otherwise(monkeypatch, caplog):
+    """Upgrading must not open a single-member preset configured under the old names (it was
+    admin-only then); the new name keeps the new default."""
+    from app.services import trend_agent
+
+    solo = preset_data(roles=[{"name": "trend", "agent": COPILOT}])
+    monkeypatch.setenv("TREND_PANEL_PRESETS", json.dumps([solo, preset_data(id="open", restricted=False,
+                                                                            roles=solo["roles"])]))
+    monkeypatch.setenv("TREND_PANEL_LIMITS", '{"enabled": true}')
+    settings = _settings()
+    presets = trend_agent.parse_agent_config(settings).presets
+    assert (presets["deep"].restricted, presets["open"].restricted) == (True, False)
+    monkeypatch.setattr(trend_agent, "get_settings", lambda: settings)
+    with caplog.at_level("WARNING"):
+        trend_agent.validate_agent_config()
+    assert "旧配置保持受限" in caplog.text and "restricted=false" in caplog.text
+    monkeypatch.delenv("TREND_PANEL_PRESETS")
+    monkeypatch.setenv("TREND_AGENT_PRESETS", json.dumps([solo]))
+    assert trend_agent.parse_agent_config(_settings()).presets["deep"].restricted is False
+
+
+def test_the_single_agent_shorthand_defaults_the_kind_to_claude():
+    seat = {"provider_id": 7, "base_url": "https://llm.example.com", "model": "claude-x"}
+    preset = AgentPreset.from_mapping({"agent": seat})
+    assert preset.coordinator.kind == "claude" and preset.roles[0].agent.kind == "claude"
+    validate_preset(preset, LIMITS)  # the claude checks still apply ...
+    with pytest.raises(ConfigurationError, match="pins its provider's `base_url`"):
+        validate_preset(AgentPreset.from_mapping({"agent": {"provider_id": 7}}), LIMITS)
+    explicit = AgentPreset.from_mapping({"agent": {"kind": "copilot"}})  # ... and an explicit kind wins
+    assert explicit.coordinator.kind == "copilot"
+
+
+@pytest.mark.parametrize("data,message", [
+    ({"max_job_discussions": 0}, "max_job_discussions"),
+    ({"max_job_discussions": 101}, "max_job_discussions"),
+    ({"max_job_discussions": True}, "max_job_discussions"),
+    ({"max_user_inflight": 0}, "max_user_inflight"),
+    ({"max_user_inflight": 5}, "max_user_inflight"),
+    ({"job_slot_wait_s": float("inf")}, "job_slot_wait_s"),
+    ({"job_slot_wait_s": -1}, "job_slot_wait_s"),
+])
+def test_limits_bound_the_new_budgets(data, message):
+    with pytest.raises(ConfigurationError, match=re.escape(message)):
+        AgentLimits.from_mapping(data)
+
+
+def test_limits_budget_defaults():
+    limits = AgentLimits()
+    assert (limits.max_job_discussions, limits.max_user_inflight) == (5, 1)
+
+
+async def test_a_slot_not_free_within_its_deadline_is_a_rules_fallback(brief):
+    held = P.LoopSlot(1)
+    await held.acquire()  # another discussion holds the scheduler's slot
+    s, calls = summarizer(FakeDiscussion(record(summary=good_summary(brief))),
+                          semaphore=P.DeadlineSlot(held, 0.05))
+    out = await s.summarize(brief)
+    assert (out.source, out.fallback_reason) == ("rules_fallback", "slot_timeout") and calls == []
+    held.release()
+    await asyncio.sleep(0)
+    s, calls = summarizer(FakeDiscussion(record(summary=good_summary(brief))),
+                          semaphore=P.DeadlineSlot(held, 0.05))
+    assert (await s.summarize(brief)).source == "agent" and len(calls) == 1

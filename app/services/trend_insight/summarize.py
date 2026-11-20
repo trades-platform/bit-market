@@ -22,11 +22,12 @@ from app.services.trend_insight.ports import display_label
 if TYPE_CHECKING:
     from app.crud.llm_provider import ResolvedProvider
 
-SummarySource = Literal["rules", "llm", "panel", "rules_fallback"]
+SummarySource = Literal["rules", "llm", "agent", "rules_fallback"]
 FallbackReason = Literal[
     "parse_error", "stance_mismatch", "unknown_number", "unsupported_number", "provider_error", "timeout",
-    # panel only (panel.py)
+    # agent only (agent.py); agent_unavailable: the default agent path could not be used at all
     "prompt_too_large", "discussion_failed", "cancelled", "start_failed", "provider_mismatch",
+    "slot_timeout", "agent_unavailable",
 ]
 
 
@@ -39,9 +40,11 @@ class Summary:
     fallback_reason: str | None = None
     usage: Mapping[str, int] | None = None
     dissent: str | None = None
+    #: Why the fallback happened, in words (only ``agent_unavailable`` sets it).
+    fallback_detail: str | None = None
 
     def to_jsonable(self) -> dict:
-        return {
+        out = {
             "headline": self.headline,
             "text": self.text,
             "source": self.source,
@@ -49,6 +52,9 @@ class Summary:
             "fallback_reason": self.fallback_reason,
             "dissent": self.dissent,
         }
+        if self.fallback_detail is not None:
+            out["fallback_detail"] = self.fallback_detail
+        return out
 
 
 class Summarizer(Protocol):

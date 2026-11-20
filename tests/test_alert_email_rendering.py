@@ -359,3 +359,9 @@ def test_without_headline_output_is_unchanged(extra):
     subject, plain, html_body = render_alert(base, BOLL_FIELDS)
     assert subject == "ETF科技分组布林轨触碰 · 命中 2/15"
     assert plain.startswith("512980 标的0") and "<body><table" in html_body
+
+
+def test_a_legacy_panel_summary_source_keeps_the_agent_label():
+    from app.services.scheduler.channels.render import _format
+
+    assert _format("summary_source", "panel") == _format("summary_source", "agent") == "agent 讨论"

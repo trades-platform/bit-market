@@ -53,7 +53,7 @@ _ENUM_LABELS: dict[str, dict[str, str]] = {
     "prev_trend": _TREND_LABELS,
     "trend_strength": {"strong": "偏强", "normal": "中性", "weak": "偏弱", "unknown": "未知"},
     "trend_divergence": {"bearish": "顶背离", "bullish": "底背离", "none": "无", "unknown": "未知"},
-    "summary_source": {"llm": "LLM", "rules": "规则", "rules_fallback": "规则(LLM回退)", "panel": "多智能体"},
+    "summary_source": {"llm": "LLM", "rules": "规则", "rules_fallback": "规则(回退)", "agent": "agent 讨论", "panel": "agent 讨论"},
 }
 
 #: Payload keys shown by the row's own columns (code/name) or by the header, so

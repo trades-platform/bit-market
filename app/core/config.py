@@ -3,6 +3,7 @@ import sys
 from functools import lru_cache
 from typing import Any
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Placeholder defaults for secrets that MUST be overridden in production.
@@ -25,6 +26,10 @@ _PRODUCTION_REQUIRED: tuple[tuple[str, str, str, str], ...] = (
         "Symmetric secret used to encrypt stored provider API keys at rest.",
     ),
 )
+
+
+#: ``trend_agent_<suffix>`` settings that still accept their old ``trend_panel_<suffix>`` name.
+AGENT_SETTING_SUFFIXES = ("limits", "presets", "session", "admins", "queue_wait_s")
 
 
 class Settings(BaseSettings):
@@ -144,20 +149,49 @@ class Settings(BaseSettings):
     trend_insight_max_concurrent_llm: int = 2
     trend_insight_max_queue: int = 8
     trend_insight_queue_wait_s: float = 5.0
-    # Panel summaries (multi-agent discussion, needs polyagent outside the project deps;
-    # see CLAUDE.md "Panel"). Raw JSON here, parsed and validated at startup by
-    # app/services/trend_panel.py into trend_insight.panel.PanelLimits/PanelPreset
+    # Agent summaries (the default trend-summary path: a coordinator-led polyagent
+    # discussion, one member or several; needs polyagent outside the project deps,
+    # see CLAUDE.md "Trend agent"). Raw JSON here, parsed and validated at startup by
+    # app/services/trend_agent.py into trend_insight.agent.AgentLimits/AgentPreset
     # (unknown keys and out-of-limit presets are startup errors). Off by default:
-    # `{"enabled": true}` in TREND_PANEL_LIMITS turns it on; no preset ships.
-    trend_panel_limits: dict[str, Any] = {}
-    trend_panel_presets: list[dict[str, Any]] = []
-    # herdr session every panel agent runs in (one PolyAgent per process).
-    trend_panel_session: str = "bit-market-panel"
-    # Usernames allowed to request a panel over REST (there is no admin role;
-    # empty = nobody). The scheduled job is configured by any write user.
-    trend_panel_admins: list[str] = []
-    # How long a REST panel request may queue for the single panel slot.
-    trend_panel_queue_wait_s: float = 5.0
+    # `{"enabled": true}` in TREND_AGENT_LIMITS turns it on; no preset ships, so
+    # without one every summary is the rules template.
+    trend_agent_limits: dict[str, Any] = {}
+    trend_agent_presets: list[dict[str, Any]] = []
+    # herdr session every agent runs in (one PolyAgent per process).
+    trend_agent_session: str = "bit-market-agent"
+    # Usernames allowed to use a *restricted* preset (multi-member by default)
+    # over REST and in scheduled jobs (there is no admin role; empty = nobody).
+    # Unrestricted presets (single-member by default) need a write credential only.
+    trend_agent_admins: list[str] = []
+    # How long a REST agent request may queue for the agent slot.
+    trend_agent_queue_wait_s: float = 5.0
+    # Deprecated names of the five settings above (TREND_PANEL_*), read when the
+    # new name is unset; startup logs a deprecation warning when any is given.
+    trend_panel_limits: dict[str, Any] | None = None
+    trend_panel_presets: list[dict[str, Any]] | None = None
+    trend_panel_session: str | None = None
+    trend_panel_admins: list[str] | None = None
+    trend_panel_queue_wait_s: float | None = None
+
+    @model_validator(mode="after")
+    def _agent_setting_aliases(self) -> "Settings":
+        """An old ``trend_panel_*`` value fills its ``trend_agent_*`` setting when that is unset.
+
+        Every panel preset needed a panel admin, so a preset read from the old name keeps that ACL
+        (``restricted: true``) unless it says otherwise; opening a single-member preset to every
+        writer takes the new name and ``"restricted": false``."""
+        for suffix in AGENT_SETTING_SUFFIXES:
+            old = getattr(self, f"trend_panel_{suffix}")
+            if old is not None and f"trend_agent_{suffix}" not in self.model_fields_set:
+                if suffix == "presets":
+                    old = [{"restricted": True, **p} if isinstance(p, dict) else p for p in old]
+                setattr(self, f"trend_agent_{suffix}", old)
+        return self
+
+    def deprecated_agent_settings(self) -> list[str]:
+        """The deprecated ``trend_panel_*`` settings that were given (startup warns about them)."""
+        return [f"trend_panel_{s}" for s in AGENT_SETTING_SUFFIXES if getattr(self, f"trend_panel_{s}") is not None]
     # Scheduler scan jobs (ma_proximity_scan, trend_streak_scan) parallelism for
     # the per-instrument indicator compute. Same trade-off as screening: the
     # compute is GIL-bound, so a process pool is the only way to use the cores.

@@ -1,13 +1,15 @@
-"""Panel summary: a coordinator-led discussion of read-only agents (``polyagent``) over one brief.
+"""Agent summary: a coordinator-led discussion of read-only agents (``polyagent``) over one brief.
 
-The panel is an optional, operator-configured deep analysis. A request only names a preset id; the
+The default summary path once an operator configures a preset (else the rules template). One
+mechanism for one agent or several: a single agent is a preset with one member (the coordinator plus
+that member); more members is only a different preset. A request only names a preset id; the
 agents (kind, model, provider) come from the preset, always run ``read_only`` in a dedicated empty
 working directory, and their summary passes the same check as a single LLM reply
 (:func:`~app.services.trend_insight.summarize.validate_llm_output`: stance equals the rule
 direction, numbers only from the brief). Any failure is the rules summary with a recorded reason.
 
 ``polyagent`` is not a project dependency (run with ``uv run --with-editable ../polyagent ...``): it
-is imported lazily, here only, and a missing install is a :class:`ConfigurationError` when a panel is built.
+is imported lazily, here only, and a missing install is a :class:`ConfigurationError` when an agent is built.
 
 Host premises (``read_only`` is the agents' tool policy, not OS isolation):
 
@@ -52,8 +54,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: Agent kinds a panel may run; both have a verified session-log adapter (coordinator-capable).
-PANEL_KINDS = frozenset({"copilot", "claude"})
+#: Agent kinds an agent may run; both have a verified session-log adapter (coordinator-capable).
+AGENT_KINDS = frozenset({"copilot", "claude"})
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,22}")  # polyagent's Participant name rule
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]=,+-]{0,99}")
@@ -66,16 +68,19 @@ CLEANUP_TIMEOUT_S = 30.0
 CLEANUP_WORKERS = 2
 CLEANUP_BACKLOG = 8
 #: Any seconds field is at most this (checked before any float conversion), and so is the
-#: whole panel budget (start + total + summary + grace).
+#: whole agent budget (start + total + summary + grace).
 MAX_SECONDS = 86400
-MAX_PANEL_BUDGET_S = 3600.0
+#: Ceilings for the per-run discussion budget and the per-user REST in-flight cap.
+MAX_JOB_DISCUSSIONS = 100
+MAX_USER_INFLIGHT = 4
+MAX_AGENT_BUDGET_S = 3600.0
 #: Slack over the preset's ``total_timeout`` before the caller stops waiting and cancels: polyagent
 #: ends a run past its budget by itself (with a record); this only bounds a wedged run.
 CANCEL_GRACE_S = 30.0
 
 
 @dataclass(frozen=True)
-class PanelAgent:
+class AgentSeat:
     """Which agent CLI plays a seat.
 
     A claude seat names an ``llm_providers`` row (``provider_id``, the source of its API key) and
@@ -91,29 +96,39 @@ class PanelAgent:
 
 
 @dataclass(frozen=True)
-class PanelRole:
+class AgentRole:
     name: str
     label: str
     focus: str
-    agent: PanelAgent | None = None
+    agent: AgentSeat | None = None
 
 
 #: The default roles (seats without an agent; a preset assigns one to each role it uses).
-PANEL_ROLES: Mapping[str, PanelRole] = {
+AGENT_ROLES: Mapping[str, AgentRole] = {
     r.name: r for r in (
-        PanelRole("trend", "趋势派", "顺着确定性方向标签解读：哪些指标支撑当前方向，短期与长期是否同向，"
+        AgentRole("trend", "趋势派", "顺着确定性方向标签解读：哪些指标支撑当前方向，短期与长期是否同向，"
                   "分位处于什么位置。"),
-        PanelRole("risk", "风控派", "关注反向风险：背离、强弱偏弱、分位极端、方向刚刚改变等需要警惕的信号，"
+        AgentRole("risk", "风控派", "关注反向风险：背离、强弱偏弱、分位极端、方向刚刚改变等需要警惕的信号，"
                   "以及当前结论在什么条件下会失效。"),
-        PanelRole("skeptic", "质疑者", "质疑前两方的推理：指出证据不足、指标彼此矛盾或被过度解读之处；"
+        AgentRole("skeptic", "质疑者", "质疑前两方的推理：指出证据不足、指标彼此矛盾或被过度解读之处；"
                   "只依据简报中的数字，不引入外部信息。"),
+        AgentRole("analyst", "分析员", "独自完成完整解读：哪些指标支撑当前方向、短期与长期是否同向、分位位置；"
+                  "同时指出背离、强弱偏弱、分位极端或方向刚改变等反向风险，并质疑证据不足或被过度解读之处。"),
     )
+}
+
+#: The preset a request (or job) without an explicit one uses first; see :func:`single_agent_preset`.
+DEFAULT_PRESET_ID = "default"
+#: Single-agent shorthand defaults: one short round, tighter budgets than a multi-member discussion.
+SINGLE_AGENT_DEFAULTS: Mapping[str, Any] = {
+    "label": "默认 agent", "max_rounds": 1, "turn_timeout": 120.0, "total_timeout": 300.0,
+    "summary_timeout": 120.0, "start_timeout": 60.0,
 }
 
 
 @dataclass(frozen=True)
-class PanelLimits:
-    """Operator ceilings every preset must fit (Settings ``trend_panel_limits``)."""
+class AgentLimits:
+    """Operator ceilings every preset must fit (Settings ``trend_agent_limits``)."""
 
     enabled: bool = False
     max_roles: int = 4
@@ -124,53 +139,70 @@ class PanelLimits:
     max_start_timeout: float = 120.0
     max_concurrent: int = 1
     max_prompt_bytes: int = 12_000
-    allowed_kinds: frozenset[str] = PANEL_KINDS
+    #: Discussions one scheduled-job run may start; the rest of its notified instruments get rules.
+    max_job_discussions: int = 5
+    #: How long a scheduled discussion waits for the scheduler's agent slot before using rules.
+    job_slot_wait_s: float = 900.0
+    #: Agent requests one REST user may have in flight (queued or running) at once.
+    max_user_inflight: int = 1
+    allowed_kinds: frozenset[str] = AGENT_KINDS
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> PanelLimits:
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> AgentLimits:
         data = dict(data or {})
-        _no_unknown("trend_panel_limits", data, {f for f in cls.__dataclass_fields__})
+        _no_unknown("trend_agent_limits", data, {f for f in cls.__dataclass_fields__})
         if "allowed_kinds" in data:
             kinds = data["allowed_kinds"]
             if (isinstance(kinds, str) or not isinstance(kinds, Sequence | set | frozenset)
                     or not all(isinstance(k, str) for k in kinds)):
-                raise ConfigurationError("trend_panel_limits.allowed_kinds must be a list of agent kind strings")
+                raise ConfigurationError("trend_agent_limits.allowed_kinds must be a list of agent kind strings")
             data["allowed_kinds"] = frozenset(kinds)
         limits = cls(**data)
         problems = _limit_problems(limits)
         if problems:
-            raise ConfigurationError("invalid trend_panel_limits: " + "; ".join(problems))
+            raise ConfigurationError("invalid trend_agent_limits: " + "; ".join(problems))
         return limits
 
 
 @dataclass(frozen=True)
-class PanelPreset:
-    """A named panel (Settings ``trend_panel_presets``); requests reference it by ``id`` only."""
+class AgentPreset:
+    """A named agent (Settings ``trend_agent_presets``); requests reference it by ``id`` only."""
 
     id: str
     label: str
-    coordinator: PanelAgent
-    roles: tuple[PanelRole, ...]
+    coordinator: AgentSeat
+    roles: tuple[AgentRole, ...]
     enabled: bool = True
     max_rounds: int = 2
     turn_timeout: float = 180.0
     total_timeout: float = 600.0
     summary_timeout: float = 180.0
     start_timeout: float = 60.0
+    #: Restricted presets are for ``trend_agent_admins`` only; unset = restricted iff ≥ 2 members.
+    restricted: bool | None = None
     provider_ids: tuple[int, ...] = field(init=False, default=())
 
     def __post_init__(self) -> None:
         agents = [self.coordinator, *(r.agent for r in self.roles if r.agent is not None)]
         ids = tuple(dict.fromkeys(a.provider_id for a in agents if a.provider_id is not None))
         object.__setattr__(self, "provider_ids", ids)
+        if self.restricted is None:
+            object.__setattr__(self, "restricted", len(self.roles) >= 2)
+
+    @property
+    def multi_member(self) -> bool:
+        return len(self.roles) >= 2
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> PanelPreset:
+    def from_mapping(cls, data: Mapping[str, Any]) -> AgentPreset:
         """Parse one preset. Unknown keys are errors; a role may name a default role
-        (:data:`PANEL_ROLES`) and omit its label/focus."""
+        (:data:`AGENT_ROLES`) and omit its label/focus. ``{"agent": {...}}`` instead of
+        ``coordinator``/``roles`` is the single-agent shorthand (:func:`single_agent_preset`)."""
         if not isinstance(data, Mapping):
-            raise ConfigurationError(f"a panel preset must be an object (got {type(data).__name__})")
-        where = f"panel preset {data.get('id')!r}"
+            raise ConfigurationError(f"an agent preset must be an object (got {type(data).__name__})")
+        if "agent" in data:
+            return single_agent_preset(data)
+        where = f"agent preset {data.get('id')!r}"
         _no_unknown(where, data, {f for f in cls.__dataclass_fields__ if f != "provider_ids"})
         for key in ("id", "label", "coordinator", "roles"):
             if key not in data:
@@ -178,6 +210,7 @@ class PanelPreset:
         for key in ("id", "label"):
             _typed(where, data, key, str)
         _typed(where, data, "enabled", bool)
+        _typed(where, data, "restricted", bool, optional=True)
         _typed(where, data, "max_rounds", int)
         for key in ("turn_timeout", "total_timeout", "summary_timeout", "start_timeout"):
             _typed(where, data, key, (int, float))
@@ -191,13 +224,29 @@ class PanelPreset:
             raise ConfigurationError(f"{where}: {exc}") from None
 
 
+def single_agent_preset(data: Mapping[str, Any]) -> AgentPreset:
+    """``{"id"?, "agent": {...}, ...}``: one seat plays both the coordinator and the single
+    ``analyst`` member. ``id`` defaults to :data:`DEFAULT_PRESET_ID`; label, rounds and timeouts
+    default to :data:`SINGLE_AGENT_DEFAULTS`; any other preset key may still be given."""
+    where = f"agent preset {data.get('id', DEFAULT_PRESET_ID)!r}"
+    if "coordinator" in data or "roles" in data:
+        raise ConfigurationError(f"{where}: give either `agent` or `coordinator` + `roles`, not both")
+    seat = data["agent"]
+    if isinstance(seat, Mapping) and "kind" not in seat:
+        seat = {**seat, "kind": "claude"}  # the default agent kind
+    rest = {k: v for k, v in data.items() if k != "agent"}
+    full = {"id": DEFAULT_PRESET_ID, **SINGLE_AGENT_DEFAULTS, **rest,
+            "coordinator": seat, "roles": [{"name": "analyst", "agent": seat}]}
+    return AgentPreset.from_mapping(full)
+
+
 def _no_unknown(where: str, data: Mapping[str, Any], known: set[str]) -> None:
     extra = sorted(set(data) - known)
     if extra:
         raise ConfigurationError(f"{where}: unknown keys {extra}")
 
 
-def _agent(where: str, data: Any) -> PanelAgent:
+def _agent(where: str, data: Any) -> AgentSeat:
     if not isinstance(data, Mapping):
         raise ConfigurationError(f"{where}: an agent must be an object with `kind`")
     _no_unknown(f"{where} agent", data, {"kind", "model", "provider_id", "base_url"})
@@ -207,7 +256,7 @@ def _agent(where: str, data: Any) -> PanelAgent:
     _typed(f"{where} agent", data, "model", str, optional=True)
     _typed(f"{where} agent", data, "base_url", str, optional=True)
     _typed(f"{where} agent", data, "provider_id", int, optional=True)
-    return PanelAgent(**data)
+    return AgentSeat(**data)
 
 
 def _typed(where: str, data: Mapping[str, Any], key: str, kind: Any, *, optional: bool = False) -> None:
@@ -220,42 +269,48 @@ def _typed(where: str, data: Mapping[str, Any], key: str, kind: Any, *, optional
         raise ConfigurationError(f"{where}: `{key}` must be a {what} (got {type(value).__name__})")
 
 
-def _role(where: str, data: Any) -> PanelRole:
+def _role(where: str, data: Any) -> AgentRole:
     if not isinstance(data, Mapping):
         raise ConfigurationError(f"{where}: a role must be an object with `name` and `agent`")
     _no_unknown(f"{where} role", data, {"name", "label", "focus", "agent"})
     for key in ("name", "label", "focus"):
         _typed(f"{where} role", data, key, str)
     name = data.get("name")
-    base = PANEL_ROLES.get(name) if isinstance(name, str) else None
+    base = AGENT_ROLES.get(name) if isinstance(name, str) else None
     label = data.get("label", base.label if base else None)
     focus = data.get("focus", base.focus if base else None)
     if label is None or focus is None:
         raise ConfigurationError(f"{where}: role {name!r} is not a default role; give its `label` and `focus`")
     if "agent" not in data:
         raise ConfigurationError(f"{where}: role {name!r} needs an `agent`")
-    return PanelRole(name=name, label=label, focus=focus, agent=_agent(where, data["agent"]))
+    return AgentRole(name=name, label=label, focus=focus, agent=_agent(where, data["agent"]))
 
 
-def _limit_problems(limits: PanelLimits) -> list[str]:
+def _limit_problems(limits: AgentLimits) -> list[str]:
     out = []
     if not isinstance(limits.enabled, bool):
         out.append("enabled must be a bool")
-    for name in ("max_roles", "max_rounds", "max_concurrent", "max_prompt_bytes"):
+    for name in ("max_roles", "max_rounds", "max_concurrent", "max_prompt_bytes",
+                 "max_job_discussions", "max_user_inflight"):
         value = getattr(limits, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             out.append(f"{name} must be a positive integer")
+    for name, cap in (("max_job_discussions", MAX_JOB_DISCUSSIONS), ("max_user_inflight", MAX_USER_INFLIGHT)):
+        value = getattr(limits, name)
+        if isinstance(value, int) and not isinstance(value, bool) and value > cap:
+            out.append(f"{name} must be at most {cap}")
     if isinstance(limits.max_prompt_bytes, int) and limits.max_prompt_bytes > POLYAGENT_MAX_REQUIREMENT_BYTES:
         out.append(f"max_prompt_bytes must be at most {POLYAGENT_MAX_REQUIREMENT_BYTES} (polyagent's requirement cap)")
-    for name in ("max_turn_timeout", "max_total_timeout", "max_summary_timeout", "max_start_timeout"):
+    for name in ("max_turn_timeout", "max_total_timeout", "max_summary_timeout", "max_start_timeout",
+                 "job_slot_wait_s"):
         if not _seconds(getattr(limits, name)):
             out.append(f"{name} must be a positive, finite number of seconds (at most {MAX_SECONDS})")
     if not isinstance(limits.allowed_kinds, frozenset) or not all(isinstance(k, str) for k in limits.allowed_kinds):
         out.append("allowed_kinds must be a list of agent kind strings")
         return out
-    bad = sorted(str(k) for k in limits.allowed_kinds if k not in PANEL_KINDS)
+    bad = sorted(str(k) for k in limits.allowed_kinds if k not in AGENT_KINDS)
     if bad:
-        out.append(f"allowed_kinds {bad} are not panel kinds ({'/'.join(sorted(PANEL_KINDS))})")
+        out.append(f"allowed_kinds {bad} are not agent kinds ({'/'.join(sorted(AGENT_KINDS))})")
     return out
 
 
@@ -298,10 +353,10 @@ def _text_problem(text: Any, what: str, max_bytes: int) -> str | None:
     return None
 
 
-def _agent_problems(agent: PanelAgent, where: str, limits: PanelLimits) -> list[str]:
+def _agent_problems(agent: AgentSeat, where: str, limits: AgentLimits) -> list[str]:
     out = []
-    if agent.kind not in PANEL_KINDS or agent.kind not in limits.allowed_kinds:
-        allowed = "/".join(sorted(PANEL_KINDS & limits.allowed_kinds)) or "none"
+    if agent.kind not in AGENT_KINDS or agent.kind not in limits.allowed_kinds:
+        allowed = "/".join(sorted(AGENT_KINDS & limits.allowed_kinds)) or "none"
         out.append(f"{where}: kind {agent.kind!r} is not allowed ({allowed})")
     if agent.model is not None and not (isinstance(agent.model, str) and _MODEL.fullmatch(agent.model)):
         out.append(f"{where}: invalid model name {agent.model!r}")
@@ -321,7 +376,7 @@ def _agent_problems(agent: PanelAgent, where: str, limits: PanelLimits) -> list[
     return out
 
 
-def validate_preset(preset: PanelPreset, limits: PanelLimits) -> None:
+def validate_preset(preset: AgentPreset, limits: AgentLimits) -> None:
     """Raise :class:`ConfigurationError` listing every way ``preset`` breaks the rules or ``limits``."""
     out: list[str] = []
     if not isinstance(preset.id, str) or not _ID.fullmatch(preset.id):
@@ -330,9 +385,11 @@ def validate_preset(preset: PanelPreset, limits: PanelLimits) -> None:
         out.append(p)
     if not isinstance(preset.enabled, bool):
         out.append("enabled must be a bool")
+    if not isinstance(preset.restricted, bool):
+        out.append("restricted must be a bool")
     out += _agent_problems(preset.coordinator, "coordinator", limits)
     if not preset.roles:
-        out.append("a panel needs at least one role")
+        out.append("an agent needs at least one role")
     if len(preset.roles) > limits.max_roles:
         out.append(f"{len(preset.roles)} roles exceed max_roles={limits.max_roles}")
     names: set[str] = set()
@@ -366,11 +423,11 @@ def validate_preset(preset: PanelPreset, limits: PanelLimits) -> None:
         out.append("start_timeout must be in (3, 300] seconds")
     elif start > limits.max_start_timeout:
         out.append(f"start_timeout={start:g}s exceeds the limit {limits.max_start_timeout:g}s")
-    if not out and not panel_budget(preset) <= MAX_PANEL_BUDGET_S:
+    if not out and not agent_budget(preset) <= MAX_AGENT_BUDGET_S:
         out.append(f"start_timeout + total_timeout + summary_timeout + {CANCEL_GRACE_S:g}s grace = "
-                   f"{panel_budget(preset):g}s exceeds {MAX_PANEL_BUDGET_S:g}s")
+                   f"{agent_budget(preset):g}s exceeds {MAX_AGENT_BUDGET_S:g}s")
     if out:
-        raise ConfigurationError(f"invalid panel preset {preset.id!r}: " + "; ".join(out))
+        raise ConfigurationError(f"invalid agent preset {preset.id!r}: " + "; ".join(out))
 
 
 # ---- polyagent (lazy) ---------------------------------------------------------------------
@@ -382,7 +439,7 @@ def polyagent_module() -> Any:
         import polyagent
     except ImportError:
         raise ConfigurationError(
-            "the panel summarizer needs polyagent, which is not a project dependency: run the process with "
+            "the agent summarizer needs polyagent, which is not a project dependency: run the process with "
             "`uv run --with-editable ../polyagent ...` (e.g. `python -m app.scheduler` / uvicorn), or "
             "`uv pip install -e ../polyagent` (a later `uv sync` removes it again)"
         ) from None
@@ -397,23 +454,23 @@ def _norm_url(url: Any) -> str:
     return url.strip().rstrip("/") if isinstance(url, str) else ""
 
 
-def check_provider(agent: PanelAgent, provider: ResolvedProvider | None) -> None:
+def check_provider(agent: AgentSeat, provider: ResolvedProvider | None) -> None:
     """Pure seat check (no polyagent): a claude seat's resolved provider exists, speaks the anthropic
     protocol, has a key, and its ``base_url``/``model`` equal the preset's pinned values -- a row
     edited since (by any write user) raises :class:`ProviderMismatch`. Messages never carry the key
     nor the row's current address."""
     if agent.kind != "claude":
         if provider is not None:
-            raise ConfigurationError("only claude panel agents take an LLM provider")
+            raise ConfigurationError("only claude agents take an LLM provider")
         return
     if provider is None:
         raise ConfigurationError(
-            f"a claude panel agent needs an enabled LLM provider (provider_id={agent.provider_id})"
+            f"a claude agent needs an enabled LLM provider (provider_id={agent.provider_id})"
         )
     if getattr(provider, "protocol", None) != "anthropic":
         raise ConfigurationError(
-            f"LLM provider {provider.name!r} uses the {provider.protocol!r} protocol; a claude panel "
-            "agent needs an anthropic-protocol provider"
+            f"LLM provider {provider.name!r} uses the {provider.protocol!r} protocol; a claude agent "
+            "needs an anthropic-protocol provider"
         )
     if not provider.api_key:
         raise ConfigurationError(f"LLM provider {provider.name!r} has no API key")
@@ -423,20 +480,20 @@ def check_provider(agent: PanelAgent, provider: ResolvedProvider | None) -> None
     ) if not ok]
     if changed:
         raise ProviderMismatch(
-            f"LLM provider {agent.provider_id} ({provider.name!r}) no longer matches the panel preset: its "
-            f"{' and '.join(changed)} differ from the pinned value; the panel refuses to run (update the "
+            f"LLM provider {agent.provider_id} ({provider.name!r}) no longer matches the agent preset: its "
+            f"{' and '.join(changed)} differ from the pinned value; the agent refuses to run (update the "
             "preset together with the provider)"
         )
 
 
-def check_providers(preset: PanelPreset, providers: Mapping[int, ResolvedProvider | None]) -> None:
+def check_providers(preset: AgentPreset, providers: Mapping[int, ResolvedProvider | None]) -> None:
     """:func:`check_provider` for every seat of ``preset``."""
     for agent in (preset.coordinator, *(r.agent for r in preset.roles if r.agent is not None)):
         check_provider(agent, providers.get(agent.provider_id) if agent.provider_id is not None else None)
 
 
-def build_spec(agent: PanelAgent, provider: ResolvedProvider | None, *,
-               allowed_kinds: frozenset[str] = PANEL_KINDS) -> Any:
+def build_spec(agent: AgentSeat, provider: ResolvedProvider | None, *,
+               allowed_kinds: frozenset[str] = AGENT_KINDS) -> Any:
     """The ``polyagent.AgentSpec`` of one seat; the policy is always ``READ_ONLY``.
 
     A claude seat runs as an explicit compatible provider on the preset's pinned ``base_url`` and
@@ -444,8 +501,8 @@ def build_spec(agent: PanelAgent, provider: ResolvedProvider | None, *,
     from ``agent.provider_id``), after :func:`check_provider`: Claude Code speaks the Anthropic API,
     so the row must use the ``anthropic`` protocol. No other credentials are read.
     """
-    if agent.kind not in PANEL_KINDS or agent.kind not in allowed_kinds:
-        raise ConfigurationError(f"agent kind {agent.kind!r} is not allowed for a panel")
+    if agent.kind not in AGENT_KINDS or agent.kind not in allowed_kinds:
+        raise ConfigurationError(f"agent kind {agent.kind!r} is not allowed for an agent")
     check_provider(agent, provider)
     pa = polyagent_module()
     claude_provider = None
@@ -461,12 +518,12 @@ def build_spec(agent: PanelAgent, provider: ResolvedProvider | None, *,
         return pa.AgentSpec(kind=agent.kind, model=agent.model if agent.kind != "claude" else None,
                             provider=claude_provider, policy=pa.ToolPolicy.READ_ONLY)
     except pa.InvalidConfigError as exc:
-        raise ConfigurationError(f"invalid {agent.kind} panel agent: {exc}") from None
+        raise ConfigurationError(f"invalid {agent.kind} agent: {exc}") from None
 
 
 _STANCES = ["up", "down", "short_up_long_down", "short_down_long_up", "unknown"]
 
-#: The panel's summary template as data (``polyagent.SummaryTemplate`` fields; built lazily).
+#: The agent's summary template as data (``polyagent.SummaryTemplate`` fields; built lazily).
 TREND_TEMPLATE: Mapping[str, Any] = {
     "name": "trend_brief",
     "version": 1,
@@ -500,13 +557,13 @@ _LEAD = (
 )
 
 
-def panel_requirement(brief: TrendBrief) -> str:
+def agent_requirement(brief: TrendBrief) -> str:
     """The discussion requirement: the task, the rules, then the brief's prompt text."""
     text = _LEAD + brief.to_prompt()
     return "".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else " " for c in text)
 
 
-def role_text(role: PanelRole) -> str:
+def role_text(role: AgentRole) -> str:
     return f"{role.label}：{role.focus}"
 
 
@@ -549,13 +606,34 @@ class LoopSlot:
             pass
 
 
-#: Panel-only output caps (the shared LLM check allows more): the template asks for these.
-PANEL_MAX_HEADLINE = 30
-PANEL_MAX_BODY = 400
-_TMP_PREFIX = "bit-market-panel-"
+class SlotTimeout(Exception):
+    """A :class:`DeadlineSlot` wait ran out: the discussion is not started (the caller uses rules)."""
 
 
-def panel_budget(preset: PanelPreset) -> float:
+class DeadlineSlot:
+    """A slot whose ``acquire`` waits at most ``wait_s`` (then :class:`SlotTimeout`), so a queue of
+    scheduled discussions behind a long one degrades instead of hanging."""
+
+    def __init__(self, inner: Slot, wait_s: float) -> None:
+        self._inner, self._wait_s = inner, wait_s
+
+    async def acquire(self) -> Any:
+        try:
+            return await asyncio.wait_for(self._inner.acquire(), self._wait_s)
+        except TimeoutError:
+            raise SlotTimeout(f"no agent slot within {self._wait_s:g}s") from None
+
+    def release(self) -> None:
+        self._inner.release()
+
+
+#: Agent-only output caps (the shared LLM check allows more): the template asks for these.
+AGENT_MAX_HEADLINE = 30
+AGENT_MAX_BODY = 400
+_TMP_PREFIX = "bit-market-agent-"
+
+
+def agent_budget(preset: AgentPreset) -> float:
     """The longest a caller waits for one discussion: member start-up, the discussion budget and
     the summary each have their own polyagent timeout, plus :data:`CANCEL_GRACE_S` for a wedged run."""
     return preset.start_timeout + preset.total_timeout + preset.summary_timeout + CANCEL_GRACE_S
@@ -578,7 +656,7 @@ class CleanupPool:
     cleanup) instead of growing, so hanging cleanups never pile up threads. Threads start lazily."""
 
     def __init__(self, workers: int = CLEANUP_WORKERS, backlog: int = CLEANUP_BACKLOG,
-                 name: str = "trend-panel-cleanup") -> None:
+                 name: str = "trend-agent-cleanup") -> None:
         self._workers, self._capacity, self._name = workers, workers + backlog, name
         self._lock = threading.Lock()
         self._pending = 0
@@ -587,7 +665,7 @@ class CleanupPool:
     def submit(self, fn: Callable[[], Any], discussion_id: str) -> Future[Any] | None:
         with self._lock:
             if self._pending >= self._capacity:
-                logger.warning("trend_panel.cleanup_dropped: discussion %s (cleanup pool full); run "
+                logger.warning("trend_agent.cleanup_dropped: discussion %s (cleanup pool full); run "
                                "PolyAgent.cleanup(discussion_id=%r) by hand", discussion_id, discussion_id)
                 return None
             if self._executor is None:
@@ -595,7 +673,7 @@ class CleanupPool:
             try:
                 fut = self._executor.submit(fn)
             except RuntimeError as exc:  # shut down meanwhile
-                logger.warning("trend_panel.cleanup_dropped: discussion %s: %s", discussion_id, exc)
+                logger.warning("trend_agent.cleanup_dropped: discussion %s: %s", discussion_id, exc)
                 return None
             self._pending += 1
         fut.add_done_callback(self._done)
@@ -613,11 +691,11 @@ class CleanupPool:
             executor.shutdown(wait=False, cancel_futures=True)
 
 
-#: The process-wide cleanup pool (shut down with the panel executor).
+#: The process-wide cleanup pool (shut down with the agent executor).
 CLEANUP_POOL = CleanupPool()
 
 
-class PanelSummarizer:
+class AgentSummarizer:
     """One fresh discussion per brief, run on a dedicated worker pool; validated like an LLM reply.
 
     ``semaphore`` (any :class:`Slot`) bounds concurrent discussions, process-wide when the caller
@@ -630,8 +708,8 @@ class PanelSummarizer:
 
     def __init__(
         self,
-        preset: PanelPreset,
-        limits: PanelLimits,
+        preset: AgentPreset,
+        limits: AgentLimits,
         discussion_factory: Callable[[str], DiscussionLike],
         *,
         semaphore: Slot | None = None,
@@ -656,15 +734,15 @@ class PanelSummarizer:
     def from_preset(
         cls,
         factory: Any,
-        preset: PanelPreset,
-        limits: PanelLimits,
+        preset: AgentPreset,
+        limits: AgentLimits,
         providers: Mapping[int, ResolvedProvider | None],
         *,
         semaphore: Slot | None = None,
         executor: Executor | None = None,
         reload_providers: Callable[[], Awaitable[Mapping[int, ResolvedProvider | None]]] | None = None,
         tmp_root: str | None = None,
-    ) -> PanelSummarizer:
+    ) -> AgentSummarizer:
         """The only entry-side construction path: validate the preset, build every seat's spec
         (``providers`` holds the pre-resolved ``llm_providers`` of the claude seats; ``None`` is a
         disabled or missing one; each must match its seat's pinned address/model) and check the
@@ -678,7 +756,7 @@ class PanelSummarizer:
         def builder(provs: Mapping[int, ResolvedProvider | None]) -> Callable[[str], Any]:
             check_providers(preset, provs)
 
-            def spec(agent: PanelAgent) -> Any:
+            def spec(agent: AgentSeat) -> Any:
                 provider = provs.get(agent.provider_id) if agent.provider_id is not None else None
                 return build_spec(agent, provider, allowed_kinds=limits.allowed_kinds)
 
@@ -700,7 +778,7 @@ class PanelSummarizer:
         try:
             new(probe)
         except pa.InvalidConfigError as exc:
-            raise ConfigurationError(f"panel preset {preset.id!r}: {exc}") from None
+            raise ConfigurationError(f"agent preset {preset.id!r}: {exc}") from None
         finally:
             shutil.rmtree(probe, ignore_errors=True)
         reload = None
@@ -713,12 +791,12 @@ class PanelSummarizer:
 
     @property
     def model_name(self) -> str:
-        return f"panel:{self._preset.id}"
+        return f"agent:{self._preset.id}"
 
     def _pool(self) -> Executor:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=self._limits.max_concurrent,
-                                                thread_name_prefix="trend-panel")
+                                                thread_name_prefix="trend-agent")
         return self._executor
 
     async def _fallback_with(self, brief: TrendBrief, reason: str, usage=None) -> Summary:
@@ -726,7 +804,7 @@ class PanelSummarizer:
         return replace(base, source="rules_fallback", model=self.model_name, fallback_reason=reason, usage=usage)
 
     async def summarize(self, brief: TrendBrief) -> Summary:
-        requirement = panel_requirement(brief)
+        requirement = agent_requirement(brief)
         if len(requirement.encode("utf-8")) > self._limits.max_prompt_bytes:
             return await self._fallback_with(brief, "prompt_too_large")
         new = self._new
@@ -737,7 +815,10 @@ class PanelSummarizer:
                 return await self._fallback_with(brief, "provider_mismatch")
             except ConfigurationError:
                 return await self._fallback_with(brief, "provider_error")
-        await self._sem.acquire()
+        try:
+            await self._sem.acquire()
+        except SlotTimeout:
+            return await self._fallback_with(brief, "slot_timeout")
         try:
             cwd = tempfile.mkdtemp(prefix=_TMP_PREFIX, dir=self._tmp_root)
         except BaseException:
@@ -755,7 +836,7 @@ class PanelSummarizer:
 
         def deliver(result: Any, exc: BaseException | None) -> None:
             if exc is not None and not isinstance(exc, Exception):
-                exc = RuntimeError(f"the panel worker ended with {type(exc).__name__}")
+                exc = RuntimeError(f"the agent worker ended with {type(exc).__name__}")
 
             def settle() -> None:
                 if done.done():
@@ -779,11 +860,11 @@ class PanelSummarizer:
         def never_ran(f: Any) -> None:
             if f.cancelled():  # cancelled while queued (or the pool shut down): _work never ran
                 self._finish(cwd)
-                deliver(None, RuntimeError("the panel discussion never started"))
+                deliver(None, RuntimeError("the agent discussion never started"))
 
         job.add_done_callback(never_ran)
         try:
-            record = await asyncio.wait_for(asyncio.shield(done), panel_budget(self._preset))
+            record = await asyncio.wait_for(asyncio.shield(done), agent_budget(self._preset))
         except TimeoutError:
             self._abort(job, discussion)
             return await self._fallback_with(brief, "timeout")
@@ -801,7 +882,7 @@ class PanelSummarizer:
         try:
             discussion.cancel()
         except Exception as exc:  # noqa: BLE001 - the worker still ends on its own budget
-            logger.warning("trend_panel.cancel_failed: %s: %s", type(exc).__name__, exc)
+            logger.warning("trend_agent.cancel_failed: %s: %s", type(exc).__name__, exc)
 
     def _work(self, discussion: DiscussionLike, requirement: str, cwd: str,
               deliver: Callable[[Any, BaseException | None], None]) -> None:
@@ -833,11 +914,11 @@ class PanelSummarizer:
         try:
             fut.result(timeout=self._cleanup_timeout)
         except FutureTimeout:
-            logger.warning("trend_panel.cleanup_timeout: discussion %s after %.0fs", did, self._cleanup_timeout)
+            logger.warning("trend_agent.cleanup_timeout: discussion %s after %.0fs", did, self._cleanup_timeout)
         except CancelledError:
-            logger.warning("trend_panel.cleanup_dropped: discussion %s (pool shut down)", did)
+            logger.warning("trend_agent.cleanup_dropped: discussion %s (pool shut down)", did)
         except BaseException as exc:  # noqa: BLE001 - only a leak, never a failure
-            logger.warning("trend_panel.cleanup_failed: discussion %s: %s: %s", did, type(exc).__name__, exc)
+            logger.warning("trend_agent.cleanup_failed: discussion %s: %s: %s", did, type(exc).__name__, exc)
 
     def _finish(self, cwd: str) -> None:
         shutil.rmtree(cwd, ignore_errors=True)
@@ -847,7 +928,7 @@ class PanelSummarizer:
         try:
             self._sem.release()
         except Exception as exc:  # noqa: BLE001 - never let a release error escape a worker
-            logger.warning("trend_panel.release_failed: %s: %s", type(exc).__name__, exc)
+            logger.warning("trend_agent.release_failed: %s: %s", type(exc).__name__, exc)
 
     async def _from_record(self, brief: TrendBrief, record: Any) -> Summary:
         usage = _usage(record)
@@ -864,10 +945,10 @@ class PanelSummarizer:
         except LlmOutputError as exc:
             return await self._fallback_with(brief, exc.reason, usage)
         headline, body = data["headline"].strip(), data["body"].strip()
-        if len(headline) > PANEL_MAX_HEADLINE or len(body) > PANEL_MAX_BODY:
+        if len(headline) > AGENT_MAX_HEADLINE or len(body) > AGENT_MAX_BODY:
             return await self._fallback_with(brief, "parse_error", usage)
         dissent = (data.get("dissent") or "").strip() or None
-        return Summary(headline=headline, text=body, source="panel",
+        return Summary(headline=headline, text=body, source="agent",
                        model=self.model_name, usage=usage, dissent=dissent)
 
 

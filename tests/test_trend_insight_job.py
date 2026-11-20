@@ -19,7 +19,7 @@ from app.crud.user import create_user
 from app.models.instrument import Group, Instrument, InstrumentGroupLink
 from app.models.llm_provider import LlmProvider
 from app.models.user import User
-from app.services import trend_panel
+from app.services import trend_agent
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.channels.presentation import hit_fields_for
 from app.services.scheduler.channels.render import render_alert
@@ -33,7 +33,7 @@ from app.services.scheduler.jobs.trend_insight import (
 )
 from app.services.scheduler.registry import job_registry
 from app.services.trend_insight import Summary
-from app.services.trend_insight import panel as panel_core
+from app.services.trend_insight import agent as agent_core
 from tests.services.trend_insight.helpers import load_bars
 
 bootstrap_jobs()
@@ -107,6 +107,7 @@ def _codes(*codes: str) -> list[dict]:
 
 
 async def _run(kline: FakeKline, **params) -> dict:
+    params.setdefault("summarizer", "llm")  # the job's own default (agent) has its own tests
     async with async_session() as db:
         ctx = JobContext(db=db, kline=kline, settings=get_settings())
         return await trend_insight_brief(ctx, None, code=params.pop("code", None), frequency="1d", **params)
@@ -302,7 +303,8 @@ def test_validate_rejects(params, message):
 
 def test_validate_normalises():
     checked = validate(code="A", frequency="1d", provider_id="3")
-    assert checked["provider_id"] == 3 and checked["summarizer"] == "llm" and checked["notify"] == "on_change"
+    assert checked["provider_id"] == 3 and checked["summarizer"] == "agent" and checked["notify"] == "on_change"
+    assert checked["agent"] is None  # no preset picked: the default one, resolved at run time
     assert checked["profile"].name == "d1_default"
     assert job_registry.get(JOB_NAME).hit_fields  # an alerting job
 
@@ -347,105 +349,110 @@ async def test_two_long_names_differing_past_the_cut_get_distinct_alert_subjects
     assert subjects[0] != subjects[1]
 
 
-# ---- panel (stage 2b) -----------------------------------------------------------------------
+# ---- agent (stage 2b) -----------------------------------------------------------------------
 
-PANEL_PRESET = panel_core.PanelPreset.from_mapping(
+AGENT_PRESET = agent_core.AgentPreset.from_mapping(
     {"id": "deep", "label": "深度", "coordinator": {"kind": "copilot"},
-     "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]}
+     "roles": [{"name": "trend", "agent": {"kind": "copilot"}}], "restricted": True}
 )
 
 
-def _panel_config(monkeypatch, *, enabled=True, preset_enabled=True):
-    preset = PANEL_PRESET if preset_enabled else panel_core.PanelPreset.from_mapping(
+def _agent_config(monkeypatch, *, enabled=True, preset_enabled=True, **limits):
+    preset = AGENT_PRESET if preset_enabled else agent_core.AgentPreset.from_mapping(
         {"id": "deep", "label": "深度", "enabled": False, "coordinator": {"kind": "copilot"},
          "roles": [{"name": "trend", "agent": {"kind": "copilot"}}]})
-    config = trend_panel.PanelConfig(panel_core.PanelLimits(enabled=enabled), {"deep": preset})
-    monkeypatch.setattr(trend_panel, "panel_config", lambda: config)
+    config = trend_agent.AgentConfig(agent_core.AgentLimits(enabled=enabled, **limits), {"deep": preset})
+    monkeypatch.setattr(trend_agent, "agent_config", lambda: config)
 
 
-class FakePanel:
-    def __init__(self, source="panel", reason=None):
+class FakeAgent:
+    def __init__(self, source="agent", reason=None):
         self.source, self.reason, self.seen = source, reason, []
 
     async def summarize(self, brief):
         self.seen.append(brief.subject.code)
-        return Summary("讨论标题", "讨论正文", self.source, model="panel:deep",
-                       fallback_reason=self.reason, dissent="质疑者存疑" if self.source == "panel" else None)
+        return Summary("讨论标题", "讨论正文", self.source, model="agent:deep",
+                       fallback_reason=self.reason, dissent="质疑者存疑" if self.source == "agent" else None)
 
 
-@pytest.mark.parametrize("enabled, preset_enabled, panel_id, message", [
-    (False, True, "deep", "disabled (trend_panel_limits"),
-    (True, True, None, "`panel_id` is required"),
-    (True, True, "nope", "unknown panel preset"),
-    (True, False, "deep", "is disabled"),
-    (True, True, 3, "`panel_id` must be"),
+@pytest.mark.parametrize("enabled, preset_enabled, agent_id, message", [
+    (False, True, "deep", "unknown or unavailable agent preset"),
+    (True, True, "nope", "unknown or unavailable agent preset"),
+    (True, False, "deep", "unknown or unavailable agent preset"),
+    (True, True, 3, "`agent_id` must be"),
 ])
-def test_validate_panel_rejects(monkeypatch, enabled, preset_enabled, panel_id, message):
-    _panel_config(monkeypatch, enabled=enabled, preset_enabled=preset_enabled)
+def test_validate_agent_rejects(monkeypatch, enabled, preset_enabled, agent_id, message):
+    _agent_config(monkeypatch, enabled=enabled, preset_enabled=preset_enabled)
     with pytest.raises(ValueError, match=re.escape(message)):
-        validate(code="A", frequency="1d", summarizer="panel", panel_id=panel_id)
+        validate(code="A", frequency="1d", summarizer="agent", agent_id=agent_id)
 
 
-def test_validate_panel_accepts_a_usable_preset(monkeypatch):
-    _panel_config(monkeypatch)
-    assert validate(code="A", frequency="1d", summarizer="panel", panel_id="deep")["panel"] is PANEL_PRESET
-    # panel_id is ignored unless the panel is picked.
-    assert validate(code="A", frequency="1d", panel_id="nope")["panel"] is None
+def test_validate_agent_accepts_a_usable_preset(monkeypatch):
+    _agent_config(monkeypatch)
+    assert validate(code="A", frequency="1d", summarizer="agent", agent_id="deep")["agent"] is AGENT_PRESET
+    # agent_id is ignored unless the agent is picked.
+    assert validate(code="A", frequency="1d", summarizer="llm", agent_id="nope")["agent"] is None
+    # The deprecated names: summarizer "panel" and panel_id.
+    checked = validate(code="A", frequency="1d", summarizer="panel", panel_id="deep")
+    assert checked["summarizer"] == "agent" and checked["agent"] is AGENT_PRESET
 
 
-async def test_panel_only_for_flagged_instruments_the_rest_use_the_llm(monkeypatch):
-    _panel_config(monkeypatch)
-    fake = FakePanel()
+async def test_agent_only_for_flagged_instruments_the_rest_use_rules(monkeypatch):
+    _agent_config(monkeypatch)
+    fake = FakeAgent()
 
     async def make(db, preset, **kw):
-        assert preset is PANEL_PRESET
+        assert preset is AGENT_PRESET
         return fake
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
     await _provider()
     out = await _run(FakeKline({"A": CHANGED, "B": STEADY}), codes=_codes("A", "B"), notify="always",
-                     summarizer="panel", panel_id="deep")
+                     summarizer="agent", agent_id="deep")
     hits = {h["code"]: h for h in out["payload"]["matched"]}
     assert fake.seen == ["A"]
-    assert (hits["A"]["summary_source"], hits["B"]["summary_source"]) == ("panel", "llm")
+    # Never an API model on the agent path, even with a provider configured.
+    assert (hits["A"]["summary_source"], hits["B"]["summary_source"]) == ("agent", "rules")
+    assert FakeModel.calls == 0
     assert hits["A"]["summary_dissent"] == "质疑者存疑"
     assert "A：讨论正文（分歧：质疑者存疑）" in out["payload"]["notes"]
 
 
-async def test_unusable_panel_degrades_with_a_note(monkeypatch):
-    _panel_config(monkeypatch)
+async def test_unusable_agent_degrades_with_a_note(monkeypatch):
+    _agent_config(monkeypatch)
 
     async def make(db, preset, **kw):
-        raise panel_core.ConfigurationError("polyagent is not installed")
+        raise agent_core.ConfigurationError("polyagent is not installed")
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
-    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent", agent_id="deep")
     payload = out["payload"]
-    assert payload["summary_source"] == "rules"
-    assert any(n.startswith("讨论小结(panel deep)不可用") for n in payload["notes"])
-    assert any(n.startswith("LLM 不可用，非讨论标的") for n in payload["notes"])
+    assert payload["summary_source"] == "rules_fallback"
+    # A fixed reason, never the library's text.
+    assert "agent 小结(预设 deep)不可用（agent 启动失败），改用规则小结" in payload["notes"]
+    assert not any("polyagent is not installed" in n or "LLM" in n for n in payload["notes"])
 
 
 async def test_a_failed_discussion_is_noted(monkeypatch):
-    _panel_config(monkeypatch)
-    fake = FakePanel("rules_fallback", "timeout")
+    _agent_config(monkeypatch)
+    fake = FakeAgent("rules_fallback", "timeout")
 
     async def make(db, preset, **kw):
         return fake
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
-    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent", agent_id="deep")
     assert out["payload"]["summary_source"] == "rules_fallback"
     assert any("讨论小结失败（timeout）" in n for n in out["payload"]["notes"])
 
 
-async def test_panel_calls_are_serial_within_a_run(monkeypatch):
+async def test_agent_calls_are_serial_within_a_run(monkeypatch):
     import asyncio
 
-    _panel_config(monkeypatch)
+    _agent_config(monkeypatch)
     active = peak = 0
 
-    class Slow(FakePanel):
+    class Slow(FakeAgent):
         async def summarize(self, brief):
             nonlocal active, peak
             active += 1
@@ -457,15 +464,15 @@ async def test_panel_calls_are_serial_within_a_run(monkeypatch):
     async def make(db, preset, **kw):
         return Slow()
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
     out = await _run(FakeKline({"A": CHANGED, "B": CHANGED, "C": CHANGED}), codes=_codes("A", "B", "C"),
-                     summarizer="panel", panel_id="deep")
+                     summarizer="agent", agent_id="deep")
     assert out["payload"]["matched_count"] == 3 and peak == 1
 
 
-async def test_an_all_panel_run_never_resolves_the_plain_llm(monkeypatch):
-    """No provider configured, every instrument goes to the panel: no "LLM 不可用" note."""
-    _panel_config(monkeypatch)
+async def test_an_all_agent_run_never_resolves_the_plain_llm(monkeypatch):
+    """No provider configured, every instrument goes to the agent: no "LLM 不可用" note."""
+    _agent_config(monkeypatch)
     resolved = []
     real = jobmod._make_summarizer
 
@@ -476,21 +483,140 @@ async def test_an_all_panel_run_never_resolves_the_plain_llm(monkeypatch):
     monkeypatch.setattr(jobmod, "_make_summarizer", spy)
 
     async def make(db, preset, **kw):
-        return FakePanel()
+        return FakeAgent()
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
-    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
-    assert out["payload"]["summary_source"] == "panel" and resolved == []
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent", agent_id="deep")
+    assert out["payload"]["summary_source"] == "agent" and resolved == []
     assert not any("LLM 不可用" in n for n in out["payload"]["notes"])
 
 
-async def test_a_panel_member_that_fails_to_start_degrades_the_instrument(monkeypatch):
-    _panel_config(monkeypatch)
+async def test_a_agent_member_that_fails_to_start_degrades_the_instrument(monkeypatch):
+    _agent_config(monkeypatch)
 
     async def make(db, preset, **kw):
-        return FakePanel("rules_fallback", "start_failed")
+        return FakeAgent("rules_fallback", "start_failed")
 
-    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_panel_summarizer", make)
-    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="panel", panel_id="deep")
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent", agent_id="deep")
     assert out["payload"]["summary_source"] == "rules_fallback"
     assert any("讨论小结失败（start_failed）" in n for n in out["payload"]["notes"])
+
+
+SOLO_PRESET = agent_core.AgentPreset.from_mapping(
+    {"agent": {"kind": "copilot"}, "label": "默认 agent"}
+)
+
+
+def _solo_config(monkeypatch, *, enabled=True):
+    config = trend_agent.AgentConfig(agent_core.AgentLimits(enabled=enabled), {"default": SOLO_PRESET})
+    monkeypatch.setattr(trend_agent, "agent_config", lambda: config)
+    monkeypatch.setattr(trend_agent, "polyagent_module", lambda: object())
+
+
+async def test_default_summarizer_uses_the_default_single_agent_on_every_notified_instrument(monkeypatch):
+    _solo_config(monkeypatch)
+    fake = FakeAgent()
+
+    async def make(db, preset, **kw):
+        assert preset is SOLO_PRESET and not preset.restricted
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED, "B": STEADY}), codes=_codes("A", "B"), notify="always",
+                     summarizer="agent")
+    hits = {h["code"]: h for h in out["payload"]["matched"]}
+    # Ungated: the steady instrument gets the agent too.
+    assert sorted(fake.seen) == ["A", "B"]
+    assert {h["summary_source"] for h in hits.values()} == {"agent"}
+
+
+async def test_default_summarizer_without_a_usable_agent_is_the_rules_text(monkeypatch):
+    _solo_config(monkeypatch, enabled=False)
+
+    async def make(db, preset, **kw):  # pragma: no cover - must not be reached
+        raise AssertionError("no agent when the switch is off")
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent")
+    payload = out["payload"]
+    assert payload["summary_source"] == "rules_fallback"
+    assert any(n.startswith("agent 不可用（agent 摘要未启用") for n in payload["notes"])
+
+
+async def test_an_unbuildable_single_agent_degrades_to_rules(monkeypatch):
+    _solo_config(monkeypatch)
+
+    async def make(db, preset, **kw):
+        raise agent_core.ConfigurationError("provider 3 is disabled")
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED}), code="A", summarizer="agent")
+    payload = out["payload"]
+    assert payload["summary_source"] == "rules_fallback"
+    assert any(n.startswith("agent 小结(预设 default)不可用") for n in payload["notes"])
+
+
+async def test_a_run_starts_at_most_max_job_discussions(monkeypatch):
+    """100 notified instruments, notify=always: 5 discussions (the default budget), the rest rules,
+    marked agent_budget, with one note."""
+    _solo_config(monkeypatch)
+    fake = FakeAgent()
+    seen_kw = {}
+
+    async def make(db, preset, **kw):
+        seen_kw.update(kw)
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    codes = [f"C{i:03d}" for i in range(100)]
+    out = await _run(FakeKline({c: CHANGED for c in codes}), codes=_codes(*codes), notify="always",
+                     summarizer="agent")
+    hits = out["payload"]["matched"]
+    assert len(fake.seen) == 5 and len(hits) == 100
+    over = [h for h in hits if h["summary_source"] != "agent"]
+    assert len(over) == 95 and {h["summary_source"] for h in over} == {"rules_fallback"}
+    budget_notes = [n for n in out["payload"]["notes"] if n.startswith("agent 预算用尽")]
+    assert budget_notes == ["agent 预算用尽（每次运行最多 5 场讨论），其余标的改用规则小结"]
+    # The scheduler's agent slot is waited for with a deadline.
+    assert seen_kw["slot_wait_s"] == agent_core.AgentLimits().job_slot_wait_s
+
+
+async def test_the_budget_is_configurable(monkeypatch):
+    _agent_config(monkeypatch, max_job_discussions=1)
+    fake = FakeAgent()
+
+    async def make(db, preset, **kw):
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    out = await _run(FakeKline({"A": CHANGED, "B": CHANGED}), codes=_codes("A", "B"), summarizer="agent",
+                     agent_id="deep")
+    assert fake.seen == ["A"]
+    assert {h["code"]: h["summary_source"] for h in out["payload"]["matched"]} == {"A": "agent", "B": "rules_fallback"}
+
+
+MULTI_OPEN = agent_core.AgentPreset.from_mapping(
+    {"id": "duo", "label": "两人", "restricted": False, "coordinator": {"kind": "copilot"},
+     "roles": [{"name": "trend", "agent": {"kind": "copilot"}}, {"name": "risk", "agent": {"kind": "copilot"}}]}
+)
+
+
+async def test_a_default_job_never_calls_an_api_model(monkeypatch):
+    """Default summarizer, an unrestricted multi-member preset, a provider configured: the steady
+    instrument is the rules text -- zero API model calls."""
+    config = trend_agent.AgentConfig(agent_core.AgentLimits(enabled=True), {"duo": MULTI_OPEN})
+    monkeypatch.setattr(trend_agent, "agent_config", lambda: config)
+    monkeypatch.setattr(trend_agent, "polyagent_module", lambda: object())
+    fake = FakeAgent()
+
+    async def make(db, preset, **kw):
+        return fake
+
+    monkeypatch.setattr("app.services.scheduler.jobs.trend_insight.make_agent_summarizer", make)
+    await _provider()
+    out = await _run(FakeKline({"A": CHANGED, "B": STEADY}), codes=_codes("A", "B"), notify="always",
+                     summarizer="agent")
+    hits = {h["code"]: h["summary_source"] for h in out["payload"]["matched"]}
+    assert hits == {"A": "agent", "B": "rules"} and fake.seen == ["A"]
+    assert FakeModel.calls == 0

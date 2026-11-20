@@ -27,11 +27,17 @@ refused (503 + Retry-After) instead of stacking threads. An LLM slot (a smaller 
 only right before the summary, after the fetch slot is gone. Both waits count against the same
 45 s deadline as the work.
 
-``summarizer=panel&panel_id=<preset>`` (a multi-agent discussion, see CLAUDE.md "Panel") is for the
-usernames in ``trend_panel_admins`` with a write-scoped credential only, behind the
-``trend_panel_limits.enabled`` master switch. It has its own gate (one discussion per process, the
-slot held until the discussion thread ends). The fetch keeps the 45 s ceiling; the panel phase gets
-its own deadline only after a successful fetch. ``/meta`` lists panel options only to those callers.
+The summary defaults to an agent discussion (see CLAUDE.md "Trend agent"): with no ``summarizer``
+the server picks the caller's default preset (:func:`default_preset`) and, when there is none (not
+configured, switched off, no permission, polyagent missing) or it cannot run right now (busy, herdr
+down, provider edited), answers with the rules text marked ``fallback_reason="agent_unavailable"``
+plus ``fallback_detail`` -- never an error. An explicit ``summarizer=agent`` (``panel`` is an
+accepted alias, as is ``panel_id`` for ``agent_id``) keeps the strict answers: 403 for a preset the
+caller may not use (a write credential; a restricted preset also ``trend_agent_admins``), 422 for an
+unusable preset, 503 when it cannot run. The agent phase has its own gate (one discussion per
+process, the slot held until the discussion thread ends). The fetch keeps the 45 s ceiling; the
+agent phase gets its own deadline only after a successful fetch. ``/meta`` lists only the presets
+the caller may use, and ``default_summarizer``.
 """
 
 from __future__ import annotations
@@ -39,11 +45,12 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Annotated, Literal
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +60,7 @@ from app.core.config import get_settings
 from app.core.crypto import EncryptionError
 from app.core.database import get_db
 from app.core.markets import FUTURES_DOMAINS, SECTOR_DOMAINS
+from app.core.security import WRITE_SCOPE
 from app.crud.exceptions import ValidationError
 from app.crud.llm_provider import list_providers, resolve_provider
 from app.models.instrument import Instrument, InstrumentType
@@ -60,6 +68,17 @@ from app.models.user import User
 from app.services.market_routing import market_for
 from app.services.screening.provider import MarketDataProvider
 from app.services.strategy.momentum.errors import ConfigurationError
+from app.services.trend_agent import (
+    UNAVAILABLE_PRESET,
+    AgentStartError,
+    agent_access_problem,
+    agent_config,
+    default_preset,
+    log_agent_unavailable,
+    make_agent_summarizer,
+    reason_text,
+    usable_preset,
+)
 from app.services.trend_insight import (
     PROFILES,
     FetchResult,
@@ -76,8 +95,9 @@ from app.services.trend_insight import (
     resolve_profile,
     result_from_kline,
 )
-from app.services.trend_insight.panel import PanelPreset, panel_budget, polyagent_module
-from app.services.trend_panel import make_panel_summarizer, panel_access_problem, panel_config, usable_preset
+from app.services.trend_insight.agent import AgentPreset, agent_budget, polyagent_module
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/trend-insight", tags=["trend-insight"])
 
@@ -103,6 +123,16 @@ class Ticket:
 
     def __init__(self, gate: AdmissionGate) -> None:
         self._gate, self._lock, self._state = gate, threading.Lock(), "pending"
+        self._hooks: list[Callable[[], None]] = []
+
+    def on_release(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` when the slot is freed (by whichever thread frees it)."""
+        self._hooks.append(hook)
+
+    def _free(self) -> None:
+        self._gate.release()
+        for hook in self._hooks:
+            hook()
 
     def start(self) -> bool:
         """Claim the slot for a worker; ``False`` if the request already gave it back."""
@@ -117,7 +147,7 @@ class Ticket:
             if self._state == "released":
                 return
             self._state = "released"
-        self._gate.release()
+        self._free()
 
     def release_unstarted(self) -> None:
         """The request is done; free the slot unless a worker holds it (it frees it itself)."""
@@ -125,7 +155,7 @@ class Ticket:
             if self._state != "pending":
                 return
             self._state = "released"
-        self._gate.release()
+        self._free()
 
 
 class AdmissionGate:
@@ -173,32 +203,67 @@ class AdmissionGate:
 _gates: dict[str, AdmissionGate] = {}
 
 
-#: One panel discussion per process; at most this many requests wait for it.
-PANEL_MAX_QUEUE = 1
+#: One agent discussion per process; at most this many requests wait for it.
+AGENT_MAX_QUEUE = 1
 
-GateKind = Literal["fetch", "llm", "panel"]
+GateKind = Literal["fetch", "llm", "agent"]
 
 
 def _gate(kind: GateKind) -> AdmissionGate:
     if kind not in _gates:
         s = get_settings()
-        if kind == "panel":
-            _gates[kind] = AdmissionGate(1, PANEL_MAX_QUEUE, s.trend_panel_queue_wait_s)
+        if kind == "agent":
+            _gates[kind] = AdmissionGate(1, AGENT_MAX_QUEUE, s.trend_agent_queue_wait_s)
         else:
             limit = s.trend_insight_max_concurrent if kind == "fetch" else s.trend_insight_max_concurrent_llm
             _gates[kind] = AdmissionGate(limit, s.trend_insight_max_queue, s.trend_insight_queue_wait_s)
     return _gates[kind]
 
 
+def _busy(kind: GateKind, gate: AdmissionGate) -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"trend insight is busy ({kind}); retry later",
+        headers={"Retry-After": str(max(1, math.ceil(gate.wait_s)))},
+    )
+
+
 async def _admit(kind: GateKind) -> Ticket:
     gate = _gate(kind)
     ticket = await gate.acquire()
     if ticket is None:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"trend insight is busy ({kind}); retry later",
-            headers={"Retry-After": str(max(1, math.ceil(gate.wait_s)))},
-        )
+        raise _busy(kind, gate)
+    return ticket
+
+
+#: Agent requests each user has admitted or waiting, released with the discussion's worker.
+_user_agent_inflight: dict[int, int] = {}
+_user_agent_lock = threading.Lock()
+
+
+async def _admit_agent(user_id: int) -> Ticket:
+    """An agent slot, but at most ``trend_agent_limits.max_user_inflight`` per user (waiting ones
+    included), so one writer cannot hold the slot and its queue: past it, the same busy 503."""
+    cap = agent_config().limits.max_user_inflight
+    with _user_agent_lock:
+        if _user_agent_inflight.get(user_id, 0) >= cap:
+            raise _busy("agent", _gate("agent"))
+        _user_agent_inflight[user_id] = _user_agent_inflight.get(user_id, 0) + 1
+
+    def done() -> None:
+        with _user_agent_lock:
+            left = _user_agent_inflight.get(user_id, 0) - 1
+            if left > 0:
+                _user_agent_inflight[user_id] = left
+            else:
+                _user_agent_inflight.pop(user_id, None)
+
+    try:
+        ticket = await _admit("agent")
+    except BaseException:
+        done()
+        raise
+    ticket.on_release(done)
     return ticket
 
 
@@ -330,7 +395,7 @@ async def _summarize(report: TrendReport, summ: Summarizer, *, llm: bool) -> Tre
 
 
 class _TicketSlot:
-    """A panel admission ticket as the summarizer's slot: claimed when the discussion starts,
+    """An agent admission ticket as the summarizer's slot: claimed when the discussion starts,
     released by the worker when its thread ends."""
 
     def __init__(self, ticket: Ticket) -> None:
@@ -343,68 +408,146 @@ class _TicketSlot:
         self._ticket.release()
 
 
-def _panel_preset(principal: Principal, panel_id: str | None) -> PanelPreset:
-    """403 unless the caller may run a panel; 422 for an unusable preset; 503 if not installed."""
-    if (problem := panel_access_problem(principal)) is not None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=problem)
+class _AgentDown(Exception):
+    """The agent phase could not run: ``reason`` is a code of :data:`AGENT_REASONS` (the only text a
+    caller sees; the cause is logged under ``ref``)."""
+
+    def __init__(self, reason: str, ref: str) -> None:
+        super().__init__(reason)
+        self.reason, self.ref = reason, ref
+
+
+def _agent_down_http(exc: _AgentDown) -> HTTPException:
+    return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                         detail=f"agent unavailable (agent): {exc.reason}; ref={exc.ref}")
+
+
+def _agent_preset(principal: Principal, agent_id: str | None) -> AgentPreset:
+    """An explicit ``summarizer=agent``: 403 for a credential without ``write`` (before anything
+    about presets); one identical 422 for an unknown, disabled, switched-off or restricted-to-others
+    preset; 503 if polyagent is not installed. No ``agent_id``: the caller's default preset (422 if
+    none, 503 when only polyagent is missing)."""
+    if getattr(principal, "scope", None) != WRITE_SCOPE or getattr(principal, "user", None) is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="agent summaries need a write credential")
+    if agent_id is None:
+        preset, reason = default_preset(principal)
+        if preset is None:
+            if reason == "polyagent_missing":
+                ref = log_agent_unavailable(phase="resolve", preset_id=None, reason=reason)
+                raise _agent_down_http(_AgentDown(reason, ref))
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"no agent preset available: {reason}")
+        return preset
     try:
-        preset = usable_preset(panel_id)
+        preset = usable_preset(agent_id)
     except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=UNAVAILABLE_PRESET) from exc
+    if agent_access_problem(principal, preset) is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=UNAVAILABLE_PRESET)
     try:
         polyagent_module()
     except ConfigurationError as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        ref = log_agent_unavailable(phase="resolve", preset_id=preset.id, reason="polyagent_missing", exc=exc)
+        raise _agent_down_http(_AgentDown("polyagent_missing", ref)) from exc
     return preset
 
 
-#: A panel that could not run here at all is a 503 (like herdr being unavailable), not a 200
-#: rules fallback: member CLIs failed to start, or a seat's provider row was edited/disabled.
-_PANEL_UNAVAILABLE = {
-    "start_failed": "the panel's agent CLIs failed to start",
-    "provider_mismatch": "a panel seat's LLM provider no longer matches its preset",
-    "provider_error": "a panel seat's LLM provider is unavailable",
-}
-#: Panel phase allowance on top of the discussion budget: the slot wait plus starting the session.
-PANEL_SETUP_S = 60.0
+async def _agent_unavailable(report: TrendReport, reason: str) -> TrendReport:
+    """The default path without a usable agent: the rules text, with the reason code."""
+    assert report.brief is not None
+    rules = await RulesSummarizer().summarize(report.brief)
+    return replace(report, summary=replace(rules, source="rules_fallback", fallback_reason="agent_unavailable",
+                                           fallback_detail=reason))
 
 
-def panel_phase_timeout(preset: PanelPreset) -> float:
-    """The panel phase's own deadline, granted only once the fetch (under the 45 s ceiling) is done."""
-    return get_settings().trend_panel_queue_wait_s + PANEL_SETUP_S + panel_budget(preset)
+#: Summarizer fallbacks meaning the agent could not run here at all: a 503 (like herdr being
+#: unavailable), not a 200 rules fallback -- member CLIs failed to start, or a seat's provider row
+#: was edited/disabled. All reported as ``agent_start_failed``.
+_AGENT_UNAVAILABLE = frozenset({"start_failed", "provider_mismatch", "provider_error"})
+#: Agent phase allowance on top of the discussion budget: the slot wait plus starting the session.
+AGENT_SETUP_S = 60.0
 
 
-async def _panel_summary(db: AsyncSession, report: TrendReport, preset: PanelPreset) -> TrendReport:
-    """The panel phase: a panel slot (503 when taken), held by the discussion thread until it ends."""
-    ticket = await _admit("panel")
+def agent_phase_timeout(preset: AgentPreset) -> float:
+    """The agent phase's own deadline, granted only once the fetch (under the 45 s ceiling) is done."""
+    return get_settings().trend_agent_queue_wait_s + AGENT_SETUP_S + agent_budget(preset)
+
+
+async def _agent_summary(db: AsyncSession, report: TrendReport, preset: AgentPreset, user_id: int) -> TrendReport:
+    """The agent phase: an agent slot (503 when taken), held by the discussion thread until it ends.
+    ``_AgentDown`` when the agent cannot run (the cause logged, never returned)."""
+    ticket = await _admit_agent(user_id)
     try:
         try:
-            summ = await make_panel_summarizer(db, preset, slot=_TicketSlot(ticket))
+            summ = await make_agent_summarizer(db, preset, slot=_TicketSlot(ticket))
         except ConfigurationError as exc:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+            reason = exc.reason if isinstance(exc, AgentStartError) else "agent_start_failed"
+            raise _AgentDown(reason, log_agent_unavailable(
+                phase="setup", preset_id=preset.id, reason=reason, exc=exc)) from exc
         out = await _summarize(report, summ, llm=False)
     finally:
         ticket.release_unstarted()
-    reason = out.summary.fallback_reason if out.summary is not None else None
-    if reason in _PANEL_UNAVAILABLE:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"{_PANEL_UNAVAILABLE[reason]} ({reason})")
+    cause = out.summary.fallback_reason if out.summary is not None else None
+    if cause in _AGENT_UNAVAILABLE:
+        raise _AgentDown("agent_start_failed", log_agent_unavailable(
+            phase="discussion", preset_id=preset.id, reason="agent_start_failed", exc=RuntimeError(cause)))
     return out
 
 
 @router.get("/meta")
 async def get_meta(db: Db, principal: CurrentPrincipal):
-    """Panel options (a ``panel`` summarizer, the presets) only for callers allowed to run one."""
+    """Only the presets the caller may use (``agents``; an ``agent`` summarizer when one is usable)
+    and the summarizer an unspecified request gets (``default_summarizer``, ``default_agent_id``)."""
     providers = await list_providers(db)
-    config = panel_config()
-    allowed = panel_access_problem(principal) is None
-    usable = {p.id for p in config.usable()} if allowed else set()
+    config = agent_config()
+    usable = {p.id for p in config.usable()}
+    allowed = [p for p in config.presets.values() if agent_access_problem(principal, p) is None]
+    default, why = default_preset(principal)
     return {
         "profiles": [{"name": p.name, "label": p.name, "freq": p.freq} for p in PROFILES.values()],
         "providers": [{"id": p.id, "name": p.name, "enabled": bool(p.enabled)} for p in providers],
-        "summarizers": [*SUMMARIZERS, *(["panel"] if usable else [])],
-        "panels": ([{"id": p.id, "label": p.label, "enabled": p.id in usable} for p in config.presets.values()]
-                   if allowed else []),
+        "summarizers": [*(["agent"] if any(p.id in usable for p in allowed) else []), *SUMMARIZERS],
+        "agents": [{"id": p.id, "label": p.label, "enabled": p.id in usable, "restricted": p.restricted,
+                    "members": len(p.roles)} for p in allowed],
+        "default_summarizer": "agent" if default is not None else "rules",
+        "default_agent_id": default.id if default is not None else None,
+        "default_reason": why,
+        "default_note": reason_text(why) if why is not None else None,
     }
+
+
+def _provider_id(value: str | None) -> int | None:
+    """``provider_id``: blank is unset; otherwise a canonical positive integer (422)."""
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    if not text.isascii() or not text.isdigit() or text.startswith("0"):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail="`provider_id` must be a positive integer")
+    return int(text)
+
+
+async def _agent_phase(db: AsyncSession, report: TrendReport, preset: AgentPreset, user_id: int, *,
+                       auto: bool) -> TrendReport:
+    """The agent summary. Explicitly asked for: a busy slot or an agent that cannot run is a 503,
+    past its deadline a 504. By default (``auto``) each of those is the rules text instead, with the
+    reason code (``agent_busy`` / ``agent_start_failed`` ... / ``agent_timeout``) and a warning log."""
+    try:
+        return await asyncio.wait_for(_agent_summary(db, report, preset, user_id), agent_phase_timeout(preset))
+    except _AgentDown as exc:
+        if not auto:
+            raise _agent_down_http(exc) from exc
+        reason = exc.reason
+    except HTTPException as exc:
+        if not auto or exc.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:
+            raise
+        reason = "agent_busy"
+        log_agent_unavailable(phase="admission", preset_id=preset.id, reason=reason)
+    except TimeoutError:
+        if not auto:
+            raise
+        reason = "agent_timeout"
+        log_agent_unavailable(phase="discussion", preset_id=preset.id, reason=reason)
+    logger.warning("trend_agent.auto_degraded", preset=preset.id, reason=reason)
+    return await _agent_unavailable(report, reason)
 
 
 @router.get("/{code}")
@@ -414,9 +557,10 @@ async def get_trend(
     principal: CurrentPrincipal,
     code: Annotated[str, Path(min_length=1, max_length=32, pattern=r"^[\w.\-:]+$")],
     profile: str = "default",
-    summarizer: Literal["rules", "llm", "panel"] = "rules",
-    provider_id: Annotated[int | None, Query(ge=1)] = None,
-    panel_id: Annotated[str | None, Query(max_length=32)] = None,
+    summarizer: Literal["rules", "llm", "agent", "panel"] | None = None,
+    provider_id: Annotated[str | None, Query(max_length=12)] = None,
+    agent_id: Annotated[str | None, Query(max_length=32)] = None,
+    panel_id: Annotated[str | None, Query(max_length=32, include_in_schema=False)] = None,
     recent: Annotated[int | None, Query(ge=0, le=MAX_RECENT)] = None,
     detail: Literal["full", "compact", "labels"] = "full",
     type: InstrumentType | None = None,
@@ -433,11 +577,14 @@ async def get_trend(
     503 (+ Retry-After) when busy; 504 past the 45 s ceiling (admission waits included).
     ``insufficient`` (too little history for a direction) is a 200.
 
-    ``summarizer=panel`` needs ``panel_id`` and a panel admin (403 otherwise; 422 for a disabled
-    switch or preset; 503 when polyagent/herdr/the preset's provider is unusable or no longer matches
-    its pinned address/model, the member CLIs fail to start, or the slot is taken). The fetch keeps
-    the 45 s ceiling; only then does the panel phase get its own deadline
-    (:func:`panel_phase_timeout`: slot wait + setup + start/discussion/summary budgets + grace).
+    No ``summarizer`` (and no ``agent_id``): the caller's default agent preset, else -- or when it
+    cannot run now -- the rules text with ``fallback_reason="agent_unavailable"`` (a 200).
+    ``summarizer=agent`` (alias ``panel``; ``agent_id`` defaults to the caller's default preset): 403
+    for a preset the caller may not use; 422 for a disabled switch, an unknown/disabled preset or no
+    preset at all; 503 when polyagent/herdr/the preset's provider is unusable or no longer matches its
+    pinned address/model, the member CLIs fail to start, or the slot is taken. The fetch keeps
+    the 45 s ceiling; only then does the agent phase get its own deadline
+    (:func:`agent_phase_timeout`: slot wait + setup + start/discussion/summary budgets + grace).
     """
     prof = _profile(profile)
     if market is not None and market not in MARKETS:
@@ -445,11 +592,21 @@ async def get_trend(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"unsupported market {market!r}; accepted: {', '.join(sorted(MARKETS))}",
         )
-    preset = _panel_preset(principal, panel_id) if summarizer == "panel" else None
+    agent_id = agent_id if agent_id not in (None, "") else (panel_id or None)
+    pid = _provider_id(provider_id)
+    if summarizer == "panel" or (summarizer is None and agent_id is not None):
+        summarizer = "agent"
+    auto_reason: str | None = None
+    if summarizer == "agent":
+        preset = _agent_preset(principal, agent_id)
+    elif summarizer is None:
+        preset, auto_reason = default_preset(principal)
+    else:
+        preset = None
     summ: Summarizer = RulesSummarizer()
     if summarizer == "llm":
         try:
-            summ = LlmSummarizer(await resolve_provider(db, provider_id), timeout_s=LLM_TIMEOUT_S)
+            summ = LlmSummarizer(await resolve_provider(db, pid), timeout_s=LLM_TIMEOUT_S)
         except (ValidationError, EncryptionError) as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     subject, strict = await _subject(db, user, code, type, market)
@@ -463,8 +620,10 @@ async def get_trend(
         source = ProviderBarsSource(_provider(), prof.freq, strict_market=strict)
         report = await asyncio.wait_for(analyze_trend(subject, source, prof), remaining())
         if report.brief is not None and report.status in ("ok", "insufficient"):
-            if preset is not None:  # the panel's own budget starts only after a successful fetch
-                report = await asyncio.wait_for(_panel_summary(db, report, preset), panel_phase_timeout(preset))
+            if preset is not None:  # the agent's own budget starts only after a successful fetch
+                report = await _agent_phase(db, report, preset, user.id, auto=summarizer is None)
+            elif auto_reason is not None:
+                report = await _agent_unavailable(report, auto_reason)
             else:
                 report = await asyncio.wait_for(_summarize(report, summ, llm=summarizer == "llm"), remaining())
     except TimeoutError as exc:

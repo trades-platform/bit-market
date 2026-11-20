@@ -17,67 +17,69 @@ from app.crud import scheduled_job as job_crud
 from app.crud.exceptions import ValidationError
 from app.models.scheduled_job import ScheduledJob
 from app.models.user import User
+from app.services import trend_agent
+from app.services.scheduler.agent_chain import chain_restricted_preset as _chain_restricted_preset
+from app.services.scheduler.agent_chain import restricted_preset as _restricted_preset
 from app.services.scheduler.channels import channel_registry
 from app.services.scheduler.registry import JobSpec, job_registry
 from app.services.scheduler.runner import MAX_CHAIN_DEPTH
 from app.services.scheduler.triggers import AFTER_JOB_KIND, parse_after_job_parent
-from app.services.trend_panel import panel_access_problem
+from app.services.trend_agent import agent_access_problem
 
 router = APIRouter(prefix="/scheduled-jobs", tags=["scheduled-jobs"])
 CurrentPrincipal = Annotated[Principal, Depends(get_current_principal)]
 
-#: The job whose ``params.summarizer == "panel"`` runs a multi-agent discussion (trend panel).
-PANEL_JOB = "trend_insight_brief"
+#: The job that may run an agent discussion (``params.summarizer`` ``agent``, its default).
+AGENT_JOB = "trend_insight_brief"
 
 
-def _uses_panel(job_name: Any, params: Any) -> bool:
-    """The effective summarizer of a stored/submitted row (the job's default is ``llm``)."""
-    if job_name != PANEL_JOB or not isinstance(params, dict):
-        return False
-    value = params.get("summarizer")
-    return isinstance(value, str) and value.strip().lower() == "panel"
+def _canonical_agent_params(job_name: Any, params: Any) -> Any:
+    """The params an agent job is stored with: the deprecated ``summarizer: "panel"`` / ``panel_id``
+    under their current names (``agent`` / ``agent_id``), and no preset at all once the summarizer is
+    not the agent (a stale, hidden ``agent_id`` of an old job never blocks switching it to rules/llm).
+    Other jobs' params unchanged."""
+    if job_name != AGENT_JOB or not isinstance(params, dict):
+        return params
+    out = dict(params)
+    value = out.get("summarizer")
+    if isinstance(value, str) and value.strip().lower() == "panel":
+        out["summarizer"] = "agent"
+    if "panel_id" in out:
+        legacy = out.pop("panel_id")
+        if out.get("agent_id") in (None, ""):
+            out["agent_id"] = legacy
+    value = out.get("summarizer")
+    if value not in (None, "") and not (isinstance(value, str) and value.strip().lower() == "agent"):
+        out.pop("agent_id", None)
+    return out
 
 
-async def _chain_uses_panel(db: AsyncSession, root: ScheduledJob) -> bool:
-    """``root`` is a panel job, or starting it would start one: an enabled ``after_job``
-    descendant (within the runner's ``MAX_CHAIN_DEPTH``) that runs a panel."""
-    if _uses_panel(root.job_name, root.params):
-        return True
-    rows = (await db.execute(
-        select(ScheduledJob.id, ScheduledJob.job_name, ScheduledJob.params, ScheduledJob.trigger_params)
-        .where(ScheduledJob.enabled.is_(True), ScheduledJob.trigger_kind == AFTER_JOB_KIND)
-    )).all()
-    children: dict[int, list[Any]] = {}
-    for row in rows:
-        try:
-            children.setdefault(parse_after_job_parent(row.trigger_params or {}), []).append(row)
-        except ValueError:
-            continue
-    seen, frontier = {root.id}, [root.id]
-    for _ in range(MAX_CHAIN_DEPTH):
-        nxt = []
-        for parent in frontier:
-            for child in children.get(parent, ()):
-                if _uses_panel(child.job_name, child.params):
-                    return True
-                if child.id not in seen:
-                    seen.add(child.id)
-                    nxt.append(child.id)
-        if not (frontier := nxt):
-            break
-    return False
+def _check_agent_id(principal: Principal, job_name: Any, params: Any) -> None:
+    """An ``agent_id`` the caller may not pick -- unknown, disabled, switched off or restricted to
+    agent admins alike -- is one 422 listing only the presets they may use (the generic enum check
+    would list every configured one, and a 403 would confirm a restricted id exists)."""
+    if job_name != AGENT_JOB or not isinstance(params, dict):
+        return
+    agent_id = params.get("agent_id")
+    if agent_id in (None, ""):
+        return
+    allowed = [p.id for p in trend_agent.agent_config().usable() if agent_access_problem(principal, p) is None]
+    if not isinstance(agent_id, str) or agent_id.strip() not in allowed:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"`agent_id` must be one of {'/'.join(allowed) or '(none)'} (got {agent_id!r})",
+        )
 
 
-def _require_panel_access(principal: Principal) -> None:
-    """The REST ``summarizer=panel`` rule (:func:`panel_access_problem`), for job writes and runs."""
-    if (problem := panel_access_problem(principal)) is not None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=f"this job runs a trend panel: {problem}")
+def _require_agent_access(principal: Principal, preset: Any) -> None:
+    """The REST rule for ``preset`` (:func:`agent_access_problem`), for job writes and runs."""
+    if preset is not None and (problem := agent_access_problem(principal, preset)) is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=f"this job runs a restricted trend agent: {problem}")
 
 
 async def _guard_existing(db: AsyncSession, principal: Principal, job: ScheduledJob) -> None:
-    """Editing, enabling, disabling, running or deleting a job that is (or starts) a panel job."""
-    if await _chain_uses_panel(db, job):
-        _require_panel_access(principal)
+    """Editing, enabling, disabling, running or deleting a job that is (or starts) a restricted agent job."""
+    _require_agent_access(principal, await _chain_restricted_preset(db, job))
 
 
 async def _chain_ids(db: AsyncSession, job: ScheduledJob) -> set[int]:
@@ -108,11 +110,11 @@ async def _chain_ids(db: AsyncSession, job: ScheduledJob) -> set[int]:
 
 
 async def _drop_stale_run_requests(db: AsyncSession, job: ScheduledJob) -> None:
-    """A write that leaves ``job``'s chain running a panel clears every pending manual run on the
+    """A write that leaves ``job``'s chain running an agent clears every pending manual run on the
     chain (``job``, its ancestors, its descendants): a ``/run`` queued before the change was
-    authorised for the old configuration, so it must not start a panel now. A panel admin
+    authorised for the old configuration, so it must not start an agent now. An agent admin
     re-requests the run explicitly."""
-    if not await _chain_uses_panel(db, job):
+    if await _chain_restricted_preset(db, job) is None:
         return
     await db.execute(
         update(ScheduledJob)
@@ -237,18 +239,19 @@ def _pickable_jobs() -> list[JobSpec]:
 
 @router.get("/meta", response_model=SchedulerMetaResponse)
 async def get_meta(principal: CurrentPrincipal):
-    """Expose registry choices so the UI can populate its dropdowns. Callers who may not run a
-    trend panel do not get its choices (``summarizer=panel`` and the ``panel_id`` options); an
-    existing panel job still reads back as stored."""
-    hide_panel = panel_access_problem(principal) is not None
+    """Expose registry choices so the UI can populate its dropdowns. A caller only gets the
+    ``agent_id`` options of the presets they may use (restricted ones need an agent admin);
+    ``summarizer=agent`` stays for everyone who may write (without a usable preset it degrades to
+    the rules text). An existing restricted job still reads back as stored."""
+    presets = trend_agent.agent_config().presets
 
     def options(spec: JobSpec, field: Any) -> list[JobParamOption]:
         picked = field.options
-        if hide_panel and spec.name == PANEL_JOB:
-            if field.name == "panel_id":
-                picked = ()
-            elif field.name == "summarizer":
-                picked = [o for o in picked if o.value != "panel"]
+        if spec.name == AGENT_JOB and field.name == "agent_id":
+            picked = [
+                o for o in picked
+                if (p := presets.get(o.value)) is not None and agent_access_problem(principal, p) is None
+            ]
         return [JobParamOption(value=o.value, label=o.label) for o in picked]
 
     return SchedulerMetaResponse(
@@ -306,8 +309,9 @@ async def create_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if _uses_panel(body.job_name, body.params):
-        _require_panel_access(principal)
+    body.params = _canonical_agent_params(body.job_name, body.params)
+    _check_agent_id(principal, body.job_name, body.params)
+    _require_agent_access(principal, _restricted_preset(body.job_name, body.params))
     try:
         job = await job_crud.create_job(db, **body.model_dump())
     except ValidationError as exc:
@@ -350,8 +354,14 @@ async def update_job(
 ):
     job = await _get_or_404(db, job_id)
     await _guard_existing(db, principal, job)
-    if _uses_panel(body.job_name or job.job_name, body.params if body.params is not None else job.params):
-        _require_panel_access(principal)
+    job_name = body.job_name or job.job_name
+    # The merged, effective params are normalised whether or not this request carries ``params``,
+    # so an old ``summarizer: "panel"`` row can still be renamed or retimed.
+    params = _canonical_agent_params(job_name, body.params if body.params is not None else job.params)
+    if body.params is not None or params != job.params:
+        body.params = params
+    _check_agent_id(principal, job_name, params)
+    _require_agent_access(principal, _restricted_preset(job_name, params))
     try:
         job = await job_crud.update_job(db, job, **body.model_dump(exclude_unset=True))
     except ValidationError as exc:
@@ -421,12 +431,13 @@ async def run_job_now(
             detail="job is disabled; enable it before running",
         )
     job = await job_crud.request_run(db, job)
-    # Re-read after the stamp is stored: a panel edit committed between the guard and the stamp
+    # Re-read after the stamp is stored: an agent edit committed between the guard and the stamp
     # (whose own clearing ran too early to see it) is caught here and the request withdrawn.
-    if await _chain_uses_panel(db, job) and panel_access_problem(principal) is not None:
+    preset = await _chain_restricted_preset(db, job)
+    if preset is not None and agent_access_problem(principal, preset) is not None:
         job.run_requested_at = None
         await db.commit()
-        _require_panel_access(principal)
+        _require_agent_access(principal, preset)
     return job
 
 

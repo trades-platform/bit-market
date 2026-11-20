@@ -31,15 +31,20 @@ import {
   recentRows,
   remainingSeconds,
   retryBlocks,
+  AGENT_REASON_LABELS,
+  AUTO_SUMMARIZER,
+  type FormSummarizer,
+  autoSummarizerLabel,
+  effectiveSummarizer,
 } from "../utils/trendInsight"
 
 // 趋势小结: one instrument's trend brief (GET /trend-insight/{code}). Read-only; the server decides
-// which summarizers (and panel presets) the caller may use -- this page only offers what /meta sends.
+// which summarizers (and agent presets) the caller may use -- this page only offers what /meta sends.
 
 const MAX_RECENT = 15
 const SEARCH_DELAY_MS = 250
 const SEARCH_PAGE_SIZE = 20
-const PANEL_HINT_AFTER_S = 10
+const AGENT_HINT_AFTER_S = 10
 
 const meta = shallowRef<TrendMeta | null>(null)
 const metaError = ref("")
@@ -47,9 +52,9 @@ const metaError = ref("")
 const code = ref("")
 const market = ref("")
 const profile = ref("")
-const summarizer = ref<TrendSummarizer>("rules")
+const summarizer = ref<FormSummarizer>(AUTO_SUMMARIZER)
 const providerId = ref<number | "">("")
-const panelId = ref("")
+const agentId = ref("")
 const recent = ref(5)
 
 /** The exact conditions one request was sent with; a result is always shown with its own. */
@@ -59,9 +64,12 @@ interface QuerySnapshot {
   readonly ownName: string
   readonly market: string
   readonly profile: string
-  readonly summarizer: TrendSummarizer
+  /** As chosen (`auto`: no summarizer sent) ... */
+  readonly summarizer: FormSummarizer
+  /** ... and what that runs (`auto` resolved through meta's default). */
+  readonly runs: string
   readonly providerId: number | null
-  readonly panelId: string
+  readonly agentId: string
   readonly recent: number
 }
 
@@ -156,24 +164,28 @@ const chosenRecord = computed(() => exactMatches.value.find((r) => recordKey(r) 
 
 // ---- meta-driven choices --------------------------------------------------------------------
 
-const summarizerOptions = computed(() =>
-  (meta.value?.summarizers ?? ["rules"]).map((value) => ({ value, label: labelOf(SUMMARIZER_LABELS, value) })),
-)
-const usablePanels = computed(() => (meta.value?.panels ?? []).filter((p) => p.enabled))
+const summarizerOptions = computed(() => [
+  { value: AUTO_SUMMARIZER, label: autoSummarizerLabel(meta.value?.default_summarizer) },
+  ...(meta.value?.summarizers ?? ["rules"]).map((value) => ({ value, label: labelOf(SUMMARIZER_LABELS, value) })),
+])
+/** What the current choice runs (the automatic one resolved through meta's default). */
+const runs = computed(() => effectiveSummarizer(summarizer.value, meta.value?.default_summarizer))
+const usableAgents = computed(() => (meta.value?.agents ?? []).filter((p) => p.enabled))
 const providers = computed(() => meta.value?.providers ?? [])
 
 onMounted(async () => {
   try {
     meta.value = await getTrendMeta()
     profile.value = meta.value.profiles[0]?.name ?? ""
-    panelId.value = usablePanels.value[0]?.id ?? ""
+    const preferred = meta.value.default_agent_id
+    agentId.value = usableAgents.value.find((p) => p.id === preferred)?.id ?? usableAgents.value[0]?.id ?? ""
   } catch (err) {
     metaError.value = err instanceof Error ? err.message : "加载选项失败"
   }
 })
 
 watch(summarizerOptions, (options) => {
-  if (!options.some((o) => o.value === summarizer.value)) summarizer.value = "rules"
+  if (!options.some((o) => o.value === summarizer.value)) summarizer.value = AUTO_SUMMARIZER
 })
 
 // ---- 503 retry window (absolute deadline, per congested phase) ------------------------------
@@ -184,7 +196,7 @@ let retryTimer: ReturnType<typeof setInterval> | null = null
 
 const retryLeft = computed(() => (retry.value ? remainingSeconds(retry.value.until, now.value) : 0))
 const retryBlocked = computed(
-  () => retry.value !== null && retryLeft.value > 0 && retryBlocks(retry.value.scope, summarizer.value),
+  () => retry.value !== null && retryLeft.value > 0 && retryBlocks(retry.value.scope, runs.value),
 )
 
 function stopRetry(): void {
@@ -216,7 +228,7 @@ const canSubmit = computed(
     !loading.value &&
     !retryBlocked.value &&
     inputKey.value !== "" &&
-    (summarizer.value !== "panel" || panelId.value !== ""),
+    (summarizer.value !== "agent" || agentId.value !== ""),
 )
 
 class FormProblem extends Error {}
@@ -283,8 +295,10 @@ async function run(): Promise<void> {
       market: market.value,
       profile: profile.value,
       summarizer: sum,
-      providerId: sum !== "rules" && providerId.value !== "" ? providerId.value : null,
-      panelId: sum === "panel" ? panelId.value : "",
+      runs: runs.value,
+      // Only an explicit API model takes a provider; the agent and the automatic choice never do.
+      providerId: sum === "llm" && providerId.value !== "" ? providerId.value : null,
+      agentId: sum === "agent" ? agentId.value : "",
       recent: recent.value,
     })
     running.value = query
@@ -292,14 +306,15 @@ async function run(): Promise<void> {
       query.code,
       {
         profile: query.profile || undefined,
-        summarizer: query.summarizer,
+        summarizer: query.summarizer === AUTO_SUMMARIZER ? undefined : (query.summarizer as TrendSummarizer),
         provider_id: query.providerId ?? undefined,
-        panel_id: query.panelId || undefined,
+        agent_id: query.agentId || undefined,
         recent: query.recent,
         type: query.type ?? undefined,
         market: query.market || undefined,
       },
       ac.signal,
+      query.runs,
     )
     if (controller === ac) result.value = Object.freeze({ query, report: data, stale: false })
   } catch (err) {
@@ -367,8 +382,8 @@ const formDiffers = computed(() => {
     market.value !== q.market ||
     profile.value !== q.profile ||
     sum !== q.summarizer ||
-    (sum !== "rules" && (providerId.value === "" ? null : providerId.value) !== q.providerId) ||
-    (sum === "panel" && panelId.value !== q.panelId) ||
+    (sum === "llm" && (providerId.value === "" ? null : providerId.value) !== q.providerId) ||
+    (sum === "agent" && agentId.value !== q.agentId) ||
     recent.value !== q.recent
   )
 })
@@ -378,8 +393,8 @@ function providerName(id: number | null): string {
   return providers.value.find((p) => p.id === id)?.name ?? `#${id}`
 }
 
-function panelName(id: string): string {
-  return usablePanels.value.find((p) => p.id === id)?.label || id
+function agentName(id: string): string {
+  return usableAgents.value.find((p) => p.id === id)?.label || id
 }
 
 const DIRECTION_TONE: Record<string, string> = {
@@ -389,7 +404,7 @@ const DIRECTION_TONE: Record<string, string> = {
 const SOURCE_TONE: Record<string, string> = {
   rules: "bg-gray-100 text-gray-700",
   llm: "bg-blue-50 text-blue-700",
-  panel: "bg-purple-50 text-purple-700",
+  agent: "bg-purple-50 text-purple-700",
   rules_fallback: "bg-amber-50 text-amber-800",
 }
 
@@ -408,8 +423,8 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
     <header class="mb-4">
       <h2 class="text-lg font-semibold text-gray-900">趋势小结</h2>
       <p class="mt-1 text-sm text-gray-500">
-        按趋势口径计算单个标的的方向、强弱与背离，并给出摘要。规则摘要即时可得；LLM 摘要与多智能体讨论只引用简报中的数字，
-        校验不通过时回退为规则摘要。
+        按趋势口径计算单个标的的方向、强弱与背离，并给出摘要。默认由 agent 讨论撰写（没有可用的 agent 预设时为规则模板）；
+        agent 讨论与 API 模型只引用简报中的数字，校验不通过时回退为规则模板。
       </p>
     </header>
 
@@ -500,8 +515,8 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
           </select>
         </label>
 
-        <label v-if="summarizer !== 'rules'" class="block">
-          <span class="text-sm text-gray-600">LLM 预设</span>
+        <label v-if="summarizer === 'llm'" class="block">
+          <span class="text-sm text-gray-600">API 模型预设</span>
           <select
             v-model="providerId"
             class="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
@@ -511,22 +526,24 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
               {{ p.name }}{{ p.enabled ? "" : "（已停用）" }}
             </option>
           </select>
-          <span v-if="summarizer === 'panel'" class="mt-1 block text-xs text-gray-400">
-            讨论座位使用预设内固定的 LLM 配置；此项不影响讨论
-          </span>
         </label>
 
-        <label v-if="summarizer === 'panel'" class="block">
-          <span class="text-sm text-gray-600">讨论预设</span>
+        <label v-if="summarizer === 'agent'" class="block">
+          <span class="text-sm text-gray-600">agent 预设</span>
           <select
-            v-model="panelId"
+            v-model="agentId"
             required
             class="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
           >
-            <option v-if="usablePanels.length === 0" value="">（无可用预设）</option>
-            <option v-for="p in usablePanels" :key="p.id" :value="p.id">{{ p.label || p.id }}</option>
+            <option v-if="usableAgents.length === 0" value="">（无可用预设）</option>
+            <option v-for="p in usableAgents" :key="p.id" :value="p.id">
+              {{ p.label || p.id }}{{ (p.members ?? 1) > 1 ? `（${p.members} 成员）` : "" }}
+            </option>
           </select>
         </label>
+        <p v-if="meta?.default_reason && summarizer === AUTO_SUMMARIZER" class="block self-end text-xs text-gray-400">
+          自动未使用 agent：{{ labelOf(AGENT_REASON_LABELS, meta.default_reason) }}
+        </p>
 
         <label class="block">
           <span class="text-sm text-gray-600">近期根数（1-{{ MAX_RECENT }}）</span>
@@ -561,10 +578,10 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
         <span v-if="loading" class="text-sm text-gray-500" aria-live="polite">
           已耗时 {{ formatDuration(elapsed) }}
           <template v-if="!running"> · 正在确认自选标的</template>
-          <template v-else-if="running.summarizer === 'panel' && elapsed >= PANEL_HINT_AFTER_S">
-            · 多智能体讨论通常需要数分钟，请耐心等待（取消只停止等待，服务端讨论会继续到结束）
+          <template v-else-if="running.runs === 'agent' && elapsed >= AGENT_HINT_AFTER_S">
+            · agent 讨论通常需要一到数分钟，请耐心等待（取消只停止等待，服务端讨论会继续到结束）
           </template>
-          <template v-else-if="running.summarizer === 'llm'"> · 正在等待 LLM 摘要</template>
+          <template v-else-if="running.runs === 'llm'"> · 正在等待 API 模型摘要</template>
         </span>
         <span v-else-if="retry && retryLeft > 0 && !retryBlocked" class="text-xs text-amber-700">
           {{ labelOf(SUMMARIZER_LABELS, retry.scope) }}摘要繁忙，{{ retryLeft }} 秒后可再用；当前方式可直接提交
@@ -596,9 +613,9 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
         查询条件：{{ shownQuery.code }}{{ shownQuery.type ? ` · ${INSTRUMENT_TYPE_LABELS[shownQuery.type] ?? shownQuery.type}` : "" }}
         · 市场 {{ shownQuery.market ? marketLabel(shownQuery.market) : "自动" }}
         · 口径 {{ shownQuery.profile || "默认" }}
-        · 摘要 {{ labelOf(SUMMARIZER_LABELS, shownQuery.summarizer) }}
+        · 摘要 {{ shownQuery.summarizer === AUTO_SUMMARIZER ? autoSummarizerLabel(shownQuery.runs) : labelOf(SUMMARIZER_LABELS, shownQuery.summarizer) }}
         <template v-if="shownQuery.summarizer === 'llm'"> · {{ providerName(shownQuery.providerId) }}</template>
-        <template v-if="shownQuery.summarizer === 'panel'"> · 讨论 {{ panelName(shownQuery.panelId) }}</template>
+        <template v-if="shownQuery.summarizer === 'agent'"> · 预设 {{ agentName(shownQuery.agentId) }}</template>
         · 近期 {{ shownQuery.recent }} 根
       </section>
 
@@ -676,7 +693,8 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
           <span v-if="summary.model" class="text-xs text-gray-400">{{ summary.model }}</span>
         </div>
         <p v-if="summary.fallback_reason" class="mt-2 rounded bg-amber-50 px-3 py-2 text-xs text-amber-800">
-          已回退为规则摘要：{{ labelOf(FALLBACK_REASON_LABELS, summary.fallback_reason) }}（{{ summary.fallback_reason }}）
+          已回退为规则模板：{{ labelOf(FALLBACK_REASON_LABELS, summary.fallback_reason) }}（{{ summary.fallback_reason }}）
+          <template v-if="summary.fallback_detail">：{{ labelOf(AGENT_REASON_LABELS, summary.fallback_detail) }}</template>
         </p>
         <p class="mt-3 text-base font-medium text-gray-900">{{ summary.headline }}</p>
         <p class="mt-2 whitespace-pre-line text-sm leading-6 text-gray-700">{{ summary.text }}</p>

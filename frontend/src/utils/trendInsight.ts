@@ -23,29 +23,60 @@ export const TREND_DIVERGENCE_LABELS: Record<string, string> = {
   unknown: "未知",
 }
 export const SUMMARY_SOURCE_LABELS: Record<string, string> = {
-  llm: "LLM",
-  rules: "规则",
-  rules_fallback: "规则(LLM回退)",
-  panel: "多智能体",
+  agent: "agent 讨论",
+  panel: "agent 讨论", // alerts stored before the rename
+
+  llm: "API 模型",
+  rules: "规则模板",
+  rules_fallback: "规则模板(回退)",
 }
 export const SUMMARIZER_LABELS: Record<string, string> = {
-  rules: "规则",
-  llm: "LLM",
-  panel: "多智能体讨论",
+  agent: "agent 讨论",
+  llm: "API 模型",
+  rules: "规则模板",
 }
-/** Why an LLM/panel summary fell back to the rules text (`summary.fallback_reason`). */
+/** The form's "let the server decide" choice: the request then carries no summarizer at all. */
+export const AUTO_SUMMARIZER = "auto"
+export type FormSummarizer = "auto" | "rules" | "llm" | "agent"
+
+/** The automatic choice's label, naming what the server currently resolves it to. */
+export function autoSummarizerLabel(defaultSummarizer: unknown): string {
+  const current = typeof defaultSummarizer === "string" ? labelOf(SUMMARIZER_LABELS, defaultSummarizer) : "规则模板"
+  return `自动（当前默认：${current}）`
+}
+
+/** What a form choice will actually run: `auto` is the server's announced default (else rules). */
+export function effectiveSummarizer(choice: string, defaultSummarizer: unknown): string {
+  if (choice !== AUTO_SUMMARIZER) return choice
+  return typeof defaultSummarizer === "string" && defaultSummarizer !== "" ? defaultSummarizer : "rules"
+}
+
+/** Why the agent did not run (`summary.fallback_detail` / meta `default_reason`): fixed codes. */
+export const AGENT_REASON_LABELS: Record<string, string> = {
+  not_configured: "未配置可用的 agent 预设",
+  disabled: "agent 摘要未启用",
+  no_permission: "无权限使用 agent",
+  polyagent_missing: "polyagent 未安装",
+  agent_busy: "agent 繁忙",
+  agent_start_failed: "agent 启动失败",
+  agent_timeout: "agent 超时",
+  agent_budget: "agent 预算用尽",
+}
+/** Why an LLM/agent summary fell back to the rules text (`summary.fallback_reason`). */
 export const FALLBACK_REASON_LABELS: Record<string, string> = {
   parse_error: "模型输出无法解析或超出长度限制",
   stance_mismatch: "模型结论与规则判定的方向不一致",
   unknown_number: "模型引用了简报中不存在的数字",
   unsupported_number: "模型使用了无法核对的数值/日期写法",
-  provider_error: "LLM 调用失败",
+  provider_error: "API 模型调用失败",
   timeout: "超时",
   prompt_too_large: "简报超出讨论输入上限",
   discussion_failed: "讨论未能完成",
   cancelled: "讨论被取消",
   start_failed: "讨论成员启动失败",
-  provider_mismatch: "讨论使用的 LLM 配置与预设不一致",
+  provider_mismatch: "讨论使用的模型配置与预设不一致",
+  agent_unavailable: "agent 不可用，已改用规则模板",
+  slot_timeout: "等待 agent 名额超时",
 }
 export const IDENTITY_LABELS: Record<string, string> = {
   verified: "身份已核验",
@@ -192,17 +223,17 @@ export function parseRetryAfter(header: unknown, now: number = Date.now()): numb
 }
 
 /** Which summarizers a 503 blocks: the fetch gate (or an unmarked 503) blocks every request, the
- *  LLM / panel gate only requests using that summarizer. */
-export type RetryScope = "all" | "llm" | "panel"
+ *  LLM / agent gate only requests using that summarizer. */
+export type RetryScope = "all" | "llm" | "agent"
 
-/** The backend names the busy gate (`busy (fetch|llm|panel)`); a panel that cannot run at all
- *  (`(start_failed)` etc.) only concerns panel requests. */
+/** The backend names the busy gate (`busy (fetch|llm|agent)`); an agent that cannot run at all
+ *  (`(start_failed)` etc.) only concerns agent requests. */
 export function retryScope(detail: unknown, requestSummarizer: string): RetryScope {
   const text = detailText(detail)
   if (/\(fetch\)/.test(text)) return "all"
   if (/\(llm\)/.test(text)) return "llm"
-  if (/\(panel\)/.test(text)) return "panel"
-  return requestSummarizer === "panel" ? "panel" : "all"
+  if (/\((agent|panel)\)/.test(text)) return "agent"
+  return requestSummarizer === "agent" ? "agent" : "all"
 }
 
 /** Whether a pending retry window of `scope` blocks a request with `summarizer`. */
@@ -244,7 +275,7 @@ export function isTrendReportBody(data: unknown): boolean {
 export function isTrendMetaBody(data: unknown): boolean {
   if (!data || typeof data !== "object") return false
   const d = data as Record<string, unknown>
-  return ["profiles", "providers", "summarizers", "panels"].every((k) => Array.isArray(d[k]))
+  return ["profiles", "providers", "summarizers", "agents"].every((k) => Array.isArray(d[k]))
 }
 
 export interface TrendErrorInfo {
@@ -283,7 +314,7 @@ export function describeTrendError(
     case null:
       return { message: "网络错误，未能连接到服务器", retryAfter: null }
     case 403:
-      return { message: `无权限：多智能体讨论仅限 panel 管理员使用${extra}`, retryAfter: null }
+      return { message: `无权限：该 agent 预设仅限 agent 管理员使用${extra}`, retryAfter: null }
     case 404:
       return { message: `没有该标的的行情数据，请检查代码或市场${extra}`, retryAfter: null }
     case 422:

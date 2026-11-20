@@ -24,20 +24,30 @@ export interface TrendProviderOption {
   enabled: boolean
 }
 
-export interface TrendPanelOption {
+export interface TrendAgentOption {
   id: string
   label: string
   enabled: boolean
+  /** Needs an agent admin (`trend_agent_admins`); multi-member presets are restricted by default. */
+  restricted?: boolean
+  members?: number
 }
 
-export type TrendSummarizer = "rules" | "llm" | "panel"
+export type TrendSummarizer = "rules" | "llm" | "agent"
 
-/** Panel choices (`panel` in `summarizers`, `panels`) are only sent to panel admins. */
+/** Agent choices (`agent` in `summarizers`, `agents`) only list the presets the caller may use. */
 export interface TrendMeta {
   profiles: TrendProfileOption[]
   providers: TrendProviderOption[]
   summarizers: string[]
-  panels: TrendPanelOption[]
+  agents: TrendAgentOption[]
+  /** What an unspecified summarizer resolves to for this caller: `agent` when a usable preset exists, else `rules`. */
+  default_summarizer?: TrendSummarizer | string
+  default_agent_id?: string | null
+  /** Why the default is not `agent` (a fixed reason code; null when it is). */
+  default_reason?: string | null
+  /** The same in Chinese. */
+  default_note?: string | null
 }
 
 export type TrendDirection = "up" | "down" | "short_up_long_down" | "short_down_long_up" | "unknown"
@@ -90,9 +100,11 @@ export interface TrendBriefJson {
 export interface TrendSummary {
   headline: string
   text: string
-  source: "rules" | "llm" | "panel" | "rules_fallback" | string
+  source: "rules" | "llm" | "agent" | "rules_fallback" | string
   model: string | null
   fallback_reason: string | null
+  /** Why the agent was not used (`fallback_reason === "agent_unavailable"`). */
+  fallback_detail?: string | null
   dissent: string | null
 }
 
@@ -113,7 +125,7 @@ export interface TrendReportQuery {
   profile?: string
   summarizer?: TrendSummarizer
   provider_id?: number
-  panel_id?: string
+  agent_id?: string
   recent?: number
   /** Which of the caller's own 自选 rows to read (when one code exists under several types). */
   type?: InstrumentType
@@ -176,7 +188,7 @@ export async function getTrendMeta(): Promise<TrendMeta> {
 }
 
 /**
- * One instrument's trend report. The server bounds rules/LLM requests at 45 s; a panel request
+ * One instrument's trend report. The server bounds rules/LLM requests at 45 s; an agent request
  * runs much longer, so it has no client-side timeout (cancel it with `signal`). Cancelling only
  * stops waiting: work already admitted on the server finishes on its own budget.
  */
@@ -184,7 +196,11 @@ export async function getTrendReport(
   code: string,
   query: TrendReportQuery = {},
   signal?: AbortSignal,
+  /** What the request will run when `query.summarizer` is omitted (meta's `default_summarizer`):
+   *  sets the client timeout and which summarizer a 503 blocks. */
+  expected?: string,
 ): Promise<TrendReportResponse> {
+  const runs = query.summarizer ?? expected ?? "rules"
   if (RESERVED_TREND_CODES.includes(code)) {
     // Would be routed to the backend's own /trend-insight/<segment> (matched case-sensitively).
     throw new TrendRequestError(`代码「${code}」与保留路径冲突，无法直接查询`, null, null)
@@ -197,11 +213,11 @@ export async function getTrendReport(
     const { data } = await client.get<TrendReportResponse>(`/trend-insight/${encodeURIComponent(code)}`, {
       params,
       signal,
-      timeout: query.summarizer === "panel" ? 0 : 60_000,
+      timeout: runs === "agent" ? 0 : 60_000,
     })
     if (!isTrendReportBody(data)) throw new ProtocolError("协议错误：服务器返回的不是趋势报告")
     return data
   } catch (err) {
-    throw toTrendError(err, query.summarizer)
+    throw toTrendError(err, runs)
   }
 }

@@ -2,12 +2,18 @@
 
 Runs :func:`app.services.trend_insight.analyze_trends` over a resolved universe, on bars read
 through the scheduler's kline accessor (so the fetch shares the process cache and the tickflow
-budget with every other job), and narrates each brief with an LLM or the rules template.
+budget with every other job), and narrates each brief with an agent discussion (the default: the
+picked preset, else the default one; none usable -> the rules template, marked
+``agent_unavailable``), an API model (``llm``) or the rules template.
 
 ``notify`` decides which instruments enter the alert: ``on_change`` (default) only those whose
 direction label differs from the preceding bar's (``labels.direction_changed``), ``always`` every
 instrument with a brief. Nothing to report means a null payload -- the run is silent and
-``job_runs`` still records it. Only instruments that will be reported are sent to the LLM.
+``job_runs`` still records it. Only instruments that will be reported are sent to an agent/LLM;
+a restricted or multi-member preset only to those that also changed direction or diverge. A run
+starts at most ``trend_agent_limits.max_job_discussions`` discussions, each waiting at most
+``job_slot_wait_s`` for the scheduler's agent slot; past either, the rules text. The agent path
+never calls an API model -- only an explicit ``summarizer=llm`` does.
 
 Stateless and idempotent: the change is derived from the bar series itself, never from what an
 earlier run stored, so a re-run on the same day reports the same instruments.
@@ -24,16 +30,26 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from core_data import Frequency
 
 from app.crud.llm_provider import resolve_provider
 from app.models.instrument import InstrumentType
+from app.services import trend_agent
 from app.services.scheduler.context import JobContext, KlineAccessor
 from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
 from app.services.scheduler.registry import HitField, ParamField, ParamOption, job_registry
 from app.services.scheduler.universe import resolve_universe
+from app.services.trend_agent import (
+    agent_config,
+    default_preset,
+    log_agent_unavailable,
+    make_agent_summarizer,
+    reason_text,
+    usable_preset,
+)
 from app.services.trend_insight import (
     PROFILES,
     FetchResult,
@@ -51,9 +67,8 @@ from app.services.trend_insight import (
     resolve_profile,
     result_from_kline,
 )
+from app.services.trend_insight.agent import AgentPreset
 from app.services.trend_insight.brief import stamp
-from app.services.trend_insight.panel import PanelPreset
-from app.services.trend_panel import make_panel_summarizer, panel_config, usable_preset
 
 JOB_NAME = "trend_insight_brief"
 #: Universe ceiling: every reported instrument may cost one LLM call.
@@ -67,21 +82,21 @@ _PROFILE_OPTIONS = tuple(
     for name in profile_names()
 )
 _SUMMARIZER_OPTIONS = (
-    ParamOption(value="llm", label="LLM 小结"),
-    ParamOption(value="rules", label="规则小结"),
-    ParamOption(value="panel", label="多 agent 讨论(panel)"),
+    ParamOption(value="agent", label="agent 讨论"),
+    ParamOption(value="llm", label="API 模型"),
+    ParamOption(value="rules", label="规则模板"),
 )
 
 
-def _panel_options() -> tuple[ParamOption, ...]:
+def _agent_options() -> tuple[ParamOption, ...]:
     """Usable presets at import (the form's choices); ``validate`` re-checks the live config."""
     try:
-        return tuple(ParamOption(value=p.id, label=p.label) for p in panel_config().usable())
-    except Exception:  # noqa: BLE001 - a bad config fails startup on its own (validate_panel_config)
+        return tuple(ParamOption(value=p.id, label=p.label) for p in agent_config().usable())
+    except Exception:  # noqa: BLE001 - a bad config fails startup on its own (validate_agent_config)
         return ()
 
 
-_PANEL_OPTIONS = _panel_options()
+_AGENT_OPTIONS = _agent_options()
 _NOTIFY_OPTIONS = (
     ParamOption(value="on_change", label="方向变化时"),
     ParamOption(value="always", label="每次全发"),
@@ -198,8 +213,9 @@ def validate(
     code: str | None = None,
     frequency: str,
     profile: str = "default",
-    summarizer: str = "llm",
+    summarizer: str = "agent",
     provider_id: int | None = None,
+    agent_id: str | None = None,
     panel_id: str | None = None,
     notify: str = "on_change",
     group_id: int | None = None,
@@ -215,12 +231,17 @@ def validate(
     prof = resolve_profile(profile)
     if prof.freq is not None and prof.freq != freq:
         raise ValueError(f"`profile` {profile} reads {prof.freq} bars; the job's frequency is {freq}")
+    if isinstance(summarizer, str) and summarizer.strip().lower() == "panel":
+        summarizer = "agent"  # the deprecated name
     summarizer = _choice("summarizer", summarizer, _SUMMARIZERS)
     notify = _choice("notify", notify, _NOTIFIES)
     provider = _positive_int("provider_id", provider_id)
-    if panel_id not in (None, "") and not isinstance(panel_id, str):
-        raise ValueError(f"`panel_id` must be a panel preset id (got {panel_id!r})")
-    panel = usable_preset(panel_id) if summarizer == "panel" else None
+    if agent_id in (None, ""):
+        agent_id = panel_id  # the deprecated name
+    if agent_id not in (None, "") and not isinstance(agent_id, str):
+        raise ValueError(f"`agent_id` must be an agent preset id (got {agent_id!r})")
+    # No agent_id: the default preset, resolved at run time (none usable -> the rules text).
+    agent = usable_preset(agent_id) if summarizer == "agent" and agent_id not in (None, "") else None
     _email_params(email_config, email_to)
 
     single = code.strip() if isinstance(code, str) else code
@@ -238,7 +259,7 @@ def validate(
         "profile": prof,
         "summarizer": summarizer,
         "provider_id": provider,
-        "panel": panel,
+        "agent": agent,
         "notify": notify,
         "target": {"code": str(single)} if single else {
             "scope_type": scope, "group_id": group, "codes": target_codes,
@@ -247,70 +268,83 @@ def validate(
 
 
 async def _make_summarizer(ctx: JobContext, kind: str, provider_id: int | None) -> tuple[Summarizer, str | None]:
+    """``rules`` or the explicitly chosen API model (``llm``); the agent path never reaches here."""
     if kind == "rules":
         return RulesSummarizer(), None
     try:
         provider = await resolve_provider(ctx.db, provider_id)
     except Exception as exc:  # noqa: BLE001 - no usable provider degrades every summary to rules
-        if kind == "panel":
-            return RulesSummarizer(), f"LLM 不可用，非讨论标的改用规则小结：{_clip(str(exc))}"
         return RulesSummarizer(), f"LLM 不可用，全部改用规则小结：{_clip(str(exc))}"
     return LlmSummarizer(provider, timeout_s=LLM_TIMEOUT_S), None
 
 
-def _panel_worthy(brief: TrendBrief) -> bool:
-    """A panel is spent only where the rules flag something: a changed direction or a divergence."""
+def _agent_worthy(brief: TrendBrief) -> bool:
+    """A gated (restricted or multi-member) preset is spent only where the rules flag something: a
+    changed direction or a divergence."""
     return brief.labels.direction_changed or brief.labels.divergence in ("bearish", "bullish")
 
 
-class _LazyPlain:
-    """The non-panel summarizer of a panel run, resolved on first use: the provider lookup (and its
-    "LLM 不可用" note) happens only if some instrument actually takes the plain branch."""
+class _AgentUnavailable:
+    """The agent path without a usable agent: the rules text, marked ``agent_unavailable`` with a
+    fixed reason code (:data:`AGENT_REASONS`)."""
 
-    def __init__(self, ctx: JobContext, provider_id: int | None, db_lock: asyncio.Lock, notes: list[str]) -> None:
-        self._ctx, self._provider_id, self._db_lock, self._notes = ctx, provider_id, db_lock, notes
-        self._inner: Summarizer | None = None
-        self._init = asyncio.Lock()
+    def __init__(self, reason: str) -> None:
+        self._reason, self._rules = reason, RulesSummarizer()
 
     async def summarize(self, brief: TrendBrief) -> Summary:
-        async with self._init:
-            if self._inner is None:
-                async with self._db_lock:
-                    self._inner, note = await _make_summarizer(self._ctx, "panel", self._provider_id)
-                if note:
-                    self._notes.append(note)
-        return await self._inner.summarize(brief)
+        base = await self._rules.summarize(brief)
+        return replace(base, source="rules_fallback", fallback_reason="agent_unavailable",
+                       fallback_detail=self._reason)
 
 
-class _PanelRouted:
-    """Panel for the flagged briefs, one at a time within the run; the plain summarizer otherwise."""
+class _AgentRouted:
+    """The agent for the briefs it takes, one at a time within the run, at most ``budget``
+    discussions per run (the rest: rules, marked ``agent_budget``); rules for the briefs a gated
+    preset skips. Never an API model: only an explicit ``summarizer=llm`` uses one."""
 
-    def __init__(self, panel: Summarizer, plain: Summarizer) -> None:
-        self._panel, self._plain, self._lock = panel, plain, asyncio.Lock()
+    def __init__(self, agent: Summarizer, *, gated: bool, budget: int, notes: list[str]) -> None:
+        self._agent, self._gated, self._budget, self._notes = agent, gated, budget, notes
+        self._lock, self._rules, self._spent = asyncio.Lock(), RulesSummarizer(), 0
+        self._over = _AgentUnavailable("agent_budget")
 
     async def summarize(self, brief: TrendBrief) -> Summary:
-        if not _panel_worthy(brief):
-            return await self._plain.summarize(brief)
+        if self._gated and not _agent_worthy(brief):
+            return await self._rules.summarize(brief)
         async with self._lock:
-            return await self._panel.summarize(brief)
+            if self._spent >= self._budget:
+                if self._spent == self._budget:
+                    self._spent += 1  # note once
+                    self._notes.append(
+                        f"{reason_text('agent_budget')}（每次运行最多 {self._budget} 场讨论），其余标的改用规则小结")
+                return await self._over.summarize(brief)
+            self._spent += 1
+            return await self._agent.summarize(brief)
 
 
-async def _with_panel(
-    ctx: JobContext, preset: PanelPreset, plain: Summarizer, db_lock: asyncio.Lock,
-) -> tuple[Summarizer, str | None]:
+def _gated(preset: AgentPreset) -> bool:
+    return bool(preset.restricted) or preset.multi_member
+
+
+async def _with_agent(ctx: JobContext, preset: AgentPreset, notes: list[str]) -> Summarizer:
+    """The agent summarizer for ``preset`` (a gated one only on flagged briefs), or -- when it
+    cannot be built -- the rules text marked ``agent_unavailable`` for every notified brief."""
+    limits = trend_agent.agent_config().limits
     try:
-        panel = await make_panel_summarizer(ctx.db, preset, db_lock=db_lock)
-    except Exception as exc:  # noqa: BLE001 - an unusable panel degrades to the plain summary
-        return plain, f"讨论小结(panel {preset.id})不可用，改用普通小结：{_clip(str(exc))}"
-    return _PanelRouted(panel, plain), None
+        agent = await make_agent_summarizer(ctx.db, preset, slot_wait_s=limits.job_slot_wait_s)
+    except Exception as exc:  # noqa: BLE001 - an unusable agent degrades, never fails the run
+        reason = getattr(exc, "reason", "agent_start_failed")
+        log_agent_unavailable(phase="job_setup", preset_id=preset.id, reason=reason, exc=exc)
+        notes.append(f"agent 小结(预设 {preset.id})不可用（{reason_text(reason)}），改用规则小结")
+        return _AgentUnavailable(reason)
+    return _AgentRouted(agent, gated=_gated(preset), budget=limits.max_job_discussions, notes=notes)
 
 
-def _panel_notes(reports: list[TrendReport], notify: str) -> list[str]:
+def _agent_notes(reports: list[TrendReport], notify: str) -> list[str]:
     out = []
     for r in reports:
         s = r.summary
         if (_notified(r.brief, notify) and s is not None and s.source == "rules_fallback"
-                and (s.model or "").startswith("panel:")):
+                and (s.model or "").startswith("agent:")):
             who = f"{r.subject.code} {display_label(r.subject.name)}".strip()
             out.append(f"{who}：讨论小结失败（{s.fallback_reason}），改用规则小结")
     return out
@@ -358,7 +392,7 @@ def _failure_note(report: TrendReport) -> str:
 
 
 def _with_subject(headline: str, subject: Subject) -> str:
-    """A single-instrument alert's headline names its instrument (an LLM/panel headline is told not
+    """A single-instrument alert's headline names its instrument (an LLM/agent headline is told not
     to repeat it; the rules headline already opens with it)."""
     label = display_label(subject.name, subject.code)
     starts = [t for t in (label, one_line(subject.name), subject.code) if t]
@@ -396,8 +430,9 @@ def _payload(
     label="趋势小结",
     description=(
         "对单个标的或某分组/类型计算趋势打分(斜率/效率/RSRS 及其历史分位)与确定性方向标签,"
-        "再由 LLM(或规则模板)写一段小结。默认只在方向较上一根改变时提醒(notify=on_change),"
-        "改为 always 则每次运行对每个标的都发。LLM 不可用时整体回落规则小结;单个标的取数失败只记入备注。"
+        "再写一段小结:默认由 agent 讨论(运维配置的预设;不可用时回落规则模板),也可选 API 模型或规则模板。"
+        "默认只在方向较上一根改变时提醒(notify=on_change),"
+        "改为 always 则每次运行对每个标的都发。小结方式不可用时回落规则小结;单个标的取数失败只记入备注。"
         f"标的数上限 {MAX_INSTRUMENTS};口径(profile)的周期须与任务周期一致。"
     ),
     requires_code=False,
@@ -415,25 +450,26 @@ def _payload(
             name="summarizer",
             label="小结方式",
             type="enum",
-            default="llm",
+            default="agent",
             options=_SUMMARIZER_OPTIONS,
             help=(
-                "llm=由 LLM 依据确定性简报撰写(校验失败回落规则);rules=规则模板;"
-                "panel=多 agent 讨论(仅方向改变或出现背离的标的,其余用 LLM/规则;需启用的讨论预设)。"
+                "agent=agent 讨论(默认;不选预设则用默认预设,没有可用预设时回落规则模板;"
+                "多成员/受限预设仅用于方向改变或出现背离的标的,其余用规则;每次运行最多 max_job_discussions 场讨论);"
+                "llm=由 API 模型依据确定性简报撰写(校验失败回落规则);rules=规则模板。"
             ),
         ),
         ParamField(
             name="provider_id",
-            label="LLM 预设 ID",
+            label="API 模型预设 ID",
             type="int",
-            help="留空使用默认 LLM 预设;summarizer=llm 时使用,panel 时用于非讨论标的。",
+            help="留空使用默认 API 模型预设;仅 summarizer=llm 时使用(agent 路径从不调用 API 模型)。",
         ),
         ParamField(
-            name="panel_id",
-            label="讨论预设",
+            name="agent_id",
+            label="agent 预设",
             type="enum",
-            options=_PANEL_OPTIONS,
-            help="summarizer=panel 时必填:运维在配置中定义并启用的讨论预设。",
+            options=_AGENT_OPTIONS,
+            help="summarizer=agent 时使用;留空=默认预设(运维在配置中定义并启用的预设)。",
         ),
         ParamField(
             name="notify",
@@ -478,8 +514,9 @@ async def trend_insight_brief(
     code: str | None = None,
     frequency: str,
     profile: str = "default",
-    summarizer: str = "llm",
+    summarizer: str = "agent",
     provider_id: int | None = None,
+    agent_id: str | None = None,
     panel_id: str | None = None,
     notify: str = "on_change",
     group_id: int | None = None,
@@ -489,7 +526,7 @@ async def trend_insight_brief(
 ) -> dict[str, Any]:
     checked = validate(
         code=code, frequency=frequency, profile=profile, summarizer=summarizer, provider_id=provider_id,
-        panel_id=panel_id, notify=notify, group_id=group_id, scope_type=scope_type, codes=codes,
+        agent_id=agent_id, panel_id=panel_id, notify=notify, group_id=group_id, scope_type=scope_type, codes=codes,
     )
     freq, notify = checked["freq"], checked["notify"]
     members = await resolve_universe(ctx.db, **checked["target"])
@@ -503,11 +540,15 @@ async def trend_insight_brief(
         raise ValueError(f"the universe holds {len(subjects)} instruments; at most {MAX_INSTRUMENTS}")
 
     notes: list[str] = []
-    if checked["panel"] is not None:
-        db_lock = asyncio.Lock()  # the plain branch and the panel's provider re-checks share ctx.db
-        inner: Summarizer = _LazyPlain(ctx, checked["provider_id"], db_lock, notes)
-        inner, panel_note = await _with_panel(ctx, checked["panel"], inner, db_lock)
-        notes += [panel_note] if panel_note else []
+    preset = checked["agent"]
+    reason = None
+    if checked["summarizer"] == "agent" and preset is None:
+        preset, reason = default_preset()
+    if reason is not None:
+        inner: Summarizer = _AgentUnavailable(reason)
+        notes.append(f"agent 不可用（{reason_text(reason)}），改用规则小结")
+    elif preset is not None:
+        inner = await _with_agent(ctx, preset, notes)
     else:
         inner, note = await _make_summarizer(ctx, checked["summarizer"], checked["provider_id"])
         notes += [note] if note else []
@@ -515,7 +556,7 @@ async def trend_insight_brief(
         subjects, KlineBarsSource(ctx.kline, freq), checked["profile"],
         summarizer=_NotifiedOnly(inner, notify), summarize_concurrency=SUMMARIZE_CONCURRENCY,
     )
-    payload = _payload(reports, types, freq, notify, notes + _panel_notes(reports, notify))
+    payload = _payload(reports, types, freq, notify, notes + _agent_notes(reports, notify))
     return {"state": _run_state(reports, payload), "payload": payload}
 
 
