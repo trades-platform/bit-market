@@ -58,10 +58,17 @@ class ParamField:
     options: tuple[ParamOption, ...] = ()
     placeholder: str = ""
     help: str = ""
+    #: Choices read at each use instead of ``options`` (they change at run time, e.g. the agent
+    #: presets an admin edits on the web).
+    live_options: Callable[[], tuple[ParamOption, ...]] | None = None
+
+    def choices(self) -> tuple[ParamOption, ...]:
+        """The current choices: ``live_options()`` when declared, else ``options``."""
+        return self.live_options() if self.live_options is not None else self.options
 
     def option_values(self) -> tuple[str, ...]:
         """The stored values this param accepts, for validation."""
-        return tuple(o.value for o in self.options)
+        return tuple(o.value for o in self.choices())
 
 
 @dataclass(frozen=True)

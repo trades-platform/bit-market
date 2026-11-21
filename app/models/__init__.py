@@ -17,6 +17,7 @@ from app.models.rs_benchmark import RsBenchmark
 from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.models.screen_preset import ScreenPreset
 from app.models.strategy import Strategy, StrategyDay, StrategyPool, StrategyPoolMember, StrategyRun
+from app.models.trend_agent_preset import TrendAgentLock, TrendAgentPreset
 from app.models.trend_state import TrendState
 from app.models.user import User
 
@@ -35,6 +36,8 @@ __all__ = [
     "JobRun",
     "Alert",
     "TrendState",
+    "TrendAgentLock",
+    "TrendAgentPreset",
     "MaProximityState",
     "RsBenchmark",
     "RelativeStrengthMap",

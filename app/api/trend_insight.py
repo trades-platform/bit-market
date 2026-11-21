@@ -65,6 +65,7 @@ from app.crud.exceptions import ValidationError
 from app.crud.llm_provider import list_providers, resolve_provider
 from app.models.instrument import Instrument, InstrumentType
 from app.models.user import User
+from app.services import trend_agent
 from app.services.market_routing import market_for
 from app.services.screening.provider import MarketDataProvider
 from app.services.strategy.momentum.errors import ConfigurationError
@@ -76,6 +77,7 @@ from app.services.trend_agent import (
     default_preset,
     log_agent_unavailable,
     make_agent_summarizer,
+    presets_unverified,
     reason_text,
     usable_preset,
 )
@@ -422,6 +424,10 @@ def _agent_down_http(exc: _AgentDown) -> HTTPException:
                          detail=f"agent unavailable (agent): {exc.reason}; ref={exc.ref}")
 
 
+#: The web agent presets could not be read: an explicit non-``.env`` id cannot be judged (fixed).
+PRESETS_UNREADABLE = "agent 预设暂时无法读取,请稍后重试"
+
+
 def _agent_preset(principal: Principal, agent_id: str | None) -> AgentPreset:
     """An explicit ``summarizer=agent``: 403 for a credential without ``write`` (before anything
     about presets); one identical 422 for an unknown, disabled, switched-off or restricted-to-others
@@ -437,6 +443,9 @@ def _agent_preset(principal: Principal, agent_id: str | None) -> AgentPreset:
                 raise _agent_down_http(_AgentDown(reason, ref))
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"no agent preset available: {reason}")
         return preset
+    if presets_unverified() and agent_id.strip() not in trend_agent.settings_agent_config().presets:
+        # Any non-``.env`` id alike (existing or not, restricted or not): no probing while unread.
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=PRESETS_UNREADABLE)
     try:
         preset = usable_preset(agent_id)
     except ValueError as exc:
@@ -497,6 +506,7 @@ async def _agent_summary(db: AsyncSession, report: TrendReport, preset: AgentPre
 async def get_meta(db: Db, principal: CurrentPrincipal):
     """Only the presets the caller may use (``agents``; an ``agent`` summarizer when one is usable)
     and the summarizer an unspecified request gets (``default_summarizer``, ``default_agent_id``)."""
+    await trend_agent.refresh_agent_presets(db)
     providers = await list_providers(db)
     config = agent_config()
     usable = {p.id for p in config.usable()}
@@ -587,6 +597,8 @@ async def get_trend(
     (:func:`agent_phase_timeout`: slot wait + setup + start/discussion/summary budgets + grace).
     """
     prof = _profile(profile)
+    if summarizer in (None, "", "agent", "panel"):  # only a request that may run an agent reads the presets
+        await trend_agent.refresh_agent_presets(db)
     if market is not None and market not in MARKETS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,

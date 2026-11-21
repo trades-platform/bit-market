@@ -249,7 +249,7 @@ export function remainingSeconds(untilMs: number, now: number = Date.now()): num
 
 /** Path segments the backend serves itself under /trend-insight/ (a code spelled like one would
  *  hit that route instead of the report). Compared case-insensitively. */
-export const RESERVED_TREND_CODES: readonly string[] = ["meta"]
+export const RESERVED_TREND_CODES: readonly string[] = ["meta", "agents"]
 
 export function isReservedTrendCode(code: string): boolean {
   return RESERVED_TREND_CODES.includes(code.trim().toLowerCase())

@@ -44,6 +44,11 @@ class ScheduledJob(Base):
     # Set by the web API when an operator asks for an immediate run; the scheduler
     # process fires a one-shot and clears it on its next reconcile (~60s).
     run_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: Who asked for the pending manual run (username for display/logs, and the stable user id that
+    #: authorises it), stored with ``run_requested_at`` in one commit: a restricted agent preset is
+    #: checked against *that user id* where the run uses it (``jobs/trend_insight.py``).
+    run_requested_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    run_requested_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

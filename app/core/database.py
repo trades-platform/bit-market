@@ -68,9 +68,25 @@ async def init_db() -> None:
     if _is_sqlite:
         async with engine.begin() as conn:
             await conn.run_sync(_add_missing_columns)
+    await _ensure_lock_rows()
     from app.crud.strategy_pool import migrate_legacy_pools
 
     await migrate_legacy_pools(async_session)
+
+
+async def _ensure_lock_rows() -> None:
+    """The single row ``trend_agent_locks`` (id 1) that agent-preset writes serialise on."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO trend_agent_locks (id, n) SELECT 1, 0 "
+                "WHERE NOT EXISTS (SELECT 1 FROM trend_agent_locks WHERE id = 1)"
+            ))
+    except IntegrityError:
+        pass  # another process starting at the same moment inserted it first
 
 
 def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
@@ -81,7 +97,11 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
     nullable ``ADD COLUMN`` guarded by a presence check, making it idempotent.
     """
     additions = {
-        "scheduled_jobs": {"run_requested_at": "DATETIME"},
+        "scheduled_jobs": {
+            "run_requested_at": "DATETIME",
+            "run_requested_by": "VARCHAR(255)",
+            "run_requested_by_id": "INTEGER",
+        },
         "instruments": {"market": "VARCHAR(32)"},
         "strategies": {"pool_id": "INTEGER REFERENCES strategy_pools(id) ON DELETE RESTRICT"},
         "strategy_runs": {

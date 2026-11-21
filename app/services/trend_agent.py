@@ -25,8 +25,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -109,12 +108,25 @@ def log_agent_unavailable(
 class AgentConfig:
     limits: AgentLimits
     presets: dict[str, AgentPreset]
+    #: The preset marked default on the web (a ``trend_agent_presets`` row), preferred by
+    #: :func:`default_preset` over :data:`DEFAULT_PRESET_ID`; ``None`` = none marked.
+    default_id: str | None = None
+    #: Where each preset comes from: ``config`` (Settings, read-only) or ``db`` (the web). Ids absent
+    #: here are ``config`` (a config built by hand, e.g. in tests).
+    sources: Mapping[str, str] = field(default_factory=dict)
+    #: Web presets whose provider changed or became unusable since the pin: still resolvable (a run
+    #: naming one is refused by the provider check), never offered, picked as a default or saved.
+    unavailable: frozenset[str] = frozenset()
+
+    def source(self, preset_id: str) -> str:
+        return self.sources.get(preset_id, "config")
 
     def usable(self) -> list[AgentPreset]:
-        """Presets a request may use: the master switch is on and the preset is enabled."""
+        """Presets a request may use: the master switch is on, the preset is enabled and (a web
+        preset) its pinned providers still match."""
         if not self.limits.enabled:
             return []
-        return [p for p in self.presets.values() if p.enabled]
+        return [p for p in self.presets.values() if p.enabled and p.id not in self.unavailable]
 
 
 def _process_problems(settings: Settings) -> list[str]:
@@ -148,22 +160,91 @@ def parse_agent_config(settings: Settings) -> AgentConfig:
     return AgentConfig(limits, presets)
 
 
-_loaded_at: datetime | None = None
-
-
 @lru_cache
+def settings_agent_config() -> AgentConfig:
+    """The Settings (``.env``) part only: the limits and the read-only ``config`` presets."""
+    return parse_agent_config(get_settings())
+
+
+#: This process's copy of the web presets (``trend_agent_presets``), replaced by
+#: :func:`refresh_agent_presets` at every entry that resolves presets (REST, the scheduled-job API,
+#: each job run, each scheduler reconcile), so an edit on the web reaches the scheduler too.
+_db_presets: Any = None
+
+
 def agent_config() -> AgentConfig:
-    global _loaded_at
-    config = parse_agent_config(get_settings())
-    _loaded_at = datetime.now(UTC).replace(tzinfo=None)
-    return config
+    """The presets every entry resolves against: the Settings presets (``source="config"``, in
+    config order) plus the usable web presets (``source="db"``) whose id no Settings preset takes --
+    a conflict keeps the config one. The limits only ever come from Settings."""
+    base = settings_agent_config()
+    db = _db_presets
+    if db is None or (not db.presets and db.default_id is None):
+        return base
+    presets = dict(base.presets)
+    sources = {pid: "config" for pid in presets}
+    for pid, preset in db.presets.items():
+        if pid not in presets:
+            presets[pid], sources[pid] = preset, "db"
+    default_id = db.default_id if db.default_id is not None and sources.get(db.default_id) == "db" else None
+    unavailable = frozenset(pid for pid in db.unavailable_ids if sources.get(pid) == "db")
+    return AgentConfig(base.limits, presets, default_id, sources, unavailable)
 
 
-def config_loaded_at() -> datetime:
-    """When this process loaded the agent configuration (naive UTC, like ``run_requested_at``):
-    a manual run requested earlier was authorised under a configuration this process may not hold."""
-    agent_config()
-    return _loaded_at or datetime.now(UTC).replace(tzinfo=None)
+async def refresh_agent_presets(db: AsyncSession) -> None:
+    """Re-read the web presets into this process. A failed read is **not** papered over with the
+    previous copy: the web presets are then unknown (``presets_unverified``) -- they cannot be
+    picked, and any id that is not a configured preset is treated as restricted and unverified
+    (:func:`restricted_ref`), so an authorisation never rests on a stale snapshot. The Settings
+    presets (and rules/llm summaries) keep working."""
+    from app.crud.trend_agent_preset import FAILED, load_db_presets  # the crud layer imports the scheduler
+
+    global _db_presets
+    base = settings_agent_config()
+    try:
+        _db_presets = await load_db_presets(db, base.presets.keys(), base.limits)
+    except Exception as exc:  # noqa: BLE001 - the Settings presets still work; the cause is logged
+        _db_presets = FAILED
+        logger.warning("trend_agent.preset_refresh_failed: %s", _sanitized(exc))
+
+
+def reset_db_presets() -> None:
+    """Forget the web presets read so far (tests; the next refresh reads them again)."""
+    global _db_presets
+    _db_presets = None
+
+
+def presets_unverified() -> bool:
+    """The last read of the web presets failed (nothing from the table is trusted until the next)."""
+    return bool(getattr(_db_presets, "failed", False))
+
+
+@dataclass(frozen=True)
+class RestrictedRef:
+    """A preset id that must be guarded as restricted although no usable preset carries it: a web
+    row marked restricted that does not parse or fails the current limits, or (``unverified``) any
+    non-configured id while the web presets could not be read. Duck-types the two attributes
+    :func:`agent_access_problem` reads."""
+
+    id: str
+    unverified: bool = False
+    restricted: bool = True
+
+
+def restricted_ref(preset_id: str) -> Any:
+    """The restricted preset ``preset_id`` names for an authorisation check, else ``None`` -- fail
+    closed: a merged preset decides by its own flag; otherwise a restricted or unparsable web row,
+    or an unreadable table, still counts as restricted."""
+    preset = agent_config().presets.get(preset_id)
+    if preset is not None:
+        return preset if preset.restricted else None
+    db = _db_presets
+    if db is None:
+        return None
+    if db.failed:
+        return RestrictedRef(preset_id, unverified=True)
+    if preset_id in db.restricted_ids:
+        return RestrictedRef(preset_id)
+    return None
 
 
 def validate_agent_config() -> None:
@@ -176,7 +257,7 @@ def validate_agent_config() -> None:
             "如需开放单成员预设请改用新名并设 restricted=false",
             ", ".join(old), ", ".join(o.replace("trend_panel_", "trend_agent_", 1) for o in old),
         )
-    agent_config()
+    settings_agent_config()
 
 
 def is_agent_admin(principal: Any) -> bool:
@@ -203,7 +284,8 @@ def default_preset(principal: Any = None) -> tuple[AgentPreset | None, str | Non
     :data:`AGENT_REASONS` (the summary is then rules).
 
     Usable presets (switch on, preset enabled) the caller may use -- with ``principal=None`` (a
-    scheduled job) only unrestricted ones -- preferring :data:`DEFAULT_PRESET_ID`, then config order;
+    scheduled job) only unrestricted ones -- preferring the web default (``AgentConfig.default_id``),
+    then :data:`DEFAULT_PRESET_ID`, then config order (web presets after the Settings ones);
     polyagent must be installed. A write caller who may use none of the configured presets hears
     ``not_configured`` (restricted presets are not revealed); a non-write one ``no_permission``."""
     config = agent_config()
@@ -215,7 +297,8 @@ def default_preset(principal: Any = None) -> tuple[AgentPreset | None, str | Non
                                               else agent_access_problem(principal, p) is None)]
     if not allowed:
         return None, "not_configured"
-    preset = next((p for p in allowed if p.id == DEFAULT_PRESET_ID), allowed[0])
+    preset = next((p for p in allowed if p.id == config.default_id), None) or next(
+        (p for p in allowed if p.id == DEFAULT_PRESET_ID), allowed[0])
     try:
         polyagent_module()
     except ConfigurationError:
@@ -350,6 +433,11 @@ def _slot(limits: AgentLimits) -> LoopSlot:
 
 
 async def _providers(db: AsyncSession, preset: AgentPreset) -> dict[int, ResolvedProvider | None]:
+    """The seats' providers, read fresh: rows this session loaded before are overwritten
+    (``populate_existing``), so an edit committed meanwhile by another session is seen."""
+    from app.crud.trend_agent_preset import provider_rows
+
+    await provider_rows(db, preset.provider_ids)
     out: dict[int, ResolvedProvider | None] = {}
     for pid in preset.provider_ids:
         try:

@@ -43,7 +43,6 @@ from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
 from app.services.scheduler.registry import HitField, ParamField, ParamOption, job_registry
 from app.services.scheduler.universe import resolve_universe
 from app.services.trend_agent import (
-    agent_config,
     default_preset,
     log_agent_unavailable,
     make_agent_summarizer,
@@ -89,14 +88,12 @@ _SUMMARIZER_OPTIONS = (
 
 
 def _agent_options() -> tuple[ParamOption, ...]:
-    """Usable presets at import (the form's choices); ``validate`` re-checks the live config."""
+    """The usable presets now (Settings + web, read live at each use: the form's choices and the
+    save-time enum check); ``validate`` re-checks the live config at run time."""
     try:
-        return tuple(ParamOption(value=p.id, label=p.label) for p in agent_config().usable())
+        return tuple(ParamOption(value=p.id, label=p.label) for p in trend_agent.agent_config().usable())
     except Exception:  # noqa: BLE001 - a bad config fails startup on its own (validate_agent_config)
         return ()
-
-
-_AGENT_OPTIONS = _agent_options()
 _NOTIFY_OPTIONS = (
     ParamOption(value="on_change", label="方向变化时"),
     ParamOption(value="always", label="每次全发"),
@@ -325,6 +322,20 @@ def _gated(preset: AgentPreset) -> bool:
     return bool(preset.restricted) or preset.multi_member
 
 
+async def _check_origin(ctx: JobContext, preset: AgentPreset) -> None:
+    """The one authorisation of a manual run (``ctx.origin``, also inherited by its ``after_job``
+    children): made against ``preset`` -- the very object this run is about to discuss with -- so a
+    preset made restricted between the claim and here cannot slip through. The stored requester
+    (by user id) must be an active agent admin now; else the run is refused (``skipped``)."""
+    if ctx.origin is None:
+        return
+    from app.services.scheduler.agent_chain import origin_problem
+    from app.services.scheduler.runner import ManualRunRefused
+
+    if (problem := await origin_problem(ctx.db, preset, getattr(ctx.origin, "user_id", None))) is not None:
+        raise ManualRunRefused(problem)
+
+
 async def _with_agent(ctx: JobContext, preset: AgentPreset, notes: list[str]) -> Summarizer:
     """The agent summarizer for ``preset`` (a gated one only on flagged briefs), or -- when it
     cannot be built -- the rules text marked ``agent_unavailable`` for every notified brief."""
@@ -468,7 +479,7 @@ def _payload(
             name="agent_id",
             label="agent 预设",
             type="enum",
-            options=_AGENT_OPTIONS,
+            live_options=_agent_options,
             help="summarizer=agent 时使用;留空=默认预设(运维在配置中定义并启用的预设)。",
         ),
         ParamField(
@@ -524,6 +535,7 @@ async def trend_insight_brief(
     codes: list[Any] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
+    await trend_agent.refresh_agent_presets(ctx.db)  # a preset edited on the web since the last run
     checked = validate(
         code=code, frequency=frequency, profile=profile, summarizer=summarizer, provider_id=provider_id,
         agent_id=agent_id, panel_id=panel_id, notify=notify, group_id=group_id, scope_type=scope_type, codes=codes,
@@ -548,6 +560,7 @@ async def trend_insight_brief(
         inner: Summarizer = _AgentUnavailable(reason)
         notes.append(f"agent 不可用（{reason_text(reason)}），改用规则小结")
     elif preset is not None:
+        await _check_origin(ctx, preset)
         inner = await _with_agent(ctx, preset, notes)
     else:
         inner, note = await _make_summarizer(ctx, checked["summarizer"], checked["provider_id"])

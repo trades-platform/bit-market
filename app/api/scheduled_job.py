@@ -8,22 +8,23 @@ from typing import Annotated, Any
 from core_data import Frequency
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import Principal, get_current_principal, get_current_user, require_write
 from app.core.database import get_db
 from app.crud import scheduled_job as job_crud
+from app.crud import trend_agent_preset as preset_crud
 from app.crud.exceptions import ValidationError
 from app.models.scheduled_job import ScheduledJob
 from app.models.user import User
 from app.services import trend_agent
 from app.services.scheduler.agent_chain import chain_restricted_preset as _chain_restricted_preset
+from app.services.scheduler.agent_chain import drop_stale_run_requests as _drop_stale_run_requests
+from app.services.scheduler.agent_chain import preset_id_of
 from app.services.scheduler.agent_chain import restricted_preset as _restricted_preset
 from app.services.scheduler.channels import channel_registry
 from app.services.scheduler.registry import JobSpec, job_registry
-from app.services.scheduler.runner import MAX_CHAIN_DEPTH
-from app.services.scheduler.triggers import AFTER_JOB_KIND, parse_after_job_parent
 from app.services.trend_agent import agent_access_problem
 
 router = APIRouter(prefix="/scheduled-jobs", tags=["scheduled-jobs"])
@@ -63,7 +64,11 @@ def _check_agent_id(principal: Principal, job_name: Any, params: Any) -> None:
     agent_id = params.get("agent_id")
     if agent_id in (None, ""):
         return
-    allowed = [p.id for p in trend_agent.agent_config().usable() if agent_access_problem(principal, p) is None]
+    config = trend_agent.agent_config()
+    allowed = [p.id for p in config.usable() if agent_access_problem(principal, p) is None]
+    if (trend_agent.presets_unverified() and isinstance(agent_id, str)
+            and agent_id.strip() not in config.presets):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=PRESETS_UNREADABLE)
     if not isinstance(agent_id, str) or agent_id.strip() not in allowed:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -71,58 +76,54 @@ def _check_agent_id(principal: Principal, job_name: Any, params: Any) -> None:
         )
 
 
+#: Enabling a job whose named agent preset no longer exists or is disabled.
+PRESET_GONE = "所选 agent 预设已被删除或停用,请先修改该任务的 agent_id"
+
+#: The web presets could not be read, so whether a job's agent preset is restricted is unknown.
+PRESETS_UNREADABLE = "agent 预设暂时无法读取,请稍后重试"
+
+
 def _require_agent_access(principal: Principal, preset: Any) -> None:
-    """The REST rule for ``preset`` (:func:`agent_access_problem`), for job writes and runs."""
+    """The REST rule for ``preset`` (:func:`agent_access_problem`), for job writes and runs. A preset
+    that is only *possibly* restricted (the web presets are unreadable) is 503 for a caller who would
+    need the agent-admin right -- fail closed, never a decision on a stale snapshot."""
     if preset is not None and (problem := agent_access_problem(principal, preset)) is not None:
+        if getattr(preset, "unverified", False):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=PRESETS_UNREADABLE)
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=f"this job runs a restricted trend agent: {problem}")
+
+
+async def _lock_for_preset(db: AsyncSession, job_name: Any, params: Any) -> bool:
+    """A job save naming a web (DB) agent preset takes the preset lock first
+    (:func:`crud.lock_agent_presets`), so the preset's delete/disable -- which checks the jobs naming
+    it under the same lock -- and this save are serialised: the save sees the preset as the delete
+    left it (422/409), or the delete sees the job (409). ``.env`` presets and other jobs: no lock."""
+    preset_id = preset_id_of(job_name, params)
+    if preset_id is None or preset_id in trend_agent.settings_agent_config().presets:
+        return False
+    await preset_crud.lock_agent_presets(db)
+    return True
+
+
+async def _locked_job(db: AsyncSession, job_id: int) -> ScheduledJob:
+    """An existing job for a definition/state write (PUT, enable, disable, delete): the preset lock
+    first, then the job's effective definition re-read inside that transaction. The lock is taken
+    whatever the row looked like before -- a concurrent PUT may have just made it (or a descendant
+    in its chain) a ``trend_insight_brief`` job -- so the authorisation, merge, checks and write
+    all use the row as it is now, never an object read before another writer committed."""
+    job = await _get_or_404(db, job_id)
+    await preset_crud.lock_agent_presets(db)
+    try:
+        await db.refresh(job)
+    except InvalidRequestError:  # deleted while this request waited for the lock
+        await db.rollback()
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Scheduled job not found") from None
+    return job
 
 
 async def _guard_existing(db: AsyncSession, principal: Principal, job: ScheduledJob) -> None:
     """Editing, enabling, disabling, running or deleting a job that is (or starts) a restricted agent job."""
     _require_agent_access(principal, await _chain_restricted_preset(db, job))
-
-
-async def _chain_ids(db: AsyncSession, job: ScheduledJob) -> set[int]:
-    """``job``, its ``after_job`` ancestors and all its descendants (enabled or not)."""
-    rows = (await db.execute(
-        select(ScheduledJob.id, ScheduledJob.trigger_kind, ScheduledJob.trigger_params)
-    )).all()
-    parent_of: dict[int, int] = {}
-    for row in rows:
-        if row.trigger_kind != AFTER_JOB_KIND:
-            continue
-        try:
-            parent_of[row.id] = parse_after_job_parent(row.trigger_params or {})
-        except ValueError:
-            continue
-    ids, node = {job.id}, job.id
-    for _ in range(MAX_CHAIN_DEPTH):
-        if (node := parent_of.get(node)) is None or node in ids:
-            break
-        ids.add(node)
-    frontier = {job.id}
-    for _ in range(MAX_CHAIN_DEPTH):
-        frontier = {child for child, parent in parent_of.items() if parent in frontier} - ids
-        if not frontier:
-            break
-        ids |= frontier
-    return ids
-
-
-async def _drop_stale_run_requests(db: AsyncSession, job: ScheduledJob) -> None:
-    """A write that leaves ``job``'s chain running an agent clears every pending manual run on the
-    chain (``job``, its ancestors, its descendants): a ``/run`` queued before the change was
-    authorised for the old configuration, so it must not start an agent now. An agent admin
-    re-requests the run explicitly."""
-    if await _chain_restricted_preset(db, job) is None:
-        return
-    await db.execute(
-        update(ScheduledJob)
-        .where(ScheduledJob.id.in_(await _chain_ids(db, job)), ScheduledJob.run_requested_at.is_not(None))
-        .values(run_requested_at=None)
-    )
-    await db.commit()
-    await db.refresh(job)
 
 
 class ScheduledJobCreate(BaseModel):
@@ -238,15 +239,16 @@ def _pickable_jobs() -> list[JobSpec]:
 
 
 @router.get("/meta", response_model=SchedulerMetaResponse)
-async def get_meta(principal: CurrentPrincipal):
+async def get_meta(principal: CurrentPrincipal, db: AsyncSession = Depends(get_db)):  # noqa: B008
     """Expose registry choices so the UI can populate its dropdowns. A caller only gets the
     ``agent_id`` options of the presets they may use (restricted ones need an agent admin);
     ``summarizer=agent`` stays for everyone who may write (without a usable preset it degrades to
     the rules text). An existing restricted job still reads back as stored."""
-    presets = trend_agent.agent_config().presets
+    await trend_agent.refresh_agent_presets(db)
+    presets = {p.id: p for p in trend_agent.agent_config().usable()}
 
     def options(spec: JobSpec, field: Any) -> list[JobParamOption]:
-        picked = field.options
+        picked = field.choices()
         if spec.name == AGENT_JOB and field.name == "agent_id":
             picked = [
                 o for o in picked
@@ -310,14 +312,20 @@ async def create_job(
     user: User = Depends(get_current_user),
 ):
     body.params = _canonical_agent_params(body.job_name, body.params)
-    _check_agent_id(principal, body.job_name, body.params)
-    _require_agent_access(principal, _restricted_preset(body.job_name, body.params))
+    await _lock_for_preset(db, body.job_name, body.params)
     try:
+        await trend_agent.refresh_agent_presets(db)
+        _check_agent_id(principal, body.job_name, body.params)
+        _require_agent_access(principal, _restricted_preset(body.job_name, body.params))
         job = await job_crud.create_job(db, **body.model_dump())
     except ValidationError as exc:
+        await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         )
+    except HTTPException:
+        await db.rollback()
+        raise
     await _drop_stale_run_requests(db, job)
     return job
 
@@ -352,22 +360,28 @@ async def update_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    job = await _get_or_404(db, job_id)
-    await _guard_existing(db, principal, job)
-    job_name = body.job_name or job.job_name
-    # The merged, effective params are normalised whether or not this request carries ``params``,
-    # so an old ``summarizer: "panel"`` row can still be renamed or retimed.
-    params = _canonical_agent_params(job_name, body.params if body.params is not None else job.params)
-    if body.params is not None or params != job.params:
-        body.params = params
-    _check_agent_id(principal, job_name, params)
-    _require_agent_access(principal, _restricted_preset(job_name, params))
+    job = await _locked_job(db, job_id)
+    requested = body.params
     try:
+        await trend_agent.refresh_agent_presets(db)
+        await _guard_existing(db, principal, job)
+        job_name = body.job_name or job.job_name
+        # The merged, effective params are normalised whether or not this request carries ``params``,
+        # so an old ``summarizer: "panel"`` row can still be renamed or retimed.
+        params = _canonical_agent_params(job_name, requested if requested is not None else job.params)
+        if requested is not None or params != job.params:
+            body.params = params
+        _check_agent_id(principal, job_name, params)
+        _require_agent_access(principal, _restricted_preset(job_name, params))
         job = await job_crud.update_job(db, job, **body.model_dump(exclude_unset=True))
     except ValidationError as exc:
+        await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         )
+    except HTTPException:
+        await db.rollback()
+        raise
     await _drop_stale_run_requests(db, job)
     return job
 
@@ -383,9 +397,17 @@ async def enable_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    job = await _get_or_404(db, job_id)
-    await _guard_existing(db, principal, job)
-    job = await job_crud.set_enabled(db, job, True)
+    job = await _locked_job(db, job_id)
+    try:
+        await trend_agent.refresh_agent_presets(db)
+        await _guard_existing(db, principal, job)
+        preset_id = preset_id_of(job.job_name, job.params)
+        if preset_id is not None and preset_id not in {p.id for p in trend_agent.agent_config().usable()}:
+            raise HTTPException(status.HTTP_409_CONFLICT, detail=PRESET_GONE)
+        job = await job_crud.set_enabled(db, job, True)
+    except HTTPException:
+        await db.rollback()
+        raise
     await _drop_stale_run_requests(db, job)
     return job
 
@@ -401,8 +423,13 @@ async def disable_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    job = await _get_or_404(db, job_id)
-    await _guard_existing(db, principal, job)
+    job = await _locked_job(db, job_id)
+    try:
+        await trend_agent.refresh_agent_presets(db)
+        await _guard_existing(db, principal, job)
+    except HTTPException:
+        await db.rollback()
+        raise
     return await job_crud.set_enabled(db, job, False)
 
 
@@ -422,23 +449,21 @@ async def run_job_now(
     The scheduler process executes it within one reconcile cycle (~60s) and
     records a normal ``job_runs`` audit row, so the result shows up in this job's
     run history. Disabled jobs are rejected because the runner skips them.
+
+    The requester is stored with the stamp (``run_requested_by`` / ``run_requested_by_id``): where
+    the run (or a chained child) actually uses a restricted agent preset, the job re-checks *that
+    user* (by id: still active, still an agent admin) against the very preset object it is about to
+    run, so a preset made restricted after this check cannot ride on it.
     """
     job = await _get_or_404(db, job_id)
+    await trend_agent.refresh_agent_presets(db)
     await _guard_existing(db, principal, job)
     if not job.enabled:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="job is disabled; enable it before running",
         )
-    job = await job_crud.request_run(db, job)
-    # Re-read after the stamp is stored: an agent edit committed between the guard and the stamp
-    # (whose own clearing ran too early to see it) is caught here and the request withdrawn.
-    preset = await _chain_restricted_preset(db, job)
-    if preset is not None and agent_access_problem(principal, preset) is not None:
-        job.run_requested_at = None
-        await db.commit()
-        _require_agent_access(principal, preset)
-    return job
+    return await job_crud.request_run(db, job, by=user.username, by_id=user.id)
 
 
 @router.get("/{job_id}/runs", response_model=list[JobRunResponse])
@@ -463,6 +488,11 @@ async def delete_job(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    job = await _get_or_404(db, job_id)
-    await _guard_existing(db, principal, job)
+    job = await _locked_job(db, job_id)
+    try:
+        await trend_agent.refresh_agent_presets(db)
+        await _guard_existing(db, principal, job)
+    except HTTPException:
+        await db.rollback()
+        raise
     await job_crud.delete_job(db, job)

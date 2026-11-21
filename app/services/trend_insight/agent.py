@@ -343,6 +343,10 @@ def _base_url_problem(url: Any) -> str | None:
     return None
 
 
+#: Public name of the pin rule (the preset admin API uses it to decide which addresses it may echo).
+base_url_problem = _base_url_problem
+
+
 def _text_problem(text: Any, what: str, max_bytes: int) -> str | None:
     if not isinstance(text, str) or not text.strip():
         return f"{what} must be a non-empty string"
@@ -378,6 +382,13 @@ def _agent_problems(agent: AgentSeat, where: str, limits: AgentLimits) -> list[s
 
 def validate_preset(preset: AgentPreset, limits: AgentLimits) -> None:
     """Raise :class:`ConfigurationError` listing every way ``preset`` breaks the rules or ``limits``."""
+    out = preset_problems(preset, limits)
+    if out:
+        raise ConfigurationError(f"invalid agent preset {preset.id!r}: " + "; ".join(out))
+
+
+def preset_problems(preset: AgentPreset, limits: AgentLimits) -> list[str]:
+    """Every way ``preset`` breaks the rules or ``limits`` (empty: valid) -- :func:`validate_preset`'s list."""
     out: list[str] = []
     if not isinstance(preset.id, str) or not _ID.fullmatch(preset.id):
         out.append(f"id {preset.id!r} must match {_ID.pattern}")
@@ -426,8 +437,7 @@ def validate_preset(preset: AgentPreset, limits: AgentLimits) -> None:
     if not out and not agent_budget(preset) <= MAX_AGENT_BUDGET_S:
         out.append(f"start_timeout + total_timeout + summary_timeout + {CANCEL_GRACE_S:g}s grace = "
                    f"{agent_budget(preset):g}s exceeds {MAX_AGENT_BUDGET_S:g}s")
-    if out:
-        raise ConfigurationError(f"invalid agent preset {preset.id!r}: " + "; ".join(out))
+    return out
 
 
 # ---- polyagent (lazy) ---------------------------------------------------------------------
@@ -807,18 +817,25 @@ class AgentSummarizer:
         requirement = agent_requirement(brief)
         if len(requirement.encode("utf-8")) > self._limits.max_prompt_bytes:
             return await self._fallback_with(brief, "prompt_too_large")
-        new = self._new
-        if self._reload is not None:
-            try:
-                new = await self._reload()
-            except ProviderMismatch:
-                return await self._fallback_with(brief, "provider_mismatch")
-            except ConfigurationError:
-                return await self._fallback_with(brief, "provider_error")
         try:
             await self._sem.acquire()
         except SlotTimeout:
             return await self._fallback_with(brief, "slot_timeout")
+        new = self._new
+        if self._reload is not None:
+            # Re-read the providers only now that the slot is ours: an edit, disable or removal
+            # made while this discussion was queued is seen before anything starts.
+            try:
+                new = await self._reload()
+            except ProviderMismatch:
+                self._release()
+                return await self._fallback_with(brief, "provider_mismatch")
+            except ConfigurationError:
+                self._release()
+                return await self._fallback_with(brief, "provider_error")
+            except BaseException:
+                self._release()
+                raise
         try:
             cwd = tempfile.mkdtemp(prefix=_TMP_PREFIX, dir=self._tmp_root)
         except BaseException:

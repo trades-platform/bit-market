@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import pandas as pd
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,3 +45,6 @@ class JobContext:
     db: AsyncSession
     kline: KlineAccessor
     settings: Settings
+    #: The :class:`~app.services.scheduler.runner.ManualOrigin` of a run started by ``/run`` (or
+    #: chained from one), else ``None``. A job that uses a restricted resource checks it there.
+    origin: Any = None

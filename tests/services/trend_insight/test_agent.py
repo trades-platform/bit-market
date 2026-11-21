@@ -43,6 +43,16 @@ def preset_data(**over):
 PRESET = AgentPreset.from_mapping(preset_data())
 
 
+@pytest.fixture(autouse=True)
+def _fresh_settings_agent_config():
+    """``validate_agent_config`` fills the process-wide Settings cache; never let a test's
+    patched Settings outlive it (later tests in the worker read the real Settings)."""
+    from app.services import trend_agent
+
+    yield
+    trend_agent.settings_agent_config.cache_clear()
+
+
 @pytest.fixture(scope="module")
 def brief():
     frame = compute(bars_from_kline(load_bars()), resolve_profile("default"))
@@ -605,6 +615,42 @@ async def test_a_provider_edited_after_construction_refuses_the_discussion(brief
 
     s, calls = summarizer(FakeDiscussion(record()), reload=gone)
     assert (await s.summarize(brief)).fallback_reason == "provider_error" and calls == []
+
+
+@pytest.mark.parametrize("change", ["edited", "disabled", "cancelled"])
+async def test_a_queued_discussion_rechecks_the_provider_once_it_has_the_slot(brief, change):
+    """The providers are read after the slot is acquired: an edit or disable made while the
+    discussion waited is seen, nothing starts, and the slot is returned (also on cancellation)."""
+    import asyncio
+
+    rows = {"current": provider()}
+    reads: list[str] = []
+
+    async def reload():
+        reads.append("read")
+        if change == "cancelled":
+            raise asyncio.CancelledError
+        if rows["current"] is None:
+            raise ConfigurationError("a claude agent needs an enabled LLM provider")
+        P.check_provider(PINNED, rows["current"])
+        return lambda cwd: pytest.fail("no discussion may start")  # pragma: no cover
+
+    slot = P.LoopSlot(1)
+    await slot.acquire()  # someone else's discussion holds the only slot
+    s, calls = summarizer(FakeDiscussion(record()), semaphore=slot, reload=reload)
+    task = asyncio.ensure_future(s.summarize(brief))
+    await asyncio.sleep(0.01)
+    assert reads == []  # still queued: nothing read yet
+    rows["current"] = provider(model="claude-cheap") if change == "edited" else None
+    slot.release()
+    if change == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        out = await task
+        assert out.fallback_reason == ("provider_mismatch" if change == "edited" else "provider_error")
+    assert reads == ["read"] and calls == []
+    await asyncio.wait_for(slot.acquire(), 1)  # the slot came back
 
 
 def test_build_spec_uses_the_pinned_address_and_model():

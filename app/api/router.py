@@ -23,6 +23,7 @@ from app.api.screening import router as screening_router
 from app.api.sector_sync import router as sector_sync_router
 from app.api.strategy import router as strategy_router
 from app.api.strategy_pool import router as strategy_pool_router
+from app.api.trend_agent_presets import router as trend_agent_presets_router
 from app.api.trend_insight import router as trend_insight_router
 from app.api.trend_state import router as trend_state_router
 
@@ -35,6 +36,8 @@ api_router.include_router(group_router)
 api_router.include_router(holding_router)
 api_router.include_router(screening_router)
 api_router.include_router(trend_state_router)
+# Before trend_insight: its `/trend-insight/{code}` would otherwise take `/trend-insight/agents`.
+api_router.include_router(trend_agent_presets_router)
 api_router.include_router(trend_insight_router)
 api_router.include_router(ma_proximity_router)
 api_router.include_router(analysis_router)

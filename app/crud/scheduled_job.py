@@ -85,7 +85,7 @@ def _validate(
     # Applied to every job, including those with no validator: enforcing a
     # declaration the job already makes is not inventing a rule for it.
     for field in spec.params:
-        if field.type != "enum" or not field.options:
+        if field.type != "enum" or not field.choices():
             continue
         value = (params or {}).get(field.name)
         if value in (None, ""):  # unset; the job falls back to its own default
@@ -247,14 +247,18 @@ async def set_enabled(
     return job
 
 
-async def request_run(session: AsyncSession, job: ScheduledJob) -> ScheduledJob:
+async def request_run(
+    session: AsyncSession, job: ScheduledJob, *, by: str | None = None, by_id: int | None = None
+) -> ScheduledJob:
     """Mark a job for an immediate one-shot run.
 
-    Only sets a timestamp marker; the dedicated scheduler process picks it up on
-    its next reconcile, fires ``run_job`` once under this job's id (so the run
-    lands in the same audit history), and clears the marker.
+    Only sets a timestamp marker (and who asked, in the same commit); the
+    dedicated scheduler process picks it up on its next reconcile, fires
+    ``run_job`` once under this job's id (so the run lands in the same audit
+    history), and clears the marker.
     """
     job.run_requested_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    job.run_requested_by, job.run_requested_by_id = by, by_id
     await session.commit()
     await session.refresh(job)
     return job

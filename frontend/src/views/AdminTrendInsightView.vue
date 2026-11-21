@@ -9,6 +9,8 @@ import {
   getTrendMeta,
   getTrendReport,
 } from "../api/trendInsight"
+import { listAgentPresets } from "../api/trendAgents"
+import AgentPresetsPanel from "../components/trendInsight/AgentPresetsPanel.vue"
 import { INSTRUMENT_TYPE_LABELS } from "../utils/instrumentCode"
 import {
   FALLBACK_REASON_LABELS,
@@ -173,15 +175,33 @@ const runs = computed(() => effectiveSummarizer(summarizer.value, meta.value?.de
 const usableAgents = computed(() => (meta.value?.agents ?? []).filter((p) => p.enabled))
 const providers = computed(() => meta.value?.providers ?? [])
 
-onMounted(async () => {
+async function loadMeta(initial: boolean): Promise<void> {
   try {
     meta.value = await getTrendMeta()
-    profile.value = meta.value.profiles[0]?.name ?? ""
+    metaError.value = ""
+    if (initial) profile.value = meta.value.profiles[0]?.name ?? ""
     const preferred = meta.value.default_agent_id
-    agentId.value = usableAgents.value.find((p) => p.id === preferred)?.id ?? usableAgents.value[0]?.id ?? ""
+    if (initial || !usableAgents.value.some((p) => p.id === agentId.value)) {
+      agentId.value = usableAgents.value.find((p) => p.id === preferred)?.id ?? usableAgents.value[0]?.id ?? ""
+    }
   } catch (err) {
     metaError.value = err instanceof Error ? err.message : "加载选项失败"
   }
+}
+
+// The Agent 预设 tab exists only for agent admins -- the server says so, nothing is hardcoded here.
+const activeTab = ref<"report" | "agents">("report")
+const agentAdmin = ref(false)
+
+onMounted(async () => {
+  void listAgentPresets()
+    .then((listing) => {
+      agentAdmin.value = listing.admin
+    })
+    .catch(() => {
+      agentAdmin.value = false
+    })
+  await loadMeta(true)
 })
 
 watch(summarizerOptions, (options) => {
@@ -428,6 +448,32 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
       </p>
     </header>
 
+    <div v-if="agentAdmin" class="mb-4 flex gap-1 border-b border-gray-200">
+      <button
+        type="button"
+        class="-mb-px border-b-2 px-4 py-2 text-sm font-medium"
+        :class="
+          activeTab === 'report' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700'
+        "
+        @click="activeTab = 'report'"
+      >
+        趋势小结
+      </button>
+      <button
+        type="button"
+        class="-mb-px border-b-2 px-4 py-2 text-sm font-medium"
+        :class="
+          activeTab === 'agents' ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-500 hover:text-gray-700'
+        "
+        @click="activeTab = 'agents'"
+      >
+        Agent 预设
+      </button>
+    </div>
+
+    <AgentPresetsPanel v-if="agentAdmin && activeTab === 'agents'" @changed="loadMeta(false)" />
+
+    <div v-show="activeTab === 'report'">
     <p v-if="metaError" class="mb-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ metaError }}</p>
 
     <form class="mb-6 rounded-md border border-gray-200 bg-white p-4" @submit.prevent="run">
@@ -763,6 +809,7 @@ function pctText(pct: number | null | undefined, n: number | null | undefined): 
           </table>
         </div>
       </section>
+    </div>
     </div>
   </div>
 </template>

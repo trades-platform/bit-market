@@ -353,14 +353,30 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   422 (`unknown or unavailable agent preset`; a job save lists only the caller's
   usable ids). A PUT normalises the merged params even without `params` (old
   `panel`/`panel_id` renamed; a non-agent summarizer drops `agent_id`).
-  **Queued manual runs are not inherited** (restricted presets only): a write that
-  makes a job's chain run a restricted preset clears the pending
-  `run_requested_at` on the job, its ancestors and descendants; `/run` re-checks
-  after stamping. An agent admin must press 运行 again. The scheduler also drops,
-  on every reconcile, a pending request older than the agent config's load time
-  when the job's chain now resolves to a restricted preset (a preset reclassified
-  by a config change). A job has at most one queued-or-running manual one-shot
-  (`scheduler.run_now.deduped`).
+  **Queued manual runs carry their requester** (restricted presets only): `/run`
+  stamps `run_requested_at` together with `run_requested_by` (username, for logs)
+  and `run_requested_by_id` (the stable user id; columns added by the `init_db`
+  migration). The claim (`reconcile`) is only a CAS (`UPDATE … WHERE
+  run_requested_at = seen`) plus one guard, equal for every requester incl. admins:
+  a chain naming a DB preset while the DB presets are *unverified* is deferred.
+  **Authorization happens once, at the point of use:** `trend_insight_brief`, after
+  it has resolved its `AgentPreset` and right before the discussion, checks the
+  origin (`ManualOrigin`, inherited by `after_job` children) against **that same
+  preset object** — only if it is restricted: the user is loaded by id and must
+  exist, be active and have a username in `trend_agent_admins`
+  (`agent_chain.origin_problem`); a same-name new account does not inherit, a legacy
+  stamp without an id is refused. A refusal is a `skipped` JobRun
+  (`scheduler.run_now.refused`), no dispatch, no fan-out. A write that makes a
+  chain restricted (`agent_chain.drop_stale_run_requests`) withdraws early only stamps
+  whose requester may not run it, by a CAS on the exact `(run_requested_at,
+  run_requested_by_id)` it read, so a newer request is never cleared; renames,
+  default changes and other non-run edits leave a legitimate request queued.
+  **Accepted limit:** the requester's write *credential* is checked when `/run` is
+  called, not again later — a PAT revoked after queuing does not withdraw the run
+  (removal from `trend_agent_admins` or deactivating the user does). The new columns
+  and `trend_agent_locks` are added by `init_db`; adding columns to an existing table
+  is done by `_add_missing_columns` (the project runs on SQLite only). A job has at most one
+  queued-or-running manual one-shot (`scheduler.run_now.deduped`).
 - **Entry points.** Job: `summarizer=agent` (default) + optional `agent_id`
   (options = usable presets at scheduler start; an explicit id must exist and be
   enabled with the switch on; empty = the default unrestricted preset, resolved at
@@ -381,6 +397,103 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   lists the presets the caller may use (`agents`: id/label/enabled/restricted/
   members) and adds `agent` to `summarizers` only when one is usable. The chat tool
   `get_trend_brief` never uses an agent.
+- **Web-managed presets (Agent 预设 tab).** Presets come from two sources, merged
+  by `trend_agent.agent_config()`: the `.env` ones (`source="config"`, read-only)
+  and rows of `trend_agent_presets` (`app/models/trend_agent_preset.py`, crud
+  `app/crud/trend_agent_preset.py`, `source="db"`). Config presets come first; a DB
+  row whose id a config preset already uses is shown as a conflict and ignored, as
+  is an invalid row. `TREND_AGENT_LIMITS` (switch + every ceiling) stays in `.env`
+  only; the page shows it read-only, and a DB preset is saved only if
+  `validate_preset` accepts it (same `preset_problems` list as startup). DB ids are
+  `[a-z][a-z0-9_-]{0,22}`; the row stores the same mapping `AgentPreset.from_mapping`
+  reads. **Provider snapshot:** a claude seat names an `llm_providers` row that
+  must exist, be enabled, use the anthropic protocol and have a key; its `base_url`
+  and `model` are pinned into the row at save time (the client never sends them, the
+  key is never stored or returned). If the provider row changes later, the preset's
+  status becomes `provider_changed`, it refuses to start (the existing pin check),
+  and an admin must re-save it. Statuses: `ok | provider_changed | invalid |
+  disabled_by_limits`; only `ok` presets are offered or resolved as a default (meta,
+  job `agent_id` options, REST/job default all use the same `usable()` projection).
+  At most one DB preset is `is_default` (partial unique index + server); it is the
+  merged `default_id`, otherwise the old rule applies (id `default`, then the first
+  usable unrestricted preset). The page shows both defaults: the admin's own (may be
+  restricted) and `job_default_agent_id` (jobs / unspecified requests; a restricted
+  default never applies there).
+  **Live reads:** the DB part is a module snapshot refreshed at the entry points that
+  need presets, after authentication (`refresh_agent_presets`: trend-insight meta,
+  the presets API, `GET /trend-insight/{code}` unless `summarizer` is `rules`/`llm`,
+  scheduled-job meta and writes, `/run` once, scheduler `reconcile`, the job run
+  itself), so the scheduler sees web edits without a restart. Reads are fresh
+  (`populate_existing`). Each web/scheduler process keeps its own snapshot; with
+  several workers each refreshes at its own entry points (no cross-process cache).
+  **Bad rows are isolated and fail closed:** a row is parsed on its own (a bad JSON,
+  a bad shape or a non-empty unreadable timestamp — `LenientDateTime` reads it as null,
+  problem `timestamp_invalid` — only makes that row `invalid`, never the table; it is
+  never a candidate or default, keeps its id, and a PUT rewrites the timestamps); every row that is not cleanly parsed,
+  valid under the current limits **and** open (`restricted` column false) enters the
+  restricted index keyed by its trusted `id` column, so authorization treats it as
+  restricted. Such a row is listed as `invalid` and can be fixed or deleted. A refresh
+  that fails leaves the DB part *unverified* (never a stale snapshot): an explicit
+  non-`.env` `agent_id` on REST answers the fixed 503 `agent 预设暂时无法读取` for
+  everyone and any id (known or not — no probing), agent writes answer 503 and the
+  scheduler defers manual claims; `.env`/rules/llm paths are unchanged.
+  With no DB rows, behaviour is exactly the `.env`-only one.
+  API (`app/api/trend_agent_presets.py`, registered before `/trend-insight/{code}`):
+  `GET /api/v1/trend-insight/agents` (an agent admin gets full configs, status,
+  problems, conflicts, referencing jobs, limits and the anthropic providers; another
+  write user gets `{admin: false}` plus id/label/restricted/members of the presets
+  they may use; a read-only credential gets none; invalid rows are typed safe
+  fields). **Every response** (list, `/validate`, create/update) goes through one
+  whitelist DTO: typed fields only, `base_url` via `safe_base_url` (an address with
+  user info, query or fragment → null, in the provider list too), problems as
+  `{code, path, message}` with a fixed code/text and a field path — never a stored
+  value, an exception text or a key. `POST /agents/validate?mode=create|update`
+  (no save; the same rules as the save: create → id taken by `.env`/a row, update →
+  `.env` id read-only, unknown id, disabling a referenced preset) returns `problems`
+  and, **only when `ok`**, the normalised `preset` and `pins`. `POST /agents`,
+  `PUT /agents/{id}` (id immutable), `DELETE /agents/{id}`,
+  `POST|DELETE /agents/{id}/default`, `POST /agents/{id}/enable|disable`; an unknown
+  id is 404. Writes need a write credential **and** a user in `trend_agent_admins`
+  (`trend_agent.is_agent_admin`), else 403 before any lookup (no probing); a config id
+  → 409 (edit `.env`), except that a DB row **shadowed** by a same-id `.env` preset
+  may still be deleted or have its default cleared (the page offers only those).
+  **Confirmation tokens:** `/validate` returns, per claude seat
+  (`coordinator`/`role:<i>`), the snapshot it would pin plus a token: 8 hex expiry +
+  24 hex HMAC of preset id + seat (`role:<name>`) + provider id + base_url + model,
+  valid 10 minutes. A save must send each back as `seat.pin`; a malformed token
+  (not 32 lowercase hex) is 422; inside the save the server re-reads the provider and
+  answers 409 `provider 在编辑期间已变更…` when it changed, became disabled/
+  non-anthropic/keyless or was deleted, or the token expired (the page shows
+  “当前已固定” vs “本次将固定” and asks to re-validate). The token does not cover the
+  key: a key-only rotation keeps it valid (the key is never pinned).
+  **Lock-row serialization:** every transaction that reads preset state or job
+  references and writes on that basis first runs `lock_agent_presets(db)` —
+  `UPDATE trend_agent_locks SET n = n + 1 WHERE id = 1` as its **first** statement
+  (table and row created by `init_db`); on SQLite that takes the database write lock
+  until commit (`busy_timeout` 30 s makes a second writer wait). Preset create/update/
+  enable/disable/delete/default and job create naming a non-`.env` preset then check
+  and write in that one transaction; PUT/enable/disable/delete of an existing job
+  always take the lock first and re-read the job (`_locked_job`), so authorisation,
+  merge, checks and write use the row as committed now, never one read before
+  another writer's commit (a job deleted meanwhile is 404); a
+  failed check rolls back and is a 409 (delete/disable of a preset any job, enabled
+  or disabled, names lists the jobs; a job naming a missing/disabled preset is the
+  uniform 422, enabling such a job 409) — nothing is committed first and compensated
+  later. Changing seats, `restricted` or `enabled` runs
+  `agent_chain.drop_stale_run_requests` on the referencing jobs. At run time the
+  agent re-reads its claude providers only after it holds the discussion slot
+  (a provider edited while queued is refused with the fixed reason; the slot is
+  always returned). Errors are fixed Chinese reasons; every change logs
+  `trend_agent.preset_changed` (who, id, action; no keys). Admin page: every write
+  marks the list stale until an authoritative GET succeeds — a failed reload keeps
+  the rows read-only with a 刷新 retry hint.
+- **Known limits (已知限制).** The DB-preset snapshot is a per-process module global:
+  several web workers, and concurrent reads within one process, are not guaranteed
+  to see the same version. Across workers an early `drop_stale_run_requests` may
+  clear a request that was just authorised elsewhere — press 运行 again. SQLite's
+  `INTEGER PRIMARY KEY` can reuse a deleted account's id, so a queued manual request
+  can pass to an account recreated with that id: clear queued runs before deleting a
+  user. This project supports SQLite only; PostgreSQL is neither supported nor tested.
 - **Worker lifecycle.** The polyagent factory is built once (single flight, its
   own thread; a thread that cannot start ends that flight so the next call retries;
   an orphan `cleanup()` once per process — it only reaps members that already died:

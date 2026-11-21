@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 import structlog
 from sqlalchemy import select
@@ -42,7 +43,31 @@ class JobRuntime:
     settings: Settings
     #: Starts a dependent (``after_job``) run as a one-shot. Injected by the
     #: scheduler entry point; ``None`` (e.g. in unit tests) disables fan-out.
-    start_chained: Callable[[int, int], None] | None = None
+    #: Called ``(child_id, depth)``, plus the :class:`ManualOrigin` when the
+    #: chain was started by a manual run.
+    start_chained: Callable[..., None] | None = None
+
+
+@dataclass(frozen=True)
+class ManualOrigin:
+    """A run started by ``/run`` (and every ``after_job`` run it fans out to): the stored
+    requester, by stable user id (``user_id``) and, for logs, name. A job checks it where it uses a
+    restricted agent preset (``trend_insight_brief``) and raises :class:`ManualRunRefused`."""
+
+    user_id: int | None
+    requested_by: str | None = None
+
+
+class ManualRunRefused(Exception):
+    """Raised by a job when the requester of a manual run may not use what the run would use."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+#: The ``job_runs.error`` of a manual run refused at its point of use (fixed text).
+MANUAL_REFUSED = "manual run refused: the requester may not run this job's restricted agent preset"
 
 
 def _utcnow() -> datetime:
@@ -50,12 +75,16 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
+async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0, origin: ManualOrigin | None = None) -> None:
     """Run the job identified by ``job_id``. Never raises.
 
     ``depth`` is the position of this run within a completion chain (0 for a
     clock-triggered run). Children started by this run's fan-out receive
     ``depth + 1`` so a cyclic configuration is bounded by ``MAX_CHAIN_DEPTH``.
+    ``origin`` marks a manual run (and its chain); the job sees it as
+    ``ctx.origin``. A job that refuses it (:class:`ManualRunRefused`, raised
+    where a restricted agent preset would be used) is recorded ``skipped`` with
+    a fixed reason, dispatches nothing and starts nothing.
     """
     started_at = _utcnow()
     start_perf = time.perf_counter()
@@ -76,7 +105,7 @@ async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
 
         try:
             spec = job_registry.get(job.job_name)
-            ctx = JobContext(db=db, kline=runtime.kline, settings=runtime.settings)
+            ctx = JobContext(db=db, kline=runtime.kline, settings=runtime.settings, origin=origin)
             result = await spec.fn(
                 ctx,
                 job.last_state,
@@ -86,6 +115,15 @@ async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
             )
             new_state = result.get("state", job.last_state)
             payload = result.get("payload")
+        except ManualRunRefused as refused:
+            name = job.name  # read before the rollback expires the row
+            await db.rollback()
+            logger.warning("scheduler.run_now.refused", job_id=job_id, name=name,
+                           requested_by=getattr(origin, "requested_by", None), reason=refused.reason)
+            db.add(JobRun(job_id=job_id, started_at=started_at, finished_at=_utcnow(), status="skipped",
+                          duration_ms=int((time.perf_counter() - start_perf) * 1000), error=MANUAL_REFUSED))
+            await db.commit()
+            return
         except Exception as exc:  # noqa: BLE001 - isolate every job failure
             status = "error"
             error = f"{type(exc).__name__}: {exc}"
@@ -142,11 +180,11 @@ async def run_job(job_id: int, runtime: JobRuntime, depth: int = 0) -> None:
         # Completion fan-out: start dependent ``after_job`` children regardless
         # of whether this run succeeded or failed. A parent that never executed
         # (missing/disabled) returns early above and so starts nothing.
-        await _fan_out_children(db, job_id, runtime, depth)
+        await _fan_out_children(db, job_id, runtime, depth, origin)
 
 
 async def _fan_out_children(
-    db: AsyncSession, parent_id: int, runtime: JobRuntime, depth: int
+    db: AsyncSession, parent_id: int, runtime: JobRuntime, depth: int, origin: Any = None
 ) -> None:
     """Start every enabled ``after_job`` child whose ``parent_id`` matches.
 
@@ -183,7 +221,10 @@ async def _fan_out_children(
         except Exception:  # noqa: BLE001 - skip malformed child specs
             continue
         try:
-            runtime.start_chained(child_id, depth + 1)
+            if origin is None:
+                runtime.start_chained(child_id, depth + 1)
+            else:
+                runtime.start_chained(child_id, depth + 1, origin)
         except Exception as exc:  # noqa: BLE001 - one bad child must not block others
             logger.error(
                 "scheduler.chain.start_failed",

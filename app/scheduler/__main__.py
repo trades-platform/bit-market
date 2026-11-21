@@ -30,7 +30,7 @@ from app.scheduler.strategies import StrategyManager, StrategyRunner
 from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
-from app.services.scheduler.runner import JobRuntime, run_job
+from app.services.scheduler.runner import JobRuntime, ManualOrigin, run_job
 from app.services.trend_agent import validate_agent_config
 
 logger = structlog.get_logger(__name__)
@@ -62,7 +62,7 @@ async def _run() -> None:
     kline = KlineCache(ttl_seconds=KLINE_CACHE_TTL_SECONDS)
     runtime = JobRuntime(kline=kline, settings=settings)
 
-    def start_chained(child_id: int, depth: int) -> None:
+    def start_chained(child_id: int, depth: int, origin: ManualOrigin | None = None) -> None:
         """Start a dependent ``after_job`` run immediately as a one-shot.
 
         Uses a ``chain-`` id namespace (distinct from the reconcile-managed
@@ -72,7 +72,7 @@ async def _run() -> None:
         scheduler.add_job(
             run_job,
             trigger=DateTrigger(run_date=datetime.now(ZoneInfo(TIMEZONE))),
-            args=[child_id, runtime, depth],
+            args=[child_id, runtime, depth, origin],
             id=f"chain-{child_id}-{uuid4().hex[:8]}",
             name=f"chain-{child_id}",
             max_instances=MAX_INSTANCES,
