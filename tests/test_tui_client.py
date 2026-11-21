@@ -64,120 +64,48 @@ def _cfg_with(tmp_path, body: str = "") -> Path:
     return cfg
 
 
-def test_momentum_defaults_when_section_absent(tmp_path):
-    config = load_config(_cfg_with(tmp_path), env={})
-    assert config.momentum.strip_bars == 30
-    assert config.momentum.turn_confirm_n == 3
-    assert config.momentum.ema_period == 5
-    assert config.momentum.run_cap == 99
-
-
-def test_momentum_file_values_override_defaults(tmp_path):
-    cfg = _cfg_with(tmp_path, "[tui.momentum]\nstrip_bars = 20\nturn_confirm_n = 5\n")
-    config = load_config(cfg, env={})
-    assert config.momentum.strip_bars == 20
-    assert config.momentum.turn_confirm_n == 5
-
-
-def test_momentum_display_knobs_from_file(tmp_path):
+def test_momentum_config_precedence(tmp_path):
+    defaults = load_config(_cfg_with(tmp_path), env={}).momentum
     cfg = _cfg_with(
-        tmp_path, "[tui.momentum]\nema_period = 8\nrun_cap = 50\n"
+        tmp_path,
+        '[tui.momentum]\nstrip_bars = 20\nturn_confirm_n = 5\n'
+        'ema_period = 1\nrun_cap = 50\nperiod = "15m"\n',
     )
     config = load_config(cfg, env={})
-    assert config.momentum.ema_period == 8
-    assert config.momentum.run_cap == 50
-
-
-def test_momentum_ema_period_one_disables_smoothing(tmp_path):
-    cfg = _cfg_with(tmp_path, "[tui.momentum]\nema_period = 1\n")
-    config = load_config(cfg, env={})
-    assert config.momentum.ema_period == 1
-
-
-def test_momentum_env_overrides_file(tmp_path):
-    cfg = _cfg_with(tmp_path, "[tui.momentum]\nturn_confirm_n = 3\n")
-    config = load_config(
-        cfg,
-        env={"BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N": "5"},
-    )
-    assert config.momentum.turn_confirm_n == 5
-
-
-def test_momentum_display_env_overrides_file(tmp_path):
-    cfg = _cfg_with(tmp_path, "[tui.momentum]\nema_period = 5\n")
-    config = load_config(
-        cfg,
-        env={
-            "BITMARKET_TUI_MOMENTUM_EMA_PERIOD": "9",
-            "BITMARKET_TUI_MOMENTUM_RUN_CAP": "42",
-        },
-    )
-    assert config.momentum.ema_period == 9
-    assert config.momentum.run_cap == 42
-
-
-def test_momentum_invalid_values_raise(tmp_path):
-    # Non-positive, non-integer (float), and bool values are all rejected.
-    bad_bodies = [
-        "[tui.momentum]\nstrip_bars = 0\n",
-        "[tui.momentum]\nstrip_bars = 1.5\n",
-        "[tui.momentum]\nturn_confirm_n = true\n",
-        "[tui.momentum]\nstrip_bars = \"abc\"\n",
-    ]
-    for body in bad_bodies:
-        with pytest.raises(ConfigError):
-            load_config(_cfg_with(tmp_path, body), env={})
-
-
-def test_momentum_invalid_env_value_raises(tmp_path):
-    with pytest.raises(ConfigError):
-        load_config(
-            _cfg_with(tmp_path),
-            env={"BITMARKET_TUI_MOMENTUM_STRIP_BARS": "oops"},
-        )
-
-
-def test_momentum_nested_under_parent_table(tmp_path):
-    # The [tui.momentum] sub-table parses alongside the top-level credentials.
-    cfg = _cfg_with(tmp_path, "[tui.momentum]\nstrip_bars = 12\n")
-    config = load_config(cfg, env={})
+    overrides = load_config(cfg, env={
+        "BITMARKET_TUI_MOMENTUM_TURN_CONFIRM_N": "7",
+        "BITMARKET_TUI_MOMENTUM_EMA_PERIOD": "9",
+        "BITMARKET_TUI_MOMENTUM_RUN_CAP": "42",
+        "BITMARKET_TUI_MOMENTUM_PERIOD": "30m",
+    }).momentum
     assert config.api_url == "https://example.com/api/v1"
     assert config.token == "bmpat_filetoken"
-    assert config.momentum.strip_bars == 12
+    for key, default, file_value, env_value in [
+        ("strip_bars", 30, 20, 20),
+        ("turn_confirm_n", 3, 5, 7),
+        ("ema_period", 5, 1, 9),
+        ("run_cap", 99, 50, 42),
+        ("period", "1m", "15m", "30m"),
+    ]:
+        assert tuple(getattr(momentum, key) for momentum in (
+            defaults, config.momentum, overrides
+        )) == (default, file_value, env_value), key
 
 
-# --------------------------------------------------------------------------- #
-# [tui.momentum] period selection
-# --------------------------------------------------------------------------- #
-def test_momentum_period_defaults_to_1m(tmp_path):
-    config = load_config(_cfg_with(tmp_path), env={})
-    assert config.momentum.period == "1m"
-
-
-def test_momentum_period_from_file(tmp_path):
-    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "15m"\n')
-    config = load_config(cfg, env={})
-    assert config.momentum.period == "15m"
-
-
-def test_momentum_period_env_overrides_file(tmp_path):
-    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "5m"\n')
-    config = load_config(cfg, env={"BITMARKET_TUI_MOMENTUM_PERIOD": "30m"})
-    assert config.momentum.period == "30m"
-
-
-def test_momentum_period_invalid_file_value_raises(tmp_path):
-    cfg = _cfg_with(tmp_path, '[tui.momentum]\nperiod = "7m"\n')
-    with pytest.raises(ConfigError):
-        load_config(cfg, env={})
-
-
-def test_momentum_period_invalid_env_value_raises(tmp_path):
-    with pytest.raises(ConfigError):
-        load_config(
-            _cfg_with(tmp_path),
-            env={"BITMARKET_TUI_MOMENTUM_PERIOD": "nope"},
-        )
+@pytest.mark.parametrize("source,key,value", [
+    ("file", "strip_bars", "0"),
+    ("file", "strip_bars", "1.5"),
+    ("file", "turn_confirm_n", "true"),
+    ("file", "period", '"7m"'),
+    ("env", "strip_bars", "oops"),
+    ("env", "period", "nope"),
+])
+def test_momentum_invalid_config_raises(tmp_path, source, key, value):
+    env_key = f"BITMARKET_TUI_MOMENTUM_{key.upper()}"
+    body = f"[tui.momentum]\n{key} = {value}\n" if source == "file" else ""
+    env = {env_key: value} if source == "env" else {}
+    with pytest.raises(ConfigError, match=key if source == "file" else env_key):
+        load_config(_cfg_with(tmp_path, body), env=env)
 
 
 # --------------------------------------------------------------------------- #
@@ -538,43 +466,12 @@ def _items(*codes):
     return [_watch(c) for c in codes]
 
 
-def test_sort_descending_by_value():
-    items = _items("a", "b", "c")
-    values = {"a": 2.0, "b": -1.0, "c": 0.5}
-    assert [it.code for it in sort_items_by_value(items, values, desc=True)] == [
-        "a",
-        "c",
-        "b",
-    ]
-
-
-def test_sort_ascending_by_value():
-    items = _items("a", "b", "c")
-    values = {"a": 2.0, "b": -1.0, "c": 0.5}
-    assert [it.code for it in sort_items_by_value(items, values, desc=False)] == [
-        "b",
-        "c",
-        "a",
-    ]
-
-
 def test_sort_missing_values_sink_last_regardless_of_direction():
     items = _items("a", "b", "c", "d")
-    values = {"a": 1.0}  # b, c, d have no value yet (still loading)
-    # Descending: the one known value first, then the unknowns in input order.
-    assert [it.code for it in sort_items_by_value(items, values, desc=True)] == [
-        "a",
-        "b",
-        "c",
-        "d",
-    ]
-    # Ascending must still keep unknowns at the bottom, not flip them to the top.
-    assert [it.code for it in sort_items_by_value(items, values, desc=False)] == [
-        "a",
-        "b",
-        "c",
-        "d",
-    ]
+    values = {"a": 1.0, "c": -2.0}
+    for desc, expected in [(True, ["a", "c", "b", "d"]), (False, ["c", "a", "b", "d"])]:
+        assert [item.code for item in sort_items_by_value(items, values, desc=desc)] == expected
+    assert sort_items_by_value([], values, desc=True) == []
 
 
 def test_sort_is_stable_for_ties():
@@ -596,7 +493,3 @@ def test_sort_does_not_mutate_input():
     assert [it.code for it in result] == ["a", "c", "b"]
     # The original list is untouched (sorting reassigns _items, never sorts in place).
     assert [it.code for it in items] == ["a", "b", "c"]
-
-
-def test_sort_empty_items():
-    assert sort_items_by_value([], {"a": 1.0}, desc=True) == []

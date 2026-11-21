@@ -7,6 +7,9 @@ fixed weights and the spec's scenarios.
 
 from __future__ import annotations
 
+from itertools import pairwise
+from math import isnan
+
 from rich.text import Text
 
 from tui import momentum as M
@@ -203,10 +206,8 @@ def test_ema_smooths_alternating_signs():
     # smoothed series does not flip sign on every step.
     raw = [5.0, -5.0, 5.0, -5.0, 5.0, -5.0]
     smoothed = M.ema(raw, 5)
-    flips = sum(
-        1 for a, b in zip(smoothed, smoothed[1:]) if (a > 0) != (b > 0)
-    )
-    raw_flips = sum(1 for a, b in zip(raw, raw[1:]) if (a > 0) != (b > 0))
+    flips = sum((previous > 0) != (current > 0) for previous, current in pairwise(smoothed))
+    raw_flips = sum((previous > 0) != (current > 0) for previous, current in pairwise(raw))
     assert flips < raw_flips
 
 
@@ -214,7 +215,7 @@ def test_ema_carries_nan_as_running_average():
     # A NaN in the middle must not poison the output length or emit NaN.
     out = M.ema([2.0, float("nan"), 2.0], 3)
     assert len(out) == 3
-    assert all(v == v for v in out)  # no NaN
+    assert not any(map(isnan, out))
 
 
 # --- run_length + format_run ------------------------------------------------
@@ -243,14 +244,13 @@ def test_format_run_plain_and_capped():
     assert M.format_run(100, cap=99) == "×99+"
 
 
-def test_direction_arrow_by_sign():
-    assert _plain(M.direction_arrow(1.5)) == M.ARROW_UP
-    assert _plain(M.direction_arrow(-1.5)) == M.ARROW_DOWN
-    assert _plain(M.direction_arrow(0.0)) == M.ARROW_FLAT
-    assert _plain(M.direction_arrow(None)) == M.ARROW_FLAT
-
-
-def test_direction_arrow_colors():
-    assert M.UP_COLOR in M.direction_arrow(2.0)
-    assert M.DOWN_COLOR in M.direction_arrow(-2.0)
-    assert "dim" in M.direction_arrow(0.0)
+def test_direction_arrow_uses_glyph_and_color_for_score():
+    for score, glyph, style in (
+        (1.5, M.ARROW_UP, M.UP_COLOR),
+        (-1.5, M.ARROW_DOWN, M.DOWN_COLOR),
+        (0.0, M.ARROW_FLAT, "dim"),
+        (None, M.ARROW_FLAT, "dim"),
+    ):
+        rendered = M.direction_arrow(score)
+        assert _plain(rendered) == glyph
+        assert style in rendered

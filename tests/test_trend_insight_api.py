@@ -334,8 +334,8 @@ def test_a_zero_http_not_found_still_spends_one_prepaid_admission(backends):
 
 @pytest.mark.parametrize(
     "query",
-    ["profile=nope", "summarizer=committee", "recent=99", "recent=-1", "detail=huge", "provider_id=0",
-     "type=bogus", "market=bogus", "market=hk_stock"],
+    ["profile=nope", "summarizer=committee", "recent=99", "recent=-1", "detail=huge", "type=bogus", "market=bogus",
+     "market=hk_stock"],
 )
 def test_invalid_parameters_are_422(backends, query):
     assert _get(f"510300?{query}").status_code == 422
@@ -356,17 +356,12 @@ def test_every_backend_failing_the_call_is_502(backends):
     assert _get("000001").status_code == 502
 
 
-def test_an_explicitly_empty_answer_is_404(backends):
-    backends["tickflow"].behaviour = _empty
+@pytest.mark.parametrize("first", [_empty, _offline], ids=["both_empty", "empty_beside_failure"])
+def test_an_explicitly_empty_answer_is_404(backends, first):
+    backends["tickflow"].behaviour = first
     backends["tdx"].behaviour = _empty
     assert _get("000001").status_code == 404
     assert backends["tdx"].calls == [("000001", "cn_stock")]
-
-
-def test_one_empty_answer_beside_a_failure_is_still_404(backends):
-    backends["tickflow"].behaviour = _offline
-    backends["tdx"].behaviour = _empty
-    assert _get("000001").status_code == 404
 
 
 def test_fallback_success_is_200(backends):
@@ -866,16 +861,13 @@ def test_an_unchanged_pinned_provider_passes_the_check(pinned_agent):
 
 
 # ------------------------------------------------------------------ FIXEDAG regressions
-@pytest.mark.parametrize("query", ["agent_id=&summarizer=agent", "agent_id=", "provider_id=&summarizer=rules",
-                                   "panel_id=&summarizer=panel"])
-def test_blank_ids_are_unset(backends, agent_on, query):
-    resp = _get(f"510300?{query}", user=OTHER)
-    assert resp.status_code == 200
-
-
-@pytest.mark.parametrize("value", ["1.5", "0", "01", "-1", "true", "x"])
-def test_provider_id_must_be_a_canonical_positive_integer(backends, value):
-    assert _get(f"510300?summarizer=llm&provider_id={value}").status_code == 422
+@pytest.mark.parametrize("query,status", [
+    ("agent_id=&summarizer=agent", 200), ("agent_id=", 200), ("provider_id=&summarizer=rules", 200),
+    ("panel_id=&summarizer=panel", 200),                                   # blank = unset
+    *((f"summarizer=llm&provider_id={v}", 422) for v in ("1.5", "0", "01", "-1", "true")),
+])
+def test_blank_ids_are_unset_and_provider_id_is_a_canonical_positive_integer(backends, agent_on, query, status):
+    assert _get(f"510300?{query}", user=OTHER).status_code == status
 
 
 async def test_one_user_holds_at_most_max_user_inflight_agent_requests(backends, agent_on, monkeypatch):

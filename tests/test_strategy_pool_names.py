@@ -131,15 +131,18 @@ async def test_a_run_still_reads_the_whole_catalog(monkeypatch):
     assert members[0].name == "A 录入的名字"
 
 
-async def test_quote_failure_is_unavailable_and_writes_nothing(read_token, monkeypatch):
+@pytest.mark.parametrize("raises", [True, False], ids=["exception", "empty-frame"])
+async def test_quote_failure_is_unavailable_and_writes_nothing(read_token, monkeypatch, raises):
     user = await ensure_user(*USER)
     async with async_session() as db:
         await create_instrument(db, user.id, InstrumentType.ETF, "518881", "")
 
-    def boom(codes, market=None, source=None):
-        raise RuntimeError("no backend")
+    def fetch_quote(codes, market=None, source=None):
+        if raises:
+            raise RuntimeError("no backend")
+        return _quote_frame({})
 
-    monkeypatch.setattr(runtime, "fetch_quote", boom)
+    monkeypatch.setattr(runtime, "fetch_quote", fetch_quote)
     resp = client.post(URL, headers=read_token, json=_entries(("etf", "518881")))
     assert resp.status_code == 200
     assert resp.json()["entries"] == [{"type": "etf", "code": "518881", "name": None, "status": "unavailable"}]
@@ -185,10 +188,6 @@ async def test_a_quote_that_answers_for_none_of_its_codes_is_unavailable(read_to
         warnings.simplefilter("ignore")
         resp = client.post(URL, headers=read_token, json=_entries(("us_stock", "MSFT"), ("hk_stock", "00701")))
     assert [e["status"] for e in resp.json()["entries"]] == ["unavailable", "unavailable"]
-
-    monkeypatch.setattr(runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({}))
-    resp = client.post(URL, headers=read_token, json=_entries(("cn_stock", "600000")))
-    assert resp.json()["entries"][0]["status"] == "unavailable", "an empty frame for a single typed code too"
 
     monkeypatch.setattr(
         runtime, "fetch_quote", lambda codes, market=None, source=None: _quote_frame({"600036": "招商银行"})

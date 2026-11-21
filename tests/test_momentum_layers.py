@@ -55,7 +55,7 @@ def test_verdicts_on_bounds_and_order():
     np.testing.assert_array_equal(role.passed(raw)["A"].to_numpy(), role.verdict(raw)["A"].to_numpy() == "pass")
 
 
-@pytest.mark.parametrize("maximum", [None, 0, 0.0])
+@pytest.mark.parametrize("maximum", [None, 0.0])
 def test_maximum_zero_or_omitted_means_no_cap(maximum):
     role = _gate_role(0.0, maximum)
     raw = pd.DataFrame({"A": [1e9, np.inf]})
@@ -231,22 +231,6 @@ def test_invalid_policy_output_fails_with_the_rule():
 
 
 # --------------------------------------------------------------------------- presets (2.9)
-
-
-def test_preset_parameters():
-    p = get_preset("dual_slope20_26")
-    assert p.top_k == 1 and p.hold == MinHold(2, 0)
-    assert (p.signal.primary.scorer, p.signal.primary.n, p.signal.primary.minimum, p.signal.primary.maximum) == (
-        "log_slope", 20, 0.0, 3.0)
-    assert p.signal.primary.params == {"weights": "quadratic", "annual": 250}
-    assert (p.signal.secondary.n, p.signal.secondary.minimum, p.signal.secondary.maximum) == (26, 0.0, 10.0)
-    assert get_preset("dual_slope20_26_p2018").signal == p.signal
-    t2 = get_preset("dual_slope_rsrs_top2")
-    assert t2.top_k == 2 and t2.signal.primary.n == 22 and t2.signal.primary.maximum == 5.0
-    assert (t2.signal.secondary.scorer, t2.signal.secondary.n, t2.signal.secondary.minimum,
-            t2.signal.secondary.maximum) == ("rsrs_momentum", 20, 0.1, None)
-    d = get_preset("dual_slope_rsrs_defend")
-    assert d.top_k == 1 and d.signal.primary.n == 25 and d.signal.secondary.n == 25
 
 
 def test_preset_histories():

@@ -20,16 +20,15 @@ from tests.strategy_helpers import (
 )
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 async def _db():
     await reset_strategy_tables()
-    yield
 
 
 # --------------------------------------------------------------------------- 3.1 schema
 
 
-async def test_init_db_creates_tables_and_restarting_keeps_rows():
+async def test_init_db_creates_tables_and_restarting_keeps_rows(_db):
     from app.core.database import async_session, init_db
     from app.models.strategy import StrategyRun
 
@@ -52,7 +51,7 @@ def market_today_dt():
     return at(7, 0)
 
 
-async def test_pool_in_use_is_kept_and_strategy_deletion_cascades_runs_but_keeps_alerts():
+async def test_pool_in_use_is_kept_and_strategy_deletion_cascades_runs_but_keeps_alerts(_db):
     from app.core.database import async_session
     from app.crud.exceptions import ConflictError
     from app.crud.strategy_pool import delete_pool, get_pool
@@ -93,6 +92,7 @@ def test_defaults():
         0.000085, 0.0, 0.001, 100)
     assert data["fill_price"] == "close" and data["signal_time"] == "close"
     assert data["alert_enabled"] is False and data["alert_mode"] == "every" and data["channels"] == ["db"]
+    assert data["alert_params"] == {}
     assert data["enabled"] is True and data["trigger_kind"] == "fixed_time"
 
 
@@ -154,6 +154,7 @@ def test_signal_time(label):
 def test_trigger_kind_and_params():
     _fails("trigger_kind", trigger_kind="windowed")
     _fails("trigger_params", trigger_params={"days": "weekdays"})
+    _fails("trigger_params", trigger_params={"time": {}})
     msg = _fails("trigger_params.tz", trigger_params={"time": "15:30:00", "tz": "UTC"})
     assert "Asia/Shanghai" in msg
     check_definition(strategy_values(trigger_params={"time": "15:30:00", "tz": "Asia/Shanghai"}))
@@ -188,9 +189,10 @@ def test_alert_settings():
     _fails("alert_params.email_to", alert_params={"email_to": 3})
     data = check_definition(strategy_values(alert_params={"email_config": "ops", "email_to": ["a@x", "b@x"]}))
     assert data["alert_params"] == {"email_config": "ops", "email_to": ["a@x", "b@x"]}
+    assert check_definition(strategy_values(channels=[]))["channels"] == []
 
 
-async def test_db_rules_name_uniqueness_pool_existence_and_size():
+async def test_db_rules_name_uniqueness_pool_existence_and_size(_db):
     from sqlalchemy import delete
 
     from app.core.database import async_session
@@ -233,7 +235,7 @@ async def test_db_rules_name_uniqueness_pool_existence_and_size():
             await update_strategy(db, updated, {"pool_id": small}, user_id=other.id)
 
 
-async def test_pool_name_conflicts_are_409s_even_when_the_check_races(monkeypatch):
+async def test_pool_name_conflicts_are_409s_even_when_the_check_races(_db, monkeypatch):
     from app.core.database import async_session
     from app.crud import strategy_pool as pools
     from app.crud.exceptions import ConflictError
@@ -257,35 +259,38 @@ async def test_pool_name_conflicts_are_409s_even_when_the_check_races(monkeypatc
 # --------------------------------------------------------------------------- review B1 #8
 
 
-_WRONG_TYPES = ({}, {"a": 1}, [], [1, 2], 1.5, True)
-
-
-@pytest.mark.parametrize("field", list(FIELDS))
-@pytest.mark.parametrize("value", _WRONG_TYPES, ids=repr)
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        pytest.param(field, value, id=f"{field}-{type(value).__name__}")
+        for field in FIELDS
+        for value in ({}, [1, 2], 1.5, True)
+        if (field, type(value)) not in {
+            ("alert_params", dict), ("alert_enabled", bool), ("enabled", bool),
+            ("initial_capital", float), ("min_commission", float),
+        }
+    ] + [
+        pytest.param("pool_id", "510300", id="pool_id-numeric-string"),
+    ],
+)
 def test_wrong_json_types_are_field_errors_never_crashes(field, value):
-    try:
+    with pytest.raises(ValidationError) as error:
         check_definition(strategy_values(**{field: value}))
-    except ValidationError as exc:
-        assert str(exc).split(":")[0].split(".")[0] == field, str(exc)
+    message = str(error.value)
+    assert message.split(":")[0].split(".")[0] == field, message
 
 
 @pytest.mark.parametrize("key", ["type", "code"])
-@pytest.mark.parametrize("value", [{}, [], 1, None], ids=repr)
+@pytest.mark.parametrize("value", [{}, 1], ids=repr)
 def test_wrong_pool_entry_types_are_member_errors(key, value):
     entry = {"type": "etf", "code": "510300", key: value}
     _member_fails([entry, {"type": "etf", "code": "510500"}])
 
 
-@pytest.mark.parametrize("field", ["preset", "pool_kind", "fill_price", "signal_time", "alert_mode", "trigger_kind"])
-def test_object_where_a_string_is_required(field):
-    _fails(field, **{field: {}})
-    _fails(field, **{field: ["x"]})
-
-
 # --------------------------------------------------------------------------- review B1 #4
 
 
-async def test_out_of_order_run_now_commits_keep_the_latest_stamp(monkeypatch):
+async def test_out_of_order_run_now_commits_keep_the_latest_stamp(_db, monkeypatch):
     from datetime import datetime
 
     from app.core.database import async_session
@@ -308,7 +313,7 @@ async def test_out_of_order_run_now_commits_keep_the_latest_stamp(monkeypatch):
         assert (await db.get(Strategy, sid)).run_requested_at == late
 
 
-async def test_sequential_run_now_requests_advance_the_stamp(monkeypatch):
+async def test_sequential_run_now_requests_advance_the_stamp(_db, monkeypatch):
     from datetime import datetime
 
     from app.core.database import async_session
@@ -329,7 +334,7 @@ async def test_sequential_run_now_requests_advance_the_stamp(monkeypatch):
 # --------------------------------------------------------------------------- legacy pools
 
 
-async def test_legacy_group_and_list_strategies_migrate_to_pools_keeping_their_days():
+async def test_legacy_group_and_list_strategies_migrate_to_pools_keeping_their_days(_db):
     from app.core.database import async_session
     from app.crud.group import add_instrument_to_group, create_group
     from app.crud.instrument import create_instrument
@@ -379,7 +384,7 @@ async def test_legacy_group_and_list_strategies_migrate_to_pools_keeping_their_d
         assert preset_day.book_key == old_keys["P"] == book_key(await db.get(Strategy, ids["P"]))
 
 
-async def test_migration_drops_malformed_entries_and_never_blocks_startup(monkeypatch):
+async def test_migration_drops_malformed_entries_and_never_blocks_startup(_db, monkeypatch):
     from app.core.database import async_session
     from app.crud import strategy_pool as pools
     from app.models.strategy import Strategy

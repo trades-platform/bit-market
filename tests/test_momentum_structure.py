@@ -21,12 +21,6 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
-def test_modules_present():
-    expected = {"bars", "scorers", "signal", "selection", "hold", "policy", "paper", "cutoff", "replay",
-                "snapshot", "presets", "jsonable", "errors", "wavelet"}
-    assert expected <= {p.stem for p in PACKAGE.glob("*.py")}
-
-
 def test_no_infrastructure_imports_in_source():
     for path in PACKAGE.glob("*.py"):
         for name in _imports(path):

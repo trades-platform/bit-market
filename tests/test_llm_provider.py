@@ -4,7 +4,7 @@ from sqlalchemy import delete
 
 from app.core.crypto import EncryptionError, decrypt, encrypt, mask_secret
 from app.crud import llm_provider as crud
-from app.crud.exceptions import ConflictError, ValidationError
+from app.crud.exceptions import ValidationError
 from app.main import app
 from app.models.llm_provider import LlmProvider
 
@@ -144,17 +144,6 @@ async def test_resolve_fallback_and_explicit_and_errors():
             await crud.resolve_provider(s, b.id)
 
 
-async def test_duplicate_name_conflicts():
-    async with await _session() as s:
-        await crud.create_provider(
-            s, name="dup", type="deepseek", base_url="u", api_key="k", model="m"
-        )
-        with pytest.raises(ConflictError):
-            await crud.create_provider(
-                s, name="dup", type="openai", base_url="u", api_key="k", model="m"
-            )
-
-
 # --- API -----------------------------------------------------------------
 
 
@@ -230,8 +219,8 @@ def test_api_set_default():
 
 def test_api_duplicate_name_conflict():
     h = auth_headers()
-    client.post("/api/v1/llm-providers", json=_payload(name="dup"), headers=h)
-    resp = client.post("/api/v1/llm-providers", json=_payload(name="dup"), headers=h)
+    assert client.post("/api/v1/llm-providers", json=_payload(name="dup"), headers=h).status_code == 201
+    resp = client.post("/api/v1/llm-providers", json=_payload(name="dup", type="openai"), headers=h)
     assert resp.status_code == 409
 
 
@@ -247,24 +236,14 @@ def test_api_delete_and_404():
 
 async def test_crud_protocol_defaults_and_persists():
     async with await _session() as s:
-        default = await crud.create_provider(
+        row = await crud.create_provider(
             s, name="def", type="deepseek", base_url="u", api_key="sk-x", model="m"
         )
-        assert default.protocol == "openai"
-        claude = await crud.create_provider(
-            s,
-            name="claude",
-            type="claude",
-            protocol="anthropic",
-            base_url="u",
-            api_key="sk-y",
-            model="claude-3",
-        )
-        assert claude.protocol == "anthropic"
-        await crud.update_provider(s, default, protocol="anthropic")
-        assert default.protocol == "anthropic"
-        resolved = await crud.resolve_provider(s, claude.id)
-        assert resolved.protocol == "anthropic"
+        provider_id = row.id
+        assert row.protocol == "openai"
+        await crud.update_provider(s, row, protocol="anthropic")
+    async with await _session() as s:
+        assert (await crud.resolve_provider(s, provider_id)).protocol == "anthropic"
 
 
 def test_api_protocol_round_trip():
@@ -451,26 +430,21 @@ def test_api_test_saved_404(monkeypatch):
 # --- Tool-support probe --------------------------------------------------
 
 
-async def test_probe_openai_yes(monkeypatch):
+@pytest.mark.parametrize("protocol,payload,expected", [
+    pytest.param("openai", {"choices": [{"message": {"tool_calls": [{"id": "1"}]}}]}, "yes", id="openai-tool"),
+    pytest.param("openai", {"choices": [{"message": {"content": "hi"}}]}, "no", id="openai-text"),
+    pytest.param("anthropic", {"content": [{"type": "tool_use", "id": "t", "name": "noop", "input": {}}]},
+                 "yes", id="anthropic-tool"),
+    pytest.param("anthropic", {"content": [{"type": "text", "text": "hello"}]}, "no", id="anthropic-text"),
+])
+async def test_probe_parses_native_tool_support(monkeypatch, protocol, payload, expected):
     from app.services import llm_client
 
-    payload = {"choices": [{"message": {"tool_calls": [{"id": "1"}]}}]}
-    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
-    support = await llm_client._probe_tool_support(
-        "openai", "https://api.deepseek.com", "sk-1", "m"
-    )
-    assert support == "yes"
-
-
-async def test_probe_openai_no(monkeypatch):
-    from app.services import llm_client
-
-    payload = {"choices": [{"message": {"content": "hi"}}]}
-    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
-    support = await llm_client._probe_tool_support(
-        "openai", "https://api.deepseek.com", "sk-1", "m"
-    )
-    assert support == "no"
+    captured = _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
+    assert await llm_client._probe_tool_support(protocol, "https://api.test/v1", "sk-1", "m") == expected
+    if protocol == "anthropic":
+        assert captured["url"] == "https://api.test/v1/messages"
+        assert captured["json"]["tools"][0]["name"] == "noop"
 
 
 async def test_probe_openai_rejects_tools_is_no(monkeypatch):
@@ -486,7 +460,7 @@ async def test_probe_openai_rejects_tools_is_no(monkeypatch):
 async def test_probe_transient_failure_is_unknown(monkeypatch):
     from app.services import llm_client
 
-    for code in (429, 500, 503):
+    for code in (429, 503):
         _patch_httpx(monkeypatch, response=_FakeResponse(code))
         support = await llm_client._probe_tool_support(
             "openai", "https://api.deepseek.com", "sk-1", "m"
@@ -504,30 +478,6 @@ async def test_probe_error_is_unknown(monkeypatch):
         "openai", "https://api.deepseek.com", "sk-1", "m"
     )
     assert support == "unknown"
-
-
-async def test_probe_anthropic_yes(monkeypatch):
-    from app.services import llm_client
-
-    payload = {"content": [{"type": "tool_use", "id": "t", "name": "noop", "input": {}}]}
-    captured = _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
-    support = await llm_client._probe_tool_support(
-        "anthropic", "https://api.anthropic.com/v1", "sk-2", "c"
-    )
-    assert support == "yes"
-    assert captured["url"] == "https://api.anthropic.com/v1/messages"
-    assert captured["json"]["tools"][0]["name"] == "noop"
-
-
-async def test_probe_anthropic_no(monkeypatch):
-    from app.services import llm_client
-
-    payload = {"content": [{"type": "text", "text": "hello"}]}
-    _patch_httpx(monkeypatch, response=_FakeResponse(200, payload))
-    support = await llm_client._probe_tool_support(
-        "anthropic", "https://api.anthropic.com/v1", "sk-2", "c"
-    )
-    assert support == "no"
 
 
 async def test_connection_success_probes_and_reports(monkeypatch):

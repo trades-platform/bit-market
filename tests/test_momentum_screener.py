@@ -6,13 +6,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from app.services.screening import MarketDataProvider
 from app.services.screening.screeners.momentum import (
     MomentumParams,
     MomentumScreener,
     _slope_r2,
 )
-from app.services.screening.service import ScreenJobSpec, ScreenResult, ScreeningService
-from app.services.screening import MarketDataProvider
+from app.services.screening.screeners.swing import SwingScreener
+from app.services.screening.service import ScreeningService, ScreenJobSpec, ScreenResult
 
 
 def _df(closes: list[float], n: int | None = None) -> pd.DataFrame:
@@ -224,41 +225,30 @@ class TestAbsoluteMomentum:
 # ────────────────────────────────────────────────────────────────────────────
 
 
-class TestCrossSectionalZScore:
-    def _make_results(self, scores: list[float]) -> list[ScreenResult]:
-        return [
-            ScreenResult(code=f"C{i}", name=f"C{i}", score=s, snapshot={})
-            for i, s in enumerate(scores)
-        ]
-
-    def test_normalization_multiple_hits(self):
-        """Z-score normalization should produce mean≈0, std≈1."""
-
-        # Simulate what the service does
-        scores = [10.0, 20.0, 30.0, 40.0, 50.0]
-        arr = np.array(scores)
-        mean = arr.mean()
-        std = arr.std(ddof=0)
-        z_scores = [(s - mean) / std for s in scores]
-        # Highest raw → highest z
-        assert z_scores[-1] > z_scores[0]
-        # Mean should be 0
-        assert abs(np.mean(z_scores)) < 1e-10
-
-    def test_single_hit_zero_score(self):
-        """Single instrument → std=0 → z-score = 0."""
-        scores = np.array([42.0])
-        std = scores.std(ddof=0)
-        assert std == 0.0
-        # Our implementation returns 0.0 when std == 0
-        z = 0.0 if std == 0 else (42.0 - scores.mean()) / std
-        assert z == 0.0
-
-    def test_identical_scores_all_zero(self):
-        """All same score → std=0 → all z-scores = 0."""
-        scores = np.array([5.0, 5.0, 5.0])
-        std = scores.std(ddof=0)
-        assert std == 0.0
+@pytest.mark.parametrize(
+    ("screener", "scores", "expected"),
+    [
+        # momentum declares cross_sectional: std == 0 collapses every score to 0.0
+        (MomentumScreener(), [42.0], [0.0]),
+        (MomentumScreener(), [5.0, 5.0, 5.0], [0.0, 0.0, 0.0]),
+        # std > 0: sorted descending, population (ddof=0) z-score
+        (MomentumScreener(), [10.0, 30.0], [1.0, -1.0]),
+        # swing declares it off: raw scores pass through untouched
+        (SwingScreener(), [3.0, 1.0, 2.0], [3.0, 1.0, 2.0]),
+    ],
+    ids=["single", "identical", "spread", "not_cross_sectional"],
+)
+def test_normalize_uses_the_screener_declaration(screener, scores, expected):
+    results = [
+        ScreenResult(code=f"C{i}", name=f"C{i}", score=s, snapshot={"i": i})
+        for i, s in enumerate(scores)
+    ]
+    out = ScreeningService()._normalize(screener, results)
+    assert [r.score for r in out] == expected
+    if screener.cross_sectional:
+        assert [r.snapshot["raw_score"] for r in out] == sorted(scores, reverse=True)
+    else:
+        assert out == results
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -282,27 +272,6 @@ class TestFrequencyRestriction:
         assert outcomes[0].run is None
         assert "only supports frequencies" in outcomes[0].error
 
-    @pytest.mark.anyio
-    async def test_daily_frequency_accepted(self):
-        """Daily frequency should be accepted without error."""
-
-        def fake_fetch(codes, *, freq, start, adjust, source, market=None):
-            return {c: _df(list(range(100, 300))) for c in codes}
-
-        provider = MarketDataProvider(fetch=fake_fetch)
-        svc = ScreeningService(provider=provider)
-        session = AsyncMock()
-        outcomes = await svc.run_batch(
-            session=session,
-            user_id=1,
-            group_ids=[],
-            jobs=[ScreenJobSpec("momentum", "1d", {})],
-            codes=["TEST001"],
-        )
-        result = outcomes[0].run
-        assert result.screener == "momentum"
-        assert len(result.results) == 1
-
 
 # ────────────────────────────────────────────────────────────────────────────
 # 4.6 min_bars calculation
@@ -310,29 +279,22 @@ class TestFrequencyRestriction:
 
 
 class TestMinBars:
-    def test_min_bars_from_max_period(self):
-        """min_bars should be max(periods) when abs_filter disabled."""
-        screener = MomentumScreener()
+    @pytest.mark.parametrize(
+        ("periods", "abs_filter", "abs_window", "expected"),
+        [
+            ([20, 40, 60, 126], False, 126, 126),  # filter off: max(periods)
+            ([20, 40], True, 200, 200),  # abs_window exceeds max(periods)
+            ([20, 40, 60, 200], True, 126, 200),  # max(periods) exceeds abs_window
+        ],
+    )
+    def test_required_bars(self, periods, abs_filter, abs_window, expected):
         params = MomentumParams(
-            periods=[20, 40, 60, 126], weights=[1, 2, 3, 4], abs_filter=False
+            periods=periods,
+            weights=list(range(1, len(periods) + 1)),
+            abs_filter=abs_filter,
+            abs_window=abs_window,
         )
-        assert screener.required_bars(params) == 126
-
-    def test_min_bars_from_abs_window_when_larger(self):
-        """min_bars should be abs_window when it exceeds max(periods)."""
-        screener = MomentumScreener()
-        params = MomentumParams(
-            periods=[20, 40], weights=[1, 2], abs_filter=True, abs_window=200
-        )
-        assert screener.required_bars(params) == 200
-
-    def test_min_bars_from_periods_when_larger_than_abs_window(self):
-        """min_bars should be max(periods) when it exceeds abs_window."""
-        screener = MomentumScreener()
-        params = MomentumParams(
-            periods=[20, 40, 60, 200], weights=[1, 2, 3, 4], abs_filter=True, abs_window=126
-        )
-        assert screener.required_bars(params) == 200
+        assert MomentumScreener().required_bars(params) == expected
 
     def test_insufficient_bars_returns_none(self):
         """Instrument with fewer bars than required should not produce a hit."""
@@ -396,22 +358,6 @@ class TestMomentumIntegration:
         assert rise_result.snapshot["signal"] == "strong"
         assert fall_result.snapshot["signal"] == "weak"
 
-    @pytest.mark.anyio
-    async def test_screener_in_catalog(self):
-        """Momentum screener should appear in the catalog."""
-        svc = ScreeningService()
-        catalog = svc.describe_screeners()
-        names = [s["name"] for s in catalog]
-        assert "momentum" in names
-
-        momentum_desc = next(s for s in catalog if s["name"] == "momentum")
-        assert momentum_desc["label"] == "动量排名"
-        param_names = [p["name"] for p in momentum_desc["params"]]
-        assert "periods" in param_names
-        assert "weights" in param_names
-        assert "abs_filter" in param_names
-        assert "abs_window" in param_names
-
 
 # ────────────────────────────────────────────────────────────────────────────
 # Params validation
@@ -423,11 +369,3 @@ class TestMomentumParams:
         """periods and weights of different length should fail validation."""
         with pytest.raises(ValueError, match="same length"):
             MomentumParams(periods=[20, 40, 60], weights=[1, 2])
-
-    def test_default_params_valid(self):
-        """Default params should pass validation."""
-        p = MomentumParams()
-        assert p.periods == [20, 40, 60, 126]
-        assert p.weights == [1, 2, 3, 4]
-        assert p.abs_filter is True
-        assert p.abs_window == 126

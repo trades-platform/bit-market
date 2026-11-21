@@ -72,47 +72,36 @@ async def _markets_of(*rows: tuple[InstrumentType, str, str | None]) -> dict[str
     return {m.code: m.market for m in universe}
 
 
-async def test_a_futures_universe_carries_each_contract_s_domain():
-    """The index, continuous and dated contracts are different nanhua domains;
-    `keep_pair` narrows a universe to the index one, so target them explicitly."""
-    rows = (
-        (InstrumentType.FUTURES, "AU8888", None),
-        (InstrumentType.FUTURES, "CU8888", None),
-    )
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        # The index, continuous and dated contracts are different nanhua domains;
+        # `keep_pair` narrows a universe to the index one, so target them explicitly.
+        (
+            ((InstrumentType.FUTURES, "AU8888", None), (InstrumentType.FUTURES, "CU8888", None)),
+            {"AU8888": "cn_future_index", "CU8888": "cn_future_index"},
+        ),
+        # `hk_stock` / `us_stock` name themselves so the provider declines to pin a
+        # source and lets core-data route the code; pinning the default yields
+        # "does not support domain" and an empty screen.
+        (
+            ((InstrumentType.HK_STOCK, "00700", None), (InstrumentType.US_STOCK, "AAPL", None)),
+            {"00700": "hk_stock", "AAPL": "us_stock"},
+        ),
+        # A board's domain cannot be derived from its type and code, so the sync
+        # records it; this is the only market read off the row.
+        (((InstrumentType.SECTOR, "880301", "cn_sw_l1"),), {"880301": "cn_sw_l1"}),
+        # The default market is unchanged.
+        (
+            ((InstrumentType.CN_STOCK, "600000", None), (InstrumentType.ETF, "510300", None)),
+            {"600000": None, "510300": None},
+        ),
+    ],
+    ids=["futures", "overseas", "sector", "default"],
+)
+async def test_a_universe_carries_each_member_s_market(rows, expected):
     await _seed(*rows)
-    assert await _markets_of(*rows) == {
-        "AU8888": "cn_future_index",
-        "CU8888": "cn_future_index",
-    }
-
-
-async def test_an_overseas_universe_pins_no_source():
-    """`hk_stock` / `us_stock` name themselves so the provider declines to pin a
-    source and lets core-data route the code; pinning the default yields "does
-    not support domain" and an empty screen."""
-    rows = (
-        (InstrumentType.HK_STOCK, "00700", None),
-        (InstrumentType.US_STOCK, "AAPL", None),
-    )
-    await _seed(*rows)
-    assert await _markets_of(*rows) == {"00700": "hk_stock", "AAPL": "us_stock"}
-
-
-async def test_a_sector_universe_carries_its_recorded_domain():
-    """A board's domain cannot be derived from its type and code, so the sync
-    records it; this is the only market read off the row."""
-    rows = ((InstrumentType.SECTOR, "880301", "cn_sw_l1"),)
-    await _seed(*rows)
-    assert await _markets_of(*rows) == {"880301": "cn_sw_l1"}
-
-
-async def test_a_default_market_universe_is_unchanged():
-    rows = (
-        (InstrumentType.CN_STOCK, "600000", None),
-        (InstrumentType.ETF, "510300", None),
-    )
-    await _seed(*rows)
-    assert await _markets_of(*rows) == {"600000": None, "510300": None}
+    assert await _markets_of(*rows) == expected
 
 
 async def test_a_mixed_universe_routes_each_member_in_one_call():
@@ -143,16 +132,7 @@ async def test_the_same_code_under_two_markets_is_fetched_twice():
     cache = KlineCache(provider=backend)
 
     await cache.fetch("AAPL", "1d", 100, market="us_stock")
+    await cache.fetch("AAPL", "1d", 100, market="us_stock")  # served from cache
     await cache.fetch("AAPL", "1d", 100, market=None)
 
     assert len(backend.markets) == 2
-
-
-async def test_a_read_repeated_under_one_market_is_served_from_cache():
-    backend = _Recording()
-    cache = KlineCache(provider=backend)
-
-    await cache.fetch("AU8888", "1d", 100, market="cn_future_index")
-    await cache.fetch("AU8888", "1d", 100, market="cn_future_index")
-
-    assert len(backend.markets) == 1

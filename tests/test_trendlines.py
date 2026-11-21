@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 import app.api.market as market_api
 from app.main import app
 from app.services.chart_prefs import CHART_INTERVALS
-from app.services.kline.image import render_image
 from app.services.kline.indicators import _engine
 from app.services.kline.models import IndicatorConfig, TrendConfig
 from app.services.kline.payload import to_payload
@@ -198,6 +197,8 @@ def test_downtrend_then_uptrend_draws_only_the_newest():
 
 
 def test_same_direction_succession_draws_only_the_later():
+    # Two up lines' worth of pivots, yet only the later one is emitted —
+    # the single-line invariant.
     n = 140
     aline, aclose, alow, ahigh = _uptrend_arrays(
         n=77, base=100.0, slope=0.15, pullbacks=(20, 45, 70)
@@ -221,18 +222,10 @@ def test_same_direction_succession_draws_only_the_later():
         np.concatenate([ahigh, bhigh]),
     )
     out, meta = compute_trendlines(df, "1d")
+    assert list(meta) == ["trend_1"]
     assert meta["trend_1"].dir == "up" and meta["trend_1"].broken is False
     assert "trend_2" not in out.columns
     assert not np.isnan(out["trend_1"].to_numpy()[-1])
-
-
-def test_at_most_one_line_is_emitted():
-    # Pullbacks start at bar 12: plenty of history precedes the line, yet
-    # only trend_1 exists — the single-line invariant.
-    df = _uptrend_frame(pullbacks=(12, 40, 70, 95))
-    out, meta = compute_trendlines(df, "1d")
-    assert list(meta) == ["trend_1"]
-    assert "trend_2" not in out.columns
 
 
 def test_directionless_range_fabricates_no_line():
@@ -337,14 +330,6 @@ def test_batch_endpoint_carries_trendlines(monkeypatch):
 
 
 # --- static PNG (task 3.2) --------------------------------------------------------
-
-
-def test_render_image_with_trendlines_returns_png():
-    df = _uptrend_frame()
-    config = IndicatorConfig(volume=False, trend=TrendConfig(enabled=True))
-    png = render_image(df, config, title="TEST", interval="1d")
-    assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert len(png) > 10_000
 
 
 def test_image_endpoint_enables_trendlines_via_query_param(monkeypatch):

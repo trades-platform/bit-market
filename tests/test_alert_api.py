@@ -67,8 +67,9 @@ async def _add_alert_at(payload: dict, created_at) -> int:
 async def test_db_channel_stores_the_payload_it_was_given():
     """Including the identity the runner stamped: a stored alert stays
     self-describing after its job row is deleted and `job_id` goes NULL."""
-    from app.core.database import async_session
     from sqlalchemy import select
+
+    from app.core.database import async_session
 
     stamped = {
         "job_name": "ma_streak",
@@ -146,15 +147,8 @@ async def test_unread_count_and_mark_read():
 
     assert client.get("/api/v1/alerts/unread-count", headers=auth_headers()).json()["count"] == 1
 
-
-async def test_unread_only_filter():
-    aid = await _add_alert({"code": "1"})
-    await _add_alert({"code": "2"})
-    client.post(f"/api/v1/alerts/{aid}/read", headers=auth_headers())
-
     resp = client.get("/api/v1/alerts", headers=auth_headers(), params={"unread_only": True})
-    codes = [a["payload"]["code"] for a in resp.json()]
-    assert codes == ["2"]
+    assert [a["payload"]["code"] for a in resp.json()] == ["2"]
 
 
 async def test_read_all_and_clear_read():
@@ -174,15 +168,16 @@ async def test_delete_alert():
     aid = await _add_alert({"code": "1"})
     assert client.delete(f"/api/v1/alerts/{aid}", headers=auth_headers()).status_code == 204
     assert client.get("/api/v1/alerts", headers=auth_headers()).json() == []
+    assert client.delete(f"/api/v1/alerts/{aid}", headers=auth_headers()).status_code == 404
 
 
 async def test_time_range_filter():
     from datetime import datetime
 
     # created_at is stored as naive UTC.
-    await _add_alert_at({"code": "old"}, datetime(2026, 1, 1, 0, 0, 0))
-    await _add_alert_at({"code": "mid"}, datetime(2026, 6, 15, 12, 0, 0))
-    await _add_alert_at({"code": "new"}, datetime(2026, 12, 31, 0, 0, 0))
+    await _add_alert_at({"code": "old"}, datetime(2026, 1, 1, 0, 0, 0))  # noqa: DTZ001
+    await _add_alert_at({"code": "mid"}, datetime(2026, 6, 15, 12, 0, 0))  # noqa: DTZ001
+    await _add_alert_at({"code": "new"}, datetime(2026, 12, 31, 0, 0, 0))  # noqa: DTZ001
 
     resp = client.get(
         "/api/v1/alerts",
@@ -192,7 +187,3 @@ async def test_time_range_filter():
     assert resp.status_code == 200
     codes = [a["payload"]["code"] for a in resp.json()]
     assert codes == ["mid"]
-
-
-def test_delete_missing_alert_404():
-    assert client.delete("/api/v1/alerts/99999", headers=auth_headers()).status_code == 404

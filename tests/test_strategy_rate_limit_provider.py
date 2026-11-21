@@ -6,9 +6,8 @@ import multiprocessing as mp
 import threading
 import time
 
-import pandas as pd
 import pytest
-from core_data import Adjust, Frequency
+from core_data import Adjust
 
 from app.core.rate_limit import (
     RateLimiterRegistry,
@@ -16,9 +15,10 @@ from app.core.rate_limit import (
     SharedSlidingWindowRateLimiter,
     get_tickflow_rate_limiter,
 )
+from app.services.screening import provider as provider_module
 from app.services.screening.provider import MarketDataProvider
 from app.services.strategy.runtime import ProviderMarketData, evaluate
-from tests.strategy_helpers import CODES, TODAY, at, daily_frames, fixed_clock, minute_frame
+from tests.strategy_helpers import TODAY, at, daily_frames, fixed_clock, minute_frame
 
 
 def _max_in_window(times: list[float], window: float) -> int:
@@ -130,9 +130,7 @@ def test_mixed_processes_keep_the_shared_bound(tmp_path):
 
 
 def test_tickflow_limiter_is_the_shared_one():
-    limiter = get_tickflow_rate_limiter()
-    assert isinstance(limiter, SharedSlidingWindowRateLimiter)
-    assert limiter.max_calls >= 1 and limiter.window == 60.0
+    assert isinstance(get_tickflow_rate_limiter(), SharedSlidingWindowRateLimiter)
 
 
 # --------------------------------------------------------------------------- provider
@@ -157,34 +155,34 @@ def _registry(limiter) -> RateLimiterRegistry:
     return reg
 
 
-def test_fetch_since_passes_start_frequency_and_markets_through_the_limiter():
+def test_default_strategy_provider_requests_adjusted_minutes_with_admission(monkeypatch):
     seen = []
 
     def fetch(codes, *, freq, start, adjust, source, market=None):
-        seen.append((list(codes), freq, start, adjust, source, market))
-        return {c: minute_frame(TODAY, 10.0, "10:00") for c in codes}
+        seen.append((freq, start, adjust, source, market))
+        return dict.fromkeys(codes, minute_frame(TODAY, 10.0, "10:00"))
 
     rec = _Recorder()
-    provider = MarketDataProvider(fetch=fetch, rate_limiters=_registry(rec), strict_rate_limit=True)
+    monkeypatch.setattr(provider_module, "get_rate_limiter_registry", lambda: _registry(rec))
+    monkeypatch.setattr(provider_module, "_default_batch_fetch", fetch)
     start = at(0, 0)
-    data, skipped = provider.fetch_since(["510300", "518880"], start, Frequency.MINUTE_1.value,
-                                         markets={"518880": "cn_etf"})
+    data, skipped = ProviderMarketData().minutes(["510300", "518880"], start, {"518880": "cn_etf"})
     assert skipped == [] and set(data) == {"510300", "518880"}
-    assert {s[1] for s in seen} == {"1m"} and {s[2] for s in seen} == {start}
-    assert {s[3] for s in seen} == {Adjust.FORWARD}
-    assert ("cn_etf" in {s[5] for s in seen})
-    assert rec.calls == len(seen)
+    assert ("1m", start, Adjust.FORWARD, "tickflow", "cn_etf") in seen
+    assert rec.calls == len(seen) > 0
 
 
-def test_strict_provider_raises_lenient_provider_skips():
+def test_strict_provider_raises_lenient_provider_skips(monkeypatch):
     def fetch(codes, *, source=None, **kw):
-        return {c: daily_frames()[c] for c in codes} if source == "tickflow" else {}
+        if source == "tickflow":
+            pytest.fail("a failed admission must not reach tickflow")
+        return {}
 
-    strict = MarketDataProvider(fetch=fetch, rate_limiters=_registry(_Failing()), strict_rate_limit=True)
+    monkeypatch.setattr(provider_module, "get_rate_limiter_registry", lambda: _registry(_Failing()))
+    monkeypatch.setattr(provider_module, "_default_batch_fetch", fetch)
     with pytest.raises(RateLimitUnavailable):
-        strict.fetch(["510300"], 60, "1d")
-    lenient = MarketDataProvider(fetch=fetch, rate_limiters=_registry(_Failing()))
-    data, skipped = lenient.fetch(["510300"], 60, "1d")
+        ProviderMarketData().daily(["510300"], 60, {})
+    data, skipped = MarketDataProvider().fetch(["510300"], 60, "1d")
     assert data == {} and skipped == ["510300"]
 
 
@@ -216,13 +214,3 @@ def test_straggler_retry_and_minute_rereads_each_consume_an_admission():
     tickflow_requests = 1 + 2 + 1 + 1    # minutes, two re-reads, daily, daily straggler
     assert rec.calls == tickflow_requests
     assert ev.today.rereads == 2 and ev.today.stale == {}     # caught up on the second re-read
-
-
-def test_default_provider_is_forward_adjusted():
-    assert MarketDataProvider()._adjust == Adjust.FORWARD
-    assert ProviderMarketData()._provider._strict_rate_limit is True
-    assert ProviderMarketData()._provider._adjust == Adjust.FORWARD
-
-
-def test_codes_are_plain_frames():
-    assert isinstance(daily_frames()[CODES[0]].index, pd.DatetimeIndex)

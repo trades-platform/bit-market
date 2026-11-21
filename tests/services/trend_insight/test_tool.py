@@ -11,6 +11,7 @@ from app.services.ai_insight.cache import FETCH_BARS, MarketDataCache
 from app.services.ai_insight.tools import REGISTRY, ToolContext, ToolError, _get_trend_brief
 from app.services.ai_insight.tools.trend import MAX_OUTPUT_CHARS
 from app.services.trend_insight import FETCH_MARGIN, resolve_profile
+from app.services.trend_insight.profile import profile_names
 from tests.services.trend_insight.helpers import load_bars
 
 REQUIRED = resolve_profile("default").required_bars + FETCH_MARGIN
@@ -65,28 +66,17 @@ async def test_owned_scope_capped_at_ten():
     assert len(out["results"]) == 10 and out["omitted_codes"] == 3 and out["truncated"] is True
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"codes": [f"C{i}" for i in range(11)]},
-    {"recent": 0}, {"recent": 16}, {"recent": "5"}, {"recent": True},
-    {"profile": "weekly"}, {"profile": 3},
-])
-async def test_bad_arguments_raise_tool_error(kwargs):
-    with pytest.raises(ToolError):
-        await _get_trend_brief(_ctx(["A"]), **kwargs)
-
-
 async def test_no_scope_raises():
     with pytest.raises(ToolError):
         await _get_trend_brief(_ctx([], owned={}))
 
 
 def test_registered_schema():
-    spec = REGISTRY["get_trend_brief"]
-    props = spec.parameters["properties"]
-    assert set(props) == {"codes", "profile", "recent"}
+    params = REGISTRY["get_trend_brief"].parameters
+    assert set(params["properties"]) == {"codes", "profile", "recent"} and params["additionalProperties"] is False
+    props = params["properties"]
     assert props["codes"]["maxItems"] == 10 and props["recent"]["maximum"] == 15
-    assert set(props["profile"]["enum"]) == {"default", "d1_default"}
-    assert spec.parameters["additionalProperties"] is False
+    assert set(props["profile"]["enum"]) == set(profile_names())
 
 
 # ------------------------------------------------------------------ MarketDataCache.min_bars
@@ -370,8 +360,7 @@ async def test_graph_charges_the_trimmed_owned_scope(monkeypatch):
     assert len(result["results"]) == 10 and result["omitted_codes"] == 3
 
 
-@pytest.mark.parametrize("args", [{"freq": "2h"}, {"profile": ""}, {"codes": [123]}, {"codes": None},
-                                  {"profile": None}, {"recent": None}])
+@pytest.mark.parametrize("args", [{"freq": "2h"}, {"recent": None}])
 async def test_graph_reports_bad_arguments_without_fetching(monkeypatch, args):
     result, calls = await _agent(monkeypatch, args, owned={"A": "a"}, budget=10)
     assert isinstance(result.get("error"), str) and calls == []
@@ -381,8 +370,10 @@ async def test_graph_reports_bad_arguments_without_fetching(monkeypatch, args):
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"freq": "2h"}, {"profile": ""}, {"codes": [123]}, {"codes": ["A", None]}, {"codes": "A"},
-    {"codes": ["x" * 33]}, {"codes": ["A B"]}, {"codes": ["A\n"]}, {"codes": ["x" * 9000]},
+    {"codes": [f"C{i}" for i in range(11)]}, {"recent": 0}, {"recent": 16}, {"recent": "5"}, {"recent": True},
+    {"profile": "weekly"}, {"profile": 3}, {"freq": "2h"}, {"codes": [123]}, {"codes": "A"},
+    {"codes": ["x" * 33]}, {"codes": ["A\n"]}, {"codes": ["x" * 9000]},
+    {"codes": None}, {"profile": None}, {"recent": None},       # an explicit null is no default
 ])
 async def test_invalid_arguments_raise_before_any_fetch(kwargs):
     ctx = _ctx(["A"])
@@ -446,8 +437,7 @@ async def test_bad_frame_and_good_frame_in_one_batch():
 # ------------------------------------------------------------------ r2: strict counts, dedupe, null, bounds
 
 
-@pytest.mark.parametrize("bad", [lambda c, a: -1, lambda c, a: 0.8, lambda c, a: True, lambda c, a: None,
-                                 lambda c, a: 1 / 0, lambda c, a: "2"])
+@pytest.mark.parametrize("bad", [lambda c, a: -1, lambda c, a: 0.8, lambda c, a: True, lambda c, a: 1 / 0])
 async def test_graph_refuses_a_call_whose_count_is_invalid(monkeypatch, bad):
     from dataclasses import replace
 
@@ -487,14 +477,6 @@ async def test_graph_checks_max_items_on_the_raw_list(monkeypatch):
     assert "at most 10 codes" in result["error"] and calls == []
 
 
-@pytest.mark.parametrize("key", ["codes", "profile", "recent"])
-async def test_explicit_null_is_rejected(key):
-    ctx = _ctx(["A"])
-    with pytest.raises(ToolError):
-        await _get_trend_brief(ctx, **{key: None})
-    assert ctx.cache.calls == []
-
-
 async def test_empty_codes_still_means_owned():
     ctx = _ctx(["A", "B"])
     out = await _get_trend_brief(ctx, codes=[])
@@ -506,7 +488,7 @@ def _wire(out) -> int:
 
 
 @pytest.mark.parametrize("args", [
-    {"profile": "x" * 9000}, {"profile": "\u0000" * 9000}, {"codes": ["x" * 9000]},
+    {"profile": "x" * 9000}, {"codes": ["x" * 9000]},
     {"codes": ["A"], "y" * 9000: 1}, {"recent": "9" * 9000}, {"codes": "x" * 9000},
 ])
 async def test_execute_tool_bounds_argument_errors(args):

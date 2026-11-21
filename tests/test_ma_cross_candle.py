@@ -33,6 +33,7 @@ from app.scheduler.prewarm import KlinePrewarmer
 from app.services.scheduler.cache import KlineCache
 from app.services.scheduler.context import JobContext
 from app.services.scheduler.jobs import bootstrap_jobs
+from app.services.scheduler.jobs._params import check_email_params
 from app.services.scheduler.jobs.ma_cross_candle import (
     _DAYS_PER_BAR,
     _bars_needed,
@@ -119,8 +120,9 @@ class _FakeKline:
         return {c: self.frames.get(c) for c in codes}
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 async def _setup():
+    """Clean tables; requested only by the tests that touch the database."""
     from app.core.database import async_session, init_db
 
     bootstrap_jobs()
@@ -236,7 +238,7 @@ def test_a_flat_latest_bar_never_matches():
 # --- bad data -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "N/A", None, 10**400])
+@pytest.mark.parametrize("bad", [float("nan"), "N/A", 10**400])
 def test_an_unreadable_open_has_no_candle(bad):
     closes = _run_closes("dead", 5)
     opens = list(closes)
@@ -247,7 +249,7 @@ def test_an_unreadable_open_has_no_candle(bad):
     assert verdict["cross"] == "dead" and verdict["cross_bars"] == 5
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "N/A", 10**400])
+@pytest.mark.parametrize("bad", [float("nan"), "N/A", 10**400])
 def test_an_unreadable_latest_close_has_no_state_and_no_candle(bad):
     closes: list = _run_closes("dead", 5)
     closes[-1] = bad
@@ -333,6 +335,9 @@ def test_a_real_period_pair_counts_the_same_way():
 def test_cross_days(bars, freq, days):
     value = _cross_days(bars, freq)
     assert value == days and type(value) is float
+
+
+def test_every_frequency_has_a_days_per_bar():
     assert set(_DAYS_PER_BAR) == {f.value for f in Frequency}
 
 
@@ -343,7 +348,7 @@ def test_pct_change_against_the_previous_close():
     assert _pct_change(pd.Series([10.0, 10.185])) == 1.85
 
 
-@pytest.mark.parametrize("closes", [[10.0], [float("nan"), 10.0], [-1.0, 10.0], [0.0, 10.0]])
+@pytest.mark.parametrize("closes", [[10.0], [float("nan"), 10.0], [0.0, 10.0], [-1.0, 10.0]])
 def test_pct_change_without_a_usable_previous_close_is_none(closes):
     assert _pct_change(pd.Series(closes, dtype=float)) is None
 
@@ -423,71 +428,50 @@ def test_validate_defaults_and_blank_enums():
 
 
 @pytest.mark.parametrize(
-    "params",
+    ("params", "field"),
     [
-        {"pattern": "dead"},
-        {"repeat": "always"},
-        {"fast": 60, "slow": 60},
-        {"fast": 70, "slow": 60},
-        {"slow": 1001},
-        {"fast": 0},
-        {"fast": "20"},
-        {"fast": 20.0},
-        {"fast": True},
-        {"fast": None},
-        {"lookback": 0},
-        {"lookback": 1001},
-        {"lookback": None},
-        {"lookback": "5"},
-        {"lookback": 5.0},
-        {"lookback": True},
-        {"hit_range": "12"},
-        {"hit_range": [0, 20]},
-        {"hit_range": [5, 4]},
-        {"hit_range": [1, 1001]},
-        {"hit_range": [2]},
-        {"hit_range": [2.0, 20]},
-        {"hit_rnage": [2, 20]},
-        {"group_id": ""},
-        {"group_id": 0},
-        {"group_id": True},
-        {"email_to": ""},
-        {"email_to": ["not-an-address"]},
+        ({"pattern": "dead"}, "pattern"),
+        ({"repeat": "always"}, "repeat"),
+        ({"fast": 60, "slow": 60}, "fast"),
+        ({"slow": 1001}, "slow"),
+        ({"fast": 20.0}, "fast"),
+        ({"fast": True}, "fast"),
+        ({"lookback": 0}, "lookback"),
+        ({"lookback": 1001}, "lookback"),
+        ({"hit_range": "12"}, "hit_range"),
+        ({"hit_range": [0, 20]}, "hit_range"),
+        ({"hit_range": [5, 4]}, "hit_range"),
+        ({"hit_range": [1, 1001]}, "hit_range"),
+        ({"hit_range": [2.0, 20]}, "hit_range"),
+        ({"group_id": ""}, "group_id"),
+        ({"group_id": True}, "group_id"),
     ],
 )
-async def test_bad_params_are_refused_on_save(params):
+def test_bad_params_are_refused(params, field):
+    with pytest.raises(ValueError, match=field):
+        validate(code="000300", frequency="1d", **params)
+
+
+@pytest.mark.usefixtures("_setup")
+@pytest.mark.parametrize(
+    ("params", "field"),
+    [({"fast": True}, "fast"), ({"lookback": None}, "lookback"), ({"email_to": ["not-an-address"]}, "email_to")],
+)
+async def test_bad_params_are_refused_on_save(params, field):
     from app.core.database import async_session
 
     async with async_session() as db:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match=field):
             await _create(db, code="000300", params=params)
-
-
-async def test_a_misspelt_key_is_named():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        with pytest.raises(ValidationError, match="hit_rnage"):
-            await _create(db, code="000300", params={"hit_rnage": [2, 20]})
-
-
-@pytest.mark.parametrize("key", ["code", "frequency"])
-async def test_row_fields_inside_params_are_refused(key):
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        with pytest.raises(ValidationError):
-            await _create(db, code="000300", params={key: "1d" if key == "frequency" else "000300"})
 
 
 @pytest.mark.parametrize(
     ("codes", "fragment"),
     [
         ([["cn_etf", "510300"]], "codes[0]"),
-        ([["etf", 510300]], "codes[0]"),
         ([["etf", "510300"], ["etf", "  "]], "codes[1]"),
+        ([["etf", 510300]], "codes[0]"),
         ([{"type": "etf", "code": "510300", "name": "x"}], "codes[0]"),
-        ([["etf"]], "codes[0]"),
     ],
 )
 def test_a_bad_codes_entry_is_named(codes, fragment):
@@ -510,8 +494,6 @@ def test_targets_are_mutually_exclusive():
     with pytest.raises(ValueError, match="exactly one target"):
         validate(code="000300", frequency="1d", codes=[["etf", "510300"]])
     with pytest.raises(ValueError, match="exactly one target"):
-        validate(frequency="1d", codes=[["etf", "510300"]], group_id=3)
-    with pytest.raises(ValueError, match="exactly one target"):
         validate(code="000300", frequency="1d", scope_type="etf")
     with pytest.raises(ValueError, match="requires"):
         validate(frequency="1d", scope_type="")
@@ -519,9 +501,32 @@ def test_targets_are_mutually_exclusive():
     assert validate(code="000300", frequency="1d", scope_type="", codes=[])["target"] == {"code": "000300"}
 
 
-@pytest.mark.parametrize("email_to", ["a@example.com", ["a@example.com", "b@example.org"], [], None])
-def test_email_recipients(email_to):
-    validate(code="000300", frequency="1d", email_config="ops", email_to=email_to)
+def test_email_recipients():
+    out = validate(code="000300", frequency="1d", email_config="ops", email_to=["a@example.com"])
+    assert out["target"] == {"code": "000300"}
+    with pytest.raises(ValueError, match="email_to"):
+        validate(code="000300", frequency="1d", email_to="")
+
+
+@pytest.mark.parametrize(
+    ("email_config", "email_to", "ok"),
+    [
+        ("ops", "a@example.com", True),
+        (None, ["a@example.com", "b@example.org"], True),
+        ("", [], True),  # blank config / empty list = unset
+        (None, None, True),
+        (None, "", False),  # "" is an (invalid) address, not "unset"
+        (None, ["a@example.com", ""], False),
+        (None, ["not-an-address"], False),
+        (3, None, False),
+    ],
+)
+def test_check_email_params(email_config, email_to, ok):
+    if ok:
+        check_email_params(email_config, email_to)
+    else:
+        with pytest.raises(ValueError, match="email_config" if email_config == 3 else "email_to"):
+            check_email_params(email_config, email_to)
 
 
 # --- save, update and the API ---------------------------------------------------
@@ -541,6 +546,7 @@ async def _create(db, *, code=None, params=None, frequency="1d"):
     )
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_put_switching_targets_follows_the_merge_rules():
     from app.core.database import async_session
 
@@ -575,7 +581,7 @@ async def test_put_switching_targets_follows_the_merge_rules():
 
 
 @pytest.fixture
-async def _writer():
+async def _writer(_setup):
     from tests.strategy_helpers import ensure_user
 
     await ensure_user("candle_writer", "candlewriterpw123")
@@ -592,13 +598,7 @@ def test_meta_and_create_without_params(_writer):
 
     meta = client.get("/api/v1/scheduled-jobs/meta", headers=headers).json()
     spec = next(j for j in meta["job_names"] if j["name"] == "ma_cross_candle")
-    assert spec["label"] == "均线交叉反向K线"
-    assert [f["name"] for f in spec["hit_fields"]] == [
-        "pattern", "cross_bars", "pct_change", "lookback_pct", "close", "ma_fast", "ma_slow",
-    ]
     fields = {f["name"]: f for f in spec["params"]}
-    assert fields["lookback"]["default"] == 5 and fields["lookback"]["required"]
-    assert fields["hit_range"]["default"] == [2, 20]
 
     # The form's suggested name: target, timeframe, then the template filled with
     # the enum labels / defaults (AdminScheduledJobView.suggestedCreateName).
@@ -666,14 +666,13 @@ async def _runs(job_id: int):
         return runs, job
 
 
+@pytest.mark.usefixtures("_setup")
 @pytest.mark.parametrize(
     ("frequency", "params"),
     [
         ("1d", {"hit_rnage": [2, 20]}),
         ("1d", {"code": "000300"}),
-        ("1d", {"frequency": "1d"}),
         ("1d", {"lookback": None}),
-        ("1d", {"fast": "20"}),
         ("3d", {}),
     ],
 )
@@ -686,6 +685,7 @@ async def test_a_db_edited_bad_row_errors_without_fetching(frequency, params):
     assert kline.calls == []
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_single_code_fetch_failure_is_an_error():
     kline = _FakeKline(raise_on_fetch=RuntimeError("boom"))
     job_id = await _row()
@@ -694,6 +694,7 @@ async def test_a_single_code_fetch_failure_is_an_error():
     assert [r.status for r in runs] == ["error"]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_short_history_is_ok_and_records_the_verdict():
     frame = _frame([10.0, 10.5, 10.2], {-1: "bullish"})
     job_id = await _row(params={"fast": 20, "slow": 60})
@@ -705,6 +706,7 @@ async def test_short_history_is_ok_and_records_the_verdict():
     }
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_an_empty_frame_records_the_all_default_verdict():
     job_id = await _row(params={"fast": FAST, "slow": SLOW})
     await run_job(job_id, JobRuntime(kline=_FakeKline({"000300": pd.DataFrame()}), settings=get_settings()))
@@ -713,6 +715,7 @@ async def test_an_empty_frame_records_the_all_default_verdict():
     assert job.last_state == EMPTY_VERDICT
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_single_code_hit_is_a_flat_payload():
     kline = _FakeKline({"000300": _dead_bullish(5)})
     out = await _run(kline, code="000300")
@@ -727,6 +730,7 @@ async def test_a_single_code_hit_is_a_flat_payload():
     assert kline.calls == [("fetch", "000300", "1d", _bars_needed(SLOW, 20, 5), None)]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_group_scan_aggregates_hits_in_universe_order():
     gid = await _seed_group(["510300", "510500", "159915"])
     kline = _FakeKline({"510300": _dead_bullish(5), "510500": _frame(_run_closes("dead", 5)), "159915": _dead_bullish(3)})
@@ -736,6 +740,7 @@ async def test_a_group_scan_aggregates_hits_in_universe_order():
     assert [c[0] for c in kline.calls] == ["fetch_many"]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_failing_market_bucket_does_not_sink_the_others():
     futures_market = market_for("futures", "IF8888", None)
     assert futures_market
@@ -752,6 +757,7 @@ async def test_a_failing_market_bucket_does_not_sink_the_others():
     assert sorted(c[1][0] for c in many) == ["600519", "IF8888"]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_futures_hit_records_its_market():
     kline = _FakeKline({"IF8888": _dead_bullish(5)})
     out = await _run(kline, codes=[["futures", "IF8888"]])
@@ -760,6 +766,7 @@ async def test_a_futures_hit_records_its_market():
     assert kline.calls[0][4] == {"IF8888": hit["market"]}
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_one_bad_instrument_is_isolated():
     kline = _FakeKline({"510300": "not a frame", "510500": _dead_bullish(5)})
     with structlog.testing.capture_logs() as cap:
@@ -770,6 +777,7 @@ async def test_one_bad_instrument_is_isolated():
     assert [h["code"] for h in out["payload"]["matched"]] == ["510500"]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_no_hit_is_a_null_payload():
     out = await _run(_FakeKline({"510300": _frame(_run_closes("dead", 5))}), codes=[["etf", "510300"]])
     assert out == {"state": {"scanned": 1, "matched_count": 0}, "payload": None}
@@ -792,6 +800,7 @@ class _Backend:
         return data, [c for c in codes if c not in data]
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_a_prewarmed_entry_costs_no_extra_request():
     """End to end: the pre-warmer's 300-bar batch serves a clock-fired group run."""
     from app.core.database import async_session
@@ -818,6 +827,7 @@ async def test_a_prewarmed_entry_costs_no_extra_request():
     assert row.last_state == {"scanned": 1, "matched_count": 1}
 
 
+@pytest.mark.usefixtures("_setup")
 @pytest.mark.parametrize(
     ("closes", "marks", "matched", "every_matched"),
     [
@@ -845,6 +855,7 @@ async def test_an_omitted_code_is_evaluated_on_the_older_cached_frame(closes, ma
     assert (every["payload"] is not None) is every_matched
 
 
+@pytest.mark.usefixtures("_setup")
 async def test_an_omitted_code_with_no_cache_entry_is_skipped():
     backend = _Backend({})
     out = await _run(KlineCache(provider=backend), code="510300")

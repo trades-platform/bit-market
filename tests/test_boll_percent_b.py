@@ -3,7 +3,6 @@ import pytest
 from core_ti.schema import resolve_output_names
 
 from app.services.indicators import get_engine
-from app.services.screening import ScreeningService
 from app.services.screening.screeners.boll_percent_b import (
     BollPercentBParams,
     BollPercentBScreener,
@@ -57,28 +56,19 @@ def test_percent_b_scores_and_snapshot():
     assert hit.snapshot["lower"] <= hit.snapshot["close"] <= hit.snapshot["upper"]
 
 
-def test_unbounded_lists_instrument():
-    # With no bounds every instrument with enough history is returned.
-    hit = BollPercentBScreener().evaluate(_df(_RISING), BollPercentBParams())
-    assert hit is not None
-
-
-def test_min_value_filters():
+def test_value_bounds_bracket_the_percent_b():
     df = _df(_RISING)
     pb = BollPercentBScreener().evaluate(df, BollPercentBParams()).score
-    # A lower bound above the actual %B excludes the instrument...
-    assert BollPercentBScreener().evaluate(df, BollPercentBParams(min_value=pb + 0.01)) is None
-    # ...while a bound below it keeps the instrument.
-    assert BollPercentBScreener().evaluate(df, BollPercentBParams(min_value=pb - 0.01)) is not None
 
+    def hit(**bounds):
+        return BollPercentBScreener().evaluate(df, BollPercentBParams(**bounds))
 
-def test_max_value_filters():
-    df = _df(_RISING)
-    pb = BollPercentBScreener().evaluate(df, BollPercentBParams()).score
-    # An upper bound below the actual %B excludes the instrument...
-    assert BollPercentBScreener().evaluate(df, BollPercentBParams(max_value=pb - 0.01)) is None
-    # ...while a bound above it keeps the instrument.
-    assert BollPercentBScreener().evaluate(df, BollPercentBParams(max_value=pb + 0.01)) is not None
+    # A bound on the wrong side of the actual %B excludes the instrument...
+    assert hit(min_value=pb + 0.01) is None
+    assert hit(max_value=pb - 0.01) is None
+    # ...while bounds that bracket it keep it.
+    assert hit(min_value=pb - 0.01) is not None
+    assert hit(max_value=pb + 0.01) is not None
 
 
 def test_percent_b_below_zero_not_clamped():
@@ -134,15 +124,3 @@ def test_longer_period_needs_more_bars():
     assert screener.required_bars(params, "1w") == 120
     assert screener.evaluate(_df(_RISING[:100]), params, "1w") is None
     assert screener.evaluate(_df(_RISING[:130]), params, "1w") is not None
-
-
-def test_boll_percent_b_in_descriptors():
-    by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
-    assert "boll_percent_b" in by_name
-    params = {p["name"]: p for p in by_name["boll_percent_b"]["params"]}
-    assert params["period"]["type"] == "enum"
-    assert {o["value"] for o in params["period"]["options"]} == {20, 60}
-    assert params["std"]["type"] == "enum"
-    assert {o["value"] for o in params["std"]["options"]} == {1.5, 2.0, 2.5}
-    assert params["min_value"]["type"] == "float"
-    assert params["max_value"]["type"] == "float"

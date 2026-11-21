@@ -59,14 +59,14 @@ def test_create_and_list_instrument():
     assert any(e["id"] == inst["id"] for e in listing)
 
 
-def test_create_invalid_type_rejected():
-    h = auth_headers()
-    resp = client.post(
-        "/api/v1/instruments",
-        json={"type": "bond", "code": "x", "name": "y"},
-        headers=h,
-    )
+@pytest.mark.parametrize("resource,body", [
+    ("instruments", {"type": "bond", "code": "x", "name": "y"}),
+    ("groups", {"type": "stock", "name": "退役类型"}),
+])
+def test_create_rejects_invalid_instrument_type(resource, body):
+    resp = client.post(f"/api/v1/{resource}", json=body, headers=auth_headers())
     assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", "type"]
 
 
 def test_duplicate_code_same_type_conflict():
@@ -243,14 +243,6 @@ def test_same_group_name_different_type_allowed():
         ).status_code
         == 201
     )
-
-
-def test_create_group_invalid_type_rejected():
-    h = auth_headers()
-    resp = client.post(
-        "/api/v1/groups", json={"name": "退役类型", "type": "stock"}, headers=h
-    )
-    assert resp.status_code == 422
 
 
 def test_list_groups_filtered_by_type():

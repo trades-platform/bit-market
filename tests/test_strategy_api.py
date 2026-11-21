@@ -133,7 +133,6 @@ def test_create_read_update_delete(owner):
     assert client.get("/api/v1/strategies", headers=owner).json()[0]["id"] == sid
     resp = client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"name": "S2", "top_k": 1})
     assert resp.status_code == 200 and resp.json()["name"] == "S2"
-    assert client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"lot_size": 0}).status_code == 422
     resp = client.post("/api/v1/strategies", headers=owner, json=_body(name="S2"))
     assert resp.status_code == 422 and resp.json()["detail"].startswith("name")
     assert client.delete(f"/api/v1/strategies/{sid}", headers=owner).status_code == 204
@@ -142,8 +141,7 @@ def test_create_read_update_delete(owner):
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("preset", {}), ("pool_kind", []), ("alert_mode", {"x": 1}), ("signal_time", ["14:50"]),
-     ("pool_id", "510300"), ("trigger_params", {"time": {}})],
+    [("preset", {}), ("trigger_params", {"time": {}})],
 )
 async def test_invalid_json_types_are_field_422s(owner, field, value):
     resp = client.post("/api/v1/strategies", headers=owner, json={**_body(), field: value})

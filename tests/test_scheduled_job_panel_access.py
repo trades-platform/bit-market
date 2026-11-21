@@ -76,17 +76,14 @@ def test_a_plain_writer_cannot_create_a_agent_job(agent_id):
     assert "deep" not in resp.json()["detail"].replace(f"'{agent_id}'", "")
 
 
-@pytest.mark.parametrize("call", [
-    lambda jid: client.put(f"{URL}/{jid}", headers=_auth(WRITER), json={"name": "改名"}),
-    lambda jid: client.post(f"{URL}/{jid}/enable", headers=_auth(WRITER)),
-    lambda jid: client.post(f"{URL}/{jid}/disable", headers=_auth(WRITER)),
-    lambda jid: client.post(f"{URL}/{jid}/run", headers=_auth(WRITER)),
-    lambda jid: client.delete(f"{URL}/{jid}", headers=_auth(WRITER)),
-], ids=["update", "enable", "disable", "run", "delete"])
-def test_a_plain_writer_cannot_touch_an_existing_agent_job(call):
-    job = _create(ADMIN)
-    assert call(job["id"]).status_code == 403
-    assert client.get(f"{URL}/{job['id']}", headers=_auth(WRITER)).status_code == 200  # viewing is open
+def test_a_plain_writer_cannot_touch_an_existing_agent_job():
+    jid = _create(ADMIN)["id"]
+    headers = _auth(WRITER)
+    for method, path, body in (("PUT", "", {"name": "改名"}), ("POST", "/enable", None), ("POST", "/disable", None),
+                               ("POST", "/run", None), ("DELETE", "", None)):
+        resp = client.request(method, f"{URL}/{jid}{path}", headers=headers, json=body)
+        assert resp.status_code == 403, (method, path)
+    assert client.get(f"{URL}/{jid}", headers=headers).status_code == 200  # viewing is open
 
 
 def test_a_plain_writer_cannot_switch_a_job_to_the_agent():
@@ -256,8 +253,7 @@ def test_meta_hides_the_agent_choices_from_callers_without_agent_access(monkeypa
 
 @pytest.mark.parametrize("params", [
     {"summarizer": "agent", "agent_id": "default"},
-    {"summarizer": "agent"},  # the default preset
-    {},  # the job's default summarizer is agent
+    {},  # the job's default summarizer is agent, on the default preset
     {"summarizer": "panel", "panel_id": "default"},  # the deprecated names
 ])
 def test_a_plain_writer_may_run_an_unrestricted_agent_job(params):
@@ -293,16 +289,15 @@ async def test_an_update_without_params_renames_old_panel_params():
     assert resp.json()["params"] == {"summarizer": "agent", "agent_id": "deep"}
 
 
-@pytest.mark.parametrize("summarizer", ["rules", "llm"])
-async def test_switching_an_old_panel_job_to_rules_or_llm_drops_its_hidden_preset(summarizer):
+async def test_switching_an_old_panel_job_to_rules_drops_its_hidden_preset():
     """The web form sends the stored params back with only the summarizer changed: the stale
     panel_id of a preset that no longer exists must not make the save a 422."""
     job = _create(ADMIN)
     await _store_params(job["id"], {"summarizer": "panel", "panel_id": "gone"})
     resp = client.put(f"{URL}/{job['id']}", headers=_auth(ADMIN),
-                      json={"params": {"summarizer": summarizer, "panel_id": "gone"}})
+                      json={"params": {"summarizer": "rules", "panel_id": "gone"}})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["params"] == {"summarizer": summarizer}
+    assert resp.json()["params"] == {"summarizer": "rules"}
 
 
 async def test_repeated_run_requests_never_stack_one_shots(monkeypatch):

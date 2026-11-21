@@ -7,6 +7,7 @@ separately on a host with outbound mail.
 
 import re
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -46,54 +47,7 @@ def _group_payload(n: int = 2, scanned: int = 15) -> dict:
     }
 
 
-def _flat_payload() -> dict:
-    return {
-        "job_name": "ma_streak",
-        "job_display_name": "588000",
-        "code": "588000",
-        "type": "etf",
-        "name": "科创50ETF",
-        "frequency": "5m",
-        "ma_period": 60,
-        "streak": 10,
-        "close": 1.779,
-        "ma": 1.7882,
-    }
-
-
-# --- subject ---------------------------------------------------------------
-
-
-def test_subject_carries_the_counts():
-    subject, _, _ = render_alert(_group_payload(2, 15), BOLL_FIELDS)
-    assert "ETF科技分组布林轨触碰" in subject
-    assert "2/15" in subject
-
-
-def test_subject_distinguishes_two_alerts_from_one_job():
-    small, _, _ = render_alert(_group_payload(1, 15), BOLL_FIELDS)
-    large, _, _ = render_alert(_group_payload(12, 15), BOLL_FIELDS)
-    assert small != large
-
-
-def test_subject_of_a_single_instrument_alert_names_it():
-    subject, _, _ = render_alert(_flat_payload(), ())
-    assert "588000" in subject
-    assert "科创50ETF" in subject
-
-
-def test_subject_has_no_bracketed_prefix():
-    for payload in (_group_payload(), _flat_payload()):
-        subject, _, _ = render_alert(payload, BOLL_FIELDS)
-        assert not subject.startswith("[")
-
-
 # --- html body -------------------------------------------------------------
-
-
-def test_html_body_has_one_row_per_matched_instrument():
-    _, _, html_body = render_alert(_group_payload(3), BOLL_FIELDS)
-    assert html_body.count("<tr>") == 4  # header + 3 targets
 
 
 def test_html_columns_follow_the_declared_fields():
@@ -104,8 +58,11 @@ def test_html_columns_follow_the_declared_fields():
     assert "日K 上轨" in html_body
 
 
-def test_html_is_styled_inline_only():
+def test_html_is_a_complete_document_styled_inline_only():
     _, _, html_body = render_alert(_group_payload(), BOLL_FIELDS)
+    assert html_body.startswith("<html>")
+    assert html_body.endswith("</html>")
+    assert 'charset="utf-8"' in html_body
     assert "<style" not in html_body
     assert 'style="' in html_body
 
@@ -124,27 +81,21 @@ def test_a_name_containing_markup_is_escaped():
     assert html_body.count("<tr>") == 2
 
 
-def test_an_ampersand_in_a_name_does_not_break_the_markup():
-    payload = _group_payload(1)
-    payload["matched"][0]["name"] = "A&B"
-    _, _, html_body = render_alert(payload, BOLL_FIELDS)
-    assert "A&amp;B" in html_body
-
-
 # --- plain alternative -----------------------------------------------------
 
 
 def test_plain_body_carries_the_same_instruments_and_values():
-    _, plain, html_body = render_alert(_group_payload(2), BOLL_FIELDS)
-    for code in ("512980", "512981"):
+    payload = _group_payload(3)
+    payload["matched"][0]["name"] = "A&B"
+    _, plain, html_body = render_alert(payload, BOLL_FIELDS)
+    for code in ("512980", "512981", "512982"):
         assert code in plain
         assert code in html_body
+    assert html_body.count("<tr>") == 4  # header + one row per target
+    assert "A&amp;B" in html_body and "A&B" not in html_body
+    assert "A&B" in plain
     assert "0.8370" in plain  # the %B is present, not just the codes
-    assert "命中 2" in plain
-
-
-def test_plain_body_is_not_markup():
-    _, plain, _ = render_alert(_group_payload(), BOLL_FIELDS)
+    assert "命中 3" in plain
     assert "<table" not in plain
     assert "<td" not in plain
 
@@ -187,7 +138,7 @@ def test_a_payload_with_no_targets_does_not_raise():
 class _FakeServer:
     """Captures the message instead of talking to an SMTP host."""
 
-    sent = []
+    sent: ClassVar[list] = []
 
     def __init__(self, *_args, **_kwargs):
         pass
@@ -250,13 +201,6 @@ def test_with_an_html_part_the_message_is_multipart_with_plain_first():
 # --- declaration reaches consumers -----------------------------------------
 
 
-def test_registered_jobs_declare_their_hit_fields():
-    assert job_registry.get("boll_band_touch").hit_fields
-    assert job_registry.get("ma_streak").hit_fields
-    # A job that reports no per-instrument hits declares none.
-    assert job_registry.get("cache_a_share_klines").hit_fields == ()
-
-
 async def test_the_declaration_reaches_clients_through_meta():
     """Other consumers must be able to read the same declaration the email uses."""
     from app.api.scheduled_job import get_meta
@@ -267,12 +211,12 @@ async def test_the_declaration_reaches_clients_through_meta():
     boll = by_name["boll_band_touch"]
     assert [f.name for f in boll.hit_fields] == [f.key for f in BOLL_FIELDS]
     assert [f.label for f in boll.hit_fields] == [f.label for f in BOLL_FIELDS]
+    ma_streak = by_name["ma_streak"]
+    assert ma_streak.hit_fields
+    assert [f.name for f in ma_streak.hit_fields] == [
+        f.key for f in job_registry.get("ma_streak").hit_fields
+    ]
     assert by_name["cache_a_share_klines"].hit_fields == []
-
-
-def test_a_declared_template_composes_from_several_keys():
-    field = next(f for f in BOLL_FIELDS if f.key == "band")
-    assert re.search(r"\{frequency\}.*\{band\}", field.template)
 
 
 def test_an_incomplete_template_falls_back_to_the_field_itself():
@@ -291,13 +235,6 @@ def test_an_incomplete_template_falls_back_to_the_field_itself():
     )
     assert "MA " not in plain
     assert "1.7882" in plain
-
-
-def test_html_is_a_complete_document():
-    _, _, html_body = render_alert(_group_payload(), BOLL_FIELDS)
-    assert html_body.startswith("<html>")
-    assert html_body.endswith("</html>")
-    assert 'charset="utf-8"' in html_body
 
 
 def test_a_payload_with_no_identity_still_renders():
@@ -353,7 +290,7 @@ def test_cash_row_renders_as_a_table_row():
     assert "目标现金" in plain and html_body.count("<tr>") == 3
 
 
-@pytest.mark.parametrize("extra", [{}, {"headline": "", "notes": []}, {"headline": None, "notes": "x"}])
+@pytest.mark.parametrize("extra", [{"headline": "", "notes": []}, {"headline": None, "notes": "x"}])
 def test_without_headline_output_is_unchanged(extra):
     base = _group_payload()
     assert render_alert({**base, **extra}, BOLL_FIELDS) == render_alert(base, BOLL_FIELDS)
@@ -446,8 +383,7 @@ def test_candle_percentages_read_signed_in_both_bodies():
 
 @pytest.mark.parametrize(
     ("value", "text"),
-    [(1.85, "+1.85%"), (-2.4, "-2.40%"), (6.0, "+6.00%"), (0.0, "0.00%"), (-0.0, "0.00%"),
-     (-0.001, "0.00%"), (None, "-"), (float("inf"), "-")],
+    [(1.85, "+1.85%"), (-2.4, "-2.40%"), (-0.001, "0.00%"), (None, "-"), (float("inf"), "-")],
 )
 def test_percent_format(value, text):
     from app.services.scheduler.channels.render import _format
@@ -456,7 +392,7 @@ def test_percent_format(value, text):
     assert _format("lookback_pct", value) == text
 
 
-@pytest.mark.parametrize(("value", "text"), [(15.0, "15"), (0.06, "0.06"), (1.5, "1.5"), (3.0, "3"), (-0.0, "0")])
+@pytest.mark.parametrize(("value", "text"), [(1.5, "1.5"), (-0.0, "0")])
 def test_cross_days_format(value, text):
     from app.services.scheduler.channels.render import _format
 

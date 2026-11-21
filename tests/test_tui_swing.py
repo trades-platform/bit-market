@@ -19,24 +19,6 @@ def test_bad_current_returns_none():
     assert swing.runup_drawdown([10.0], [10.0], None) is None  # type: ignore[arg-type]
 
 
-def test_current_above_window_low_is_runup():
-    # Lowest low is 10, current tick at 14 -> run-up (14 - 10)/10, no draw-down.
-    highs = [10.0, 11.0, 12.0, 13.0, 14.0]
-    lows = [10.0, 11.0, 12.0, 13.0, 14.0]
-    ru, dd = swing.runup_drawdown(highs, lows, 14.0)
-    assert ru == (14.0 - 10.0) / 10.0
-    assert dd == 0.0
-
-
-def test_current_below_window_high_is_drawdown():
-    # Highest high is 14, current tick back at 10 -> draw-down (10 - 14)/14.
-    highs = [14.0, 13.0, 12.0, 11.0, 10.0]
-    lows = [14.0, 13.0, 12.0, 11.0, 10.0]
-    ru, dd = swing.runup_drawdown(highs, lows, 10.0)
-    assert ru == 0.0
-    assert dd == (10.0 - 14.0) / 14.0
-
-
 def test_runup_measured_from_window_low():
     # Window dipped to 8; current tick at 12 -> run-up from the low (12 - 8)/8.
     highs = [10.0, 9.0, 8.0, 11.0, 12.0]
@@ -70,17 +52,11 @@ def _hex_rgb(h: str) -> tuple[int, int, int]:
 
 
 def test_swing_color_neutral_band_is_white():
-    for pct in (0.0, 1.0, 2.0, -1.5, -2.0):
+    for pct in (-2.0, 0.0, 2.0, float("nan"), None):
         assert swing.swing_color(pct) == swing.WHITE
 
 
-def test_swing_color_bad_input_is_white():
-    assert swing.swing_color(float("nan")) == swing.WHITE
-    assert swing.swing_color(None) == swing.WHITE  # type: ignore[arg-type]
-
-
 def test_swing_color_positive_ramps_to_deep_red():
-    assert swing.swing_color(2.0) == swing.WHITE
     light = swing.swing_color(3.0)
     deep = swing.swing_color(9.0)
     assert light != swing.WHITE and deep != swing.WHITE

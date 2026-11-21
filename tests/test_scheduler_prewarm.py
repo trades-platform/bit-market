@@ -77,21 +77,27 @@ async def _seed_catalogue(codes: list[str]) -> None:
 async def _add(**overrides) -> None:
     from app.core.database import async_session
 
-    defaults = dict(
-        name="T",
-        job_name="ma_streak",
-        code="AAA",
-        frequency="1d",
-        trigger_kind="fixed_time",
-        trigger_params={"time": "09:00:20"},
-        params={},
-        channels=["log"],
-        enabled=True,
-    )
+    defaults = {
+        "name": "T",
+        "job_name": "ma_streak",
+        "code": "AAA",
+        "frequency": "1d",
+        "trigger_kind": "fixed_time",
+        "trigger_params": {"time": "09:00:20"},
+        "params": {},
+        "channels": ["log"],
+        "enabled": True,
+    }
     defaults.update(overrides)
     async with async_session() as db:
         db.add(ScheduledJob(**defaults))
         await db.commit()
+
+
+async def _upcoming_codes() -> dict[str, set[str]]:
+    """The codes due within the horizon, by frequency (routing dropped)."""
+    by_freq = await KlinePrewarmer(_FakeCache()).upcoming(now=NOW)
+    return {f: {c for c, _ in pairs} for f, pairs in by_freq.items()}
 
 
 async def test_upcoming_groups_codes_by_frequency():
@@ -106,10 +112,7 @@ async def test_upcoming_groups_codes_by_frequency():
     # Names no bounded target (no code, no codes, no group) -> excluded.
     await _add(code=None, frequency="1d", trigger_params={"time": "09:00:15"})
 
-    prewarmer = KlinePrewarmer(_FakeCache())
-    by_freq = await prewarmer.upcoming(now=NOW)
-
-    assert {f: {c for c, _ in pairs} for f, pairs in by_freq.items()} == {"1d": {"AAA", "CCC"}, "5m": {"BBB"}}
+    assert await _upcoming_codes() == {"1d": {"AAA", "CCC"}, "5m": {"BBB"}}
 
 
 async def test_run_warms_each_frequency_once():
@@ -126,17 +129,11 @@ async def test_run_warms_each_frequency_once():
     assert by_freq["5m"] == (["BBB"], 120)
 
 
-async def test_disabled_job_excluded():
+async def test_disabled_and_bad_trigger_rows_are_skipped():
     await _add(code="AAA", frequency="1d", trigger_params={"time": "09:00:20"}, enabled=False)
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert await prewarmer.upcoming(now=NOW) == {}
-
-
-async def test_bad_trigger_skipped():
-    await _add(code="AAA", frequency="1d", trigger_params={"time": "99:99"})
+    await _add(code="XXX", frequency="1d", trigger_params={"time": "99:99"})
     await _add(code="BBB", frequency="1d", trigger_params={"time": "09:00:20"})
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"BBB"}}
+    assert await _upcoming_codes() == {"1d": {"BBB"}}
 
 
 # --- universes beyond a single code ------------------------------------------
@@ -152,8 +149,7 @@ async def test_group_job_warms_its_members():
         code=None, frequency="1d", trigger_params={"time": "09:00:20"},
         params={"group_id": gid},
     )
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"600000", "600519"}}
+    assert await _upcoming_codes() == {"1d": {"600000", "600519"}}
 
 
 async def test_explicit_codes_job_warms_its_list():
@@ -161,8 +157,7 @@ async def test_explicit_codes_job_warms_its_list():
         code=None, frequency="2h", trigger_params={"time": "09:00:20"},
         params={"codes": [{"type": "cn_stock", "code": "600000"}]},
     )
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"2h": {"600000"}}
+    assert await _upcoming_codes() == {"2h": {"600000"}}
 
 
 async def test_scope_type_job_warms_nothing():
@@ -195,8 +190,7 @@ async def test_group_wins_over_scope_type():
         code=None, frequency="1d", trigger_params={"time": "09:00:20"},
         params={"group_id": gid, "scope_type": "cn_stock"},
     )
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"600000"}}
+    assert await _upcoming_codes() == {"1d": {"600000"}}
 
 
 async def test_overlapping_universes_on_one_frequency_are_fetched_once():
@@ -216,29 +210,19 @@ async def test_overlapping_universes_on_one_frequency_are_fetched_once():
     assert codes == ["600000", "600519"]
 
 
-async def test_empty_group_warms_nothing_and_leaves_the_tick_intact():
-    await _add(
-        code=None, frequency="1d", trigger_params={"time": "09:00:20"},
-        params={"group_id": 9999},
-    )
-    await _add(code="AAA", frequency="1d", trigger_params={"time": "09:00:25"})
-    prewarmer = KlinePrewarmer(_FakeCache())
-    assert {f: {c for c, _ in pairs} for f, pairs in (await prewarmer.upcoming(now=NOW)).items()} == {"1d": {"AAA"}}
-
-
-async def test_a_frequency_whose_only_job_resolves_to_nothing_is_dropped():
+async def test_a_universe_that_resolves_to_nothing_is_dropped_and_leaves_the_tick_intact():
     """A resolved-but-empty universe must not leave the frequency behind as an
     empty set: `run` would then ask the backend to fetch no codes at all."""
     await _add(
         code=None, frequency="1d", trigger_params={"time": "09:00:20"},
         params={"group_id": 9999},
     )
+    await _add(code="AAA", frequency="5m", trigger_params={"time": "09:00:25"})
+    assert await _upcoming_codes() == {"5m": {"AAA"}}
 
     cache = _FakeCache()
-    prewarmer = KlinePrewarmer(cache)
-    assert await prewarmer.upcoming(now=NOW) == {}
-    await prewarmer.run(now=NOW)
-    assert cache.calls == []
+    await KlinePrewarmer(cache).run(now=NOW)
+    assert [freq for _codes, freq, _bars in cache.calls] == ["5m"]
 
 
 async def test_a_tick_with_nothing_to_warm_says_nothing():
@@ -254,24 +238,9 @@ async def test_a_tick_with_nothing_to_warm_says_nothing():
 
 async def test_a_warm_is_reported_at_info_with_how_much_it_covered():
     """At `info`, not `debug`: the default `log_level` is INFO, so a debug line is
-    never printed and the mechanism has no evidence at all in production."""
-    gid = await _seed_group("watch", ["600000", "600519"])
-    await _add(
-        code=None, frequency="1d", trigger_params={"time": "09:00:20"},
-        params={"group_id": gid},
-    )
-
-    with structlog.testing.capture_logs() as cap:
-        await KlinePrewarmer(_FakeCache()).run(now=NOW)
-    (done,) = [e for e in cap if e["event"] == "scheduler.prewarm.done"]
-    assert done["log_level"] == "info"
-    assert (done["frequencies"], done["codes"], done["warmed"]) == (1, 2, 2)
-
-
-async def test_a_warm_that_resolved_codes_but_got_no_data_is_reported():
-    """The loudest case, not the quietest: a futures universe resolves members
-    and returns nothing for all of them, because the shared accessor passes no
-    market routing. Gating the line on success would hide precisely that."""
+    never printed and the mechanism has no evidence at all in production. A warm
+    that resolved codes but got no data is reported too -- a futures universe that
+    returns nothing for every member is the loudest case, not the quietest."""
     gid = await _seed_group("watch", ["600000", "600519"])
     await _add(
         code=None, frequency="1d", trigger_params={"time": "09:00:20"},
@@ -282,10 +251,12 @@ async def test_a_warm_that_resolved_codes_but_got_no_data_is_reported():
         async def warm(self, codes, freq, bars, markets=None):
             return 0
 
-    with structlog.testing.capture_logs() as cap:
-        await KlinePrewarmer(_NoDataCache()).run(now=NOW)
-    (done,) = [e for e in cap if e["event"] == "scheduler.prewarm.done"]
-    assert (done["codes"], done["warmed"]) == (2, 0)
+    for cache, warmed in ((_FakeCache(), 2), (_NoDataCache(), 0)):
+        with structlog.testing.capture_logs() as cap:
+            await KlinePrewarmer(cache).run(now=NOW)
+        (done,) = [e for e in cap if e["event"] == "scheduler.prewarm.done"]
+        assert done["log_level"] == "info"
+        assert (done["frequencies"], done["codes"], done["warmed"]) == (1, 2, warmed)
 
 
 async def test_one_code_under_two_routings_is_warmed_under_each():

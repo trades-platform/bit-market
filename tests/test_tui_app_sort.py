@@ -10,7 +10,7 @@ is a stub returning an empty group list, and selection restore is short-circuite
 from __future__ import annotations
 
 import pytest
-from textual.widgets import Static
+from textual.widgets import DataTable, Static
 
 import tui.app as appmod
 from tui.app import PortfolioApp
@@ -52,46 +52,34 @@ def app(monkeypatch):
     return PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
 
 
-async def _set_items(app: PortfolioApp, codes: list[str]) -> None:
+def _set_items(app: PortfolioApp, codes: list[str]) -> None:
     items = [WatchItem(code=c, name=c, type="cn_stock") for c in codes]
     app._items_base = list(items)
     app._items = list(items)
     app._render_table()
 
 
-async def test_header_click_sorts_chg_descending(app):
+async def test_header_click_cycles_sort_direction_and_restores_order(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        await _set_items(app, ["a", "b", "c"])
+        _set_items(app, ["a", "b", "c"])
         app._last_chg = {"a": -1.0, "b": 2.0, "c": 0.5}
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))
-        assert app._sort_col == "chg"
-        assert app._sort_desc is True
-        assert [it.code for it in app._items] == ["b", "c", "a"]
-
-
-async def test_header_click_same_column_flips_direction(app):
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        await _set_items(app, ["a", "b", "c"])
-        app._last_chg = {"a": -1.0, "b": 2.0, "c": 0.5}
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # -> desc
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # -> asc
-        assert app._sort_desc is False
-        assert [it.code for it in app._items] == ["a", "c", "b"]
-
-
-async def test_header_click_third_click_restores_original_order(app):
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        await _set_items(app, ["a", "b", "c"])
-        app._last_chg = {"a": -1.0, "b": 2.0, "c": 0.5}
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # desc
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # asc
-        app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # -> 原序
-        assert app._sort_col is None
-        # Back to the original input order; the status line has no sort suffix.
-        assert [it.code for it in app._items] == ["a", "b", "c"]
+        table = app.query_one("#quotes", DataTable)
+        index, column = next(
+            (index, column) for index, column in enumerate(table.ordered_columns)
+            if column.key.value == "chg"
+        )
+        for sort_column, descending, order in [
+            ("chg", True, ["b", "c", "a"]),
+            ("chg", False, ["a", "c", "b"]),
+            (None, None, ["a", "b", "c"]),
+        ]:
+            table.post_message(DataTable.HeaderSelected(table, column.key, index, column.label))
+            await pilot.pause()
+            assert app._sort_col == sort_column
+            if descending is not None:
+                assert app._sort_desc is descending
+            assert [item.code for item in app._items] == order
         status = app.query_one("#status", Static)
         assert "排序" not in str(status.content)
 
@@ -99,7 +87,7 @@ async def test_header_click_third_click_restores_original_order(app):
 async def test_header_click_switches_to_other_column(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        await _set_items(app, ["a", "b", "c"])
+        _set_items(app, ["a", "b", "c"])
         app._last_chg = {"a": 1.0, "b": 2.0, "c": 3.0}
         app._last_dev = {"a": 0.5, "b": -1.0, "c": 2.0}
         app.on_data_table_header_selected(_FakeHeaderEvent("chg"))  # chg desc
@@ -112,7 +100,7 @@ async def test_header_click_switches_to_other_column(app):
 async def test_header_click_unsortable_column_is_noop(app):
     async with app.run_test() as pilot:
         await pilot.pause()
-        await _set_items(app, ["a", "b", "c"])
+        _set_items(app, ["a", "b", "c"])
         app.on_data_table_header_selected(_FakeHeaderEvent("code"))
         assert app._sort_col is None
         assert [it.code for it in app._items] == ["a", "b", "c"]

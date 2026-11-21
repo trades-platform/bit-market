@@ -27,10 +27,10 @@ from textual.widgets import DataTable
 import tui.app as appmod
 from tui.app import PortfolioApp
 from tui.config import TuiConfig
+from tui.models import Instrument
 from tui.realtime import RealtimeFeed
 from tui.realtime_nanhua import NanhuaRealtimeFeed, _merge_rt_fields, _normalize
 from tui.selection import WatchItem, realtime_code, supported_items
-from tui.models import Instrument
 
 
 # --------------------------------------------------------------------------- #
@@ -61,15 +61,6 @@ def test_normalize_uses_last_not_close():
         "change": 26.458,
         "change_pct": 0.56,
     }
-    # The unreliable top-level close (0.0 off-hours) is never the last price.
-    assert quote["last_price"] != 0.0
-
-
-def test_normalize_omits_prev_close():
-    # Futures change references the previous settlement, so preClose must not be
-    # surfaced (the app would otherwise recompute the wrong percent from it).
-    quote = _normalize(_push())
-    assert "prev_close" not in quote
 
 
 def test_normalize_missing_code_returns_none():
@@ -77,38 +68,19 @@ def test_normalize_missing_code_returns_none():
     assert _normalize({"code": "", "last": 1.0}) is None
 
 
-def test_normalize_missing_fields_blank():
-    # A push with no rt-derived fields yields blanks rather than crashing.
-    quote = _normalize({"code": "IF8888"})
-    assert quote == {
-        "symbol": "IF8888",
-        "last_price": None,
+@pytest.mark.parametrize("prices,last_price", [
+    pytest.param({}, None, id="no-quote"),
+    pytest.param({"close": 3125.0, "preClose": 3100.0}, 3125.0, id="settled-close"),
+    pytest.param({"close": 0.0}, None, id="zero-close"),
+    pytest.param({"last": 0.0, "close": 3100.0}, 3100.0, id="zero-last"),
+])
+def test_normalize_without_realtime_price(prices, last_price):
+    assert _normalize({"code": "rb2610", **prices}) == {
+        "symbol": "rb2610",
+        "last_price": last_price,
         "change": None,
         "change_pct": None,
     }
-
-
-def test_normalize_falls_back_to_close_when_rt_absent():
-    # When the push has no realtime ``last`` (rt genuinely absent, e.g. a settled
-    # off-hours snapshot), the last price is sourced from the top-level ``close``.
-    quote = _normalize({"code": "rb2610", "close": 3125.0, "preClose": 3100.0})
-    assert quote["symbol"] == "rb2610"
-    assert quote["last_price"] == 3125.0
-    # No ``rt`` means no settlement-referenced delta is recoverable -> blanks.
-    assert quote["change"] is None
-    assert quote["change_pct"] is None
-
-
-def test_normalize_treats_zero_close_as_blank():
-    # Off-hours ``close`` is 0.0; that must not surface as a bogus zero last.
-    quote = _normalize({"code": "rb2610", "close": 0.0})
-    assert quote["last_price"] is None
-
-
-def test_normalize_treats_zero_last_as_blank_falls_back_to_close():
-    # Pre-open ``last`` can be 0.0; treat it as no reading and use ``close``.
-    quote = _normalize({"code": "rb2610", "last": 0.0, "close": 3100.0})
-    assert quote["last_price"] == 3100.0
 
 
 # --------------------------------------------------------------------------- #
@@ -178,7 +150,7 @@ class _FakeNanhuaClient:
         self.subscribed: list[str] = []
         self.unsubscribed: list[str] = []
 
-    def subscribe(self, codes, cb):  # noqa: ARG002 - signature parity
+    def subscribe(self, codes, cb):
         self.subscribed.append(list(codes))
 
     def unsubscribe(self, codes):
@@ -327,7 +299,7 @@ async def test_futures_vwap_indicator_blank_keep_momentum(monkeypatch):
         app._sync_base_columns()
         app._render_table()
         table = app.query_one("#quotes", DataTable)
-        keys = [k.value for k in table.columns.keys()]
+        keys = [column.value for column in table.columns]
         assert keys == ["code", "name", "price", "chg", "mom", "vwap", "dev"]
 
         # Futures mode: the same columns exist (layout unchanged), but the vwap
@@ -338,7 +310,7 @@ async def test_futures_vwap_indicator_blank_keep_momentum(monkeypatch):
         ]
         app._render_indicator_cells("au2608")
         app._render_table()
-        keys = [k.value for k in table.columns.keys()]
+        keys = [column.value for column in table.columns]
         assert keys == ["code", "name", "price", "chg", "mom", "vwap", "dev"]
         assert table.row_count == 1
         assert table.get_cell("au2608", "vwap") == "-"
@@ -359,5 +331,5 @@ async def test_momentum_only_has_no_vwap_columns(monkeypatch):
         app._sync_base_columns()
         app._render_table()
         table = app.query_one("#quotes", DataTable)
-        keys = [k.value for k in table.columns.keys()]
+        keys = [column.value for column in table.columns]
         assert keys == ["code", "name", "price", "chg", "mom"]

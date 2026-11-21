@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from app.services.analysis.scoring import MA_LONG
 from app.services.analysis.trend_streak import (
+    _MIN_TF_BARS,
     WEIGHTS_MA,
     TrendStreak,
     _angle_series,
     _signed_streak,
     _timeframe,
-    _MIN_TF_BARS,
     compute_trend_streak,
 )
 from app.services.indicators import MIN_BARS
@@ -45,28 +47,19 @@ def _falling(n: int) -> pd.DataFrame:
 # --- _signed_streak: direction / magnitude / zero --------------------------
 
 
-def test_signed_streak_positive_run():
-    assert _signed_streak(pd.Series([-1.0, -1.0, 1.0, 1.0, 1.0])) == 3
-
-
-def test_signed_streak_negative_run():
-    assert _signed_streak(pd.Series([1.0, 1.0, -1.0, -1.0])) == -2
-
-
-def test_signed_streak_all_same_sign():
-    assert _signed_streak(pd.Series([2.0, 3.0, 4.0])) == 3
-
-
-def test_signed_streak_last_zero_truncates():
-    assert _signed_streak(pd.Series([1.0, 1.0, 0.0])) == 0
-
-
-def test_signed_streak_drops_warmup_nans():
-    assert _signed_streak(pd.Series([np.nan, np.nan, 1.0, 1.0])) == 2
-
-
-def test_signed_streak_empty_after_dropna():
-    assert _signed_streak(pd.Series([np.nan, np.nan])) == 0
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([-1.0, -1.0, 1.0, 1.0, 1.0], 3),  # positive run
+        ([1.0, 1.0, -1.0, -1.0], -2),  # negative run
+        ([2.0, 3.0, 4.0], 3),  # all one sign
+        ([1.0, 1.0, 0.0], 0),  # a last zero truncates
+        ([np.nan, np.nan, 1.0, 1.0], 2),  # warm-up NaNs dropped
+        ([np.nan, np.nan], 0),  # empty after dropna
+    ],
+)
+def test_signed_streak(values, expected):
+    assert _signed_streak(pd.Series(values)) == expected
 
 
 # --- within-timeframe blend ------------------------------------------------
@@ -99,24 +92,14 @@ def test_timeframe_below_warmup_is_none():
     assert _timeframe(_rising(_MIN_TF_BARS - 1)) == (None, None, None, None)
 
 
-def test_timeframe_at_warmup_is_populated():
-    """At _MIN_TF_BARS (MA_SHORT+1) only MA20 is available; MA60 is None."""
-    score, streak, ma20, ma60 = _timeframe(_rising(_MIN_TF_BARS))
+@pytest.mark.parametrize(("bars", "has_ma60"), [(_MIN_TF_BARS, False), (MA_LONG + 1, True)])
+def test_timeframe_at_warmup_is_populated(bars, has_ma60):
+    """At _MIN_TF_BARS (MA_SHORT+1) only MA20 is available; at MA_LONG+1 both are."""
+    score, streak, ma20, ma60 = _timeframe(_rising(bars))
     assert score is not None
     assert streak is not None
     assert ma20 is not None
-    assert ma60 is None
-
-
-def test_timeframe_with_ma60_available():
-    """At MA_LONG+1 bars both MA20 and MA60 are available."""
-    from app.services.analysis.scoring import MA_LONG
-
-    score, streak, ma20, ma60 = _timeframe(_rising(MA_LONG + 1))
-    assert score is not None
-    assert streak is not None
-    assert ma20 is not None
-    assert ma60 is not None
+    assert (ma60 is not None) is has_ma60
 
 
 # --- compute_trend_streak: daily anchor ------------------------------------

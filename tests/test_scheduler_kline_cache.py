@@ -65,6 +65,9 @@ async def test_retries_are_bounded():
 
     got = await cache.fetch_many(["A", "B"], "1d", 100)
 
+    # `fetch_many` used to index the cache for every requested code; with misses
+    # uncached that raised, turning a missing quote into a crashed job run.
+    assert got["A"] is not None
     assert got["B"] is None
     assert backend.calls == [["A", "B"], ["B"]]
 
@@ -90,18 +93,6 @@ async def test_a_resolved_code_is_served_from_cache():
 
     assert got is not None
     assert backend.calls == [["A"]]
-
-
-async def test_a_mixed_read_returns_none_for_the_unresolved_without_raising():
-    """`fetch_many` used to index the cache for every requested code; with misses
-    uncached that raises, turning a missing quote into a crashed job run."""
-    backend = _Backend(drop={"B"})
-    cache = KlineCache(provider=backend)
-
-    got = await cache.fetch_many(["A", "B"], "1d", 100)
-
-    assert got["A"] is not None
-    assert got["B"] is None
 
 
 async def test_warm_reports_how_many_resolved():

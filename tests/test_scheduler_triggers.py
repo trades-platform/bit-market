@@ -35,29 +35,16 @@ def test_parse_duration_forms():
     assert parse_duration(45).total_seconds() == 45
 
 
-def test_parse_duration_invalid():
-    with pytest.raises(ValueError):
-        parse_duration("5x")
-
-
-def test_a_monthly_period_is_not_a_one_minute_step():
+@pytest.mark.parametrize("text", ["5x", "1M"])
+def test_parse_duration_invalid(text):
     """`1M` is a month in the period vocabulary, and no duration at all here.
 
     It used to match the minute unit case-insensitively, so a monthly job with a
     windowed trigger stepped every minute of the session instead of being
-    refused. Asserting it raises is the point; asserting it is not 60 seconds
-    says why.
+    refused; lowercase units (`test_parse_duration_forms`) are unaffected.
     """
     with pytest.raises(ValueError):
-        parse_duration("1M")
-
-
-def test_lowercase_units_are_unchanged_by_the_case_rule():
-    """The flag was there to accept `30S`/`1H`; losing it must cost nothing else."""
-    assert parse_duration("30s").total_seconds() == 30
-    assert parse_duration("5m").total_seconds() == 300
-    assert parse_duration("1h").total_seconds() == 3600
-    assert parse_duration("-30s").total_seconds() == -30
+        parse_duration(text)
 
 
 def test_negative_offset_crosses_minute():
@@ -94,45 +81,34 @@ def test_fixed_time_weekend_suppressed():
     assert (nxt.hour, nxt.minute, nxt.second) == (15, 5, 0)
 
 
-def test_windowed_offset_applied():
-    trig = build_trigger(
-        "windowed",
-        {"sessions": [["09:30", "11:30"]], "every": "1h", "offset": "-30s"},
-    )
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ({"every": "1h", "offset": "-30s"}, (9, 29, 30)),
+        ({"every": "1h"}, (9, 29, 55)),  # offset defaults to -5s
+    ],
+)
+def test_windowed_offset(spec, expected):
+    trig = build_trigger("windowed", {"sessions": [["09:30", "11:30"]], **spec})
     friday = datetime(2025, 1, 3, 9, 0, tzinfo=TZ)
     nxt = trig.get_next_fire_time(None, friday)
-    assert (nxt.hour, nxt.minute, nxt.second) == (9, 29, 30)
+    assert (nxt.hour, nxt.minute, nxt.second) == expected
 
 
-def test_windowed_offset_defaults_to_minus_5s():
-    trig = build_trigger(
-        "windowed",
-        {"sessions": [["09:30", "11:30"]], "every": "1h"},
-    )
-    friday = datetime(2025, 1, 3, 9, 0, tzinfo=TZ)
-    nxt = trig.get_next_fire_time(None, friday)
-    assert (nxt.hour, nxt.minute, nxt.second) == (9, 29, 55)
-
-
-def test_windowed_every_defaults_to_frequency():
-    # No `every` in the spec -> step by the job frequency (15m).
-    trig = build_trigger(
-        "windowed",
-        {"sessions": [["09:30", "10:00"]], "offset": "0s"},
-        frequency="15m",
-    )
-    fires = _next_fires(trig, datetime(2025, 1, 3, 9, 0, tzinfo=TZ), 3)
-    assert fires == [(9, 30, 0), (9, 45, 0), (10, 0, 0)]
-
-
-def test_windowed_explicit_every_overrides_frequency():
-    trig = build_trigger(
-        "windowed",
-        {"sessions": [["09:30", "10:00"]], "every": "30m", "offset": "0s"},
-        frequency="15m",
-    )
-    fires = _next_fires(trig, datetime(2025, 1, 3, 9, 0, tzinfo=TZ), 2)
-    assert fires == [(9, 30, 0), (10, 0, 0)]
+@pytest.mark.parametrize(
+    ("every", "expected"),
+    [
+        (None, [(9, 30, 0), (9, 45, 0), (10, 0, 0)]),  # steps by the job frequency
+        ("30m", [(9, 30, 0), (10, 0, 0)]),  # an explicit `every` overrides it
+    ],
+)
+def test_windowed_every_and_frequency(every, expected):
+    spec = {"sessions": [["09:30", "10:00"]], "offset": "0s"}
+    if every:
+        spec["every"] = every
+    trig = build_trigger("windowed", spec, frequency="15m")
+    fires = _next_fires(trig, datetime(2025, 1, 3, 9, 0, tzinfo=TZ), len(expected))
+    assert fires == expected
 
 
 def test_windowed_missing_every_without_frequency_raises():

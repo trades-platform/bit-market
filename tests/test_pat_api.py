@@ -84,6 +84,7 @@ def test_invalid_scope_rejected():
         headers=jwt_headers(),
     )
     assert resp.status_code == 422
+    assert "scope" in resp.json()["detail"]
 
 
 def test_read_scoped_pat_cannot_create_token():

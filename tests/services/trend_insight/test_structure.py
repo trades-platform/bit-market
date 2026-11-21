@@ -175,11 +175,6 @@ def _reverse_violations(path_name: str, imports: list[tuple[str, Scope]]) -> lis
     return [f"{path_name} imports {n}" for n, _ in imports if _under(n, ("app.services.trend_insight",))]
 
 
-def test_modules_present():
-    expected = {"__init__", "series", "profile", "frame", "labels", "brief", "ports", "app", "summarize"}
-    assert expected <= {p.stem for p in PACKAGE.glob("*.py")}
-
-
 def test_trend_insight_imports_point_one_way():
     bad = [v for path in PACKAGE.rglob("*.py") for v in _violations(path.name, _imports(path))]
     assert bad == []
@@ -191,145 +186,118 @@ def test_momentum_and_analysis_never_import_trend_insight():
     assert bad == []
 
 
-@pytest.mark.parametrize("source,module,is_package,where", [
-    ("def f():\n    from app.services.ai_insight import tools\n",
-     "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("from ..ai_insight.cache import MarketDataCache\n", "app.services.trend_insight.brief", False, "brief.py"),
-    ("from ..ai_insight import cache\n", "app.services.trend_insight", True, "__init__.py"),
-    ("import app.services.scheduler.runner as runner\n", "app.services.trend_insight.app", False, "app.py"),
-    ("from app.services.strategy.momentum import replay\n", "app.services.trend_insight.frame", False,
-     "frame.py"),
-    ("from app.services import ai_insight\n", "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("def f():\n    from langchain_core import messages\n", "app.services.trend_insight.labels", False,
-     "labels.py"),
-    ("def f():\n    from app.services.ai_insight import graph\n",
-     "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("def f():\n    from langchain_anthropic import ChatAnthropic\n", "app.services.trend_insight.labels", False,
-     "labels.py"),
-    ("def f():\n    from langchain_anthropic import ChatAnthropic\n",
-     "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("def f():\n    import langchain_openai\n", "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("def f():\n    from app.services.ai_insight.chat_model import other\n",
-     "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("from app.services.ai_insight.chat_model import make_chat_model\n",
-     "app.services.trend_insight.summarize", False, "summarize.py"),
-    ("def f():\n    from app.services.ai_insight.chat_model import make_chat_model\n",
-     "app.services.trend_insight.brief", False, "brief.py"),
-])
-def test_forbidden_import_forms_are_caught(source, module, is_package, where):
-    assert _violations(where, _imports_src(source, module, is_package))
-
-
-@pytest.mark.parametrize("source,module", [
-    ("from .. import trend_insight\n", "app.services.strategy.replay"),
-    ("from ...trend_insight.brief import make_brief\n", "app.services.strategy.momentum.engine"),
-    ("import app.services.trend_insight as ti\n", "app.services.analysis.scoring"),
-])
-def test_reverse_import_forms_are_caught(source, module):
-    assert _reverse_violations(module, _imports_src(source, module, False))
-
-
-def test_allowed_import_forms_pass():
-    src = ("from __future__ import annotations\n"
-           "import numpy as np\nimport pandas as pd\nfrom collections.abc import Mapping\n"
-           "from typing import TYPE_CHECKING\n"
-           "from app.services.strategy.momentum.scorers import get_scorer\n"
-           "from app.services.strategy.momentum import bars, errors\n"
-           "import app.services.strategy.momentum.scorers\n"
-           "from .frame import compute\n"
-           "from . import brief\n"
-           "if TYPE_CHECKING:\n    from app.crud.llm_provider import ResolvedProvider\n"
-           "def f():\n    from app.services.ai_insight.chat_model import make_chat_model\n"
-           "class C:\n    async def g(self):\n        if True:\n"
-           "            from langchain_core.messages import HumanMessage, SystemMessage\n")
-    assert _violations("summarize.py", _imports_src(src, "app.services.trend_insight.summarize", False)) == []
-
-
+_TI = "app.services.trend_insight"
 _TYPE_ONLY = "    from app.crud.llm_provider import ResolvedProvider\n"
 
 
-@pytest.mark.parametrize("source", [
-    "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "from typing import TYPE_CHECKING as TC\nif TC:\n" + _TYPE_ONLY,
-    "import typing\nif typing.TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "import typing as t\nif t.TYPE_CHECKING:\n" + _TYPE_ONLY,
+# One sample per independent bypass form; ``marker`` must appear in a reported violation, so a sample
+# that also happens to import something forbidden cannot hide a missed construct.
+@pytest.mark.parametrize("direction,source,module,is_package,where,marker", [
+    # absolute import / from-import, outside the allowlist
+    ("fwd", "import app.services.scheduler.runner as runner\n", f"{_TI}.app", False, "app.py",
+     "app.services.scheduler.runner (top)"),
+    ("fwd", "from app.services.screening.provider import MarketDataProvider\n", f"{_TI}.app", False, "app.py",
+     "app.services.screening.provider.MarketDataProvider (top)"),
+    ("fwd", "import openai\n", f"{_TI}.summarize", False, "summarize.py", "openai (top)"),
+    # relative imports, resolved against a plain module and against a package
+    ("fwd", "from ..ai_insight.cache import MarketDataCache\n", f"{_TI}.brief", False, "brief.py",
+     "app.services.ai_insight.cache.MarketDataCache"),
+    ("fwd", "from ..ai_insight import cache\n", _TI, True, "__init__.py", "app.services.ai_insight.cache"),
+    ("fwd", "from ..strategy.momentum import *\n", f"{_TI}.frame", False, "frame.py",
+     "app.services.strategy.momentum.*"),
+    # momentum: the package object, a star, one bad name in a multi-import; a star even of the package itself
+    ("fwd", "from app.services.strategy import momentum\n", f"{_TI}.frame", False, "frame.py",
+     "app.services.strategy.momentum (top)"),
+    ("fwd", "import app.services.strategy.momentum\n", f"{_TI}.frame", False, "frame.py",
+     "app.services.strategy.momentum (top)"),
+    ("fwd", "from app.services.strategy.momentum import *\n", f"{_TI}.frame", False, "frame.py",
+     "app.services.strategy.momentum.*"),
+    ("fwd", "from app.services.strategy.momentum import bars, replay\n", f"{_TI}.frame", False, "frame.py",
+     "app.services.strategy.momentum.replay"),
+    ("fwd", "from .frame import *\n", f"{_TI}.brief", False, "brief.py", f"{_TI}.frame.*"),
+    # function-level imports are lazy, but still only for the exact per-file allowlist
+    ("fwd", "def f():\n    from app.services.ai_insight import graph\n", f"{_TI}.summarize", False,
+     "summarize.py", "app.services.ai_insight.graph (lazy)"),
+    ("fwd", "def f():\n    from app.crud.llm_provider import resolve_provider\n", f"{_TI}.summarize", False,
+     "summarize.py", "app.crud.llm_provider.resolve_provider (lazy)"),
+    ("fwd", "def f():\n    from app.services.ai_insight.chat_model import make_chat_model\n", f"{_TI}.brief",
+     False, "brief.py", "make_chat_model (lazy)"),
+    ("fwd", "def f():\n    import polyagent\n", f"{_TI}.summarize", False, "summarize.py", "polyagent (lazy)"),
+    ("fwd", "def f():\n    from app.services.trend_agent import agent_config\n", f"{_TI}.agent", False,
+     "agent.py", "app.services.trend_agent.agent_config (lazy)"),
+    # a module-level if / try is still the top level, never lazy
+    ("fwd", "if True:\n    from app.services.ai_insight.chat_model import make_chat_model\n",
+     f"{_TI}.summarize", False, "summarize.py", "make_chat_model (top)"),
+    ("fwd", "try:\n    import polyagent\nexcept ImportError:\n    pass\n", f"{_TI}.agent", False, "agent.py",
+     "polyagent (top)"),
+    # type-only names: at the top level, in another file, or under a TYPE_CHECKING never imported from typing
+    ("fwd", "from app.crud.llm_provider import ResolvedProvider\n", f"{_TI}.summarize", False, "summarize.py",
+     "ResolvedProvider (top)"),
+    ("fwd", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY, f"{_TI}.brief", False,
+     "brief.py", "ResolvedProvider (type_checking)"),
+    ("fwd", "TYPE_CHECKING = True\nif TYPE_CHECKING:\n" + _TYPE_ONLY, f"{_TI}.summarize", False,
+     "summarize.py", "ResolvedProvider (top)"),
+    ("fwd", "from typing_extensions import TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY, f"{_TI}.summarize",
+     False, "summarize.py", "ResolvedProvider (top)"),
+    # the else branch of a real guard keeps the enclosing scope
+    ("fwd", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n" + _TYPE_ONLY,
+     f"{_TI}.summarize", False, "summarize.py", "ResolvedProvider (top)"),
+    # rebinding the guard: a name, an import alias, the typing attribute
+    ("fwd", "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
+     f"{_TI}.summarize", False, "summarize.py", REBINDS_GUARD),
+    ("fwd", "from typing import TYPE_CHECKING\nfrom os import sep as TYPE_CHECKING\nif TYPE_CHECKING:\n"
+     + _TYPE_ONLY, f"{_TI}.summarize", False, "summarize.py", REBINDS_GUARD),
+    ("fwd", "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n" + _TYPE_ONLY,
+     f"{_TI}.summarize", False, "summarize.py", REBINDS_GUARD),
+    # dynamic imports: bare __import__, builtins.__import__, importlib.import_module
+    ("fwd", "def f():\n    __import__('app.services.scheduler')\n", f"{_TI}.summarize", False, "summarize.py",
+     DYNAMIC_IMPORT),
+    ("fwd", "import builtins\ndef f():\n    builtins.__import__('app.api')\n", f"{_TI}.summarize", False,
+     "summarize.py", DYNAMIC_IMPORT),
+    ("fwd", "def f():\n    import importlib\n    importlib.import_module('app.api')\n", f"{_TI}.summarize",
+     False, "summarize.py", DYNAMIC_IMPORT),
+    ("fwd", "from importlib import import_module\n", f"{_TI}.summarize", False, "summarize.py",
+     "importlib.import_module"),
+    # reverse: momentum / analysis reaching into trend_insight, absolute or relative
+    ("rev", "from .. import trend_insight\n", "app.services.strategy.replay", False, "replay.py",
+     "imports app.services.trend_insight"),
+    ("rev", "from ...trend_insight.brief import make_brief\n", "app.services.strategy.momentum.engine", False,
+     "engine.py", "app.services.trend_insight.brief.make_brief"),
+    ("rev", "import app.services.trend_insight as ti\n", "app.services.analysis.scoring", False, "scoring.py",
+     "imports app.services.trend_insight"),
 ])
-def test_type_checking_guards_are_recognised_by_binding(source):
-    assert _violations("summarize.py", _imports_src(source, "app.services.trend_insight.summarize", False)) == []
+def test_bypass_forms_are_caught(direction, source, module, is_package, where, marker):
+    check = _violations if direction == "fwd" else _reverse_violations
+    found = check(where, _imports_src(source, module, is_package))
+    assert any(marker in v for v in found), found
 
 
-@pytest.mark.parametrize("source", [
-    "TYPE_CHECKING = True\nif TYPE_CHECKING:\n" + _TYPE_ONLY,                       # never imported
-    "from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "from typing import TYPE_CHECKING as TC\nTC = 1\nif TC:\n" + _TYPE_ONLY,
-    "from typing import TYPE_CHECKING\nfrom os import sep as TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "from typing import TYPE_CHECKING\nfor TYPE_CHECKING in (1,):\n    pass\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "from typing import TYPE_CHECKING\nif (TYPE_CHECKING := 1):\n" + _TYPE_ONLY,
-    "from typing_extensions import TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY,
-    "import importlib\n",
-    "def f():\n    import importlib\n    importlib.import_module('app.api')\n",
-    "def f():\n    __import__('app.services.scheduler')\n",
-    "import builtins\ndef f():\n    builtins.__import__('app.api')\n",
-])
-def test_guard_rebinding_and_dynamic_imports_are_refused(source):
-    assert _violations("summarize.py", _imports_src(source, "app.services.trend_insight.summarize", False))
+_ALLOWED_SUMMARIZE = ("from __future__ import annotations\n"
+                      "import numpy as np\nimport pandas as pd\nfrom collections.abc import Mapping\n"
+                      "from typing import TYPE_CHECKING\n"
+                      "from app.services.strategy.momentum.scorers import get_scorer\n"
+                      "from app.services.strategy.momentum import bars, errors\n"
+                      "import app.services.strategy.momentum.scorers\n"
+                      "from .frame import compute\n"
+                      "from . import brief\n"
+                      "if TYPE_CHECKING:\n    from app.crud.llm_provider import ResolvedProvider\n"
+                      "def f():\n    from app.services.ai_insight.chat_model import make_chat_model\n"
+                      "class C:\n    async def g(self):\n        if True:\n"
+                      "            from langchain_core.messages import HumanMessage, SystemMessage\n")
 
 
+# Legal controls: an extractor that returned nothing could not pass the cases above, and these keep
+# it from refusing every import.
 @pytest.mark.parametrize("source,module,where", [
-    # momentum: the package object, a star, or a parent import (absolute and relative)
-    ("from app.services.strategy import momentum\n", "app.services.trend_insight.frame", "frame.py"),
-    ("import app.services.strategy.momentum as m\n", "app.services.trend_insight.frame", "frame.py"),
-    ("import app.services.strategy.momentum\n", "app.services.trend_insight.frame", "frame.py"),
-    ("from app.services.strategy.momentum import *\n", "app.services.trend_insight.frame", "frame.py"),
-    ("from ..strategy import momentum\n", "app.services.trend_insight.frame", "frame.py"),
-    ("from ..strategy.momentum import *\n", "app.services.trend_insight.frame", "frame.py"),
-    ("from app.services.strategy.momentum import bars, replay\n", "app.services.trend_insight.frame",
-     "frame.py"),
-    ("from .frame import *\n", "app.services.trend_insight.brief", "brief.py"),
-    # a module-level if / try is still the top level
-    ("if True:\n    from app.services.ai_insight.chat_model import make_chat_model\n",
-     "app.services.trend_insight.summarize", "summarize.py"),
-    ("try:\n    from langchain_core.messages import HumanMessage\nexcept ImportError:\n    pass\n",
-     "app.services.trend_insight.summarize", "summarize.py"),
-    ("if TYPE_CHECKING:\n    pass\nelse:\n    from app.crud.llm_provider import ResolvedProvider\n",
-     "app.services.trend_insight.summarize", "summarize.py"),
-    ("from app.crud.llm_provider import ResolvedProvider\n", "app.services.trend_insight.summarize",
-     "summarize.py"),
-    ("def f():\n    from app.crud.llm_provider import resolve_provider\n",
-     "app.services.trend_insight.summarize", "summarize.py"),
-    ("if TYPE_CHECKING:\n    from app.crud.llm_provider import ResolvedProvider\n",
-     "app.services.trend_insight.brief", "brief.py"),
-    # cross-layer dependencies outside the allowlist
-    ("from app.services.screening.provider import MarketDataProvider\n", "app.services.trend_insight.app",
-     "app.py"),
-    ("from app.services.analysis import scoring\n", "app.services.trend_insight.app", "app.py"),
-    ("from app.crud import instrument\n", "app.services.trend_insight.app", "app.py"),
-    ("from app.models.instrument import Instrument\n", "app.services.trend_insight.app", "app.py"),
-    ("import core_data\n", "app.services.trend_insight.app", "app.py"),
-    ("import openai\n", "app.services.trend_insight.summarize", "summarize.py"),
-    ("def f():\n    import anthropic\n", "app.services.trend_insight.summarize", "summarize.py"),
-    ("import sqlalchemy\n", "app.services.trend_insight.ports", "ports.py"),
-    # polyagent: agent.py only, and only inside a function
-    ("import polyagent\n", "app.services.trend_insight.agent", "agent.py"),
-    ("from polyagent import Discussion\n", "app.services.trend_insight.agent", "agent.py"),
-    ("try:\n    import polyagent\nexcept ImportError:\n    pass\n", "app.services.trend_insight.agent",
-     "agent.py"),
-    ("def f():\n    import polyagent\n", "app.services.trend_insight.summarize", "summarize.py"),
-    ("def f():\n    from polyagent import Discussion\n", "app.services.trend_insight.app", "app.py"),
-    ("def f():\n    from app.services.trend_agent import agent_config\n", "app.services.trend_insight.agent",
-     "agent.py"),
-    ("from app.crud.llm_provider import ResolvedProvider\n", "app.services.trend_insight.agent", "agent.py"),
+    (_ALLOWED_SUMMARIZE, f"{_TI}.summarize", "summarize.py"),
+    ("from typing import TYPE_CHECKING as TC\nif TC:\n" + _TYPE_ONLY, f"{_TI}.summarize", "summarize.py"),
+    ("import typing as t\nif t.TYPE_CHECKING:\n" + _TYPE_ONLY, f"{_TI}.summarize", "summarize.py"),
+    ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n" + _TYPE_ONLY
+     + "def f():\n    import polyagent\n    from polyagent import Discussion\n", f"{_TI}.agent", "agent.py"),
 ])
-def test_gemini_bypass_forms_are_caught(source, module, where):
-    assert _violations(where, _imports_src(source, module, False))
-
-
-def test_agent_lazy_polyagent_imports_pass():
-    source = ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
-              "    from app.crud.llm_provider import ResolvedProvider\n"
-              "def f():\n    import polyagent\n    from polyagent import Discussion\n")
-    assert _violations("agent.py", _imports_src(source, "app.services.trend_insight.agent", False)) == []
+def test_allowed_import_forms_pass(source, module, where):
+    imports = _imports_src(source, module, False)
+    assert imports and _violations(where, imports) == []
 
 
 def test_importing_the_package_loads_no_llm_or_infrastructure():

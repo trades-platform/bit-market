@@ -6,7 +6,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete
 
 from app.main import app
-from app.services import llm_client
 from app.services.ai_insight import agent as agent_mod
 from app.services.ai_insight.cache import MarketDataCache
 from app.services.ai_insight.tools import (
@@ -17,15 +16,7 @@ from app.services.ai_insight.tools import (
     _get_quant_score,
     tool_specs,
 )
-from app.services.llm_client import (
-    ANTHROPIC,
-    OPENAI,
-    ChatResult,
-    ToolCall,
-    _to_anthropic,
-    _to_openai_messages,
-    render_tools,
-)
+from app.services.llm_client import ANTHROPIC, OPENAI, render_tools
 
 client = TestClient(app)
 
@@ -77,7 +68,7 @@ class FakeCache:
     def __init__(self, frames: dict[str, pd.DataFrame | None]) -> None:
         self._frames = frames
 
-    async def get(self, codes, freq):  # noqa: ARG002 - freq unused in stub
+    async def get(self, codes, freq):
         return {code: self._frames.get(code) for code in codes}
 
 
@@ -167,148 +158,10 @@ async def test_cache_fetches_each_pair_once():
 
 def test_render_tools_per_protocol():
     specs = tool_specs()
-    openai = render_tools(OPENAI, specs)
-    assert openai[0]["type"] == "function"
-    assert "parameters" in openai[0]["function"]
-    anthropic = render_tools(ANTHROPIC, specs)
-    assert "input_schema" in anthropic[0]
-    assert "name" in anthropic[0]
-
-
-def test_turn_conversion():
-    call = ToolCall(id="c1", name="get_klines", arguments={"codes": ["510300"]})
-    turns = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "hi"},
-        {"role": "assistant_tool_calls", "tool_calls": [call]},
-        {"role": "tool_results", "results": [{"id": "c1", "name": "get_klines", "content": "{}"}]},
-    ]
-    openai = _to_openai_messages(turns)
-    assert openai[0]["role"] == "system"
-    assert openai[2]["tool_calls"][0]["function"]["name"] == "get_klines"
-    assert openai[3]["role"] == "tool" and openai[3]["tool_call_id"] == "c1"
-
-    system, msgs = _to_anthropic(turns)
-    assert system == "sys"
-    assert msgs[1]["content"][0]["type"] == "tool_use"
-    assert msgs[2]["content"][0]["type"] == "tool_result"
-
-
-class _FakeResp:
-    def __init__(self, payload):
-        self._payload = payload
-        self.is_success = True
-
-    def json(self):
-        return self._payload
-
-
-class _FakeClient:
-    def __init__(self, payload):
-        self._payload = payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def post(self, url, headers=None, json=None):  # noqa: A002
-        return _FakeResp(self._payload)
-
-
-def _provider(protocol: str):
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        protocol=protocol,
-        base_url="https://api.test/v1",
-        api_key="secret",
-        model="m",
-        temperature=0.5,
-        system_prompt="",
-    )
-
-
-async def test_chat_parses_openai_tool_calls(monkeypatch):
-    payload = {
-        "choices": [
-            {
-                "message": {
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "t1",
-                            "function": {
-                                "name": "get_klines",
-                                "arguments": '{"codes": ["510300"]}',
-                            },
-                        }
-                    ],
-                }
-            }
-        ]
-    }
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kw: _FakeClient(payload))
-    result = await llm_client.chat(_provider(OPENAI), [{"role": "user", "content": "hi"}], tool_specs())
-    assert isinstance(result, ChatResult)
-    assert result.tool_calls[0].name == "get_klines"
-    assert result.tool_calls[0].arguments == {"codes": ["510300"]}
-
-
-async def test_chat_parses_anthropic_tool_use(monkeypatch):
-    payload = {
-        "content": [
-            {"type": "text", "text": "hi"},
-            {"type": "tool_use", "id": "t1", "name": "get_klines", "input": {"codes": ["510300"]}},
-        ]
-    }
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kw: _FakeClient(payload))
-    result = await llm_client.chat(_provider(ANTHROPIC), [{"role": "user", "content": "hi"}], tool_specs())
-    assert result.text == "hi"
-    assert result.tool_calls[0].arguments == {"codes": ["510300"]}
-
-
-class _FakeStreamResp:
-    def __init__(self, lines):
-        self._lines = lines
-        self.is_success = True
-        self.status_code = 200
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def aiter_lines(self):
-        for line in self._lines:
-            yield line
-
-
-class _FakeStreamClient:
-    def __init__(self, lines):
-        self._lines = lines
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def stream(self, method, url, headers=None, json=None):  # noqa: A002
-        return _FakeStreamResp(self._lines)
-
-
-async def test_stream_chat_openai_deltas(monkeypatch):
-    lines = [
-        'data: {"choices":[{"delta":{"content":"Hel"}}]}',
-        'data: {"choices":[{"delta":{"content":"lo"}}]}',
-        "data: [DONE]",
-    ]
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kw: _FakeStreamClient(lines))
-    out = "".join([t async for t in llm_client.stream_chat(_provider(OPENAI), [])])
-    assert out == "Hello"
+    for spec, openai, anthropic in zip(specs, render_tools(OPENAI, specs), render_tools(ANTHROPIC, specs), strict=True):
+        assert openai["type"] == "function"
+        assert openai["function"]["name"] == anthropic["name"] == spec.name
+        assert openai["function"]["parameters"] == anthropic["input_schema"] == spec.parameters
 
 
 # --- Agent loop -----------------------------------------------------------

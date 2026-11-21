@@ -2,7 +2,7 @@
 
 import asyncio
 import importlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -115,7 +115,7 @@ def test_unknown_revoked_expired_rejected():
     assert resp.status_code == 401
 
     # Expired token.
-    past = (datetime.now(timezone.utc) - timedelta(days=1)).replace(tzinfo=None)
+    past = (datetime.now(UTC) - timedelta(days=1)).replace(tzinfo=None)
     _, expired = mint(expires_at=past)
     resp = client.get(
         "/api/v1/auth/me", headers={"Authorization": f"Bearer {expired}"}
@@ -188,7 +188,7 @@ def test_last_used_is_recorded_and_throttled():
 
 
 def test_invalid_scope_rejected():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="scope"):
         mint(scope="admin")
 
 

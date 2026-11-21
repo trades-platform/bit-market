@@ -43,8 +43,11 @@ def _clear_frame_memo():
     rs_module._frame_inflight.clear()
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 async def _seed():
+    # Requested only by tests that read the catalogue or the mapping (every
+    # resolve/compute path, attach past its gates); pure gating and
+    # calculation tests never touch SQLite.
     from app.core.database import async_session, init_db
 
     await init_db()
@@ -55,13 +58,17 @@ async def _seed():
         await seed_rs_benchmarks(db)
 
 
-async def _mapping_rows(type_: str | None = None) -> list[tuple[str, int]]:
+async def _mapping_rows(
+    type_: str | None = None, code: str | None = None
+) -> list[tuple[str, int]]:
     from app.core.database import async_session
 
     async with async_session() as db:
         stmt = select(RelativeStrengthMap)
         if type_ is not None:
             stmt = stmt.where(RelativeStrengthMap.type == type_)
+        if code is not None:
+            stmt = stmt.where(RelativeStrengthMap.code == code)
         rows = (await db.execute(stmt.order_by(RelativeStrengthMap.benchmark_code))).scalars().all()
     return [(r.benchmark_code, int(r.is_default)) for r in rows]
 
@@ -138,111 +145,128 @@ def test_is_rs_eligible():
 
 # --- benchmark resolution -----------------------------------------------------
 
-
-async def test_explicit_benchmarks_are_served_without_touching_the_mapping():
-    resolved = resolve_benchmarks("600519", ["000300", "000905"])
-    assert resolved == ["000300", "000905"]
-    assert await _mapping_rows() == []
+_db = pytest.mark.usefixtures("_seed")
 
 
-async def test_default_resolution_materializes_and_uses_first_by_sort():
-    assert resolve_benchmarks("600519", []) == ["000300"]
-    rows = await _mapping_rows()
-    assert len(rows) == 21
-    assert ("000300", 1) in rows
-    assert sum(1 for _c, flag in rows if flag) == 1
-    # Second resolution creates nothing new and stays on the default.
-    assert resolve_benchmarks("600519", []) == ["000300"]
-    assert len(await _mapping_rows()) == 21
-
-
-async def test_etf_resolution_materializes_under_etf_type():
-    # etf-typed rows take the fund family default, 中证全指 (not 沪深300).
-    assert resolve_benchmarks("510300", [], market="cn_etf") == ["000985"]
-    rows = await _mapping_rows()
-    assert len(rows) == 21  # typed 'etf', separate from cn_stock rows
-    assert ("000985", 1) in rows
-    assert sum(1 for _c, flag in rows if flag) == 1
-
-
-async def test_sector_resolution_materializes_with_all_share_default():
-    # 板块 materialize under the 'sector' type, keyed by the requested board
-    # name, with 中证全指 (000985) as the family default — not 沪深300.
-    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
-    rows = await _mapping_rows()
-    assert len(rows) == 21
-    assert ("000985", 1) in rows
-    assert ("000300", 0) in rows
-    assert sum(1 for _c, flag in rows if flag) == 1
-    # Repeat resolution is idempotent and stays on the family default.
-    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000985"]
-    assert len(await _mapping_rows()) == 21
-
-
-async def test_sector_falls_back_to_first_by_sort_when_all_share_disabled():
+async def _enabled_codes() -> set[str]:
     from app.core.database import async_session
 
     async with async_session() as db:
-        await db.execute(
-            update(RsBenchmark).where(RsBenchmark.code == "000985").values(enabled=False)
-        )
+        rows = await db.execute(select(RsBenchmark.code).where(RsBenchmark.enabled))
+    return {code for (code,) in rows}
+
+
+async def _disable(code: str) -> None:
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        await db.execute(update(RsBenchmark).where(RsBenchmark.code == code).values(enabled=False))
         await db.commit()
-    assert resolve_benchmarks("半导体", [], market="cn_industry") == ["000300"]
 
 
+@_db
+@pytest.mark.parametrize(
+    ("code", "explicit", "market"),
+    [
+        ("600519", ["000300", "000905"], None),
+        ("rb2610", ["NHMI"], "cn_future_main"),
+    ],
+)
+async def test_explicit_benchmarks_are_served_without_touching_the_mapping(code, explicit, market):
+    assert resolve_benchmarks(code, explicit, market=market) == explicit
+    assert await _mapping_rows() == []
+
+
+@_db
+@pytest.mark.parametrize(
+    ("code", "market", "type_", "expected"),
+    [
+        # Equities take the first-by-sort entry (沪深300).
+        ("600519", None, "cn_stock", "000300"),
+        # etf-typed rows take the fund family default, 中证全指.
+        ("510300", "cn_etf", "etf", "000985"),
+        # 板块 rows are keyed by the board name, 中证全指 as the family default.
+        ("半导体", "cn_industry", "sector", "000985"),
+        # A commodity contract defaults to 南华商品指数, not 沪深300.
+        ("rb2610", "cn_future_main", "futures", "NHCI"),
+        # HK/US rows take their own family's first-by-sort entry.
+        ("00700", "hk_stock", "hk_stock", "hkHSI"),
+        ("AAPL", "us_stock", "us_stock", "usINX"),
+    ],
+)
+async def test_default_resolution_materializes_one_flagged_row_per_benchmark(
+    code, market, type_, expected
+):
+    assert resolve_benchmarks(code, [], market=market) == [expected]
+    rows = await _mapping_rows(type_, code)
+    assert {bench for bench, _flag in rows} == await _enabled_codes()
+    assert [bench for bench, flag in rows if flag] == [expected]
+    assert await _mapping_rows() == rows  # nothing written under another type/code
+    # A repeat resolution creates nothing new and stays on the default.
+    assert resolve_benchmarks(code, [], market=market) == [expected]
+    assert await _mapping_rows() == rows
+
+
+@_db
+@pytest.mark.parametrize(
+    ("disabled", "code", "market", "type_", "expected"),
+    [
+        # 中证全指 off: sector boards and fund codes fall to first-by-sort.
+        ("000985", "半导体", "cn_industry", "sector", "000300"),
+        ("000985", "512880", None, "cn_stock", "000300"),
+        # Futures and HK fall back within their own family, never across
+        # (沪深300 sorts first overall).
+        ("NHCI", "rb2610", "cn_future_main", "futures", "NHII"),
+        ("000300", "IF2609", "cn_future_main", "futures", "000905"),
+        ("hkHSI", "00700", "hk_stock", "hk_stock", "hkHSTECH"),
+    ],
+)
+async def test_disabled_family_default_falls_back_within_the_family(
+    disabled, code, market, type_, expected
+):
+    await _disable(disabled)
+    assert resolve_benchmarks(code, [], market=market) == [expected]
+    rows = await _mapping_rows(type_, code)
+    assert disabled not in {bench for bench, _flag in rows}
+    assert [bench for bench, flag in rows if flag] == [expected]
+
+
+@_db
 async def test_fund_codes_materialize_with_all_share_default():
     # Auto-routed ETF/LOF codes (the app's dominant path — the request layer
     # drops an empty market) materialize cn_stock rows with the fund family
-    # default, 中证全指; the etf-typed path does too; a stock stays 沪深300.
+    # default, 中证全指; a stock stays 沪深300.
     assert resolve_benchmarks("510300", []) == ["000985"]
     assert resolve_benchmarks("159915", []) == ["000985"]  # SZ ETF (15)
     assert resolve_benchmarks("161226", []) == ["000985"]  # SZ LOF (16)
     assert resolve_benchmarks("501018", []) == ["000985"]  # SH LOF (50)
     assert resolve_benchmarks("588000", []) == ["000985"]  # SH 科创ETF (58)
-    assert resolve_benchmarks("510300", [], market="cn_etf") == ["000985"]
     assert resolve_benchmarks("600519", []) == ["000300"]
-
-
-async def test_fund_family_falls_back_to_first_by_sort_when_all_share_disabled():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await db.execute(
-            update(RsBenchmark).where(RsBenchmark.code == "000985").values(enabled=False)
-        )
-        await db.commit()
-    assert resolve_benchmarks("512880", []) == ["000300"]
 
 
 # --- futures resolution --------------------------------------------------------
 
 
-async def test_commodity_futures_materialize_with_nhci_default():
-    # The 螺纹钢 main contract materializes futures-typed rows keyed by the
-    # charted code, with 南华商品指数 as the commodity family default — not
-    # 沪深300 (variety vs commodity complex = rotation, not cross-asset).
-    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHCI"]
-    rows = await _mapping_rows("futures")
-    assert len(rows) == 21
-    assert ("NHCI", 1) in rows and ("000300", 0) in rows
-    assert sum(1 for _c, flag in rows if flag) == 1
-    # Repeat resolution is idempotent and stays on the family default.
-    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHCI"]
-    assert len(await _mapping_rows("futures")) == 21
-
-
+@_db
 async def test_stock_index_futures_materialize_with_their_parent():
     # Each stock-index variety defaults to its parent (underlying) index —
     # the ETF premium/discount precedent — under whichever futures domain
     # charted; the charted code keys independent mapping sets.
-    assert resolve_benchmarks("IM2612", [], market="cn_future_main") == ["000852"]
-    assert resolve_benchmarks("IF2609", [], market="cn_future") == ["000300"]
-    assert resolve_benchmarks("IH9999", [], market="cn_future_continuous") == ["000016"]
-    assert resolve_benchmarks("IC8888", [], market="cn_future_index") == ["000905"]
-    # Four separate code keys → four separate sets, each one default.
-    assert len(await _mapping_rows("futures")) == 21 * 4
+    cases = {
+        "IM2612": ("cn_future_main", "000852"),
+        "IF2609": ("cn_future", "000300"),
+        "IH9999": ("cn_future_continuous", "000016"),
+        "IC8888": ("cn_future_index", "000905"),
+    }
+    for code, (market, parent) in cases.items():
+        assert resolve_benchmarks(code, [], market=market) == [parent]
+    for code, (_market, parent) in cases.items():
+        rows = await _mapping_rows("futures", code)
+        assert [bench for bench, flag in rows if flag] == [parent]
+    assert len(await _mapping_rows("futures")) == len(await _enabled_codes()) * len(cases)
 
 
+@_db
 async def test_bond_futures_never_materialize():
     # T/TF/TS/TL have no applicable benchmark: no rows, no default, an empty
     # resolution (the chart degrades to a pane-less payload).
@@ -251,6 +275,7 @@ async def test_bond_futures_never_materialize():
     assert await _mapping_rows() == []
 
 
+@_db
 async def test_ta_variety_is_commodity_not_bond():
     # TA (PTA) must classify as a commodity — an exact variety-segment
     # match, not a prefix (the bond variety T would otherwise swallow TA).
@@ -258,67 +283,25 @@ async def test_ta_variety_is_commodity_not_bond():
     assert ("NHCI", 1) in await _mapping_rows("futures")
 
 
-async def test_commodity_default_falls_back_within_its_own_family():
+@_db
+@pytest.mark.parametrize(
+    ("type_", "code", "market", "saved", "other"),
+    [
+        ("cn_stock", "600519", None, "000852", "000300"),
+        ("futures", "rb2610", "cn_future_main", "NHMI", "NHCI"),
+    ],
+)
+async def test_a_persisted_default_is_followed(type_, code, market, saved, other):
     from app.core.database import async_session
 
     async with async_session() as db:
-        await db.execute(
-            update(RsBenchmark).where(RsBenchmark.code == "NHCI").values(enabled=False)
-        )
+        db.add(RelativeStrengthMap(type=type_, code=code, benchmark_code=saved, is_default=True))
+        db.add(RelativeStrengthMap(type=type_, code=code, benchmark_code=other))
         await db.commit()
-    # NHCI disabled: first-by-sort within the commodity family (NHII), not
-    # across families (沪深300 sorts first overall).
-    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHII"]
-    rows = await _mapping_rows("futures")
-    assert len(rows) == 20  # the disabled benchmark contributes no row
-    assert ("NHII", 1) in rows
+    assert resolve_benchmarks(code, [], market=market) == [saved]
 
 
-async def test_stock_index_parent_falls_back_within_equity_family():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await db.execute(
-            update(RsBenchmark).where(RsBenchmark.code == "000300").values(enabled=False)
-        )
-        await db.commit()
-    # IF's parent 000300 disabled: first-by-sort within the equity family.
-    assert resolve_benchmarks("IF2609", [], market="cn_future_main") == ["000905"]
-
-
-async def test_futures_explicit_list_neither_reads_nor_writes_the_mapping():
-    assert resolve_benchmarks("rb2610", ["NHMI"], market="cn_future_main") == ["NHMI"]
-    assert await _mapping_rows() == []
-
-
-async def test_futures_saved_default_is_followed():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        db.add(
-            RelativeStrengthMap(
-                type="futures", code="rb2610", benchmark_code="NHMI", is_default=True
-            )
-        )
-        db.add(RelativeStrengthMap(type="futures", code="rb2610", benchmark_code="NHCI"))
-        await db.commit()
-    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHMI"]
-
-
-async def test_default_resolution_follows_a_persisted_default():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        db.add(
-            RelativeStrengthMap(
-                type="cn_stock", code="600519", benchmark_code="000852", is_default=True
-            )
-        )
-        db.add(RelativeStrengthMap(type="cn_stock", code="600519", benchmark_code="000300"))
-        await db.commit()
-    assert resolve_benchmarks("600519", []) == ["000852"]
-
-
+@_db
 async def test_disabled_default_falls_back_to_first_enabled_mapped():
     from app.core.database import async_session
 
@@ -338,42 +321,10 @@ async def test_disabled_default_falls_back_to_first_enabled_mapped():
     assert resolve_benchmarks("600519", []) == ["000905"]
 
 
-# --- HK/US resolution ----------------------------------------------------------
+# --- HK/US attach ----------------------------------------------------------------
 
 
-async def test_hk_us_materialize_with_family_first_by_sort():
-    # 00700 materializes hk_stock-typed rows with 恒生指数 (the HK family's
-    # first-by-sort) as the default; AAPL us_stock-typed rows with 标普500.
-    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSI"]
-    rows = await _mapping_rows("hk_stock")
-    assert len(rows) == 21
-    assert ("hkHSI", 1) in rows and ("usINX", 0) in rows
-    assert sum(1 for _c, flag in rows if flag) == 1
-    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
-    rows = await _mapping_rows("us_stock")
-    assert len(rows) == 21
-    assert ("usINX", 1) in rows and ("hkHSI", 0) in rows
-    # Idempotent repeats stay on the family defaults.
-    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSI"]
-    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
-
-
-async def test_hk_default_falls_back_within_its_own_family():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await db.execute(
-            update(RsBenchmark).where(RsBenchmark.code == "hkHSI").values(enabled=False)
-        )
-        await db.commit()
-    # 恒指 disabled: first-by-sort within the HK family (恒生科技), not across
-    # families (沪深300 sorts first overall).
-    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSTECH"]
-    rows = await _mapping_rows("hk_stock")
-    assert len(rows) == 20  # the disabled benchmark contributes no row
-    assert ("hkHSTECH", 1) in rows
-
-
+@_db
 def test_hk_daily_attach_pins_tencent_for_the_benchmark(monkeypatch):
     # The HK benchmark frame fetches with source pinned to tencent (the
     # domains' default chain leads with tdx, which returns an empty frame
@@ -437,6 +388,7 @@ def test_tencent_sanitized_drops_stray_bars_and_sorts():
 # --- compute + splice ---------------------------------------------------------
 
 
+@_db
 def test_compute_splices_onto_payload_dates(monkeypatch):
     bench = _frame([100.0] * 30)
     stock = _frame([10 + i for i in range(30)])
@@ -451,6 +403,7 @@ def test_compute_splices_onto_payload_dates(monkeypatch):
     assert all(v is not None and v > 0 for v in series)  # rising vs flat, window warm
 
 
+@_db
 def test_deep_fetch_is_anchored_to_the_earliest_visible_date(monkeypatch):
     # Task 3.2: the fetch start reaches one window behind the view's earliest
     # date (not a fixed now-relative lookback), so a 260-window RS is non-null
@@ -475,6 +428,7 @@ def test_deep_fetch_is_anchored_to_the_earliest_visible_date(monkeypatch):
     assert (earliest - start).days >= 260 * 2 - 10
 
 
+@_db
 def test_long_view_gets_rs_across_its_whole_range(monkeypatch):
     # A ten-year monthly view must carry RS on every visible bar: the fetch
     # is anchored to the view's earliest date, not a fixed lookback.
@@ -488,6 +442,7 @@ def test_long_view_gets_rs_across_its_whole_range(monkeypatch):
     assert all(v is not None for v in out["rs_000300"])
 
 
+@_db
 def test_shallow_history_leaves_warmup_nulls_not_wrong_values(monkeypatch):
     bench = _frame([100.0] * 100)
     stock = _frame([10 + i for i in range(100)])
@@ -501,6 +456,7 @@ def test_shallow_history_leaves_warmup_nulls_not_wrong_values(monkeypatch):
     assert out == {}
 
 
+@_db
 def test_daily_join_is_date_canonical_across_backends(monkeypatch):
     # nanhua futures daily bars anchor at the 15:00 close, the equity index
     # chain at midnight; the daily-family join policy is common trading
@@ -530,6 +486,7 @@ def test_daily_join_is_date_canonical_across_backends(monkeypatch):
     assert all(v is not None for v in out["rs_000300"])
 
 
+@_db
 def test_failing_benchmark_is_skipped_others_complete(monkeypatch):
     bench = _frame([100.0] * 30)
     stock = _frame([10 + i for i in range(30)])
@@ -546,6 +503,7 @@ def test_failing_benchmark_is_skipped_others_complete(monkeypatch):
     assert list(out) == ["rs_000300"]
 
 
+@_db
 def test_missing_stock_frame_yields_nothing(monkeypatch):
     bench = _frame([100.0] * 30)
     monkeypatch.setattr(
@@ -590,38 +548,33 @@ def test_attach_gates_interval_domain_and_flag(monkeypatch):
     assert payload.indicators == {}
 
 
-def test_attach_explicit_benchmarks_wire_the_sub_panel(monkeypatch):
+@_db
+@pytest.mark.parametrize(
+    ("code", "market", "benchmarks"),
+    [
+        ("600519", None, ["000300", "000905"]),
+        # A 板块 charted by name under a sector domain attaches like an equity.
+        ("半导体", "cn_industry", ["000300"]),
+    ],
+    ids=["stock", "board"],
+)
+def test_attach_explicit_benchmarks_wire_the_sub_panel(monkeypatch, code, market, benchmarks):
     bench = _frame([100.0] * 30)
-    stock = _frame([10 + i for i in range(30)])
+    subject = _frame([10 + i for i in range(30)])
     monkeypatch.setattr(
-        rs_module, "get_kline", _FakeFetch({"000300": bench, "000905": bench.copy(), "600519": stock})
+        rs_module, "get_kline", _FakeFetch({**{b: bench.copy() for b in benchmarks}, code: subject})
     )
-    dates = [d.strftime("%Y-%m-%d") for d in stock.index[-5:]]
+    dates = [d.strftime("%Y-%m-%d") for d in subject.index[-5:]]
     payload = _payload(dates)
-    attach_rs(payload, "600519", "1d", None, RsConfig(enabled=True, benchmarks=["000300", "000905"], window=3))
-    assert set(payload.indicators) == {"rs_000300", "rs_000905"}
-    assert payload.indicator_map["rs"] == ["rs_000300", "rs_000905"]
+    attach_rs(payload, code, "1d", market, RsConfig(enabled=True, benchmarks=benchmarks, window=3))
+    keys = [f"rs_{b}" for b in benchmarks]
+    assert set(payload.indicators) == set(keys)
+    assert payload.indicator_map["rs"] == keys
     assert payload.rs_benchmark_names["rs_000300"] == "沪深300"
     assert payload.sub_panels[-1] == "rs"
 
 
-def test_board_attach_wires_the_sub_panel(monkeypatch):
-    # A 板块 charted by name under a sector domain attaches like an equity:
-    # same sub-panel wiring, benchmark names, and pane registration.
-    bench = _frame([100.0] * 30)
-    board = _frame([10 + i for i in range(30)])
-    monkeypatch.setattr(
-        rs_module, "get_kline", _FakeFetch({"000300": bench, "半导体": board})
-    )
-    dates = [d.strftime("%Y-%m-%d") for d in board.index[-5:]]
-    payload = _payload(dates)
-    attach_rs(payload, "半导体", "1d", "cn_industry", RsConfig(enabled=True, benchmarks=["000300"], window=3))
-    assert set(payload.indicators) == {"rs_000300"}
-    assert payload.indicator_map["rs"] == ["rs_000300"]
-    assert payload.rs_benchmark_names["rs_000300"] == "沪深300"
-    assert payload.sub_panels[-1] == "rs"
-
-
+@_db
 def test_futures_daily_attach_routes_the_benchmark_through_its_market(monkeypatch):
     # The NH benchmark's bars fetch through the futures index route (the
     # catalogue entry's data market), the contract's through its own charted
@@ -678,6 +631,7 @@ def _nanhua_style_frames(interval: str, n_days: int = 6, per_day: int = 8):
     return contract, bench, contract.index
 
 
+@_db
 def test_futures_intraday_attach_aligns_nanhua_pair_by_minute(monkeypatch):
     # Regime A (commodity vs NH family, both nanhua): contract bucket-end−ε
     # stamps and NH whole-minute stamps join after floor('min') on both
@@ -723,6 +677,7 @@ def test_trading_days_attribute_night_bars_to_the_next_day():
     assert list(days.dt.date) == [date(2026, 9, 4)] * 3
 
 
+@_db
 def test_futures_intraday_calibrated_window_fills_and_serves(monkeypatch):
     # Enough history for the calibrated window: the 10-day norm at 16
     # bars/day needs 160 bars, so 12 days (192 bars) warms up before the
@@ -737,6 +692,7 @@ def test_futures_intraday_calibrated_window_fills_and_serves(monkeypatch):
     assert all(v is not None for v in out["rs_NHCI"])
 
 
+@_db
 def test_futures_intraday_explicit_window_skips_calibration(monkeypatch):
     # An explicit window is honored as bars of the chart's interval, never
     # re-calibrated.
@@ -748,6 +704,7 @@ def test_futures_intraday_explicit_window_skips_calibration(monkeypatch):
     assert all(v is not None for v in out["rs_NHCI"])
 
 
+@_db
 def test_futures_intraday_partial_history_renders_right_edge(monkeypatch):
     # A view longer than the pair's fetchable history: values across the
     # filled span, nulls to its left — the pane stays (missing-data policy,
@@ -763,6 +720,7 @@ def test_futures_intraday_partial_history_renders_right_edge(monkeypatch):
     assert values[-1] is not None  # right edge computed
 
 
+@_db
 def test_stock_index_intraday_aligns_cross_backend_by_bucket_end(monkeypatch):
     # Regime B (IF vs its cn_index parent): contract stamps bucket-end−0.3s,
     # with one session-close bar stamped +0.3s PAST the bucket end (the
@@ -826,60 +784,45 @@ def test_effective_window_resolves_annual_equivalent():
     assert effective_window("15m", 30) == 30  # explicit override wins
 
 
-def test_weekly_attach_fetches_weekly_bars(monkeypatch):
-    class _FreqFetch(_FakeFetch):
-        def __init__(self, frames):
-            super().__init__(frames)
-            self.freqs: dict[str, str] = {}
+class _FreqFetch(_FakeFetch):
+    def __init__(self, frames):
+        super().__init__(frames)
+        self.freqs: dict[str, str] = {}
 
-        def __call__(self, code, freq, market=None, start=None, **_):
-            self.freqs[code] = freq
-            return super().__call__(code, freq, market=market, start=start)
-
-    bench = _frame([100.0] * 80)
-    stock = _frame([10 + i for i in range(80)])
-    fake = _FreqFetch({"000300": bench, "600519": stock})
-    monkeypatch.setattr(rs_module, "get_kline", fake)
-
-    dates = [d.strftime("%Y-%m-%d") for d in stock.index[-20:]]
-    payload = _payload(dates)
-    attach_rs(
-        payload, "600519", "1w", None,
-        RsConfig(enabled=True, benchmarks=["000300"], window=0),
-    )
-    assert fake.freqs["000300"] == "1w" and fake.freqs["600519"] == "1w"
-    assert "rs" in payload.sub_panels
-    # window=0 on weekly resolved to 52: with 80 bars the tail is non-null.
-    assert payload.indicators["rs_000300"][-1] is not None
+    def __call__(self, code, freq, market=None, start=None, **_):
+        self.freqs[code] = freq
+        return super().__call__(code, freq, market=market, start=start)
 
 
-def test_monthly_and_intraday_attach_at_their_own_intervals(monkeypatch):
-    class _FreqFetch(_FakeFetch):
-        def __init__(self, frames):
-            super().__init__(frames)
-            self.freqs: dict[str, str] = {}
-
-        def __call__(self, code, freq, market=None, start=None, **_):
-            self.freqs[code] = freq
-            return super().__call__(code, freq, market=market, start=start)
-
-    bench = _frame([100.0] * 30)
-    stock = _frame([10 + i for i in range(30)])
+@_db
+@pytest.mark.parametrize(
+    ("interval", "bars", "window"),
+    [
+        # window=0 on weekly resolves to 52: with 80 bars the tail is non-null.
+        ("1w", 80, 0),
+        ("1M", 30, 3),
+        # 30m attaches too (the intraday ladder).
+        ("30m", 30, 3),
+    ],
+)
+def test_attach_fetches_at_the_charted_interval(monkeypatch, interval, bars, window):
+    bench = _frame([100.0] * bars)
+    stock = _frame([10 + i for i in range(bars)])
     fake = _FreqFetch({"000300": bench, "600519": stock})
     monkeypatch.setattr(rs_module, "get_kline", fake)
 
     dates = [d.strftime("%Y-%m-%d") for d in stock.index[-5:]]
     payload = _payload(dates)
-    attach_rs(payload, "600519", "1M", None, RsConfig(enabled=True, benchmarks=["000300"], window=3))
+    attach_rs(
+        payload, "600519", interval, None,
+        RsConfig(enabled=True, benchmarks=["000300"], window=window),
+    )
+    assert fake.freqs["000300"] == interval and fake.freqs["600519"] == interval
     assert "rs" in payload.sub_panels
-
-    # 30m attaches too (the intraday ladder), fetching at its own interval.
-    payload2 = _payload(dates)
-    attach_rs(payload2, "600519", "30m", None, RsConfig(enabled=True, benchmarks=["000300"], window=3))
-    assert "rs" in payload2.sub_panels
-    assert fake.freqs["000300"] == "30m" and fake.freqs["600519"] == "30m"
+    assert payload.indicators["rs_000300"][-1] is not None
 
 
+@_db
 def test_intraday_default_ladder_window_fills_across_the_view(monkeypatch):
     # window=0 on 15m resolves to the 336-bar ladder default: with 350 bars
     # of history the SMA is filled before the view starts, so the visible
@@ -896,6 +839,7 @@ def test_intraday_default_ladder_window_fills_across_the_view(monkeypatch):
     assert all(v is not None for v in payload.indicators["rs_000300"])
 
 
+@_db
 def test_intraday_unfillable_ladder_degrades_to_no_pane(monkeypatch):
     # 1m's default window is 1200 bars; a pair history that can never fill it
     # yields an all-null series, which the depth guard drops — no pane, no
@@ -911,6 +855,7 @@ def test_intraday_unfillable_ladder_degrades_to_no_pane(monkeypatch):
     assert payload.indicators == {} and "rs" not in payload.sub_panels
 
 
+@_db
 def test_minute_alignment_drops_minutes_missing_on_either_side(monkeypatch):
     # The inner join is timestamp-exact at minute granularity: payload dates
     # (the stock's own minutes) where the benchmark has no bar carry null RS,
@@ -931,6 +876,7 @@ def test_minute_alignment_drops_minutes_missing_on_either_side(monkeypatch):
 # --- fetch budget & single-flight (rs-latency) -----------------------------------
 
 
+@_db
 def test_budget_exceeded_degrades_within_the_budget(monkeypatch):
     import time as _time
 
@@ -997,6 +943,7 @@ def test_frame_memo_single_flight_dedups_concurrent_misses():
 # --- deep frame: fetch once, slice twice (rs-latency D3) -------------------------
 
 
+@_db
 def test_deep_frame_fetch_once_slice_twice(monkeypatch):
     import app.api.market as market_api
     from app.services.kline.models import IndicatorConfig
