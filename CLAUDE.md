@@ -129,6 +129,42 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
     instrument without a second lookup (and after it is deleted).
     The last bar is used as fetched, complete or not; wait for a closed bar with a
     positive `windowed` `offset` instead.
+  - `ma_cross_candle` — alert on a counter-trend candle after an SMA cross:
+    `pattern` `dead_bullish` (default; a bullish bar while SMA(`fast`) < SMA(`slow`),
+    a rebound in a decline), `golden_bearish` (a bearish bar while fast ≥ slow) or
+    `any`. The bar's position after the cross is the trailing same-state run
+    (1 = the cross bar); it must sit in `hit_range` `[lo, hi]` (default `[2, 20]`,
+    `1 ≤ lo ≤ hi ≤ 1000`, `1 ≤ fast < slow ≤ 1000`). The cross must be **observed**:
+    the bar before the run carries the opposite state, otherwise (a truncated
+    tail, a NaN gap) nothing matches. `repeat=first` (default, 仅窗口首根) alerts
+    only the first counter candle **inside the window of this run's frame** — it
+    is not cross-run de-duplication (an unchanged bar matches every run), and a
+    `flat` (doji) or bad-value bar does not suppress a later one; `every` alerts
+    each. Hits carry `cross_bars` and `cross_days` (bars × trading days per bar:
+    240 min/day, 5/week, 21/month, ≥0.01), shown as `第5根日K (5天)`; `pct_change`
+    (the bar vs the previous close) and `lookback_pct` over `lookback` (default 5)
+    prior closes, symmetric to the pattern (max rise from the lowest close /
+    max fall from the highest), are **display only, never a filter**
+    (`近5根 -2.40%`, signed with two decimals; `-` when unavailable). Each hit
+    records `market`, which is never a column but routes the chart
+    (`marketFor` prefers it); the chart wall and `POST /api/v1/market/kline/payloads`
+    are keyed by the bare `code`, so two hits of one literal code in different
+    markets share a wall tile (known limit; each row's single chart is correct).
+    Target: exactly one of `code`, `codes` (≤100 entries, checked on save; a
+    `group_id`/`scope_type` universe is not capped), or `group_id` and/or
+    `scope_type`; anything else is 422. `PUT` merges top-level and replaces a dict
+    `params` whole: `code` → group/codes sends `code: null` with the new params;
+    group/codes → `code` sends `code` with params free of target keys; codes →
+    group just sends `{"params": {"group_id": 3}}`. Bars are fetched in one batch
+    per market bucket; one bucket's failure or one instrument's bad frame skips
+    only those (logged). Depth `max(slow + max(60, hi + 1), lookback + 1)` (120
+    by default ≤ the pre-warmer's 300, so a clock-fired bounded target reuses the
+    pre-warmed frame with zero extra requests while the scheduler's 65 s
+    `KlineCache` TTL holds); a code missed by the batch refill may be served
+    from any earlier cached frame (no age cap) — accepted trade-off. `last_state`:
+    single code = `{cross, cross_bars, cross_observed, candle, matched}`; a universe
+    (`codes`/group/scope) = `{scanned, matched_count}`. The last bar is used as fetched (a `windowed`
+    run does not guarantee a closed bar).
   - `trend_insight_brief` — trend scores (slope/efficiency/RSRS + their history
     percentiles) and deterministic direction labels from
     `app/services/trend_insight/`, plus a summary. `profile` must read the job's

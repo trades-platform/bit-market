@@ -28,7 +28,6 @@ so a silent run still shows a backend outage.
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -39,6 +38,7 @@ from app.crud.llm_provider import resolve_provider
 from app.models.instrument import InstrumentType
 from app.services import trend_agent
 from app.services.scheduler.context import JobContext, KlineAccessor
+from app.services.scheduler.jobs._params import check_email_params as _email_params
 from app.services.scheduler.jobs.choices import SCOPE_TYPE_OPTIONS
 from app.services.scheduler.registry import HitField, ParamField, ParamOption, job_registry
 from app.services.scheduler.universe import resolve_universe
@@ -100,7 +100,6 @@ _NOTIFY_OPTIONS = (
 )
 _SUMMARIZERS = tuple(o.value for o in _SUMMARIZER_OPTIONS)
 _TYPES = tuple(t.value for t in InstrumentType)
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _NOTIFIES = tuple(o.value for o in _NOTIFY_OPTIONS)
 
 
@@ -190,19 +189,6 @@ def _target_codes(value: Any) -> list[dict[str, str]] | None:
             raise ValueError(f"`codes[{i}].code` must be a non-empty string (got {code!r})")
         out.append({"type": type_value, "code": code.strip()})
     return out
-
-
-def _email_params(email_config: Any, email_to: Any) -> None:
-    """The email channel's own ``params`` keys (``channels/email.py``), checked rather than ignored."""
-    if email_config not in (None, "") and not isinstance(email_config, str):
-        raise ValueError(f"`email_config` must be an SMTP config name (got {email_config!r})")
-    if email_to is None or email_to == []:  # unset; "" is an (invalid) address, not "unset"
-        return
-    recipients = [email_to] if isinstance(email_to, str) else email_to
-    if not isinstance(recipients, list) or not all(
-        isinstance(r, str) and _EMAIL.fullmatch(r) for r in recipients
-    ):
-        raise ValueError(f"`email_to` must be a list of email addresses (got {email_to!r})")
 
 
 def validate(

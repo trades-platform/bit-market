@@ -462,14 +462,32 @@ function onGroupTypeChange(form: JobForm, typeRef: "create" | "edit", raw: strin
   delete form.params.group_id
 }
 
-// Code and group are mutually exclusive targets: choosing one clears the other.
+// A code, a `codes` list and a group/scope are mutually exclusive targets:
+// choosing one clears the others (a group and a scope still combine).
 function setGroup(form: JobForm, id: number | ""): void {
   if (id === "") {
     delete form.params.group_id
   } else {
     form.params.group_id = id
     form.code = ""
+    delete form.params.codes
   }
+}
+// Only a user's pick of a non-empty scope clears the conflicting targets; a
+// watcher would also fire when startEdit loads a job that holds both.
+function onParamsChange(form: JobForm, next: Record<string, unknown>): void {
+  const prevScope = form.params.scope_type
+  const nextScope = next.scope_type
+  if (nextScope !== prevScope && typeof nextScope === "string" && nextScope.trim() !== "") {
+    if (form === createForm ? createSupportsGroup.value : editSupportsGroup.value) {
+      form.code = ""
+    }
+    const cleaned = { ...next }
+    delete cleaned.codes
+    form.params = cleaned
+    return
+  }
+  form.params = next
 }
 function onCodeInput(form: JobForm, supportsGroup: boolean): void {
   // Entering a code clears any universe target so the two never conflict.
@@ -863,7 +881,11 @@ onMounted(() => {
         <div class="block text-sm md:col-span-2">
           <span class="text-gray-700">任务参数</span>
           <div class="mt-1">
-            <JobParamsEditor v-model="createForm.params" :fields="createVisibleParamFields" />
+            <JobParamsEditor
+              :model-value="createForm.params"
+              :fields="createVisibleParamFields"
+              @update:model-value="onParamsChange(createForm, $event)"
+            />
           </div>
         </div>
       </div>
@@ -1166,7 +1188,11 @@ onMounted(() => {
               <div class="block text-sm">
                 <span class="text-gray-700">任务参数</span>
                 <div class="mt-1">
-                  <JobParamsEditor v-model="editForm.params" :fields="editVisibleParamFields" />
+                  <JobParamsEditor
+                    :model-value="editForm.params"
+                    :fields="editVisibleParamFields"
+                    @update:model-value="onParamsChange(editForm, $event)"
+                  />
                 </div>
               </div>
             </div>

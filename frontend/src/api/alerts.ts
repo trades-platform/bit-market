@@ -13,6 +13,8 @@ export interface InstrumentTarget {
   type?: InstrumentType | ""
   name?: string
   frequency?: string
+  /** The data domain the job read the bars from; null/absent = default routing. */
+  market?: string | null
   [key: string]: unknown
 }
 
