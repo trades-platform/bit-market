@@ -8,8 +8,8 @@ working directory, and their summary passes the same check as a single LLM reply
 (:func:`~app.services.trend_insight.summarize.validate_llm_output`: stance equals the rule
 direction, numbers only from the brief). Any failure is the rules summary with a recorded reason.
 
-``polyagent`` is not a project dependency (run with ``uv run --with-editable ../polyagent ...``): it
-is imported lazily, here only, and a missing install is a :class:`ConfigurationError` when an agent is built.
+``polyagent`` is the optional ``agent`` extra (``uv sync --extra agent``): it is imported lazily, here
+only, and a missing install is a :class:`ConfigurationError` when an agent is built.
 
 Host premises (``read_only`` is the agents' tool policy, not OS isolation):
 
@@ -449,9 +449,8 @@ def polyagent_module() -> Any:
         import polyagent
     except ImportError:
         raise ConfigurationError(
-            "the agent summarizer needs polyagent, which is not a project dependency: run the process with "
-            "`uv run --with-editable ../polyagent ...` (e.g. `python -m app.scheduler` / uvicorn), or "
-            "`uv pip install -e ../polyagent` (a later `uv sync` removes it again)"
+            "the agent summarizer needs polyagent, the optional `agent` extra: install it with "
+            "`uv sync --extra agent` (or run with `uv run --extra agent ...`)"
         ) from None
     return polyagent
 

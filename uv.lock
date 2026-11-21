@@ -167,6 +167,11 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"], marker = "sys_platform == 'linux'" },
 ]
 
+[package.optional-dependencies]
+agent = [
+    { name = "polyagent" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "httpx", marker = "sys_platform == 'linux'" },
@@ -190,6 +195,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1.3.5" },
     { name = "langgraph", specifier = ">=1.2.9" },
     { name = "mplfinance", specifier = ">=0.12.10b0" },
+    { name = "polyagent", marker = "extra == 'agent'", git = "ssh://git@github.com/OkabeRintarou/polyagent.git?rev=339b8e3a1325994b5776677a1b77856bd89b16b1" },
     { name = "pydantic-settings", specifier = ">=2.7.0" },
     { name = "pyjwt", specifier = ">=2.13.0" },
     { name = "python-multipart", specifier = ">=0.0.29" },
@@ -198,6 +204,7 @@ requires-dist = [
     { name = "textual", specifier = ">=0.80" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34.0" },
 ]
+provides-extras = ["agent"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1154,6 +1161,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/f9/e2/3e91f31a7d2b083fe
 wheels = [
     { url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl", hash = "sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746", size = 20538, upload-time = "2025-05-15T12:30:06.134Z" },
 ]
+
+[[package]]
+name = "polyagent"
+version = "0.1.0"
+source = { git = "ssh://git@github.com/OkabeRintarou/polyagent.git?rev=339b8e3a1325994b5776677a1b77856bd89b16b1#339b8e3a1325994b5776677a1b77856bd89b16b1" }
+
 
 [[package]]
 name = "protobuf"

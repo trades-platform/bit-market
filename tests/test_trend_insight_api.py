@@ -669,13 +669,13 @@ def test_unusable_agent_requests_are_422(backends, agent_on, query, enabled):
 
 def test_agent_without_polyagent_is_503(backends, agent_on, monkeypatch):
     def missing():
-        raise agent_core.ConfigurationError("run with `uv run --with-editable ../polyagent ...`")
+        raise agent_core.ConfigurationError("install it with `uv sync --extra agent`")
 
     monkeypatch.setattr(api, "polyagent_module", missing)
     resp = _get("510300?summarizer=agent&agent_id=deep")
     detail = resp.json()["detail"]
     assert resp.status_code == 503 and detail.startswith("agent unavailable (agent): polyagent_missing; ref=")
-    assert "with-editable" not in detail
+    assert "--extra" not in detail
 
 
 def test_an_unstartable_agent_is_503(backends, agent_on, monkeypatch):

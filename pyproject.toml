@@ -25,7 +25,13 @@ dependencies = [
     "langchain-anthropic>=1.4.8",
 ]
 
+[project.optional-dependencies]
+agent = [
+    "polyagent",
+]
+
 [tool.uv.sources]
+polyagent = { git = "ssh://git@github.com/OkabeRintarou/polyagent.git", rev = "339b8e3a1325994b5776677a1b77856bd89b16b1" }
 core-data = { git = "ssh://git@github.com/trades-platform/core-data.git", branch = "main" }
 core-ti = { git = "ssh://git@github.com/trades-platform/core-ti.git", branch = "main" }
 

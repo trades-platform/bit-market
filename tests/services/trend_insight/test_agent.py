@@ -308,9 +308,9 @@ def test_template_is_a_valid_closed_schema():
 
 def test_missing_polyagent_is_a_configuration_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "polyagent", None)
-    with pytest.raises(ConfigurationError, match="--with-editable ../polyagent"):
+    with pytest.raises(ConfigurationError, match="uv sync --extra agent"):
         P.polyagent_module()
-    with pytest.raises(ConfigurationError, match="--with-editable ../polyagent"):
+    with pytest.raises(ConfigurationError, match="uv sync --extra agent"):
         AgentSummarizer.from_preset(object(), PRESET, LIMITS, {})
 
 

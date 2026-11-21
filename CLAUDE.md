@@ -270,12 +270,15 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   `trend_agent.unavailable` warning (phase/preset/reason/ref, sanitised).
   Out of the box (nothing configured, polyagent absent) every summary is rules.
   An agent costs tens of seconds to minutes and agent sessions per summary.
-- **Not a project dependency.** `polyagent` is not in `pyproject.toml`/`uv.lock`
-  (a path source would break `uv sync` on machines without `../polyagent`). Where
-  `../polyagent` exists, run with it layered on:
-  `uv run --with-editable ../polyagent python -m app.scheduler` (uvicorn likewise),
-  or `uv pip install -e ../polyagent` (a later `uv sync` removes it again). Only
-  `agent.py` imports it, inside functions.
+- **Optional dependency `agent`.** `polyagent` (github `OkabeRintarou/polyagent`,
+  pinned by commit in `pyproject.toml`/`uv.lock`, like `core-data`/`core-ti` it is
+  fetched over ssh) is the project's only optional extra. A deploy machine that
+  runs agents installs it with `uv sync --extra agent` (or `uv run --extra agent
+  ...`); a plain `uv sync` does not, and then every summary is rules. The dev
+  checkout does not need it: the tests use fake agents, so `uv sync` is enough and
+  nothing starts herdr or an agent CLI. To move to a newer polyagent, change the
+  `rev` in `[tool.uv.sources]` and re-lock. Only `agent.py` imports it, inside
+  functions.
 - **Security premise (host) — read before enabling; agent is the default path.**
   `read_only` is the agents' own tool policy, **not OS isolation**. Run the
   web/scheduler process as a dedicated low-privilege UID with its own HOME, never
