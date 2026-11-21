@@ -136,6 +136,8 @@ const ENUM_LABELS: Record<string, Record<string, string>> = {
   trend_strength: TREND_STRENGTH_LABELS,
   trend_divergence: TREND_DIVERGENCE_LABELS,
   summary_source: SUMMARY_SOURCE_LABELS,
+  // ma_cross_candle's matched pattern; mirrors render._ENUM_LABELS["pattern"].
+  pattern: { dead_bullish: "死叉后阳线", golden_bearish: "金叉后阴线", any: "叉后反向K线" },
 }
 
 // Reuses the chart's interval table so a timeframe reads the same everywhere
@@ -149,12 +151,43 @@ function freqLabel(freq: string | undefined): string {
   return FREQ_LABELS[freq] ?? freq
 }
 
+/**
+ * `abs` (finite, >= 0) to two decimals exactly as Python's `f"{round(v, 2):.2f}"`:
+ * fixed-point at any magnitude (`toFixed` turns to exponent form from 1e21) and
+ * half-even on exact binary ties (`toFixed` rounds those away from zero).
+ */
+function fixed2(abs: number): string {
+  if (abs >= 1e21) return `${BigInt(abs).toString()}.00`
+  const whole = Math.trunc(abs)
+  const eighths = (abs - whole) * 8
+  if (Number.isInteger(eighths) && eighths % 2 === 1) {
+    const cents = Math.trunc((abs - whole) * 100)
+    const even = cents % 2 === 0 ? cents : cents + 1
+    return `${BigInt(whole).toString()}.${String(even).padStart(2, "0")}`
+  }
+  return abs.toFixed(2)
+}
+
 function formatValue(key: string, value: unknown): string {
   if (value === null || value === undefined) return "-"
   if (key === "band") return BAND_LABELS[String(value)] ?? String(value)
   if (key === "side") return SIDE_LABELS[String(value)] ?? String(value)
   if (key in ENUM_LABELS) return ENUM_LABELS[key][String(value)] ?? String(value)
   if (typeof value === "number") {
+    // Approximate trading days: at most two decimals, no trailing zeros, never "-0".
+    if (key === "cross_days") {
+      if (!Number.isFinite(value)) return "-"
+      const days = value.toFixed(2).replace(/\.?0+$/, "")
+      return days === "-0" ? "0" : days
+    }
+    // Signed percent, ahead of the integer branch: JSON turns 6.0 into 6, which
+    // must still read +6.00%, as in the email.
+    if (key === "pct_change" || key === "lookback_pct") {
+      if (!Number.isFinite(value)) return "-"
+      const digits = fixed2(Math.abs(value))
+      if (digits === "0.00") return "0.00%"
+      return value > 0 ? `+${digits}%` : `-${digits}%`
+    }
     if (Number.isInteger(value)) return String(value)
     return value.toFixed(Math.abs(value) < 10 ? 4 : 2)
   }
@@ -191,6 +224,8 @@ const HANDLED_KEYS = new Set([
   "code",
   "type",
   "name",
+  // Chart routing (see marketFor), not a value to show.
+  "market",
   "frequency",
   "job_name",
   "job_display_name",
@@ -320,12 +355,15 @@ function toggleExpanded(a: Alert): void {
 }
 
 /**
- * Futures must be pinned to their nanhua domain (the bare `futures` type is not
- * a valid market and the chart endpoint rejects it). Everything else -- including
- * a legacy target that records no type at all -- uses default routing, which an
- * empty string leaves to the endpoint.
+ * The data domain a job recorded on the hit (`market`, e.g. a board's domain,
+ * which cannot be derived from the code) wins. Otherwise futures must be pinned
+ * to their nanhua domain (the bare `futures` type is not a valid market and the
+ * chart endpoint rejects it), and everything else -- including a legacy target
+ * that records no type at all -- uses default routing, which an empty string
+ * leaves to the endpoint.
  */
 function marketFor(t: AlertTarget): string {
+  if (typeof t.market === "string" && t.market !== "") return t.market
   return t.type === "futures" ? futuresMarket(t.code) : ""
 }
 

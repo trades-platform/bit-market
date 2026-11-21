@@ -6,6 +6,7 @@ separately on a host with outbound mail.
 """
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -365,3 +366,136 @@ def test_a_legacy_panel_summary_source_keeps_the_agent_label():
     from app.services.scheduler.channels.render import _format
 
     assert _format("summary_source", "panel") == _format("summary_source", "agent") == "agent 讨论"
+
+
+# --- ma_cross_candle -------------------------------------------------------------
+
+CANDLE_FIELDS = job_registry.get("ma_cross_candle").hit_fields
+ALERT_VIEW = Path(__file__).resolve().parent.parent / "frontend" / "src" / "views" / "AdminAlertView.vue"
+
+
+def _candle_hit(code: str = "512980", **over) -> dict:
+    hit = {
+        "code": code,
+        "type": "etf",
+        "name": "科技ETF",
+        "market": "cn_etf",
+        "frequency": "1d",
+        "fast": 20,
+        "slow": 60,
+        "lookback": 5,
+        "pattern": "dead_bullish",
+        "cross_bars": 5,
+        "cross_days": 5.0,
+        "pct_change": 1.85,
+        "lookback_pct": -2.4,
+        "open": 0.861,
+        "close": 0.867,
+        "ma_fast": 0.8712,
+        "ma_slow": 0.8893,
+    }
+    hit.update(over)
+    return hit
+
+
+def _candle_group(*hits: dict, scanned: int = 10) -> dict:
+    return {
+        "job_name": "ma_cross_candle",
+        "job_display_name": "自选 日K MA20/60死叉后阳线",
+        "matched": list(hits),
+        "scanned": scanned,
+        "matched_count": len(hits),
+    }
+
+
+def test_candle_subject_follows_the_existing_rules():
+    subject, _, _ = render_alert(_candle_group(_candle_hit("A"), _candle_hit("B")), CANDLE_FIELDS)
+    assert subject == "自选 日K MA20/60死叉后阳线 · 命中 2/10"
+    flat = {"job_name": "ma_cross_candle", "job_display_name": "MA20/60叉后反向K线", **_candle_hit()}
+    subject, _, _ = render_alert(flat, CANDLE_FIELDS)
+    assert subject == "MA20/60叉后反向K线 · 512980 科技ETF"
+
+
+@pytest.mark.parametrize(
+    ("frequency", "bars", "days", "expected"),
+    [
+        ("1d", 5, 5.0, "第5根日K (5天)"),
+        ("5m", 3, 0.06, "第3根5分 (0.06天)"),
+        ("1w", 3, 15.0, "第3根周K (15天)"),
+        ("1M", 2, 42.0, "第2根月K (42天)"),
+        ("1m", 1, 0.01, "第1根1分 (0.01天)"),
+    ],
+)
+def test_candle_position_reads_in_both_bodies(frequency, bars, days, expected):
+    payload = _candle_group(_candle_hit(frequency=frequency, cross_bars=bars, cross_days=days))
+    _, plain, html_body = render_alert(payload, CANDLE_FIELDS)
+    for body in (plain, html_body):
+        assert "死叉后阳线" in body
+        assert expected in body
+
+
+def test_candle_percentages_read_signed_in_both_bodies():
+    _, plain, html_body = render_alert(_candle_group(_candle_hit()), CANDLE_FIELDS)
+    for body in (plain, html_body):
+        assert "+1.85%" in body
+        assert "近5根 -2.40%" in body
+    _, plain, html_body = render_alert(_candle_group(_candle_hit(lookback_pct=None)), CANDLE_FIELDS)
+    for body in (plain, html_body):
+        assert "近5根 -" in body and "近5根 -2" not in body
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [(1.85, "+1.85%"), (-2.4, "-2.40%"), (6.0, "+6.00%"), (0.0, "0.00%"), (-0.0, "0.00%"),
+     (-0.001, "0.00%"), (None, "-"), (float("inf"), "-")],
+)
+def test_percent_format(value, text):
+    from app.services.scheduler.channels.render import _format
+
+    assert _format("pct_change", value) == text
+    assert _format("lookback_pct", value) == text
+
+
+@pytest.mark.parametrize(("value", "text"), [(15.0, "15"), (0.06, "0.06"), (1.5, "1.5"), (3.0, "3"), (-0.0, "0")])
+def test_cross_days_format(value, text):
+    from app.services.scheduler.channels.render import _format
+
+    assert _format("cross_days", value) == text
+
+
+def test_market_is_never_a_column():
+    for fields in (CANDLE_FIELDS, ()):
+        _, plain, html_body = render_alert(_candle_group(_candle_hit()), fields)
+        assert "cn_etf" not in plain and "cn_etf" not in html_body
+        assert ">market</th>" not in html_body
+
+
+def _view_source() -> str:
+    return ALERT_VIEW.read_text(encoding="utf-8")
+
+
+def test_the_web_feed_maps_the_same_pattern_labels():
+    from app.services.scheduler.channels.render import _ENUM_LABELS
+
+    source = _view_source()
+    match = re.search(r"pattern:\s*\{([^}]*)\}", source)
+    assert match, "AdminAlertView.vue has no ENUM_LABELS.pattern"
+    web = dict(re.findall(r'(\w+):\s*"([^"]*)"', match.group(1)))
+    assert web == _ENUM_LABELS["pattern"]
+
+
+def test_the_web_feed_formats_cross_days_and_percentages_first():
+    source = _view_source()
+    body = source[source.index("function formatValue") :]
+    body = body[: body.index("\n}\n")]
+    assert 'key === "cross_days"' in body
+    pct = body.index('key === "pct_change" || key === "lookback_pct"')
+    assert pct < body.index("Number.isInteger(value)")
+    assert "Number.isFinite" in body[pct:]
+
+
+def test_the_web_feed_treats_market_as_handled():
+    source = _view_source()
+    block = source[source.index("const HANDLED_KEYS") :]
+    block = block[: block.index("])")]
+    assert '"market"' in block

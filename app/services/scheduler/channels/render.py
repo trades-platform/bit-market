@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from typing import Any
 
@@ -54,12 +55,17 @@ _ENUM_LABELS: dict[str, dict[str, str]] = {
     "trend_strength": {"strong": "偏强", "normal": "中性", "weak": "偏弱", "unknown": "未知"},
     "trend_divergence": {"bearish": "顶背离", "bullish": "底背离", "none": "无", "unknown": "未知"},
     "summary_source": {"llm": "LLM", "rules": "规则", "rules_fallback": "规则(回退)", "agent": "agent 讨论", "panel": "agent 讨论"},
+    "pattern": {"dead_bullish": "死叉后阳线", "golden_bearish": "金叉后阴线", "any": "叉后反向K线"},
 }
+#: Percent-change keys: always signed with two decimals (``+1.85%``), never the
+#: generic float precision.
+_PCT_KEYS = frozenset({"pct_change", "lookback_pct"})
 
 #: Payload keys shown by the row's own columns (code/name) or by the header, so
-#: the generic fallback never repeats them.
+#: the generic fallback never repeats them. ``market`` is routing data for the
+#: web feed's chart link, not a value a reader needs.
 _HANDLED_KEYS = frozenset(
-    {"code", "type", "name", "frequency", "job_name", "job_display_name"}
+    {"code", "type", "name", "market", "frequency", "job_name", "job_display_name"}
 )
 
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
@@ -86,6 +92,19 @@ def _format(key: str, value: Any) -> str:
         return _ENUM_LABELS[key].get(str(value), str(value))
     if isinstance(value, bool):
         return str(value)
+    if key == "cross_days" and isinstance(value, int | float):
+        # Approximate trading days: at most two decimals, no trailing zeros.
+        if not math.isfinite(value):
+            return "-"
+        text = f"{round(float(value), 2):.2f}".rstrip("0").rstrip(".")
+        return "0" if text in ("-0", "") else text
+    if key in _PCT_KEYS and isinstance(value, int | float):
+        if not math.isfinite(value):
+            return "-"
+        pct = round(float(value), 2)
+        if pct == 0:
+            return "0.00%"
+        return f"+{pct:.2f}%" if pct > 0 else f"{pct:.2f}%"
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
