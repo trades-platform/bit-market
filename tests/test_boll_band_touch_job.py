@@ -21,6 +21,7 @@ from app.services.scheduler.jobs.boll_band_touch import (
     _bands,
     _evaluate_bar,
     boll_band_touch,
+    validate,
 )
 
 _PERIOD = 20
@@ -141,39 +142,22 @@ async def _seed_group(db, members: list[str]) -> int:
 # --- band selection --------------------------------------------------------
 
 
-async def test_upper_band_selected_matches_price_at_upper():
-    result = await _run({"600000": _at_percent_b(1.0)}, code="600000", band="upper")
+@pytest.mark.parametrize(
+    ("band", "percent_b", "reported"),
+    [
+        ("upper", 1.0, "upper"),
+        ("upper", 0.0, None),
+        ("lower", 0.0, "lower"),
+        ("lower", 1.0, None),
+        ("any", 1.0, "upper"),
+        ("any", 0.0, "lower"),
+        ("any", 0.5, None),
+    ],
+)
+async def test_band_selection(band, percent_b, reported):
+    result = await _run({"600000": _at_percent_b(percent_b)}, code="600000", band=band)
     payload = result["payload"]
-    assert payload is not None
-    assert payload["band"] == "upper"
-    assert payload["code"] == "600000"
-
-
-async def test_upper_band_selected_ignores_a_price_at_the_lower_band():
-    result = await _run({"600000": _at_percent_b(0.0)}, code="600000", band="upper")
-    assert result["payload"] is None
-
-
-async def test_lower_band_selected_matches_price_at_lower():
-    result = await _run({"600000": _at_percent_b(0.0)}, code="600000", band="lower")
-    assert result["payload"]["band"] == "lower"
-
-
-async def test_lower_band_selected_ignores_a_price_at_the_upper_band():
-    result = await _run({"600000": _at_percent_b(1.0)}, code="600000", band="lower")
-    assert result["payload"] is None
-
-
-async def test_any_band_matches_either_edge_and_names_the_one_hit():
-    upper = await _run({"600000": _at_percent_b(1.0)}, code="600000", band="any")
-    lower = await _run({"600000": _at_percent_b(0.0)}, code="600000", band="any")
-    assert upper["payload"]["band"] == "upper"
-    assert lower["payload"]["band"] == "lower"
-
-
-async def test_any_band_ignores_a_price_between_the_bands():
-    result = await _run({"600000": _at_percent_b(0.5)}, code="600000", band="any")
-    assert result["payload"] is None
+    assert (payload["band"] if payload else None) == reported
 
 
 async def test_any_band_reports_the_nearer_edge_when_both_match():
@@ -181,7 +165,9 @@ async def test_any_band_reports_the_nearer_edge_when_both_match():
     # series make %B exact instead of leaving it to float noise in a built frame.
     upper, lower = pd.Series([11.0]), pd.Series([9.0])
 
-    # tolerance 0.5 makes both half-conditions true at the mid (%B == 0.5).
+    # tolerance 0.5 is the inclusive ceiling, and makes both half-conditions
+    # true at the mid (%B == 0.5).
+    assert validate(code="600000", frequency="1d", tolerance=0.5)["scan_kwargs"]["tolerance"] == 0.5
     mid_bar = pd.DataFrame({"close": [10.0], "high": [10.0], "low": [10.0]})
     touch = _evaluate_bar(mid_bar, -1, upper, lower, "any", "close", 0.5)
     assert touch is not None
@@ -194,22 +180,6 @@ async def test_any_band_reports_the_nearer_edge_when_both_match():
     spanning = _evaluate_bar(wide_bar, -1, upper, lower, "any", "extreme", 0.05)
     assert spanning[0] == "upper"
     assert spanning[1] == 11.5  # the high, not the low
-
-
-async def test_any_band_at_the_maximum_tolerance_reports_a_single_edge():
-    result = await _run(
-        {"600000": _at_percent_b(0.5)},
-        code="600000",
-        band="any",
-        tolerance=0.5,
-        repeat="every",
-    )
-    assert result["payload"]["band"] in {"upper", "lower"}
-
-
-async def test_unknown_band_value_is_rejected():
-    with pytest.raises(ValueError, match="band"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", band="middle")
 
 
 # --- tolerance -------------------------------------------------------------
@@ -236,13 +206,6 @@ async def test_tolerance_applies_symmetrically_to_both_bands():
     )
     assert upper["payload"]["band"] == "upper"
     assert lower["payload"]["band"] == "lower"
-
-
-async def test_tolerance_out_of_range_is_rejected():
-    with pytest.raises(ValueError, match="tolerance"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", tolerance=-0.1)
-    with pytest.raises(ValueError, match="tolerance"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", tolerance=0.6)
 
 
 # --- price_ref -------------------------------------------------------------
@@ -284,11 +247,12 @@ async def test_any_band_with_extreme_compares_high_to_upper_and_low_to_lower():
 # --- repeat ----------------------------------------------------------------
 
 
-async def test_default_repeat_alerts_on_a_held_band():
+async def test_default_and_every_repeat_alert_on_a_held_band():
     """The default is `every`: a band held from the previous bar still alerts."""
     frame = _at_percent_b_pair(1.0, 1.0)
-    result = await _run({"600000": frame}, code="600000", band="upper")
-    assert result["payload"] is not None
+    for extra in ({}, {"repeat": "every"}):
+        result = await _run({"600000": frame}, code="600000", band="upper", **extra)
+        assert result["payload"] is not None
 
 
 async def test_new_touch_alerts_on_the_first_bar_to_reach_the_band():
@@ -301,12 +265,6 @@ async def test_new_touch_stays_quiet_while_the_band_is_held():
     frame = _at_percent_b_pair(1.0, 1.0)  # both bars on the upper band
     result = await _run({"600000": frame}, code="600000", band="upper", repeat="new_touch")
     assert result["payload"] is None
-
-
-async def test_every_mode_alerts_even_when_the_band_was_already_held():
-    frame = _at_percent_b_pair(1.0, 1.0)
-    result = await _run({"600000": frame}, code="600000", band="upper", repeat="every")
-    assert result["payload"] is not None
 
 
 async def test_flip_from_lower_to_upper_counts_as_a_new_touch():
@@ -356,14 +314,6 @@ async def test_one_unusable_member_does_not_abort_the_group_scan():
 # --- targeting -------------------------------------------------------------
 
 
-async def test_single_code_emits_a_flat_payload():
-    result = await _run({"600000": _at_percent_b(1.0)}, code="600000", band="upper")
-    payload = result["payload"]
-    assert "matched" not in payload  # flat, not the aggregated shape
-    assert payload["code"] == "600000"
-    assert result["state"] == {"matched": True}
-
-
 async def test_group_aggregates_matches_with_counts():
     from app.core.database import async_session
 
@@ -383,6 +333,8 @@ async def test_group_aggregates_matches_with_counts():
     assert payload["matched_count"] == 2
     assert {h["code"] for h in payload["matched"]} == {"600000", "600519"}
     assert result["state"]["matched_count"] == 2
+    # _seed_group names each instrument after its own code.
+    assert all(h["type"] == InstrumentType.CN_STOCK.value and h["name"] == h["code"] for h in payload["matched"])
 
 
 async def test_group_with_no_match_emits_no_payload():
@@ -400,16 +352,6 @@ async def test_group_with_no_match_emits_no_payload():
 
     assert result["payload"] is None
     assert result["state"]["matched_count"] == 0
-
-
-async def test_both_a_code_and_a_group_is_rejected():
-    with pytest.raises(ValueError, match="not both"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", group_id=1)
-
-
-async def test_no_target_at_all_is_rejected():
-    with pytest.raises(ValueError, match="requires a `code`"):
-        await _run({"600000": _at_percent_b(1.0)})
 
 
 # --- payload / params ------------------------------------------------------
@@ -432,27 +374,11 @@ async def test_payload_carries_the_full_band_context():
         "mid",
         "lower",
     }
+    assert "matched" not in payload  # flat, not the aggregated shape
+    assert payload["code"] == "600000" and payload["band"] == "upper"
     assert payload["frequency"] == "1d"
     assert payload["lower"] < payload["mid"] < payload["upper"]
-
-
-async def test_group_hits_carry_the_instrument_type():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        gid = await _seed_group(db, ["600000"])
-        result = await boll_band_touch(
-            _ctx(db, {"600000": _at_percent_b(1.0)}),
-            None,
-            frequency="1d",
-            band="upper",
-            group_id=gid,
-        )
-
-    hit = result["payload"]["matched"][0]
-    assert hit["type"] == InstrumentType.CN_STOCK.value
-    # _seed_group names each instrument after its own code.
-    assert hit["name"] == "600000"
+    assert result["state"] == {"matched": True}
 
 
 async def test_single_code_hit_carries_the_catalogued_type():
@@ -480,11 +406,6 @@ async def test_uncatalogued_code_still_produces_a_hit():
     assert result["payload"]["name"] == ""
 
 
-async def test_any_band_never_reports_any_as_the_matched_band():
-    result = await _run({"600000": _at_percent_b(0.0)}, code="600000", band="any")
-    assert result["payload"]["band"] in {"upper", "lower"}
-
-
 async def test_custom_band_parameters_are_honoured():
     result = await _run(
         {"600000": _at_percent_b(1.0)}, code="600000", band="upper", period=20, std=2.5
@@ -497,21 +418,23 @@ async def test_custom_band_parameters_are_honoured():
     )["payload"] is not None
 
 
-async def test_invalid_period_is_rejected():
-    with pytest.raises(ValueError, match="period"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", period=1)
-
-
-async def test_invalid_std_is_rejected():
-    with pytest.raises(ValueError, match="std"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", std=0)
-
-
-async def test_unknown_price_ref_and_repeat_are_rejected():
-    with pytest.raises(ValueError, match="price_ref"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", price_ref="open")
-    with pytest.raises(ValueError, match="repeat"):
-        await _run({"600000": _at_percent_b(1.0)}, code="600000", repeat="always")
+@pytest.mark.parametrize(
+    ("params", "match"),
+    [
+        ({"code": "600000", "band": "middle"}, "band"),
+        ({"code": "600000", "tolerance": -0.1}, "tolerance"),
+        ({"code": "600000", "tolerance": 0.6}, "tolerance"),
+        ({"code": "600000", "period": 1}, "period"),
+        ({"code": "600000", "std": 0}, "std"),
+        ({"code": "600000", "price_ref": "open"}, "price_ref"),
+        ({"code": "600000", "repeat": "always"}, "repeat"),
+        ({"code": "600000", "group_id": 1}, "not both"),
+        ({}, "requires a `code`"),
+    ],
+)
+async def test_bad_params_are_rejected(params, match):
+    with pytest.raises(ValueError, match=match):
+        await _run({"600000": _at_percent_b(1.0)}, **params)
 
 
 # --- cross-check against the screener --------------------------------------

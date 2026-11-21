@@ -134,69 +134,34 @@ def test_put_default_persists_and_moves_the_flag():
     assert resolve_benchmarks("600519", []) == ["000852"]
 
 
-def test_put_default_accepts_etf():
+@pytest.mark.parametrize(
+    ("type_", "code", "market", "bench", "name"),
+    [
+        ("etf", "510300", "cn_etf", "000300", "沪深300"),
+        ("sector", "半导体", "cn_industry", "000688", "科创50"),
+        # A futures variety saves a family index (南华金属 for 螺纹钢).
+        ("futures", "rb2610", "cn_future_main", "NHMI", "南华金属指数"),
+        ("hk_stock", "00700", "hk_stock", "hkHSTECH", "恒生科技指数"),
+        ("us_stock", "AAPL", "us_stock", "usINX", "标普500"),
+    ],
+)
+def test_put_default_accepts_every_domain_type(type_, code, market, bench, name):
+    # The saved default reads back flagged under its own type and is what
+    # the chart's default resolution (keyed by the chart market) serves.
+    from app.services.kline.relative_strength import resolve_benchmarks
+
+    headers = auth_headers()
     resp = client.put(
-        "/api/v1/relative-strength/etf/510300/default",
-        json={"benchmark": "000300"},
-        headers=auth_headers(),
+        f"/api/v1/relative-strength/{type_}/{code}/default",
+        json={"benchmark": bench},
+        headers=headers,
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["is_default"] is True
-
-
-def test_put_default_accepts_sector():
-    resp = client.put(
-        "/api/v1/relative-strength/sector/半导体/default",
-        json={"benchmark": "000688"},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["is_default"] is True
-    # The board's mapping reads back with the saved default flagged.
-    got = client.get(
-        "/api/v1/relative-strength/sector/半导体",
-        headers=auth_headers(),
-    )
+    assert resp.json() == {"code": bench, "name": name, "is_default": True}
+    got = client.get(f"/api/v1/relative-strength/{type_}/{code}", headers=headers)
     assert got.status_code == 200, got.text
-    default = [m for m in got.json() if m["is_default"]]
-    assert [m["code"] for m in default] == ["000688"]
-
-
-def test_put_default_accepts_futures():
-    # A futures variety saves a family index as its default (e.g. 南华金属
-    # for 螺纹钢) and the saved default persists through default resolution.
-    resp = client.put(
-        "/api/v1/relative-strength/futures/rb2610/default",
-        json={"benchmark": "NHMI"},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {
-        "code": "NHMI", "name": "南华金属指数", "is_default": True,
-    }
-    from app.services.kline.relative_strength import resolve_benchmarks
-
-    assert resolve_benchmarks("rb2610", [], market="cn_future_main") == ["NHMI"]
-
-
-def test_put_default_accepts_hk_and_us_stock():
-    resp = client.put(
-        "/api/v1/relative-strength/hk_stock/00700/default",
-        json={"benchmark": "hkHSTECH"},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json() == {"code": "hkHSTECH", "name": "恒生科技指数", "is_default": True}
-    resp = client.put(
-        "/api/v1/relative-strength/us_stock/AAPL/default",
-        json={"benchmark": "usINX"},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    from app.services.kline.relative_strength import resolve_benchmarks
-
-    assert resolve_benchmarks("00700", [], market="hk_stock") == ["hkHSTECH"]
-    assert resolve_benchmarks("AAPL", [], market="us_stock") == ["usINX"]
+    assert [m["code"] for m in got.json() if m["is_default"]] == [bench]
+    assert resolve_benchmarks(code, [], market=market) == [bench]
 
 
 def test_put_default_rejects_unknown_benchmark_and_bad_type():
@@ -295,54 +260,39 @@ def test_payload_intraday_unfillable_window_degrades_gracefully(monkeypatch):
     assert "rs" not in resp.json()["sub_panels"]
 
 
-def test_payload_sector_board_carries_rs(monkeypatch):
-    # A 板块 charted by name under a sector domain carries RS end to end:
-    # gate, resolution, computation, and sub-panel wiring.
+@pytest.mark.parametrize(
+    ("benchmarks", "code", "name"),
+    [(None, "000985", "中证全指"), (["000300"], "000300", "沪深300")],
+    ids=["default", "explicit"],
+)
+def test_payload_sector_board_carries_rs(monkeypatch, benchmarks, code, name):
+    # No explicit list: a board's first RS request materializes sector-typed
+    # rows and serves the board family's default, 中证全指; an explicit list
+    # overrides it through the same route.
     import app.api.market as market_module
     import app.services.kline.relative_strength as rs_module
 
     board = _frame([10 + i for i in range(30)])
     bench = _frame([100.0] * 30)
-    frames = {"半导体": board, "000300": bench}
+    frames = {"半导体": board, "000985": bench, "000300": bench}
     monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: board)
     monkeypatch.setattr(
         rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
     )
+    rs = {"enabled": True, "window": 3}
+    if benchmarks is not None:
+        rs["benchmarks"] = benchmarks
     resp = client.post(
         "/api/v1/market/kline/半导体/payload",
         params={"interval": "1d", "market": "cn_industry"},
-        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
+        json={"rs": rs, "volume": False},
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert "rs" in body["sub_panels"]
-    assert body["rs_benchmark_names"]["rs_000300"] == "沪深300"
-    assert all(v is not None for v in body["indicators"]["rs_000300"][-5:])
-
-
-def test_payload_sector_default_resolution_serves_all_share(monkeypatch):
-    # No explicit benchmark list: a board's first RS request materializes
-    # sector-typed rows and serves the board family's default, 中证全指.
-    import app.api.market as market_module
-    import app.services.kline.relative_strength as rs_module
-
-    board = _frame([10 + i for i in range(30)])
-    all_share = _frame([100.0] * 30)
-    frames = {"半导体": board, "000985": all_share}
-    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: board)
-    monkeypatch.setattr(
-        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
-    )
-    resp = client.post(
-        "/api/v1/market/kline/半导体/payload",
-        params={"interval": "1d", "market": "cn_industry"},
-        json={"rs": {"enabled": True, "window": 3}, "volume": False},
-    )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["indicator_map"].get("rs") == ["rs_000985"]
-    assert body["rs_benchmark_names"]["rs_000985"] == "中证全指"
-    assert all(v is not None for v in body["indicators"]["rs_000985"][-5:])
+    assert body["indicator_map"].get("rs") == [f"rs_{code}"]
+    assert body["rs_benchmark_names"][f"rs_{code}"] == name
+    assert all(v is not None for v in body["indicators"][f"rs_{code}"][-5:])
 
 
 def test_payload_futures_daily_carries_rs_via_the_futures_route(monkeypatch):
@@ -377,27 +327,6 @@ def test_payload_futures_daily_carries_rs_via_the_futures_route(monkeypatch):
     assert all(v is not None for v in body["indicators"]["rs_NHCI"][-5:])
     assert markets["NHCI"] == "cn_future_index"
     assert markets["rb2610"] == "cn_future_main"
-
-
-def test_payload_futures_1m_carries_no_rs(monkeypatch):
-    # Futures 1m is gate-excluded (the gateway's page cap can never fill the
-    # 1m norm): valid payload, no pane, no error.
-    import app.api.market as market_module
-    import app.services.kline.relative_strength as rs_module
-
-    contract = _frame([10 + i for i in range(30)])
-    frames = {"rb2610": contract, "NHCI": _frame([100.0] * 30)}
-    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
-    monkeypatch.setattr(
-        rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
-    )
-    resp = client.post(
-        "/api/v1/market/kline/rb2610/payload",
-        params={"interval": "1m", "market": "cn_future_main"},
-        json={"rs": {"enabled": True, "benchmarks": ["NHCI"], "window": 3}, "volume": False},
-    )
-    assert resp.status_code == 200, resp.text
-    assert "rs" not in resp.json()["sub_panels"]
 
 
 def test_payload_futures_5m_carries_rs(monkeypatch):
@@ -453,34 +382,33 @@ def test_payload_weekly_carries_rs_with_annual_window(monkeypatch):
     assert rs[-1] is not None
 
 
-def test_payload_non_cn_market_degrades_gracefully(monkeypatch):
-    stock = _frame([10 + i for i in range(30)])
-    _patch_fetches(monkeypatch, stock, {"000300": _frame([100.0] * 30)})
-    resp = client.post(
-        "/api/v1/market/kline/600519/payload",
-        params={"interval": "1d", "market": "hk_stock"},
-        json={"rs": {"enabled": True, "benchmarks": ["000300"], "window": 3}, "volume": False},
-    )
-    assert resp.status_code == 200, resp.text
-    assert "rs" not in resp.json()["sub_panels"]
-
-
-def test_payload_bond_future_degrades_gracefully(monkeypatch):
-    # A treasury-bond contract under a futures domain: valid payload, no RS
-    # pane, no error (and no mapping materialized for it).
+@pytest.mark.parametrize(
+    ("code", "interval", "market", "bench"),
+    [
+        # a treasury-bond contract under a futures domain (no mapping materialized)
+        ("T2609", "1d", "cn_future_main", "NHCI"),
+        # futures 1m is gate-excluded: the gateway's page cap never fills the 1m norm
+        ("rb2610", "1m", "cn_future_main", "NHCI"),
+        # a non-CN market
+        ("600519", "1d", "hk_stock", "000300"),
+    ],
+    ids=["bond_future", "futures_1m", "hk_stock"],
+)
+def test_payload_rs_degrades_gracefully(monkeypatch, code, interval, market, bench):
+    # Valid payload, no RS pane, no error.
     import app.api.market as market_module
     import app.services.kline.relative_strength as rs_module
 
-    contract = _frame([10 + i for i in range(30)])
-    frames = {"T2609": contract, "NHCI": _frame([100.0] * 30)}
-    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: contract)
+    target = _frame([10 + i for i in range(30)])
+    frames = {code: target, bench: _frame([100.0] * 30)}
+    monkeypatch.setattr(market_module, "fetch_kline", lambda *a, **k: target)
     monkeypatch.setattr(
         rs_module, "get_kline", lambda code, freq, market=None, start=None, **k: frames.get(code)
     )
     resp = client.post(
-        "/api/v1/market/kline/T2609/payload",
-        params={"interval": "1d", "market": "cn_future_main"},
-        json={"rs": {"enabled": True, "benchmarks": ["NHCI"], "window": 3}, "volume": False},
+        f"/api/v1/market/kline/{code}/payload",
+        params={"interval": interval, "market": market},
+        json={"rs": {"enabled": True, "benchmarks": [bench], "window": 3}, "volume": False},
     )
     assert resp.status_code == 200, resp.text
     assert "rs" not in resp.json()["sub_panels"]

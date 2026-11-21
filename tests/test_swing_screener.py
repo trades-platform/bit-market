@@ -94,29 +94,17 @@ def test_fall_ranks_bigger_drop_higher():
     assert big_hit.score > small_hit.score  # service sorts desc -> bigger fall first
 
 
-def test_min_value_filters_out_small_moves():
+def test_value_bounds_filter_on_the_move_magnitude():
     df = _ohlc([12] * 5, [10] * 5, [10, 11, 12, 11, 11])  # run-up 10%
-    assert (
-        SwingScreener().evaluate(df, SwingParams(days=5, direction="rise", min_value=15))
-        is None
-    )
 
+    def hit(**bounds):
+        return SwingScreener().evaluate(df, SwingParams(days=5, direction="rise", **bounds))
 
-def test_max_value_filters_out_large_moves():
-    df = _ohlc([12] * 5, [10] * 5, [10, 11, 12, 11, 11])  # run-up 10%
-    assert (
-        SwingScreener().evaluate(df, SwingParams(days=5, direction="rise", max_value=5))
-        is None
-    )
-
-
-def test_within_bounds_is_a_hit():
-    df = _ohlc([12] * 5, [10] * 5, [10, 11, 12, 11, 11])  # run-up 10%
-    hit = SwingScreener().evaluate(
-        df, SwingParams(days=5, direction="rise", min_value=5, max_value=15)
-    )
-    assert hit is not None
-    assert hit.score == pytest.approx(10.0)
+    assert hit(min_value=15) is None
+    assert hit(max_value=5) is None
+    within = hit(min_value=5, max_value=15)
+    assert within is not None
+    assert within.score == pytest.approx(10.0)
 
 
 def test_window_uses_only_last_days_bars():
@@ -146,13 +134,6 @@ def test_non_finite_latest_close_is_not_evaluable():
 
 def test_required_bars_tracks_days():
     assert SwingScreener().required_bars(SwingParams(days=42)) == 42
-
-
-def test_registered_in_registry():
-    from app.services.screening import screeners  # noqa: F401  (registers)
-    from app.services.screening.registry import registry
-
-    assert registry.get("swing").name == "swing"
 
 
 def test_days_bounds_are_enforced():

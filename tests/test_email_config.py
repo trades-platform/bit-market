@@ -41,29 +41,15 @@ async def _session():
 # --- CRUD ----------------------------------------------------------------
 
 
-async def test_first_config_becomes_default():
-    async with await _session() as s:
-        row = await crud.create_email_config(s, name="primary", smtp_host="a.com")
-        assert row.is_default is True
-
-
 async def test_single_default_invariant():
     async with await _session() as s:
-        await crud.create_email_config(s, name="a", smtp_host="a.com")
+        first = await crud.create_email_config(s, name="a", smtp_host="a.com")
+        assert first.is_default is True
         b = await crud.create_email_config(s, name="b", smtp_host="b.com", is_default=True)
         rows = await crud.list_email_configs(s)
         defaults = [r for r in rows if r.is_default]
         assert len(defaults) == 1
         assert defaults[0].id == b.id
-
-
-async def test_duplicate_name_conflicts():
-    from app.crud.exceptions import ConflictError
-
-    async with await _session() as s:
-        await crud.create_email_config(s, name="dup", smtp_host="a.com")
-        with pytest.raises(ConflictError):
-            await crud.create_email_config(s, name="dup", smtp_host="b.com")
 
 
 async def test_password_encrypted_and_resolved():
@@ -133,10 +119,12 @@ def test_list_requires_auth():
     assert resp.status_code == 401
 
 
-def test_create_list_and_mask_password():
+def test_email_config_lifecycle_masks_password_and_rejects_duplicate_name():
+    headers = auth_headers()
+    url = "/api/v1/email-configs"
     resp = client.post(
-        "/api/v1/email-configs",
-        headers=auth_headers(),
+        url,
+        headers=headers,
         json={
             "name": "primary",
             "smtp_host": "smtp.example.com",
@@ -149,14 +137,20 @@ def test_create_list_and_mask_password():
     )
     assert resp.status_code == 201
     body = resp.json()
-    assert body["is_default"] is True  # first config
     assert body["security"] == "ssl"
     assert body["recipients"] == ["one@example.com", "two@example.com"]
     assert "smtp_password" not in body
     assert body["password_hint"].endswith("cret")
 
-    listing = client.get("/api/v1/email-configs", headers=auth_headers())
-    assert len(listing.json()) == 1
+    duplicate = client.post(url, headers=headers, json={"name": "primary", "smtp_host": "other.test"})
+    assert duplicate.status_code == 409
+    listing = client.get(url, headers=headers)
+    assert listing.status_code == 200
+    (listed,) = listing.json()
+    assert listed["id"] == body["id"]
+    assert "smtp_password" not in listed and listed["password_hint"] == body["password_hint"]
+    assert client.delete(f"{url}/{body['id']}", headers=headers).status_code == 204
+    assert client.get(url, headers=headers).json() == []
 
 
 def test_update_and_set_default():
@@ -180,41 +174,17 @@ def test_update_and_set_default():
     assert listing[b["id"]]["is_default"] is True
 
 
-def test_delete_config():
-    a = client.post(
-        "/api/v1/email-configs",
-        headers=auth_headers(),
-        json={"name": "a", "smtp_host": "a.com"},
-    ).json()
-    resp = client.delete(f"/api/v1/email-configs/{a['id']}", headers=auth_headers())
-    assert resp.status_code == 204
-    assert client.get("/api/v1/email-configs", headers=auth_headers()).json() == []
-
-
-def test_create_rejects_invalid_recipient():
+@pytest.mark.parametrize("field,value", [
+    ("recipients", ["not-an-email"]),
+    ("security", "tls"),
+    ("smtp_port", 0),
+    ("smtp_port", 65536),
+])
+def test_create_rejects_invalid_email_config(field, value):
     resp = client.post(
         "/api/v1/email-configs",
         headers=auth_headers(),
-        json={"name": "x", "recipients": ["not-an-email"]},
-    )
-    assert resp.status_code == 422
-
-
-def test_create_rejects_invalid_security():
-    resp = client.post(
-        "/api/v1/email-configs",
-        headers=auth_headers(),
-        json={"name": "x", "security": "tls"},
-    )
-    assert resp.status_code == 422
-
-
-@pytest.mark.parametrize("port", [0, 65536])
-def test_create_out_of_bounds_port_rejected(port):
-    resp = client.post(
-        "/api/v1/email-configs",
-        headers=auth_headers(),
-        json={"name": "x", "smtp_port": port},
+        json={"name": "x", field: value},
     )
     assert resp.status_code == 422
 

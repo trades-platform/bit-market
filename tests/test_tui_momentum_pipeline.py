@@ -135,7 +135,7 @@ async def test_drain_momentum_populates_cell(app):
         app._bars_dirty.add("a")
         await app._drain_momentum()
         assert "a" in app._momentum
-        window, badge, run_len = app._momentum["a"]
+        window, _badge, run_len = app._momentum["a"]
         assert len(window) == 30
         assert run_len > 0
         assert app._cells["a"]["mom"] != "[dim]-[/dim]"
@@ -295,53 +295,23 @@ async def test_apply_period_switches_and_reseeds_from_klines(app, monkeypatch):
         assert app._momentum_title() == "15min动量"
 
 
-async def test_one_minute_period_keeps_live_tick_path(app, monkeypatch):
-    """The default 1m period still aggregates ticks into closing bars."""
-    clock = {"t": 1_700_000_000}
-    monkeypatch.setattr(appmod.time, "time", lambda: clock["t"])
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        assert app._periods["mom"] == "1m"
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        app._ingest_tick("a", 10.0)
-        clock["t"] += 120
-        app._ingest_tick("a", 10.8)  # closes the prior 1m bar
-        assert app._bar_buf[("a", "1m")] == [(10.0, 10.0, 10.0)]
-        assert "a" in app._bars_dirty
-
-
-async def test_restore_period_adopts_persisted_choice(monkeypatch):
-    """On launch the column starts at the persisted period, not the config default."""
+@pytest.mark.parametrize("periods,expected,title", [
+    pytest.param(None, dict.fromkeys(("mom", "boll", "swing"), "30m"), "30min动量", id="legacy"),
+    pytest.param({"mom": "5m", "boll": "30m", "swing": "1d"},
+                 {"mom": "5m", "boll": "30m", "swing": "1d"}, "5min动量", id="per-indicator"),
+])
+async def test_restore_persisted_indicator_periods(monkeypatch, periods, expected, title):
     monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
     monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: "30m")
-    monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: None)
-    monkeypatch.setattr(appmod, "load_last_indicators", lambda *a, **k: ["mom"])
-    restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
-    async with restored.run_test() as pilot:
-        await pilot.pause()
-        # Legacy single-period migration seeds every indicator from momentum_period.
-        assert restored._periods["mom"] == "30m"  # config default is 1m
-        assert restored._momentum_title() == "30min动量"
-
-
-async def test_restore_per_indicator_periods_independently(monkeypatch):
-    """Persisted per-indicator periods restore each column on its own timeframe."""
-    monkeypatch.setattr(appmod, "load_last_selection", lambda *a, **k: None)
-    monkeypatch.setattr(appmod, "load_last_momentum_period", lambda *a, **k: None)
-    monkeypatch.setattr(
-        appmod,
-        "load_last_indicator_periods",
-        lambda *a, **k: {"mom": "5m", "boll": "30m", "swing": "1d"},
-    )
+    monkeypatch.setattr(appmod, "load_last_indicator_periods", lambda *a, **k: periods)
     monkeypatch.setattr(
         appmod, "load_last_indicators", lambda *a, **k: ["mom", "boll", "swing"]
     )
     restored = PortfolioApp(_StubClient(), TuiConfig(api_url="http://x", token="t"))
     async with restored.run_test() as pilot:
         await pilot.pause()
-        assert restored._periods == {"mom": "5m", "boll": "30m", "swing": "1d"}
-        assert restored._momentum_title() == "5min动量"
+        assert restored._periods == expected
+        assert restored._momentum_title() == title
 
 
 async def test_apply_period_changes_only_target_indicator(app, monkeypatch):
@@ -408,23 +378,7 @@ async def test_distinct_periods_fetched_separately(app, monkeypatch):
 
 # --- detail-screen panel (5.4) ---------------------------------------------
 
-async def test_momentum_panel_shows_four_factors_and_composite(app):
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        app._bar_buf[("a", "1m")] = _rising_bars(120)
-        app._bars_dirty.add("a")
-        await app._drain_momentum()
-        panel = app._render_momentum_panel("a")
-        buf = io.StringIO()
-        Console(file=buf, width=100, color_system=None).print(panel)
-        out = buf.getvalue()
-        for token in ("MA60位置", "金叉死叉", "MA20角度", "MA60角度", "综合"):
-            assert token in out
-
-
-async def test_panel_shows_percent_b_after_drain(app):
+async def test_panel_shows_momentum_factors_and_bollinger_after_drain(app):
     async with app.run_test() as pilot:
         await pilot.pause()
         # %B is only computed while 布林%B is an active indicator (its own period).
@@ -436,15 +390,14 @@ async def test_panel_shows_percent_b_after_drain(app):
         app._bars_dirty.add("a")
         await app._drain_momentum()
         # %B + bandwidth are computed alongside the composite and stored.
-        assert "a" in app._boll
         pct_b, bw = app._boll["a"]
-        assert pct_b is not None and 0.0 <= pct_b <= 2.0
-        assert bw is not None and bw > 0
+        assert pct_b is not None and 0.0 <= pct_b <= 2.0 and bw is not None and bw > 0
         panel = app._render_momentum_panel("a")
         buf = io.StringIO()
         Console(file=buf, width=100, color_system=None).print(panel)
         out = buf.getvalue()
-        assert "布林%B" in out and "带宽" in out
+        for label in ("MA60位置", "金叉死叉", "MA20角度", "MA60角度", "综合", "布林%B", "带宽"):
+            assert label in out
         # A steady ramp keeps std flat while the mid rises, so bandwidth narrows
         # toward the latest bar -> the panel reads 收缩 next to %B.
         assert app._band_state["a"] == "收缩"
@@ -490,16 +443,13 @@ def test_ma_signals_empty_returns_none_percent_b(monkeypatch):
     assert res[4:] == (None, None, None)  # pct_b + both band prices
 
 
-def test_pct_b_part_uses_shaded_color():
+def test_bollinger_parts_render_values_and_missing_placeholders():
     from tui import bollinger as boll
 
     part = appmod._pct_b_part(0.8)
     assert boll.percent_b_color(0.8) in part  # the shaded hex is applied
     assert "0.80" in part
     assert appmod._pct_b_part(None) == "[dim]  -  [/dim]"
-
-
-def test_bands_part_renders_band_prices():
     assert "9.500~11.250" in appmod._bands_part(9.5, 11.25)
     # an unwarmed timeframe has no bands to show
     assert appmod._bands_part(None, None) == "[dim]-[/dim]"

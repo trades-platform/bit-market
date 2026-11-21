@@ -37,18 +37,18 @@ async def _setup():
 
 
 def _prox(**overrides) -> MaProximity:
-    base = dict(
-        as_of=pd.Timestamp("2020-06-01"),
-        close=10.0,
-        ma20=9.9,
-        ma60=9.8,
-        ma20_angle=5.0,
-        ma60_angle=4.0,
-        dist_ma20=1.0,
-        dist_ma60=2.0,
-        conv_ma20=3,
-        conv_ma60=1,
-    )
+    base = {
+        "as_of": pd.Timestamp("2020-06-01"),
+        "close": 10.0,
+        "ma20": 9.9,
+        "ma60": 9.8,
+        "ma20_angle": 5.0,
+        "ma60_angle": 4.0,
+        "dist_ma20": 1.0,
+        "dist_ma60": 2.0,
+        "conv_ma20": 3,
+        "conv_ma60": 1,
+    }
     base.update(overrides)
     return MaProximity(**base)
 
@@ -97,42 +97,22 @@ async def _seed_instrument(db, user_id, type_, code, name="x") -> Instrument:
 # --- CRUD ------------------------------------------------------------------
 
 
-async def test_upsert_is_idempotent_overwrites_same_row():
+async def test_upsert_is_keyed_on_type_code_and_timeframe():
     from app.core.database import async_session
 
     async with async_session() as db:
         await upsert_ma_proximity_state(db, "etf", "510300", "1d", _prox(dist_ma20=1.0))
         await upsert_ma_proximity_state(db, "etf", "510300", "1d", _prox(dist_ma20=0.5))
-
-    async with async_session() as db:
-        rows = (await db.execute(select(MaProximityState))).scalars().all()
-    assert len(rows) == 1
-    assert rows[0].dist_ma20 == 0.5
-
-
-async def test_same_code_two_timeframes_is_two_rows():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await upsert_ma_proximity_state(db, "etf", "510300", "1d", _prox(conv_ma20=3))
         await upsert_ma_proximity_state(db, "etf", "510300", "1w", _prox(conv_ma20=5))
+        await upsert_ma_proximity_state(db, "cn_stock", "510300", "1d", _prox())
 
     async with async_session() as db:
         rows = (await db.execute(select(MaProximityState))).scalars().all()
-    assert len(rows) == 2
-    assert {r.timeframe for r in rows} == {"1d", "1w"}
-
-
-async def test_same_code_two_types_is_two_rows():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await upsert_ma_proximity_state(db, "etf", "000001", "1d", _prox())
-        await upsert_ma_proximity_state(db, "cn_stock", "000001", "1d", _prox())
-
-    async with async_session() as db:
-        rows = (await db.execute(select(MaProximityState))).scalars().all()
-    assert len(rows) == 2
+    # The repeated (etf, 510300, 1d) overwrote its row; another timeframe or
+    # type is a row of its own.
+    assert {(r.type, r.timeframe) for r in rows} == {("etf", "1d"), ("etf", "1w"), ("cn_stock", "1d")}
+    assert len(rows) == 3
+    assert next(r for r in rows if (r.type, r.timeframe) == ("etf", "1d")).dist_ma20 == 0.5
 
 
 async def test_filter_combines_band_side_angle_conv():
@@ -208,8 +188,10 @@ async def test_job_scans_universe_upserts_four_timeframes(monkeypatch):
     async with async_session() as db:
         user = await create_user(db, "proxuser", "proxpass123")
         await _seed_instrument(db, user.id, InstrumentType.ETF, "510300")
+        await _seed_instrument(db, user.id, InstrumentType.ETF, "159915")
 
-    _use_provider(monkeypatch, {"510300": _rising_frame()})
+    # 159915 has no frame: skipped, writes nothing.
+    _use_provider(monkeypatch, {"510300": _rising_frame(), "159915": None})
     settings = get_settings()
 
     async with async_session() as db:
@@ -222,30 +204,12 @@ async def test_job_scans_universe_upserts_four_timeframes(monkeypatch):
     async with async_session() as db:
         rows = (await db.execute(select(MaProximityState))).scalars().all()
     assert len(rows) == 4
+    assert {r.code for r in rows} == {"510300"}
     assert {r.timeframe for r in rows} == {"2h", "1d", "1w", "1M"}
     # Rising series -> positive daily deviation and rising MA.
     daily = next(r for r in rows if r.timeframe == "1d")
     assert daily.dist_ma20 is not None and daily.dist_ma20 > 0
     assert daily.ma20_angle is not None and daily.ma20_angle > 0
-
-
-async def test_job_skips_when_frame_empty(monkeypatch):
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        user = await create_user(db, "skipuser", "skippass123")
-        await _seed_instrument(db, user.id, InstrumentType.ETF, "159915")
-
-    _use_provider(monkeypatch, {"159915": None})
-    async with async_session() as db:
-        result = await ma_proximity_scan(
-            JobContext(db=db, kline=None, settings=get_settings()), None
-        )
-    assert result["state"]["upserted"] == 0
-
-    async with async_session() as db:
-        rows = (await db.execute(select(MaProximityState))).scalars().all()
-    assert rows == []
 
 
 async def test_job_scope_type_narrows_universe(monkeypatch):

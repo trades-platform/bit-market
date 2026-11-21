@@ -11,11 +11,11 @@ import pandas as pd
 import pytest
 
 from app.services.kline.cache import (
+    _BATCH_READ_KEYS,
     CacheKey,
     KlineDiskCache,
     SQLiteStore,
     StoredEntry,
-    _BATCH_READ_KEYS,
 )
 from app.services.kline.session import DEFAULT_TZ, is_trading, next_session_open
 from app.services.screening.provider import MarketDataProvider
@@ -116,7 +116,7 @@ def test_code_case_preserved_never_folded(cache):
 
 
 # --------------------------------------------------------------------------- #
-# 5.2 Whole-value round-trip + overwrite
+# 5.2 Whole-value round-trip + flat TTL overwrite
 # --------------------------------------------------------------------------- #
 
 
@@ -130,43 +130,20 @@ def test_roundtrip_preserves_attrs(cache):
     pd.testing.assert_frame_equal(out, df)
 
 
-def test_overwrite_replaces_not_merges(clocked_cache):
+def test_flat_ttl_serves_fresh_then_overwrites_on_expiry(clocked_cache):
     cache, clock = clocked_cache
     k = _slow_key()
     cache.get(k, lambda: make_df(n=5, base=100))
-    clock.t += 200  # expire the entry
-    out = cache.get(k, lambda: make_df(n=3, base=500))
+    clock.t += 50  # still within the 100s TTL
+    assert len(cache.get(k, _never)) == 5
+    clock.t += 100  # past TTL
+    calls = []
+    out = cache.get(k, lambda: (calls.append(1), make_df(n=3, base=500))[1])
+    assert calls == [1]
     assert len(out) == 3
     assert out["close"].iloc[0] == 500.5
     # Fresh again; the old 5-bar value is gone, not merged.
-    out2 = cache.get(k, _never)
-    assert len(out2) == 3
-
-
-# --------------------------------------------------------------------------- #
-# 5.3 TTL
-# --------------------------------------------------------------------------- #
-
-
-def test_fresh_hit_serves_without_backend(clocked_cache):
-    cache, clock = clocked_cache
-    k = _slow_key()
-    calls = []
-    cache.get(k, lambda: (calls.append(1), make_df())[1])
-    clock.t += 50  # still within TTL
-    cache.get(k, _never)
-    assert len(calls) == 1
-
-
-def test_expired_entry_triggers_refetch(clocked_cache):
-    cache, clock = clocked_cache
-    k = _slow_key()
-    cache.get(k, lambda: make_df(base=1))
-    clock.t += 150  # past TTL
-    calls = []
-    out = cache.get(k, lambda: (calls.append(1), make_df(base=300))[1])
-    assert len(calls) == 1
-    assert out["close"].iloc[0] == 300.5
+    assert len(cache.get(k, _never)) == 3
 
 
 # --------------------------------------------------------------------------- #
@@ -174,23 +151,12 @@ def test_expired_entry_triggers_refetch(clocked_cache):
 # --------------------------------------------------------------------------- #
 
 
-def test_smaller_window_slices_from_cache(cache):
-    k = _key()
-    cache.get(k, lambda: make_df(n=10))
-    out = cache.get(k, _never, bars=3)
-    assert len(out) == 3
-
-
-def test_larger_window_returns_cached_as_is(cache):
-    k = _key()
-    cache.get(k, lambda: make_df(n=5))
-    out = cache.get(k, _never, bars=50)
-    assert len(out) == 5
-
-
-def test_start_slice_retains_attrs(cache):
+def test_window_slices_from_cache_and_keeps_attrs(cache):
     k = _key()
     cache.get(k, lambda: make_df(n=10, attrs={"name": "x"}))
+    assert len(cache.get(k, _never, bars=3)) == 3
+    # A larger window is served as cached, never treated as a miss.
+    assert len(cache.get(k, _never, bars=50)) == 10
     out = cache.get(k, _never, start="2024-01-01 00:03:00")
     assert len(out) == 7
     assert out.attrs["name"] == "x"
@@ -415,41 +381,34 @@ def test_get_many_coalesces_concurrent_overlapping_misses(cache):
 # --------------------------------------------------------------------------- #
 
 
-def test_merge_into_empty_stores_segment(cache):
+@pytest.mark.parametrize(
+    ("cached", "segment", "expected"),
+    [
+        # Into an empty key: the segment is stored as-is.
+        (None, ("00:00", 4, 10), {"00:00": 10.5, "00:03": 13.5}),
+        # A later, non-overlapping segment extends the history.
+        (("00:00", 5, 100), ("00:05", 3, 200), {"00:00": 100.5, "00:05": 200.5, "00:07": 202.5}),
+        # Overlapping (re-priced) bars take the incoming values; older bars stay.
+        (("00:00", 5, 100), ("00:03", 4, 500), {"00:00": 100.5, "00:03": 500.5, "00:04": 501.5, "00:06": 503.5}),
+    ],
+    ids=["into_empty", "extends", "incoming_wins"],
+)
+def test_merge_combines_cached_and_incoming(cache, cached, segment, expected):
     k = _key()
-    seg = make_df(n=4, base=10)
-    out = cache.merge(k, seg)
-    assert len(out) == 4
-    # Now retrievable as a fresh hit.
-    assert len(cache.get(k, _never)) == 4
 
+    def frame(spec):
+        start, n, base = spec
+        return make_df(n=n, start=f"2024-01-01 {start}", base=base)
 
-def test_merge_extends_history(cache):
-    k = _key()
-    cache.get(k, lambda: make_df(n=5, start="2024-01-01 00:00", base=100))
-    # A later, non-overlapping segment.
-    seg = make_df(n=3, start="2024-01-01 00:05", base=200)
-    out = cache.merge(k, seg)
-    assert len(out) == 8
-    assert out.index.is_monotonic_increasing
-    assert out.index.is_unique
-
-
-def test_merge_incoming_wins_on_overlap(cache):
-    k = _key()
-    # Cached bars 00:00..00:04 at base 100.
-    cache.get(k, lambda: make_df(n=5, start="2024-01-01 00:00", base=100))
-    # Segment overlaps 00:03,00:04 (re-priced) and adds 00:05,00:06.
-    seg = make_df(n=4, start="2024-01-01 00:03", base=500)
-    out = cache.merge(k, seg)
-
-    assert len(out) == 7  # 00:00..00:06, overlaps collapsed
-    assert out.index.is_unique
-    # Overlapping timestamps carry the incoming segment's values.
-    assert out.loc["2024-01-01 00:03", "close"] == 500.5
-    assert out.loc["2024-01-01 00:04", "close"] == 501.5
-    # Non-overlapping historical bar is untouched.
-    assert out.loc["2024-01-01 00:00", "close"] == 100.5
+    if cached is not None:
+        cache.get(k, lambda: frame(cached))
+    out = cache.merge(k, frame(segment))
+    first, last = min(expected), max(expected)
+    assert list(out.index) == list(pd.date_range(f"2024-01-01 {first}", f"2024-01-01 {last}", freq="1min"))
+    for hhmm, close in expected.items():
+        assert out.loc[f"2024-01-01 {hhmm}", "close"] == close
+    # Stored as a fresh hit.
+    pd.testing.assert_frame_equal(cache.get(k, _never), out)
 
 
 def test_merge_does_not_reset_ttl(clocked_cache):
@@ -492,25 +451,6 @@ def test_stored_keys_reports_present_keys_regardless_of_freshness(clocked_cache)
     assert cache.stored_keys([present, absent]) == {present}
     assert cache.stored_keys([]) == set()
 
-
-
-def test_screening_provider_serves_cached_without_backend(cache):
-    calls = {"n": 0}
-
-    def fake_fetch(codes, *, freq, start, adjust, source, market):
-        calls["n"] += 1
-        return {c: make_df(base=10) for c in codes}
-
-    provider = MarketDataProvider(fetch=fake_fetch, cache=cache)
-    data, skipped = provider.fetch(["AAA", "BBB"], min_bars=5)
-    assert set(data) == {"AAA", "BBB"}
-    assert skipped == []
-    first = calls["n"]
-
-    # Re-fetch the same codes/freq: served from cache, backend untouched.
-    data2, _ = provider.fetch(["AAA", "BBB"], min_bars=5)
-    assert set(data2) == {"AAA", "BBB"}
-    assert calls["n"] == first
 
 
 def test_screening_provider_caches_tdx_fallback(cache):
@@ -590,58 +530,7 @@ def test_next_session_open_rolls_forward():
     assert next_session_open(_SAT_NOON) == _ts("2026-06-22 09:30")
 
 
-# 5.1 FAST in-session ------------------------------------------------------- #
-
-
-def test_fast_in_session_expires_within_one_bar(tmp_path):
-    cache, clock = _tiered_cache(tmp_path, _WED_IN_SESSION)
-    k = _key(freq="15m")  # period 900s -> TTL 870s in-session
-    cache.get(k, lambda: make_df(base=1))
-    assert cache._store.get(k).expires_at == pytest.approx(_WED_IN_SESSION + 870)
-
-    clock.t += 600  # still within 870s
-    cache.get(k, _never)  # served from cache
-
-    clock.t += 400  # now 1000s past the write, beyond 870s
-    calls = []
-    out = cache.get(k, lambda: (calls.append(1), make_df(base=9))[1])
-    assert calls == [1]
-    assert out["close"].iloc[0] == 9.5
-
-
-# 5.2 FAST off-session + cap ----------------------------------------------- #
-
-
-def test_fast_off_session_uses_offsession_ttl(tmp_path):
-    # Evening write: next open is >6h away, so the 6h off-session TTL binds.
-    cache, _ = _tiered_cache(tmp_path, _WED_EVENING)
-    k = _key(freq="5m")
-    cache.get(k, lambda: make_df())
-    assert cache._store.get(k).expires_at == pytest.approx(_WED_EVENING + 6 * 3600)
-
-
-def test_fast_off_session_capped_to_next_open(tmp_path):
-    # Pre-dawn write: 6h would cross the open, so expiry caps at 09:30.
-    cache, _ = _tiered_cache(tmp_path, _WED_PREDAWN)
-    k = _key(freq="5m")
-    cache.get(k, lambda: make_df())
-    assert cache._store.get(k).expires_at == pytest.approx(next_session_open(_WED_PREDAWN))
-
-
-# 5.3 SLOW no cap ----------------------------------------------------------- #
-
-
-def test_slow_uses_flat_ttl_without_session_cap(tmp_path):
-    # A SLOW entry written mid-session lives the flat TTL, NOT capped to the open.
-    cache, _ = _tiered_cache(tmp_path, _WED_IN_SESSION, ttl=7 * 24 * 3600)
-    k = _key(freq="1d")
-    cache.get(k, lambda: make_df())
-    expires = cache._store.get(k).expires_at
-    assert expires == pytest.approx(_WED_IN_SESSION + 7 * 24 * 3600)
-    assert expires > next_session_open(_WED_IN_SESSION)
-
-
-# 5.3b SLOW session-aware (opt-in) ------------------------------------------ #
+# Freshness deadlines --------------------------------------------------------- #
 
 
 def _slow_aware_cache(tmp_path, start: float, *, insession: float = 300.0):
@@ -658,42 +547,43 @@ def _slow_aware_cache(tmp_path, start: float, *, insession: float = 300.0):
     return cache, clock
 
 
-def test_slow_in_session_uses_fixed_insession_ttl(tmp_path):
-    # Mid-session daily write: a fixed 5min life, capped to the next open.
-    cache, _ = _slow_aware_cache(tmp_path, _WED_IN_SESSION)
-    k = _key(freq="1d")
-    cache.get(k, lambda: make_df())
-    assert cache._store.get(k).expires_at == pytest.approx(_WED_IN_SESSION + 300)
+_WEEK = 7 * 24 * 3600
 
 
-def test_slow_off_session_uses_offsession_ttl(tmp_path):
-    # Evening daily write: next open is >6h away, so the 6h off-session TTL binds.
-    cache, _ = _slow_aware_cache(tmp_path, _WED_EVENING)
-    k = _key(freq="1d")
-    cache.get(k, lambda: make_df())
-    assert cache._store.get(k).expires_at == pytest.approx(_WED_EVENING + 6 * 3600)
-
-
-def test_slow_off_session_capped_to_next_open(tmp_path):
-    # Pre-dawn daily write: 6h would cross the open, so expiry caps at 09:30.
-    cache, _ = _slow_aware_cache(tmp_path, _WED_PREDAWN)
-    k = _key(freq="1d")
-    cache.get(k, lambda: make_df())
-    assert cache._store.get(k).expires_at == pytest.approx(next_session_open(_WED_PREDAWN))
-
-
-def test_slow_in_session_refetches_after_ttl(tmp_path):
-    # Within 5min the entry is served; past it a re-fetch overwrites wholesale.
-    cache, clock = _slow_aware_cache(tmp_path, _WED_IN_SESSION)
-    k = _key(freq="1d")
+@pytest.mark.parametrize(
+    ("policy", "start", "freq", "expires"),
+    [
+        # FAST in-session: one bar less 30s (15m -> 870s).
+        ("tiered", _WED_IN_SESSION, "15m", _WED_IN_SESSION + 870),
+        # FAST off-session: the 6h off-session TTL, capped to the next open.
+        ("tiered", _WED_EVENING, "5m", _WED_EVENING + 6 * 3600),
+        ("tiered", _WED_PREDAWN, "5m", next_session_open(_WED_PREDAWN)),
+        # SLOW (scheduler): the flat TTL, never capped to the open.
+        ("tiered_week", _WED_IN_SESSION, "1d", _WED_IN_SESSION + _WEEK),
+        # SLOW session-aware (screening): fixed 5min in-session, off-session
+        # 6h capped to the next open.
+        ("slow_aware", _WED_IN_SESSION, "1d", _WED_IN_SESSION + 300),
+        ("slow_aware", _WED_EVENING, "1d", _WED_EVENING + 6 * 3600),
+        ("slow_aware", _WED_PREDAWN, "1d", next_session_open(_WED_PREDAWN)),
+    ],
+)
+def test_freshness_deadline_by_tier_and_session(tmp_path, policy, start, freq, expires):
+    if policy == "slow_aware":
+        cache, clock = _slow_aware_cache(tmp_path, start)
+    else:
+        cache, clock = _tiered_cache(tmp_path, start, ttl=_WEEK if policy == "tiered_week" else 100.0)
+    k = _key(freq=freq)
     cache.get(k, lambda: make_df(base=1))
-    clock.t += 200  # still within 300s
-    cache.get(k, _never)  # served from cache
-    clock.t += 200  # now 400s past the write, beyond 300s
+    assert cache._store.get(k).expires_at == pytest.approx(expires)
+    # Served up to the deadline, refetched past it.
+    clock.t = expires - 1
+    cache.get(k, _never)
+    clock.t = expires + 1
     calls = []
     out = cache.get(k, lambda: (calls.append(1), make_df(base=9))[1])
     assert calls == [1]
     assert out["close"].iloc[0] == 9.5
+    cache.close()
 
 
 # 5.3c Screening / scheduler cache isolation -------------------------------- #

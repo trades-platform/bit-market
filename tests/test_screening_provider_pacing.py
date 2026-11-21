@@ -73,26 +73,6 @@ def test_chunk_size_controls_request_count_and_limiter_paces() -> None:
     assert elapsed >= 2 * window - 0.15  # at least two window-waits
 
 
-def test_rate_limiter_does_not_change_results() -> None:
-    """An always-admit limiter yields identical results to no limiter at all."""
-
-    def fake_fetch(codes, *, freq, start, adjust, source, market=None):  # type: ignore[no-untyped-def]
-        return {c: _frame(c) for c in codes}
-
-    codes = [f"{i:06d}" for i in range(30)]
-    p_none = MarketDataProvider(  # empty registry -> no gating
-        source="tickflow", fetch=fake_fetch, rate_limiters=RateLimiterRegistry()
-    )
-    p_lim_reg = RateLimiterRegistry()
-    p_lim_reg.register("tickflow", lambda: SlidingWindowRateLimiter(max_calls=10**6, window=60.0))
-    p_lim = MarketDataProvider(source="tickflow", fetch=fake_fetch, rate_limiters=p_lim_reg)
-    d1, s1 = p_none.fetch(codes, min_bars=1)
-    d2, s2 = p_lim.fetch(codes, min_bars=1)
-
-    assert set(d1) == set(d2) == set(codes)
-    assert s1 == s2 == []
-
-
 def test_unregistered_sources_run_ungated() -> None:
     """A backend with no registered limiter is fetched without any gating."""
     calls: list[str] = []

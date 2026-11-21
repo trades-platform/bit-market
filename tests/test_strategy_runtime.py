@@ -147,23 +147,22 @@ def stored_from(ev, upto: int | None = None):
 
 def test_scheduled_close_run_without_todays_bar_catches_up_or_skips():
     frames = daily_frames(include_end=False)
-    ev = evaluate(spec(), members(), FakeMarketData(frames), trigger="schedule", clock=fixed_clock(AT_CLOSE))
-    assert ev.status == "ok" and ev.as_of < TODAY and ev.committed == len(ev.result.days), "settled days commit"
-    again = evaluate(spec(), members(), FakeMarketData(frames), trigger="schedule", clock=fixed_clock(AT_CLOSE),
-                     stored=stored_from(ev))
-    assert again.status == "skipped" and "今日无日线" in again.reason, "nothing new: skipped"
-    manual = evaluate(spec(), members(), FakeMarketData(frames), trigger="manual", clock=fixed_clock(AT_CLOSE),
-                      stored=stored_from(ev))
+    strategy, pool = spec(), members()
+
+    def run(trigger="schedule", stored=None):
+        return evaluate(strategy, pool, FakeMarketData(frames), trigger=trigger,
+                        clock=fixed_clock(AT_CLOSE), stored=stored)
+
+    boot = run()
+    assert boot.status == "ok" and boot.as_of < TODAY and boot.committed == len(boot.result.days)
+    current = stored_from(boot)
+    again = run(stored=current)
+    assert again.status == "skipped" and "今日无日线" in again.reason
+    manual = run(trigger="manual", stored=current)
     assert manual.status == "ok" and manual.kind == "preview"
-
-
-def test_delayed_publication_still_commits_missed_settled_days():
-    frames = daily_frames(include_end=False)
-    first = evaluate(spec(), members(), FakeMarketData(frames), trigger="manual", clock=fixed_clock(AT_CLOSE))
-    lagging = stored_from(first, upto=first.committed - 3)
-    ev = evaluate(spec(), members(), FakeMarketData(frames), trigger="schedule", clock=fixed_clock(AT_CLOSE),
-                  stored=lagging)
-    assert ev.status == "ok" and ev.kind == "advance" and ev.committed == 3 and ev.as_of < TODAY
+    lagging = run(stored=stored_from(boot, upto=boot.committed - 3))
+    assert lagging.status == "ok" and lagging.kind == "advance" and lagging.committed == 3
+    assert lagging.as_of == boot.as_of
 
 
 def test_weekend_scheduled_run_catches_up_or_skips_and_manual_uses_friday():

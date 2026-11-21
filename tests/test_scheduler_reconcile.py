@@ -1,5 +1,6 @@
 """Tests for the scheduler reconcile loop: add / reschedule / remove."""
 
+from datetime import UTC
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -39,30 +40,23 @@ def _manager() -> tuple[AsyncIOScheduler, SchedulerManager]:
 async def _add_job(**overrides) -> int:
     from app.core.database import async_session
 
-    defaults = dict(
-        name="T",
-        job_name="ma_streak",
-        code="600000",
-        frequency="1d",
-        trigger_kind="fixed_time",
-        trigger_params={"time": "15:00"},
-        params={},
-        channels=["log"],
-        enabled=True,
-    )
+    defaults = {
+        "name": "T",
+        "job_name": "ma_streak",
+        "code": "600000",
+        "frequency": "1d",
+        "trigger_kind": "fixed_time",
+        "trigger_params": {"time": "15:00"},
+        "params": {},
+        "channels": ["log"],
+        "enabled": True,
+    }
     defaults.update(overrides)
     async with async_session() as db:
         job = ScheduledJob(**defaults)
         db.add(job)
         await db.commit()
         return job.id
-
-
-async def test_reconcile_adds_enabled_job():
-    scheduler, manager = _manager()
-    jid = await _add_job()
-    await manager.reconcile()
-    assert scheduler.get_job(f"job-{jid}") is not None
 
 
 async def test_reconcile_removes_disabled_job():
@@ -81,14 +75,6 @@ async def test_reconcile_removes_disabled_job():
     assert scheduler.get_job(f"job-{jid}") is None
 
 
-async def test_reconcile_skips_invalid_trigger():
-    scheduler, manager = _manager()
-    jid = await _add_job(trigger_params={"time": "99:99"})
-    # Bad trigger must be logged and skipped, not raised.
-    await manager.reconcile()
-    assert scheduler.get_job(f"job-{jid}") is None
-
-
 async def test_reconcile_after_job_not_clock_scheduled():
     # An enabled after_job row is dormant: no recurring job-<id> is registered.
     scheduler, manager = _manager()
@@ -101,14 +87,17 @@ async def test_reconcile_after_job_not_clock_scheduled():
     assert scheduler.get_job(f"job-{child}") is None
 
 
-async def test_reconcile_skips_malformed_after_job():
-    # A malformed after_job (no parent_id) is skipped, others reconcile normally.
+async def test_reconcile_skips_bad_rows_and_keeps_the_rest():
+    # A bad trigger or a malformed after_job (no parent_id) is logged and
+    # skipped, not raised; the other rows reconcile normally.
     scheduler, manager = _manager()
     good = await _add_job()
-    bad = await _add_job(trigger_kind="after_job", trigger_params={})
+    bad_time = await _add_job(trigger_params={"time": "99:99"})
+    bad_chain = await _add_job(trigger_kind="after_job", trigger_params={})
     await manager.reconcile()
     assert scheduler.get_job(f"job-{good}") is not None
-    assert scheduler.get_job(f"job-{bad}") is None
+    assert scheduler.get_job(f"job-{bad_time}") is None
+    assert scheduler.get_job(f"job-{bad_chain}") is None
 
 
 async def test_reconcile_prunes_disabled_after_job_signature():
@@ -116,7 +105,7 @@ async def test_reconcile_prunes_disabled_after_job_signature():
     # pruned by reconcile when the row is disabled (no leak across reconciles).
     from app.core.database import async_session
 
-    scheduler, manager = _manager()
+    _scheduler, manager = _manager()
     parent = await _add_job()
     child = await _add_job(
         trigger_kind="after_job", trigger_params={"parent_id": parent}
@@ -153,7 +142,7 @@ async def test_reconcile_does_not_remove_chain_run():
 
 async def test_reconcile_fires_run_request_and_clears_marker():
     # A run_requested_at marker schedules a one-shot run-<id>-* and is cleared.
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.core.database import async_session
 
@@ -161,7 +150,7 @@ async def test_reconcile_fires_run_request_and_clears_marker():
     jid = await _add_job()
     async with async_session() as db:
         job = await db.get(ScheduledJob, jid)
-        job.run_requested_at = datetime.now(timezone.utc)
+        job.run_requested_at = datetime.now(UTC)
         await db.commit()
 
     await manager.reconcile()
@@ -176,7 +165,7 @@ async def test_reconcile_fires_run_request_and_clears_marker():
 
 async def test_reconcile_ignores_run_request_on_disabled_job():
     # A disabled job is never in the enabled set, so its request is not fired.
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.core.database import async_session
 
@@ -184,7 +173,7 @@ async def test_reconcile_ignores_run_request_on_disabled_job():
     jid = await _add_job(enabled=False)
     async with async_session() as db:
         job = await db.get(ScheduledJob, jid)
-        job.run_requested_at = datetime.now(timezone.utc)
+        job.run_requested_at = datetime.now(UTC)
         await db.commit()
 
     await manager.reconcile()

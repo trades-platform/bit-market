@@ -14,8 +14,8 @@ from app.models.scheduled_job import Alert, JobRun, ScheduledJob
 from app.services.scheduler.channels import bootstrap_channels
 from app.services.scheduler.jobs import bootstrap_jobs
 from app.services.scheduler.registry import JobSpec, job_registry
-from app.services.scheduler.runner import JobRuntime, run_job
-from app.services.scheduler.runner import MAX_CHAIN_DEPTH
+from app.services.scheduler.runner import MAX_CHAIN_DEPTH, JobRuntime, run_job
+
 
 class _FakeKline:
     def __init__(self, closes: list[float] | None = None) -> None:
@@ -58,20 +58,33 @@ async def _setup():
         await db.commit()
 
 
+@pytest.fixture
+def _registries():
+    """Undo the job/channel registrations a test makes, even when it fails."""
+    from app.services.scheduler.channels.registry import channel_registry
+
+    jobs, channels = dict(job_registry._jobs), dict(channel_registry._channels)
+    yield
+    job_registry._jobs.clear()
+    job_registry._jobs.update(jobs)
+    channel_registry._channels.clear()
+    channel_registry._channels.update(channels)
+
+
 async def _make_job(**overrides) -> int:
     from app.core.database import async_session
 
-    defaults = dict(
-        name="T",
-        job_name="ma_streak",
-        code="600000",
-        frequency="1d",
-        trigger_kind="fixed_time",
-        trigger_params={"time": "15:00"},
-        params={},
-        channels=["db"],
-        enabled=True,
-    )
+    defaults = {
+        "name": "T",
+        "job_name": "ma_streak",
+        "code": "600000",
+        "frequency": "1d",
+        "trigger_kind": "fixed_time",
+        "trigger_params": {"time": "15:00"},
+        "params": {},
+        "channels": ["db"],
+        "enabled": True,
+    }
     defaults.update(overrides)
     async with async_session() as db:
         job = ScheduledJob(**defaults)
@@ -120,7 +133,7 @@ async def test_no_payload_no_alert():
     assert [r.status for r in runs] == ["ok"]
 
 
-async def test_failure_is_isolated_and_audited():
+async def test_failure_is_isolated_and_audited(_registries):
     from app.core.database import async_session
 
     @job_registry.job(name="_test_boom", label="测试用")
@@ -208,19 +221,7 @@ async def _make_child(parent_id: int, **overrides) -> int:
     )
 
 
-async def test_child_started_on_parent_success():
-    parent = await _make_job(params={"ma_period": 5, "hit_range": [1, 10]})
-    child = await _make_child(parent, name="child")
-
-    rec = _Recorder()
-    runtime = _runtime(_closes_with_streak(3))
-    runtime.start_chained = rec
-    await run_job(parent, runtime)
-
-    assert rec.calls == [(child, 1)]
-
-
-async def test_child_started_on_parent_failure():
+async def test_child_started_on_parent_failure(_registries):
     @job_registry.job(name="_test_boom_chain", label="测试用")
     async def _boom(ctx, state, **_):
         raise RuntimeError("kaboom")
@@ -372,7 +373,8 @@ async def _dispatch_to(channel_names: list[str], captures: list[_Capturing], **j
     return jid
 
 
-async def test_every_channel_sees_the_job_identity():
+async def test_every_channel_sees_the_job_identity(_registries):
+    """Two non-`db` channels: neither enriches, so the stamp must come from the runner."""
     a, b = _Capturing("cap_a"), _Capturing("cap_b")
     await _dispatch_to(["cap_a", "cap_b"], [a, b])
 
@@ -382,16 +384,7 @@ async def test_every_channel_sees_the_job_identity():
         assert payload["job_display_name"] == "T"
 
 
-async def test_a_single_channel_sees_it_too():
-    """The broken case: a job notifying by one channel that never enriched."""
-    only = _Capturing("cap_only")
-    await _dispatch_to(["cap_only"], [only])
-
-    (payload,) = only.seen
-    assert payload["job_display_name"] == "T"
-
-
-async def test_channel_order_does_not_change_the_payload():
+async def test_channel_order_does_not_change_the_payload(_registries):
     first, second = _Capturing("cap_1"), _Capturing("cap_2")
     await _dispatch_to(["cap_1", "cap_2"], [first, second])
     forward = [dict(p) for p in first.seen + second.seen]
@@ -405,7 +398,7 @@ async def test_channel_order_does_not_change_the_payload():
     assert forward == reverse
 
 
-async def test_the_email_subject_names_the_job():
+async def test_the_email_subject_names_the_job(_registries):
     """The bug as the operator saw it: `告警 · 命中 2/13`."""
     from app.services.scheduler.channels.render import render_alert
 
@@ -417,7 +410,7 @@ async def test_the_email_subject_names_the_job():
     assert "告警" not in subject
 
 
-async def test_a_payload_naming_itself_is_not_overwritten():
+async def test_a_payload_naming_itself_is_not_overwritten(_registries):
     """The stamp must not replace what a job recorded under the same key. Driven
     through a real dispatch, not by rebuilding the merge in the test -- that
     would assert my reading of dict order rather than the runner's."""

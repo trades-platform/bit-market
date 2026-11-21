@@ -62,16 +62,34 @@ def app(monkeypatch):
 
 # --- default: indicators hidden, pipeline idle ------------------------------
 
-async def test_default_hides_indicator_columns_and_period_button(app):
+async def test_indicator_columns_and_period_button_hide_initially_and_after_clear(app, monkeypatch):
+    monkeypatch.setattr(
+        appmod,
+        "_fetch_period_bars_batch",
+        lambda codes, period: {code: _rising_bars(120) for code in codes},
+    )
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app._indicators == []
         table = app.query_one("#quotes", DataTable)
-        for key in ("mom", "boll", "swing"):
-            assert not _has_column(table, key)
-        # The 周期 button is indicator-only, so it's hidden until one is active.
-        assert app.query_one("#period", Button).display is False
-        assert str(app.query_one("#indicator", Button).label) == "指标：无 ▾"
+        period_button = app.query_one("#period", Button)
+        indicator_button = app.query_one("#indicator", Button)
+
+        def assert_hidden():
+            assert not any(_has_column(table, key) for key in ("mom", "boll", "swing"))
+            assert period_button.display is False
+            assert str(indicator_button.label) == "指标：无 ▾"
+
+        assert_hidden()
+        app._items = [WatchItem("a", "a", "cn_stock")]
+        app._render_table()
+        await app._apply_indicators(["mom"])
+        assert _has_column(table, "mom")
+        assert period_button.display is True
+        assert "a" in app._momentum
+        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
+        await app._apply_indicators([])
+        assert_hidden()
 
 
 async def test_pipeline_idle_without_indicator(app, monkeypatch):
@@ -166,25 +184,7 @@ async def test_indicator_button_opens_picker(app):
 
 # --- switching indicators on/off -------------------------------------------
 
-async def test_apply_indicator_momentum_adds_column_and_seeds(app, monkeypatch):
-    monkeypatch.setattr(
-        appmod,
-        "_fetch_period_bars_batch",
-        lambda codes, period: {c: _rising_bars(120) for c in codes},
-    )
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        await app._apply_indicators(["mom"])
-        table = app.query_one("#quotes", DataTable)
-        assert _has_column(table, "mom")
-        assert app.query_one("#period", Button).display is True
-        assert "a" in app._momentum
-        assert app._cells["a"]["mom"] != "[dim]-[/dim]"
-
-
-async def test_apply_indicator_bollinger_renders_percent_b(app, monkeypatch):
+async def test_apply_indicator_bollinger_renders_percent_b_and_band_state(app, monkeypatch):
     monkeypatch.setattr(
         appmod,
         "_fetch_period_bars_batch",
@@ -202,6 +202,8 @@ async def test_apply_indicator_bollinger_renders_percent_b(app, monkeypatch):
         pb, _bw = app._boll["a"]
         assert pb is not None
         assert app._cells["a"]["boll"] != "[dim]-[/dim]"
+        assert app._band_state["a"] == "收缩"
+        assert "收缩" in app._cells["a"]["boll"]
         assert str(app.query_one("#indicator", Button).label) == "指标：布林%B ▾"
 
 
@@ -248,23 +250,6 @@ async def test_toggling_one_indicator_off_keeps_others(app, monkeypatch):
         assert app._cells["a"]["mom"] != "[dim]-[/dim]"
 
 
-async def test_boll_cell_shows_band_state_next_to_percent_b(app, monkeypatch):
-    """The 布林%B cell appends the squeeze/expansion tag beside the %B number."""
-    monkeypatch.setattr(
-        appmod,
-        "_fetch_period_bars_batch",
-        lambda codes, period: {c: _rising_bars(120) for c in codes},
-    )
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        await app._apply_indicators(["boll"])
-        # Steady ramp -> flat std, rising mid -> bandwidth narrows -> 收缩.
-        assert app._band_state["a"] == "收缩"
-        assert "收缩" in app._cells["a"]["boll"]
-
-
 async def test_boll_cell_expansion_shows_direction(app):
     """扩张 carries a ↑/↓ arrow from the live %B (above vs below the mid)."""
     async with app.run_test() as pilot:
@@ -295,27 +280,12 @@ async def test_bollinger_shows_without_momentum_warmup(app, monkeypatch):
         await pilot.pause()
         app._items = [WatchItem("a", "a", "cn_stock")]
         app._render_table()
-        await app._apply_indicators(["boll"])
+        await app._apply_indicators(["boll", "mom"])
         pb, _bw = app._boll["a"]
         assert pb is not None
         assert app._band_state["a"]  # the squeeze read also warmed
         assert "a" not in app._momentum  # momentum composite couldn't warm
         assert app._cells["a"]["boll"] != "[dim]-[/dim]"
-
-
-async def test_momentum_dash_without_warmup_but_boll_unaffected(app, monkeypatch):
-    """With too few bars the 动量 cell reads ``-`` (momentum stays gated)."""
-    monkeypatch.setattr(
-        appmod,
-        "_fetch_period_bars_batch",
-        lambda codes, period: {c: _rising_bars(50) for c in codes},
-    )
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        await app._apply_indicators(["mom"])
-        assert "a" not in app._momentum
         assert app._cells["a"]["mom"] == "[dim]-[/dim]"
 
 
@@ -511,24 +481,6 @@ async def test_one_minute_boll_does_not_fold_ticks(app, monkeypatch):
         app._ingest_tick("a", 1.0)
         after, _ = app._boll["a"]
         assert after == before  # 1m %B unchanged by a single sub-minute tick
-
-
-async def test_apply_empty_set_removes_columns(app, monkeypatch):
-    monkeypatch.setattr(
-        appmod,
-        "_fetch_period_bars_batch",
-        lambda codes, period: {c: _rising_bars(120) for c in codes},
-    )
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._items = [WatchItem("a", "a", "cn_stock")]
-        app._render_table()
-        await app._apply_indicators(["mom"])
-        table = app.query_one("#quotes", DataTable)
-        assert _has_column(table, "mom")
-        await app._apply_indicators([])
-        assert not _has_column(table, "mom")
-        assert app.query_one("#period", Button).display is False
 
 
 async def test_restore_indicators_adopts_persisted_set(monkeypatch):

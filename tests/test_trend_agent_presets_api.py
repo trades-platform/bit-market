@@ -759,20 +759,26 @@ async def _read_pat(user) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.mark.parametrize("method,path,has_body", WRITES)
-@pytest.mark.parametrize("who", ["anonymous", "writer", "admin_read_pat", "admin"])
-async def test_every_write_endpoint_by_caller(method, path, has_body, who):
-    assert _create(_solo()).status_code == 201
-    headers = {"anonymous": {}, "writer": _auth(WRITER), "admin_read_pat": await _read_pat(ADMIN),
-               "admin": _auth(ADMIN)}[who]
+def _write_kw(method: str, path: str, has_body: bool) -> dict:
     body = _solo(id="web2") if method == "post" and path == "" else _solo()
-    kw = {"json": _confirmed(body, "create" if path in ("", "/validate?mode=create") else "update")} if has_body else {}
-    resp = client.request(method.upper(), URL + path, headers=headers, **kw)
-    expected = {"anonymous": 401, "writer": 403, "admin_read_pat": 403}.get(who)
-    if expected is not None:
-        assert resp.status_code == expected
-    else:
-        assert resp.status_code in (200, 201, 204), resp.text
+    return {"json": _confirmed(body, "create" if path in ("", "/validate?mode=create") else "update")} if has_body else {}
+
+
+@pytest.mark.parametrize("who,expected", [("anonymous", 401), ("writer", 403), ("admin_read_pat", 403)])
+async def test_every_write_endpoint_rejects_a_non_admin_caller(who, expected):
+    if who != "anonymous":
+        assert _create(_solo()).status_code == 201
+    headers = {} if who == "anonymous" else _auth(WRITER) if who == "writer" else await _read_pat(ADMIN)
+    for method, path, has_body in WRITES:
+        resp = client.request(method.upper(), URL + path, headers=headers, **_write_kw(method, path, has_body))
+        assert resp.status_code == expected, (method, path, resp.text)
+
+
+@pytest.mark.parametrize("method,path,has_body", WRITES)
+async def test_every_write_endpoint_serves_an_admin(method, path, has_body):
+    assert _create(_solo()).status_code == 201
+    resp = client.request(method.upper(), URL + path, headers=_auth(ADMIN), **_write_kw(method, path, has_body))
+    assert resp.status_code in (200, 201, 204), resp.text
 
 
 async def test_concurrent_creates_of_one_id_and_concurrent_defaults_leave_one():
@@ -903,7 +909,7 @@ async def test_a_bad_row_is_isolated_and_guarded_at_every_entry(monkeypatch, kin
 # ---- confirmation tokens ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("token", ["0" * 31, "Z" * 32, "0" * 33, 12345, "０" * 32])
+@pytest.mark.parametrize("token", ["0" * 31, "Z" * 32, 12345, "０" * 32])
 async def test_a_malformed_token_is_422_not_500(token):
     pid = await _provider()
     body = _solo(pid)

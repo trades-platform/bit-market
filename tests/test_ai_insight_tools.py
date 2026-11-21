@@ -1,6 +1,6 @@
 """Tests for the expanded AI insight tool catalog and per-request budgets."""
 
-from datetime import datetime
+from datetime import date, datetime, time
 from types import SimpleNamespace
 
 import pandas as pd
@@ -9,7 +9,9 @@ from sqlalchemy import delete
 
 from app.services.ai_insight import agent as agent_mod
 from app.services.ai_insight.cache import MarketDataCache
+from app.services.ai_insight.chat_model import select_tools
 from app.services.ai_insight.tools import (
+    REGISTRY,
     ToolContext,
     ToolError,
     _analyze_range,
@@ -25,19 +27,6 @@ from app.services.ai_insight.tools import (
 from app.services.indicators import get_engine
 
 USER = ("aitooluser", "aitoolpass123")
-CATALOG = {
-    "get_quant_score",
-    "get_klines",
-    "compute_indicator",
-    "get_quote",
-    "analyze_range",
-    "get_constituents",
-    "list_trend_states",
-    "list_ma_proximity_states",
-    "list_groups",
-    "list_holdings",
-    "get_trend_brief",
-}
 
 
 def make_frame(rows: int = 300, start: float = 10.0, step: float = 0.05) -> pd.DataFrame:
@@ -59,14 +48,14 @@ class FakeCache:
     def __init__(self, frames: dict[str, pd.DataFrame | None]) -> None:
         self._frames = frames
 
-    async def get(self, codes, freq):  # noqa: ARG002
+    async def get(self, codes, freq):
         return {code: self._frames.get(code) for code in codes}
 
 
 class RaisingCache:
     """Cache that fails if any tool tries to fetch live market data."""
 
-    async def get(self, codes, freq):  # noqa: ARG002
+    async def get(self, codes, freq):
         raise AssertionError("scan tool must not fetch live klines")
 
 
@@ -95,11 +84,14 @@ async def user_id() -> int:
 # --- Registry -------------------------------------------------------------
 
 
-def test_registry_has_full_catalog():
+def test_planner_consumes_every_registered_tool_for_portfolio_questions():
     specs = tool_specs()
-    names = {s.name for s in specs}
-    assert names == CATALOG
-    assert len(specs) == len(CATALOG)
+    planned = select_tools("分析我的持仓", specs)
+    names = {spec.name for spec in planned}
+    assert len(planned) == len(names)
+    assert names == REGISTRY.keys()
+    assert {"get_klines", "compute_indicator", "list_holdings", "list_groups"} <= names
+    assert all(callable(spec.executor) for spec in planned)
 
 
 # --- get_quote ------------------------------------------------------------
@@ -237,7 +229,7 @@ async def test_list_trend_states_persisted_no_live_fetch(user_id):
             TrendState(
                 type="etf",
                 code="510300",
-                as_of=datetime(2026, 1, 2, 15, 0, 0),
+                as_of=datetime.combine(date(2026, 1, 2), time(15)),
                 s_1d=0.42,
                 streak_1d=5,
                 ma20_1d=4.1,
@@ -274,7 +266,7 @@ async def test_list_ma_proximity_states_persisted(user_id):
                     type="etf",
                     code="510300",
                     timeframe=tf,
-                    as_of=datetime(2026, 1, 2, 15, 0, 0),
+                    as_of=datetime.combine(date(2026, 1, 2), time(15)),
                     close=4.1,
                     ma20=4.0,
                     ma60=3.9,

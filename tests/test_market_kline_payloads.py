@@ -53,25 +53,11 @@ def test_payloads_returns_ohlcv_per_code(monkeypatch):
         assert n == 3
         for key in ("open", "high", "low", "close", "volume"):
             assert len(data[key]) == n
-
-
-def test_payloads_default_config_has_no_indicators(monkeypatch):
-    def fake_batch(codes, interval, start, market):
-        return {code: _frame([10.0, 11.0, 12.0]) for code in codes}
-
-    monkeypatch.setattr(market_api, "_load_ohlc_batch", fake_batch)
-
-    res = client.post(
-        "/api/v1/market/kline/payloads",
-        json={"symbols": [{"code": "600519"}]},
-    )
-    assert res.status_code == 200
-    data = res.json()["payloads"][0]["payload"]
-    # No indicator config -> no computed series, only the volume sub-panel.
-    assert data["indicators"] == {}
-    assert data["indicator_map"] == {}
-    assert data["indicator_styles"] == {}
-    assert data["sub_panels"] == ["volume"]
+        # No indicator config -> no computed series, only the volume sub-panel.
+        assert data["indicators"] == {}
+        assert data["indicator_map"] == {}
+        assert data["indicator_styles"] == {}
+        assert data["sub_panels"] == ["volume"]
 
 
 def test_payloads_boll_style_is_dashed_and_ma_stays_solid(monkeypatch):

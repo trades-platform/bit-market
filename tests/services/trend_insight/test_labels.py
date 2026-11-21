@@ -25,27 +25,19 @@ def test_steady_rise_and_fall():
     assert down.direction == "down"
 
 
-def test_v_shape_is_short_up_long_down():
-    closes = np.concatenate([np.geomspace(100, 50, 200), np.geomspace(50, 58, 16)[1:]])
-    assert _labels(closes).direction == "short_up_long_down"
-
-
-def test_rise_then_drop_is_short_down_long_up():
-    closes = np.concatenate([np.geomspace(50, 100, 200), np.geomspace(100, 88, 16)[1:]])
-    assert _labels(closes).direction == "short_down_long_up"
-
-
-def test_new_high_on_fading_score_is_bearish_divergence():
-    closes = np.concatenate([np.geomspace(50, 100, 200), np.geomspace(100, 100.5, 25)[1:]])
+@pytest.mark.parametrize("closes,direction,divergence", [
+    (np.concatenate([np.geomspace(100, 50, 200), np.geomspace(50, 58, 16)[1:]]), "short_up_long_down", None),
+    (np.concatenate([np.geomspace(50, 100, 200), np.geomspace(100, 88, 16)[1:]]), "short_down_long_up", None),
+    (np.concatenate([np.geomspace(50, 100, 200), np.geomspace(100, 100.5, 25)[1:]]), "up", "bearish"),
+    (np.concatenate([np.geomspace(100, 50, 200), np.geomspace(50, 49.75, 25)[1:]]), "down", "bullish"),
+], ids=["v_shape", "rise_then_drop", "new_high_fading", "new_low_easing"])
+def test_shapes_label_direction_and_divergence(closes, direction, divergence):
     lab = _labels(closes)
-    assert lab.direction == "up" and lab.divergence == "bearish"
-    assert any("顶背离" in r for r in lab.reasons)
-
-
-def test_new_low_on_easing_score_is_bullish_divergence():
-    closes = np.concatenate([np.geomspace(100, 50, 200), np.geomspace(50, 49.75, 25)[1:]])
-    lab = _labels(closes)
-    assert lab.direction == "down" and lab.divergence == "bullish"
+    assert lab.direction == direction
+    if divergence is not None:
+        assert lab.divergence == divergence
+    if divergence == "bearish":
+        assert any("顶背离" in r for r in lab.reasons)
 
 
 def test_short_history_is_unknown():

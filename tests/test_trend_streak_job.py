@@ -37,25 +37,25 @@ async def _setup():
 
 
 def _streak(**overrides) -> TrendStreak:
-    base = dict(
-        as_of=pd.Timestamp("2020-06-01"),
-        s_2h=None,
-        streak_2h=None,
-        ma20_2h=None,
-        ma60_2h=None,
-        s_1d=None,
-        streak_1d=None,
-        ma20_1d=None,
-        ma60_1d=None,
-        s_1w=None,
-        streak_1w=None,
-        ma20_1w=None,
-        ma60_1w=None,
-        s_1M=None,
-        streak_1M=None,
-        ma20_1M=None,
-        ma60_1M=None,
-    )
+    base = {
+        "as_of": pd.Timestamp("2020-06-01"),
+        "s_2h": None,
+        "streak_2h": None,
+        "ma20_2h": None,
+        "ma60_2h": None,
+        "s_1d": None,
+        "streak_1d": None,
+        "ma20_1d": None,
+        "ma60_1d": None,
+        "s_1w": None,
+        "streak_1w": None,
+        "ma20_1w": None,
+        "ma60_1w": None,
+        "s_1M": None,
+        "streak_1M": None,
+        "ma20_1M": None,
+        "ma60_1M": None,
+    }
     base.update(overrides)
     return TrendStreak(**base)
 
@@ -116,30 +116,20 @@ async def _seed_instrument(db, user_id, type_, code, name="x") -> Instrument:
 # --- CRUD ------------------------------------------------------------------
 
 
-async def test_upsert_is_idempotent_overwrites_same_row():
+async def test_upsert_is_keyed_on_type_and_code():
     from app.core.database import async_session
 
     async with async_session() as db:
-        await upsert_trend_state(db, "etf", "510300", _streak(streak_1d=3))
-        await upsert_trend_state(db, "etf", "510300", _streak(streak_1d=7))
-
-    async with async_session() as db:
-        rows = (await db.execute(select(TrendState))).scalars().all()
-    assert len(rows) == 1
-    assert rows[0].streak_1d == 7
-
-
-async def test_same_code_under_two_types_is_two_rows():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        await upsert_trend_state(db, "etf", "000001", _streak(streak_1d=1))
+        await upsert_trend_state(db, "etf", "000001", _streak(streak_1d=3))
+        await upsert_trend_state(db, "etf", "000001", _streak(streak_1d=7))
         await upsert_trend_state(db, "cn_stock", "000001", _streak(streak_1d=-1))
 
     async with async_session() as db:
         rows = (await db.execute(select(TrendState))).scalars().all()
+    # The repeated (etf, 000001) overwrote its row; the same code under another
+    # type is a row of its own.
     assert len(rows) == 2
-    assert {(r.type, r.streak_1d) for r in rows} == {("etf", 1), ("cn_stock", -1)}
+    assert {(r.type, r.streak_1d) for r in rows} == {("etf", 7), ("cn_stock", -1)}
 
 
 async def test_upsert_maps_monthly_to_lowercase_columns():

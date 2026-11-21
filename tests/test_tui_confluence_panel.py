@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-from textual.widgets import DataTable
+from textual.widgets import DataTable, Static
 
 import tui.app as appmod
 from app.services.analysis.ma_confluence import MaConfluence
@@ -67,19 +67,23 @@ def _set_items(app: PortfolioApp, codes: list[str]) -> None:
     app._items = list(items)
 
 
-async def test_action_signals_cycles_modes(app):
+async def test_action_signals_cycles_panel_and_status(app):
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app._signals_mode == "off"
-        app.action_signals()  # off → monitor (background, panel hidden)
-        assert app._signals_mode == "monitor"
-        assert not app.query_one("#signals-panel").has_class("on")
-        app.action_signals()  # monitor → panel (visible)
-        assert app._signals_mode == "panel"
-        assert app.query_one("#signals-panel").has_class("on")
-        app.action_signals()  # panel → off
-        assert app._signals_mode == "off"
-        assert not app.query_one("#signals-panel").has_class("on")
+        panel = app.query_one("#signals-panel")
+        status = app.query_one("#status", Static)
+        assert "合流:" not in str(status.render())
+        assert "高低:" not in str(status.render())
+        for mode, label in [("monitor", "合流:监控"), ("panel", "合流:面板"), ("off", None)]:
+            app.action_signals()
+            assert app._signals_mode == mode
+            assert panel.has_class("on") is (mode == "panel")
+            rendered = str(status.render())
+            if label is None:
+                assert "合流:" not in rendered
+            else:
+                assert label in rendered
 
 
 async def test_monitor_mode_notifies_without_panel(app, monkeypatch):
@@ -96,27 +100,6 @@ async def test_monitor_mode_notifies_without_panel(app, monkeypatch):
         assert len(toasts) == 1  # notified despite the panel being hidden
         assert not app.query_one("#signals-panel").has_class("on")
         assert set(app._signals) == {("30m", "a")}
-
-
-async def test_status_line_reflects_monitor_modes(app):
-    """The status bar surfaces each panel's mode so hidden ``monitor`` is visible."""
-    from textual.widgets import Static
-
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        status = app.query_one("#status", Static)
-        # Both off → the status line stays clean (no monitor tags).
-        app._signals_mode = "off"
-        app._ihl_mode = "off"
-        app._render_status()
-        assert "合流:" not in str(status.render())
-        assert "高低:" not in str(status.render())
-        # Cycling to monitor (hidden) still advertises the active state.
-        app.action_signals()  # off → monitor
-        assert app._signals_mode == "monitor"
-        assert "合流:监控" in str(status.render())
-        app.action_signals()  # monitor → panel
-        assert "合流:面板" in str(status.render())
 
 
 async def test_scan_renders_firing_rows(app, monkeypatch):

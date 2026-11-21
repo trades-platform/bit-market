@@ -77,8 +77,9 @@ def comparable(day: StrategyDay) -> tuple:
 # --------------------------------------------------------------------------- bootstrap / advance
 
 
-async def test_first_run_bootstraps_then_next_day_advances_like_a_full_replay():
-    day1, day2 = DATES[-2], DATES[-1]
+@pytest.mark.parametrize("gap", [1, 4], ids=["next-day", "missed-days"])
+async def test_first_run_bootstraps_then_next_day_advances_like_a_full_replay(gap):
+    day1, day2 = DATES[-1 - gap], DATES[-1]
     a = await insert_strategy(name="A")
     run1, _ = await run_on(a, day1)
     first = await get_run(run1)
@@ -88,24 +89,11 @@ async def test_first_run_bootstraps_then_next_day_advances_like_a_full_replay():
 
     run2, data = await run_on(a, day2)
     second = await get_run(run2)
-    assert second.run_kind == "advance" and second.days_committed == 1 and second.committed_through == day2
-    bootstrap_bars = (await stored_days(a))[0]
+    assert second.run_kind == "advance" and second.days_committed == gap and second.committed_through == day2
     assert data.daily_calls[0][1] < 2 * 26 + 20, "an advance fetches only the warm-up window and the new days"
-    assert bootstrap_bars is not None
 
     b = await insert_strategy(name="B")
     await run_on(b, day2)
-    assert [comparable(d) for d in await stored_days(a)] == [comparable(d) for d in await stored_days(b)]
-
-
-async def test_missed_days_are_caught_up():
-    a = await insert_strategy(name="A")
-    await run_on(a, DATES[-5])
-    run_id, _ = await run_on(a, DATES[-1])
-    run = await get_run(run_id)
-    assert run.run_kind == "advance" and run.days_committed == 4
-    b = await insert_strategy(name="B")
-    await run_on(b, DATES[-1])
     assert [comparable(d) for d in await stored_days(a)] == [comparable(d) for d in await stored_days(b)]
 
 

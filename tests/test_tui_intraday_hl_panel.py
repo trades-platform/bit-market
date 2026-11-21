@@ -78,18 +78,13 @@ async def test_toggle_is_independent_of_confluence_panel(app):
         app.action_signals()  # off → monitor
         assert app._signals_mode == "monitor"
         assert app._ihl_mode == "off"
-        assert not app.query_one("#intraday-hl-panel").has_class("on")
-        # Breakout cycle: off → monitor (hidden) → panel (visible) → off.
-        app.action_intraday_hl()
-        assert app._ihl_mode == "monitor"
-        assert app._signals_mode == "monitor"
-        assert not app.query_one("#intraday-hl-panel").has_class("on")
-        app.action_intraday_hl()
-        assert app._ihl_mode == "panel"
-        assert app.query_one("#intraday-hl-panel").has_class("on")
-        app.action_intraday_hl()
-        assert app._ihl_mode == "off"
-        assert not app.query_one("#intraday-hl-panel").has_class("on")
+        panel = app.query_one("#intraday-hl-panel")
+        assert not panel.has_class("on")
+        for mode in ("monitor", "panel", "off"):
+            app.action_intraday_hl()
+            assert app._ihl_mode == mode
+            assert app._signals_mode == "monitor"
+            assert panel.has_class("on") is (mode == "panel")
 
 
 async def test_monitor_mode_notifies_without_panel(app):

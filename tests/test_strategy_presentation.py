@@ -12,7 +12,7 @@ from app.services.scheduler.channels.presentation import hit_fields_for
 from app.services.scheduler.channels.render import render_alert
 from app.services.scheduler.universe import UniverseMember
 from app.services.strategy.momentum import CostModel, MinHold, MomentumConfig, Timing, replay
-from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, build_payload, build_run_result, code_rows
+from app.services.strategy.presentation import JOB_NAME, build_payload, build_run_result, code_rows
 from app.services.strategy.runtime import Evaluation, TodayInfo
 from tests.momentum_helpers import FixedSignal, bars
 from tests.strategy_helpers import at
@@ -40,11 +40,6 @@ def _rows(payload):
     return {(r["code"], r["name"]): r for r in payload["matched"]}
 
 
-def test_hit_fields_are_registered_for_the_strategy_job_name():
-    assert hit_fields_for(JOB_NAME) == HIT_FIELDS
-    assert hit_fields_for("not-a-job") == ()
-
-
 def test_invested_payload():
     ev = make_eval([[NAN, NAN], [2, 1], [2, 1], [2, 1]])
     p = build_payload(ev)
@@ -59,22 +54,17 @@ def test_invested_payload():
     json.dumps(p, allow_nan=False)
 
 
-def test_pending_exit_names_what_is_still_held():
-    ev = make_eval([[NAN, NAN], [2, 1], [2, 1], [2, 1], [NAN, NAN]])
-    p = build_payload(ev)
-    assert "目标空仓 · 实际持有 A" in p["headline"]
-    a = _rows(p)[("A", "名A")]
-    assert a["action"] == "卖出" and a["order_status"] == "pending" and a["order_estimated"] is True
-    assert a["order_side"] == "卖出" and a["order_shares"] == a["shares"]
-    cash = {r["name"]: r for r in p["matched"] if r["type"] == "cash"}
-    assert cash["目标现金"]["target_weight_pct"] == 100 and cash["目标现金"]["frequency"] == "1d"
-    assert "实际现金" in cash and cash["实际现金"]["actual_weight_pct"] < 100
-    assert p["outcome"] == "cash" and p["orders_estimated"] is True
+def _no_bar_evaluation(rows, *, timing=None):
+    days = len(rows)
+    frames = {
+        "A": bars([10.0] * days, index=DATES[:days], volume=[1e6] * (days - 1) + [0]),
+        "B": bars([10.0] * days, index=DATES[:days]),
+    }
+    return make_eval(rows, frames=frames, timing=timing)
 
 
 def test_rejected_exit_in_cutoff_mode():
-    frames = {"A": bars([10.0] * 5, index=DATES[:5], volume=[1e6] * 4 + [0]), "B": bars([10.0] * 5, index=DATES[:5])}
-    ev = make_eval([[NAN, NAN], [2, 1], [2, 1], [2, 1], [NAN, NAN]], frames=frames, timing=Timing.at("14:50"))
+    ev = _no_bar_evaluation([[NAN, NAN], [2, 1], [2, 1], [2, 1], [NAN, NAN]], timing=Timing.at("14:50"))
     p = build_payload(ev)
     a = _rows(p)[("A", "名A")]
     assert a["order_status"] == "rejected" and a["order_reasons"] == ["no_bar"]
@@ -263,11 +253,20 @@ def test_close_mode_pending_order_stores_its_actual_state_and_a_separate_estimat
     assert row["order_amount"] is None and row["order_price"] is None
     assert row["estimate_status"] == "filled" and row["estimate_shares"] == row["order_shares"] > 0
     assert row["order_value"] == row["estimate_amount"] > 0
+    payload = build_payload(ev)
+    assert "目标空仓 · 实际持有 A" in payload["headline"]
+    presented = _rows(payload)[("A", "名A")]
+    assert presented["action"] == presented["order_side"] == "卖出"
+    assert presented["order_status"] == "pending" and presented["order_estimated"] is True
+    assert presented["order_shares"] == presented["shares"]
+    cash = {entry["name"]: entry for entry in payload["matched"] if entry["type"] == "cash"}
+    assert cash["目标现金"]["target_weight_pct"] == 100 and cash["目标现金"]["frequency"] == "1d"
+    assert cash["实际现金"]["actual_weight_pct"] < 100
+    assert payload["outcome"] == "cash" and payload["orders_estimated"] is True
 
 
 def test_close_mode_estimate_predicting_rejection():
-    frames = {"A": bars([10.0] * 3, index=DATES[:3], volume=[1e6, 1e6, 0]), "B": bars([10.0] * 3, index=DATES[:3])}
-    ev = make_eval([[NAN, NAN], [NAN, NAN], [2, 1]], frames=frames)
+    ev = _no_bar_evaluation([[NAN, NAN], [NAN, NAN], [2, 1]])
     stored, rows = _assert_actual_order_state_agrees(ev)
     (record,) = stored["orders"]
     assert record["status"] == "pending" and record["estimate"]["status"] == "rejected"

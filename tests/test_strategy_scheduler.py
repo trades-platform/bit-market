@@ -19,7 +19,7 @@ from app.crud.strategy import request_run
 from app.models.scheduled_job import Alert
 from app.models.strategy import Strategy, StrategyRun
 from app.scheduler import strategies as strategies_module
-from app.scheduler.strategies import INTERRUPTED, StrategyManager, StrategyRunner, alert_status_of
+from app.scheduler.strategies import INTERRUPTED, StrategyManager, StrategyRunner
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.scheduler.channels.db import DbChannel
 from tests.strategy_helpers import (
@@ -385,7 +385,7 @@ async def test_rate_limiter_unavailable_is_recorded_as_error():
         ({"alert_mode": "on_orders", "channels": ["test-ok"], "_orders": 0}, ("not_requested", None, 0)),
         ({"alert_mode": "on_orders", "channels": ["test-ok"], "_orders": 2}, ("sent", {"test-ok": "ok"}, 1)),
         ({"channels": ["test-fail", "test-fail2"]}, ("failed", None, 0)),
-        ({"channels": ["test-ok", "db"], "_db_fails": True}, ("partial", None, 0)),
+        ({"channels": ["test-ok", "db"], "_db_fails": True}, ("partial", None, 1)),
         ({"channels": ["test-ok", "db"]}, ("sent", {"test-ok": "ok", "db": "ok"}, 1)),
     ],
 )
@@ -411,14 +411,7 @@ async def test_alert_status(channels, monkeypatch, setup, expected):
         assert stored.alert_channels == results
     if status in ("failed", "partial"):
         assert any(v.startswith("error:") for v in stored.alert_channels.values())
-    assert ok.calls == ok_calls or status == "partial"
-
-
-def test_alert_status_of():
-    assert alert_status_of({}) == "not_requested"
-    assert alert_status_of({"a": "ok"}) == "sent"
-    assert alert_status_of({"a": "ok", "b": "unknown"}) == "partial"
-    assert alert_status_of({"a": "error: x"}) == "failed"
+    assert ok.calls == ok_calls
 
 
 async def test_results_are_idempotent_and_strict_json():

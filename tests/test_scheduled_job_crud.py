@@ -26,42 +26,46 @@ async def _clean():
         await db.commit()
 
 
-async def test_universe_job_creates_without_code():
+@pytest.fixture
+def restore_jobs():
+    """Undo every registration a test makes, even when it fails."""
+    saved = dict(job_registry._jobs)
+    yield
+    job_registry._jobs.clear()
+    job_registry._jobs.update(saved)
+
+
+async def _create(db, **overrides) -> ScheduledJob:
+    fields = {
+        "name": "trend",
+        "job_name": "trend_streak_scan",
+        "frequency": "1d",
+        "trigger_kind": "fixed_time",
+        "trigger_params": {"time": "15:05"},
+        "params": {"scope_type": "cn_stock"},
+        "channels": [],
+    }
+    fields.update(overrides)
+    return await create_job(db, **fields)
+
+
+@pytest.mark.parametrize(
+    ("job_name", "code", "params"),
+    [
+        ("trend_streak_scan", None, {"scope_type": "cn_stock"}),
+        ("trend_streak_scan", "   ", {}),  # blank code normalised to None
+        ("ma_streak", None, {"group_id": 1}),  # universe-capable: a group row needs no code
+    ],
+)
+async def test_universe_job_creates_without_code(job_name, code, params):
     from app.core.database import async_session
 
     async with async_session() as db:
-        job = await create_job(
-            db,
-            name="trend",
-            job_name="trend_streak_scan",
-            frequency="1d",
-            trigger_kind="fixed_time",
-            trigger_params={"time": "15:05"},
-            params={"scope_type": "cn_stock"},
-            channels=[],
-        )
+        job = await _create(db, job_name=job_name, code=code, params=params)
         assert job.code is None
 
 
-async def test_blank_code_normalized_to_none():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        job = await create_job(
-            db,
-            name="trend",
-            job_name="trend_streak_scan",
-            frequency="1d",
-            trigger_kind="fixed_time",
-            trigger_params={"time": "15:05"},
-            code="   ",
-            params={},
-            channels=[],
-        )
-        assert job.code is None
-
-
-async def test_per_code_job_requires_code():
+async def test_per_code_job_requires_code(restore_jobs):
     from app.core.database import async_session
 
     # A job declaring requires_code=True must reject a blank code at creation.
@@ -71,126 +75,47 @@ async def test_per_code_job_requires_code():
 
     async with async_session() as db:
         with pytest.raises(ValidationError, match="requires a non-empty code"):
-            await create_job(
-                db,
-                name="needs",
-                job_name="_test_requires_code",
-                frequency="1d",
-                trigger_kind="fixed_time",
-                trigger_params={"time": "15:00"},
-                params={},
-                channels=[],
-            )
-
-
-async def test_ma_streak_creates_without_code_for_group():
-    from app.core.database import async_session
-
-    # ma_streak is now universe-capable: a group-targeted row needs no code.
-    async with async_session() as db:
-        job = await create_job(
-            db,
-            name="ma-group",
-            job_name="ma_streak",
-            frequency="1d",
-            trigger_kind="fixed_time",
-            trigger_params={"time": "15:00"},
-            params={"group_id": 1},
-            channels=[],
-        )
-        assert job.code is None
+            await _create(db, name="needs", job_name="_test_requires_code", params={})
 
 
 async def test_update_can_clear_code_to_none():
     from app.core.database import async_session
 
     async with async_session() as db:
-        job = await create_job(
-            db,
-            name="trend",
-            job_name="trend_streak_scan",
-            frequency="1d",
-            trigger_kind="fixed_time",
-            trigger_params={"time": "15:05"},
-            code="600000",
-            params={},
-            channels=[],
-        )
+        job = await _create(db, code="600000", params={})
         updated = await update_job(db, job, code="")
         assert updated.code is None
-
-
-async def _make_parent(db) -> ScheduledJob:
-    return await create_job(
-        db,
-        name="parent",
-        job_name="trend_streak_scan",
-        frequency="1d",
-        trigger_kind="fixed_time",
-        trigger_params={"time": "15:05"},
-        params={"scope_type": "cn_stock"},
-        channels=[],
-    )
 
 
 async def test_after_job_creates_with_valid_parent():
     from app.core.database import async_session
 
     async with async_session() as db:
-        parent = await _make_parent(db)
-        child = await create_job(
-            db,
-            name="child",
-            job_name="trend_streak_scan",
-            frequency="1d",
-            trigger_kind="after_job",
-            trigger_params={"parent_id": parent.id},
-            params={"scope_type": "cn_stock"},
-            channels=[],
+        parent = await _create(db, name="parent")
+        child = await _create(
+            db, name="child", trigger_kind="after_job", trigger_params={"parent_id": parent.id}
         )
         assert child.trigger_kind == "after_job"
         assert child.trigger_params["parent_id"] == parent.id
 
 
-async def test_after_job_rejects_missing_parent_id():
+@pytest.mark.parametrize(
+    ("trigger_params", "match"),
+    [({}, "parent_id"), ({"parent_id": 999999}, "does not exist")],
+)
+async def test_after_job_rejects_a_bad_parent(trigger_params, match):
     from app.core.database import async_session
 
     async with async_session() as db:
-        with pytest.raises(ValidationError, match="parent_id"):
-            await create_job(
-                db,
-                name="child",
-                job_name="trend_streak_scan",
-                frequency="1d",
-                trigger_kind="after_job",
-                trigger_params={},
-                params={"scope_type": "cn_stock"},
-                channels=[],
-            )
-
-
-async def test_after_job_rejects_nonexistent_parent():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        with pytest.raises(ValidationError, match="does not exist"):
-            await create_job(
-                db,
-                name="child",
-                job_name="trend_streak_scan",
-                frequency="1d",
-                trigger_kind="after_job",
-                trigger_params={"parent_id": 999999},
-                params={"scope_type": "cn_stock"},
-                channels=[],
-            )
+        with pytest.raises(ValidationError, match=match):
+            await _create(db, name="child", trigger_kind="after_job", trigger_params=trigger_params)
 
 
 async def test_after_job_rejects_self_reference():
     from app.core.database import async_session
 
     async with async_session() as db:
-        job = await _make_parent(db)
+        job = await _create(db, name="parent")
         with pytest.raises(ValidationError, match="cannot chain after itself"):
             await update_job(
                 db,
@@ -211,15 +136,12 @@ async def test_windowed_job_at_a_monthly_period_is_refused():
 
     async with async_session() as db:
         with pytest.raises(ValidationError, match="invalid trigger params"):
-            await create_job(
+            await _create(
                 db,
                 name="monthly",
-                job_name="trend_streak_scan",
                 frequency="1M",
                 trigger_kind="windowed",
                 trigger_params={"sessions": [["09:30", "11:30"]], "offset": "0s"},
-                params={"scope_type": "cn_stock"},
-                channels=[],
             )
 
 
@@ -228,15 +150,5 @@ async def test_a_monthly_period_is_fine_on_a_clock_trigger():
     from app.core.database import async_session
 
     async with async_session() as db:
-        job = await create_job(
-            db,
-            name="monthly",
-            job_name="trend_streak_scan",
-            frequency="1M",
-            trigger_kind="fixed_time",
-            trigger_params={"time": "15:05"},
-            params={"scope_type": "cn_stock"},
-            channels=[],
-        )
+        job = await _create(db, name="monthly", frequency="1M")
         assert job.frequency == "1M"
-

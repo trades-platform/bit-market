@@ -7,9 +7,10 @@ import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
 import app.services.ai_insight.graph as graph_mod
+from app.crud.ai_settings import DEFAULT_MAX_RETRIES
 from app.services.ai_insight import agent as agent_mod
 from app.services.ai_insight.cache import MarketDataCache
-from app.services.ai_insight.chat_model import make_chat_model, select_tools
+from app.services.ai_insight.chat_model import make_chat_model, select_tools, tool_schemas
 from app.services.ai_insight.tools import tool_specs
 
 
@@ -43,36 +44,22 @@ def _cache():
 # --- Factory --------------------------------------------------------------
 
 
-def test_factory_builds_openai_with_base_url_and_tools():
-    model = make_chat_model(_provider("openai"), max_tokens=512, tools=None)
-    assert type(model).__name__ == "ChatOpenAI"
-    assert str(model.openai_api_base) == "https://api.test/v1"
-    bound = make_chat_model(
-        _provider("openai"),
-        max_tokens=512,
-        tools=[{"type": "function", "function": {"name": "get_klines", "parameters": {}}}],
-    )
-    assert type(bound).__name__ != "ChatOpenAI"  # a bound runnable, not the raw model
-
-
-def test_factory_builds_anthropic():
-    model = make_chat_model(_provider("anthropic"), max_tokens=512)
-    assert type(model).__name__ == "ChatAnthropic"
+@pytest.mark.parametrize("protocol,class_name", [("openai", "ChatOpenAI"), ("anthropic", "ChatAnthropic")])
+def test_factory_builds_protocol_model_with_retry_budget(protocol, class_name):
+    provider = _provider(protocol)
+    model = make_chat_model(provider, max_tokens=512)
+    assert type(model).__name__ == class_name
+    assert model.max_retries == DEFAULT_MAX_RETRIES > 2
+    if protocol == "openai":
+        assert str(model.openai_api_base) == provider.base_url
+        schemas = tool_schemas(tool_specs())
+        bound = make_chat_model(provider, max_tokens=512, tools=schemas)
+        assert bound.kwargs["tools"] == schemas
 
 
 def test_factory_unsupported_protocol_raises():
     with pytest.raises(ValueError):
         make_chat_model(_provider("gemini"), max_tokens=512)
-
-
-def test_factory_sets_max_retries_for_rate_limit_resilience():
-    # Both protocols must retry transient 429s with backoff rather than surfacing
-    # RateLimitError on the first throttle during the graph's multi-call analysis.
-    from app.services.ai_insight.chat_model import _MAX_RETRIES
-
-    assert _MAX_RETRIES > 2
-    assert make_chat_model(_provider("openai"), max_tokens=512).max_retries == _MAX_RETRIES
-    assert make_chat_model(_provider("anthropic"), max_tokens=512).max_retries == _MAX_RETRIES
 
 
 def test_planner_subsets_scope_tools():

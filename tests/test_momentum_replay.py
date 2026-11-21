@@ -292,12 +292,6 @@ def test_normalised_states_pass_strict_json():
 # --------------------------------------------------------------------------- selection contract
 
 
-def _selection_config(selector, hold=None):
-    return MomentumConfig("t", "t", FixedSignal(scores([[NAN, NAN, NAN], [2, NAN, 1], [2, NAN, 1]],
-                                                       codes=("A", "B", "C"))),
-                          top_k=1, selection=selector, hold=hold or MinHold(2, 0))
-
-
 class _Returns:
     def __init__(self, members):
         self.members = members
@@ -313,10 +307,11 @@ class _Returns:
     (("A", "C"), "more than top_k"),
 ])
 def test_invalid_selection_is_refused(members, message):
-    config = _selection_config(_Returns(members))
+    codes = ("A", "B", "C")
+    signal = FixedSignal(scores([[NAN, NAN, NAN], [2, NAN, 1], [2, NAN, 1]], codes=codes))
+    config = MomentumConfig("t", "t", signal, top_k=1, selection=_Returns(members), hold=MinHold(2, 0))
     with pytest.raises(SelectionError, match=message):
-        replay(config, flat_frames(("A", "B", "C"), 3), ["A", "B", "C"], start_date=DATES[1], capital=1e5,
-               costs=NO_COSTS)
+        replay(config, flat_frames(codes, 3), list(codes), start_date=DATES[1], capital=1e5, costs=NO_COSTS)
 
 
 def test_selection_dropping_a_protected_member_is_refused():

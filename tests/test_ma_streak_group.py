@@ -170,27 +170,21 @@ async def test_hits_carry_the_instrument_type():
     assert single_result["payload"]["type"] == InstrumentType.CN_STOCK.value
 
 
-async def test_no_target_raises_validation():
+@pytest.mark.parametrize(
+    ("params", "match"),
+    [
+        ({}, "requires a `code` or a group/scope/codes target"),
+        ({"code": "600000", "group_id": 1}, "not both"),
+        ({"code": "600000", "side": "sideways"}, "`side` must be one of below/above"),
+    ],
+)
+async def test_bad_params_raise(params, match):
     from app.core.database import async_session
 
     async with async_session() as db:
-        with pytest.raises(ValueError, match="requires a `code` or a group/scope/codes target"):
-            await ma_streak(_ctx(db, {}), None, frequency="1d", ma_period=5)
-
-
-async def test_both_code_and_group_raises():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        gid = await _seed_group(db, ["600000"])
-        with pytest.raises(ValueError, match="not both"):
+        with pytest.raises(ValueError, match=match):
             await ma_streak(
-                _ctx(db, {"600000": _closes_with_streak(3)}),
-                None,
-                code="600000",
-                frequency="1d",
-                ma_period=5,
-                group_id=gid,
+                _ctx(db, {"600000": _closes_with_streak(3)}), None, frequency="1d", ma_period=5, **params
             )
 
 
@@ -206,45 +200,6 @@ def _closes_with_above_streak(streak: int, *, lead: int = 20) -> list[float]:
     falling = [100.0 - i for i in range(lead)]
     high = [500.0] * streak
     return falling + high
-
-
-async def test_above_counts_closes_over_the_average():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        result = await ma_streak(
-            _ctx(db, {"600000": _closes_with_above_streak(4)}),
-            None,
-            code="600000",
-            frequency="1d",
-            side="above",
-            ma_period=5,
-            hit_range=(1, 10),
-        )
-
-    assert result["payload"]["streak"] == 4
-    assert result["payload"]["side"] == "above"
-
-
-async def test_below_is_unchanged_by_the_side_parameter():
-    """The recorded pre-change behaviour, asserted rather than assumed."""
-    from app.core.database import async_session
-
-    closes = _closes_with_streak(4)
-    async with async_session() as db:
-        explicit = await ma_streak(
-            _ctx(db, {"600000": closes}), None, code="600000", frequency="1d",
-            side="below", ma_period=5, hit_range=(1, 10),
-        )
-        omitted = await ma_streak(
-            _ctx(db, {"600000": closes}), None, code="600000", frequency="1d",
-            ma_period=5, hit_range=(1, 10),
-        )
-
-    # Omitting `side` must behave as `below`, so a row configured before the
-    # parameter existed keeps working untouched.
-    assert explicit["payload"]["streak"] == omitted["payload"]["streak"] == 4
-    assert omitted["payload"]["side"] == "below"
 
 
 async def test_a_close_exactly_on_the_average_counts_toward_either_side():
@@ -271,21 +226,6 @@ async def test_a_close_exactly_on_the_average_counts_toward_either_side():
     assert below["payload"]["streak"] == above["payload"]["streak"] > 0
 
 
-async def test_unknown_side_raises_naming_the_accepted_values():
-    from app.core.database import async_session
-
-    async with async_session() as db:
-        with pytest.raises(ValueError, match="`side` must be one of below/above"):
-            await ma_streak(
-                _ctx(db, {"600000": _closes_with_streak(3)}),
-                None,
-                code="600000",
-                frequency="1d",
-                side="sideways",
-                ma_period=5,
-            )
-
-
 async def test_group_scan_with_above_side_aggregates_only_in_range():
     from app.core.database import async_session
 
@@ -301,8 +241,8 @@ async def test_group_scan_with_above_side_aggregates_only_in_range():
             ma_period=5, hit_range=(1, 5), group_id=gid,
         )
 
-    matched = {m["code"] for m in result["payload"]["matched"]}
-    assert matched == {"600000", "600002"}
+    matched = {m["code"]: m["streak"] for m in result["payload"]["matched"]}
+    assert matched == {"600000": 3, "600002": 2}
     assert result["payload"]["scanned"] == 3
     assert all(m["side"] == "above" for m in result["payload"]["matched"])
 

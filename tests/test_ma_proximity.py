@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.services.analysis.ma_proximity import (
     MaProximity,
@@ -48,44 +49,31 @@ def _falling(n: int) -> pd.DataFrame:
 # --- _last_nonnan ----------------------------------------------------------
 
 
-def test_last_nonnan_skips_trailing_nan():
-    assert _last_nonnan(pd.Series([1.0, np.nan, 3.0])) == 3.0
-
-
-def test_last_nonnan_all_nan_is_none():
-    assert _last_nonnan(pd.Series([np.nan, np.nan])) is None
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [([1.0, np.nan, 3.0], 3.0), ([1.0, 3.0, np.nan], 3.0), ([np.nan, np.nan], None)],
+)
+def test_last_nonnan(values, expected):
+    assert _last_nonnan(pd.Series(values)) == expected
 
 
 # --- _converging_bars ------------------------------------------------------
 
 
-def test_converging_steady_decrease():
-    assert _converging_bars(pd.Series([5.0, 4.0, 3.0, 2.0, 1.0])) == 4
-
-
-def test_converging_increasing_is_zero():
-    assert _converging_bars(pd.Series([1.0, 2.0, 3.0, 4.0, 5.0])) == 0
-
-
-def test_converging_stops_at_first_non_decrease():
-    assert _converging_bars(pd.Series([5.0, 4.0, 5.0, 4.0, 3.0])) == 2
-
-
-def test_converging_equal_is_not_strict():
-    assert _converging_bars(pd.Series([3.0, 3.0, 3.0])) == 0
-
-
-def test_converging_single_element_is_zero():
-    assert _converging_bars(pd.Series([1.0])) == 0
-
-
-def test_converging_drops_warmup_nans():
-    assert _converging_bars(pd.Series([np.nan, np.nan, 5.0, 4.0, 3.0])) == 2
-
-
-def test_converging_uses_absolute_value():
-    # Negative deviation shrinking toward zero also counts as converging.
-    assert _converging_bars(pd.Series([-5.0, -4.0, -3.0])) == 2
+@pytest.mark.parametrize(
+    ("deviation", "expected"),
+    [
+        ([5.0, 4.0, 3.0, 2.0, 1.0], 4),  # steady decrease
+        ([1.0, 2.0, 3.0, 4.0, 5.0], 0),  # increasing
+        ([5.0, 4.0, 5.0, 4.0, 3.0], 2),  # stops at the first non-decrease
+        ([3.0, 3.0, 3.0], 0),  # equal is not strictly converging
+        ([1.0], 0),  # single element
+        ([np.nan, np.nan, 5.0, 4.0, 3.0], 2),  # warm-up NaNs dropped
+        ([-5.0, -4.0, -3.0], 2),  # a negative deviation shrinking toward zero
+    ],
+)
+def test_converging_bars(deviation, expected):
+    assert _converging_bars(pd.Series(deviation)) == expected
 
 
 # --- compute_ma_proximity: warm-up boundary --------------------------------
@@ -110,29 +98,27 @@ def test_compute_at_ma20_only_boundary_ma60_is_none():
 
 
 def test_compute_with_ma60_available():
-    result = compute_ma_proximity(_rising(MA_LONG + 5))
+    df = _rising(MA_LONG + 5)
+    result = compute_ma_proximity(df)
     assert result is not None
+    assert result.as_of == df.index[-1]
     assert result.ma20 is not None and result.ma60 is not None
     assert result.ma20_angle is not None and result.ma60_angle is not None
     assert result.dist_ma20 is not None and result.dist_ma60 is not None
+    assert isinstance(result.conv_ma20, int)
+    assert result.conv_ma20 >= 0
 
 
 # --- compute_ma_proximity: sign semantics ----------------------------------
 
 
-def test_rising_frame_positive_dist_and_angle():
-    result = compute_ma_proximity(_rising(MA_LONG + 30))
+@pytest.mark.parametrize(("frame", "sign"), [(_rising, 1), (_falling, -1)])
+def test_dist_and_angle_follow_the_path(frame, sign):
+    # A trending close pulls away from its lagging MA, in the trend's direction.
+    result = compute_ma_proximity(frame(MA_LONG + 30))
     assert result is not None
-    # Rising close pulls above its lagging MA -> positive deviation, rising MA.
-    assert result.dist_ma20 > 0
-    assert result.ma20_angle > 0
-
-
-def test_falling_frame_negative_dist_and_angle():
-    result = compute_ma_proximity(_falling(MA_LONG + 30))
-    assert result is not None
-    assert result.dist_ma20 < 0
-    assert result.ma20_angle < 0
+    assert result.dist_ma20 * sign > 0
+    assert result.ma20_angle * sign > 0
 
 
 def test_dist_value_matches_formula():
@@ -148,17 +134,3 @@ def test_dist_value_matches_formula():
     assert result is not None
     assert round(result.dist_ma20, 6) == round(expected, 6)
     assert round(result.ma20, 6) == round(ma20, 6)
-
-
-def test_as_of_is_last_bar():
-    df = _rising(MA_LONG + 10)
-    result = compute_ma_proximity(df)
-    assert result is not None
-    assert result.as_of == df.index[-1]
-
-
-def test_conv_is_non_negative_int():
-    result = compute_ma_proximity(_rising(MA_LONG + 30))
-    assert result is not None
-    assert isinstance(result.conv_ma20, int)
-    assert result.conv_ma20 >= 0

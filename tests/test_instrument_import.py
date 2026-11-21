@@ -1,7 +1,5 @@
 """Tests for one-click import of index constituents into instrument management."""
 
-import asyncio
-
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -22,7 +20,7 @@ def _members_df(rows):
 def _fake_members(rows):
     """Return a fake ``get_members`` callable yielding ``rows``."""
 
-    def _fake(index, market=None, source=None):  # noqa: ARG001
+    def _fake(index, market=None, source=None):
         return _members_df(rows)
 
     return _fake
@@ -159,31 +157,24 @@ def test_import_index_reuses_existing_instrument(monkeypatch):
     assert {m["code"] for m in members} == {"688256", "688008", "688041"}
 
 
-def test_import_index_auth():
-    # 401: no auth header.
-    resp = client.post(
-        "/api/v1/instruments/import-index", json={"index": "科创50"}
-    )
-    assert resp.status_code == 401
+@pytest.fixture
+async def read_pat_headers():
+    from app.core.database import async_session
+    from app.crud.pat import create_pat
+    from app.crud.user import get_user_by_username
 
-    # 403: read-scoped PAT (require_write rejects it before the service runs).
-    async def _mint_read():
-        from app.core.database import async_session
-        from app.crud.pat import create_pat
-        from app.crud.user import get_user_by_username
+    async with async_session() as session:
+        user = await get_user_by_username(session, USER[0])
+        _pat, token = await create_pat(session, user.id, "ro", scope="read")
+    return {"Authorization": f"Bearer {token}"}
 
-        async with async_session() as session:
-            user = await get_user_by_username(session, USER[0])
-            _pat, token = await create_pat(session, user.id, "ro", scope="read")
-            return token
 
-    token = asyncio.run(_mint_read())
-    resp = client.post(
-        "/api/v1/instruments/import-index",
-        json={"index": "科创50"},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert resp.status_code == 403
+@pytest.mark.parametrize("method,argument", [("POST", "json"), ("DELETE", "params")])
+def test_index_mutations_require_write_access(method, argument, read_pat_headers):
+    url = "/api/v1/instruments/import-index"
+    request_data = {argument: {"index": "科创50"}}
+    assert client.request(method, url, **request_data).status_code == 401
+    assert client.request(method, url, headers=read_pat_headers, **request_data).status_code == 403
 
 
 def test_import_index_empty_constituents(monkeypatch):
@@ -320,30 +311,3 @@ def test_delete_index_missing_group_noop():
     assert body["deleted"] == 0
     assert body["kept"] == 0
     assert body["group"] is None
-
-
-def test_delete_index_auth():
-    # 401: no auth header.
-    resp = client.delete(
-        "/api/v1/instruments/import-index", params={"index": "科创50"}
-    )
-    assert resp.status_code == 401
-
-    # 403: read-scoped PAT.
-    async def _mint_read():
-        from app.core.database import async_session
-        from app.crud.pat import create_pat
-        from app.crud.user import get_user_by_username
-
-        async with async_session() as session:
-            user = await get_user_by_username(session, USER[0])
-            _pat, token = await create_pat(session, user.id, "ro", scope="read")
-            return token
-
-    token = asyncio.run(_mint_read())
-    resp = client.delete(
-        "/api/v1/instruments/import-index",
-        params={"index": "科创50"},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert resp.status_code == 403

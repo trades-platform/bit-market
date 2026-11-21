@@ -6,6 +6,7 @@ from sqlalchemy import delete
 import app.api.screening as screening_api
 from app.main import app
 from app.services.screening import ScreeningService
+from app.services.screening.provider import SUPPORTED_FREQUENCIES
 
 client = TestClient(app)
 
@@ -71,51 +72,6 @@ def fake_service(monkeypatch):
     return _install
 
 
-def test_run_screen_success(seed, fake_service):
-    fake_service({"588000": _df(list(range(1, 330)))})
-    resp = client.post(
-        "/api/v1/screening/run-batch",
-        json={
-            "group_ids": [seed[USER[0]]["group_id"]],
-            "jobs": [{"screener": "ma_cross", "params": {}}],
-        },
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 200, resp.text
-    item = resp.json()["items"][0]
-    assert item["screener"] == "ma_cross"
-    run = item["run"]
-    assert [r["code"] for r in run["results"]] == ["588000"]
-    assert run["results"][0]["score"] > 0
-
-
-def test_run_screen_empty_group_ids(seed, fake_service):
-    fake_service({})
-    resp = client.post(
-        "/api/v1/screening/run-batch",
-        json={"group_ids": [], "jobs": [{"screener": "ma_cross", "params": {}}]},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 422
-
-
-def test_run_screen_unknown_screener(seed, fake_service):
-    fake_service({})
-    resp = client.post(
-        "/api/v1/screening/run-batch",
-        json={
-            "group_ids": [seed[USER[0]]["group_id"]],
-            "jobs": [{"screener": "nope", "params": {}}],
-        },
-        headers=auth_headers(),
-    )
-    # An unknown screener is a per-job error, not an HTTP error.
-    assert resp.status_code == 200, resp.text
-    item = resp.json()["items"][0]
-    assert item["run"] is None
-    assert "ma_cross" in item["error"]
-
-
 def test_run_screen_foreign_group_ignored(seed, fake_service):
     fake_service({"588000": _df(list(range(1, 330)))})
     resp = client.post(
@@ -169,19 +125,26 @@ def test_run_screen_requires_auth():
     assert resp.status_code == 401
 
 
-def test_swing_screener_in_catalog(seed):
+def test_screener_catalog_serves_the_registry(seed):
+    # Endpoint wiring only: per-screener metadata is checked against the live
+    # registry in test_screening.py.
     resp = client.get("/api/v1/screening/screeners", headers=auth_headers())
     assert resp.status_code == 200, resp.text
-    catalog = {s["name"]: s for s in resp.json()["screeners"]}
-    assert "swing" in catalog
-    swing = catalog["swing"]
-    assert swing["label"] == "涨跌幅"
-    assert swing["supported_frequencies"] == ["1d"]
-    params = {p["name"]: p for p in swing["params"]}
-    assert params["days"]["type"] == "int"
-    assert params["days"]["default"] == 30
-    assert params["direction"]["type"] == "enum"
-    assert {o["value"] for o in params["direction"]["options"]} == {"rise", "fall"}
+    body = resp.json()
+    param_defaults = {"default": None, "min": None, "max": None, "help": None, "options": None}
+    assert body["screeners"] == [
+        {
+            "name": d["name"],
+            "label": d["label"],
+            "description": d["description"],
+            "params": [{**param_defaults, **p} for p in d["params"]],
+            "supported_frequencies": d["supported_frequencies"],
+            "frequencies": d["frequencies"],
+        }
+        for d in ScreeningService().describe_screeners()
+    ]
+    assert [f["value"] for f in body["frequencies"]] == list(SUPPORTED_FREQUENCIES)
+    assert all(f["label"].strip() for f in body["frequencies"])
 
 
 def test_run_swing_screener_ranks_by_rise(seed, fake_service):
@@ -263,8 +226,10 @@ def test_run_batch_success_and_keys(seed, fake_service):
     assert resp.status_code == 200, resp.text
     items = resp.json()["items"]
     assert [it["key"] for it in items] == ["a", "b"]
+    assert [it["screener"] for it in items] == ["ma_cross", "ma_angle"]
     assert all(it["error"] is None and it["run"] is not None for it in items)
     assert [r["code"] for r in items[0]["run"]["results"]] == ["588000"]
+    assert items[0]["run"]["results"][0]["score"] > 0
 
 
 def test_run_batch_per_job_error(seed, fake_service):
@@ -282,7 +247,9 @@ def test_run_batch_per_job_error(seed, fake_service):
     )
     assert resp.status_code == 200, resp.text
     items = resp.json()["items"]
-    assert items[0]["key"] == "bad" and items[0]["run"] is None and items[0]["error"]
+    # The bad job's error names the available screeners; the good job still runs.
+    assert items[0]["key"] == "bad" and items[0]["run"] is None
+    assert "ma_cross" in items[0]["error"]
     assert items[1]["key"] == "ok" and items[1]["run"] is not None
 
 

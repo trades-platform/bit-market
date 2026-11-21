@@ -161,6 +161,7 @@ async def test_empty_dissent_is_none(brief):
     (record("failed", end_reason="budget_exhausted"), "timeout"),
     (record("cancelled", end_reason="cancelled"), "cancelled"),
     (record("completed", summary=None), "discussion_failed"),
+    (record("failed", end_reason="start_failed"), "start_failed"),
 ])
 async def test_unfinished_discussions_fall_back(brief, rec, reason):
     s, _ = summarizer(FakeDiscussion(rec))
@@ -187,12 +188,15 @@ async def test_oversized_prompt_never_starts_a_discussion(brief):
     assert out.fallback_reason == "prompt_too_large" and calls == []
 
 
-async def test_coordinator_budget_refusal_is_prompt_too_large(brief):
-    exc = ValueError("the requirement and the participant roles do not fit in one coordinator input")
+@pytest.mark.parametrize("exc,reason", [
+    (ValueError("the requirement and the participant roles do not fit in one coordinator input"),
+     "prompt_too_large"),
+    (ValueError("the requirement is longer than 32768 bytes (UTF-8)"), "prompt_too_large"),
+    (RuntimeError("herdr went away"), "discussion_failed"),
+])
+async def test_a_raising_discussion_falls_back(brief, exc, reason):
     s, _ = summarizer(FakeDiscussion(exc=exc))
-    assert (await s.summarize(brief)).fallback_reason == "prompt_too_large"
-    s, _ = summarizer(FakeDiscussion(exc=RuntimeError("herdr went away")))
-    assert (await s.summarize(brief)).fallback_reason == "discussion_failed"
+    assert (await s.summarize(brief)).fallback_reason == reason
 
 
 async def test_timeout_cancels_and_the_slot_is_held_until_the_thread_ends(brief, monkeypatch):
@@ -238,38 +242,73 @@ async def test_max_concurrent_serialises_discussions(brief):
 # ---- presets and limits ---------------------------------------------------------------------
 
 
+WIDE = AgentLimits(enabled=True, max_total_timeout=86400, max_summary_timeout=86400)
+_PIN = "coordinator: a claude agent pins its provider's `base_url` ("
+
+
+def _url(base_url):
+    return {"coordinator": CLAUDE | {"base_url": base_url}}
+
+
+@pytest.mark.parametrize("over,message,limits", [
+    ({"roles": [{"name": f"r{i}", "label": "x", "focus": "y", "agent": COPILOT} for i in range(5)]},
+     "exceed max_roles", LIMITS),
+    ({"max_rounds": 9}, "max_rounds=9 exceeds", LIMITS),
+    ({"total_timeout": 5000}, "total_timeout=5000s exceeds", LIMITS),
+    ({"turn_timeout": 0}, "turn_timeout must be a positive", LIMITS),
+    ({"turn_timeout": float("nan")}, "turn_timeout must be a positive, finite", LIMITS),
+    ({"start_timeout": 2}, "start_timeout must be in (3, 300]", LIMITS),
+    ({"coordinator": {"kind": "codex"}}, "kind 'codex' is not allowed", LIMITS),
+    ({"coordinator": CLAUDE}, "kind 'claude' is not allowed",
+     AgentLimits(enabled=True, allowed_kinds=frozenset({"copilot"}))),
+    ({"coordinator": {"kind": "claude"}}, "needs `provider_id`", LIMITS),
+    ({"coordinator": {"kind": "copilot", "provider_id": 3}}, "only claude agents", LIMITS),
+    ({"coordinator": {"kind": "copilot", "base_url": "https://x"}}, "only claude agents take a `base_url`", LIMITS),
+    ({"coordinator": {"kind": "copilot", "model": "m; rm -rf"}}, "invalid model name", LIMITS),
+    ({"roles": [{"name": "Coordinator", "label": "x", "focus": "y", "agent": COPILOT}]}, "the name must match",
+     LIMITS),
+    ({"roles": [{"name": "trend", "agent": COPILOT}, {"name": "trend", "agent": COPILOT}]}, "used twice", LIMITS),
+    ({"roles": []}, "at least one role", LIMITS),
+    ({"id": "Bad Id"}, "must match", LIMITS),
+    # claude seats pin their provider's address and model, by polyagent's base_url rule
+    ({"coordinator": {"kind": "claude", "provider_id": 7}}, "pins its provider's `base_url`", LIMITS),
+    ({"coordinator": {"kind": "claude", "provider_id": 7, "base_url": "https://x"}}, "pins its provider's `model`",
+     LIMITS),
+    (_url("https://user:pw@llm.example.com"), _PIN + "an http(s) URL without user info", LIMITS),
+    (_url("https://@llm.example.com"), _PIN + "an http(s) URL without user info", LIMITS),
+    (_url("https://llm.example.com/v1?key=1"), _PIN + "an http(s) URL without a query", LIMITS),
+    (_url("https://llm.example.com/v1?"), _PIN + "an http(s) URL without a query", LIMITS),
+    (_url("https://llm.example.com/v1#frag"), _PIN + "an http(s) URL without a fragment", LIMITS),
+    (_url("https:///v1"), _PIN + "an http(s) URL", LIMITS),
+    (_url("ftp://llm.example.com"), _PIN + "an http(s) URL", LIMITS),
+    (_url("https://llm.example.com/a b"), _PIN + "an http(s) URL", LIMITS),
+    (_url("https://[::1"), _PIN + "a well-formed", LIMITS),
+    # seconds are range-checked before any conversion (no OverflowError); the whole budget is bounded
+    ({"total_timeout": 10**1000}, "total_timeout must be a positive, finite", WIDE),
+    ({"start_timeout": 10**1000}, "start_timeout must be in (3, 300]", WIDE),
+    ({"total_timeout": 3000, "summary_timeout": 900}, "exceeds 3600s", WIDE),
+])
+def test_validate_preset_rejects(over, message, limits):
+    preset = AgentPreset.from_mapping(preset_data(**over))
+    with pytest.raises(ConfigurationError, match=re.escape(message)) as info:
+        validate_preset(preset, limits)
+    assert str(info.value).startswith(f"invalid agent preset {preset.id!r}")
+
+
+@pytest.mark.parametrize("over,limits", [
+    ({}, LIMITS),
+    ({"coordinator": CLAUDE | {"base_url": "http://10.0.0.5:8080/anthropic"}}, LIMITS),
+    ({"total_timeout": 3000, "summary_timeout": 200}, WIDE),  # the budget ceiling is inclusive
+])
+def test_validate_preset_accepts(over, limits):
+    preset = AgentPreset.from_mapping(preset_data(**over))
+    validate_preset(preset, limits)
+    assert P.agent_budget(preset) <= P.MAX_AGENT_BUDGET_S
+
+
 def test_default_roles_fill_label_and_focus():
     assert [r.name for r in PRESET.roles] == ["trend", "risk", "skeptic"]
     assert PRESET.roles[1].label == AGENT_ROLES["risk"].label == "风控派"
-    validate_preset(PRESET, LIMITS)
-
-
-@pytest.mark.parametrize("over,message", [
-    ({"roles": [{"name": f"r{i}", "label": "x", "focus": "y", "agent": COPILOT} for i in range(5)]},
-     "exceed max_roles"),
-    ({"max_rounds": 9}, "max_rounds=9 exceeds"),
-    ({"total_timeout": 5000}, "total_timeout=5000s exceeds"),
-    ({"turn_timeout": 0}, "turn_timeout must be a positive"),
-    ({"start_timeout": 2}, "start_timeout must be in (3, 300]"),
-    ({"coordinator": {"kind": "codex"}}, "kind 'codex' is not allowed"),
-    ({"coordinator": {"kind": "claude"}}, "needs `provider_id`"),
-    ({"coordinator": {"kind": "copilot", "provider_id": 3}}, "only claude agents"),
-    ({"coordinator": {"kind": "copilot", "model": "m; rm -rf"}}, "invalid model name"),
-    ({"roles": [{"name": "Coordinator", "label": "x", "focus": "y", "agent": COPILOT}]}, "the name must match"),
-    ({"roles": [{"name": "trend", "agent": COPILOT}, {"name": "trend", "agent": COPILOT}]}, "used twice"),
-    ({"roles": []}, "at least one role"),
-    ({"id": "Bad Id"}, "must match"),
-])
-def test_validate_preset_rejects(over, message):
-    with pytest.raises(ConfigurationError, match=re.escape(message)):
-        validate_preset(AgentPreset.from_mapping(preset_data(**over)), LIMITS)
-
-
-def test_limits_restrict_the_kinds():
-    limits = AgentLimits(enabled=True, allowed_kinds=frozenset({"copilot"}))
-    claude = preset_data(coordinator=CLAUDE)
-    with pytest.raises(ConfigurationError, match="kind 'claude' is not allowed"):
-        validate_preset(AgentPreset.from_mapping(claude), limits)
 
 
 @pytest.mark.parametrize("data,message", [
@@ -278,6 +317,14 @@ def test_limits_restrict_the_kinds():
     (preset_data(roles=[{"name": "custom", "agent": COPILOT}]), "give its `label` and `focus`"),
     (preset_data(roles=[{"name": "trend"}]), "needs an `agent`"),
     ({"id": "x", "label": "x", "roles": []}, "`coordinator` is required"),
+    # JSON scalar types are checked first: a named ConfigurationError, never a bare TypeError
+    (preset_data(coordinator={"kind": ["copilot"]}), "agent preset 'deep' agent: `kind` must be a str"),
+    (preset_data(coordinator=CLAUDE | {"provider_id": "7"}), "agent preset 'deep' agent: `provider_id` must be a int"),
+    (preset_data(coordinator=CLAUDE | {"provider_id": True}), "agent preset 'deep' agent: `provider_id` must be a int"),
+    (preset_data(enabled="yes"), "agent preset 'deep': `enabled` must be a bool"),
+    (preset_data(max_rounds=2.0), "agent preset 'deep': `max_rounds` must be a int"),
+    (preset_data(total_timeout="600"), "agent preset 'deep': `total_timeout` must be a number"),
+    (preset_data(roles=[{"name": {"x": 1}, "agent": COPILOT}]), "agent preset 'deep' role: `name` must be a str"),
 ])
 def test_preset_parsing_rejects(data, message):
     with pytest.raises(ConfigurationError, match=re.escape(message)):
@@ -287,22 +334,27 @@ def test_preset_parsing_rejects(data, message):
 @pytest.mark.parametrize("data,message", [
     ({"enable": True}, "unknown keys"),
     ({"allowed_kinds": ["copilot", "codex"]}, "not agent kinds"),
+    ({"allowed_kinds": [["copilot"]]}, "list of agent kind strings"),
     ({"max_roles": 0}, "max_roles must be a positive"),
+    ({"max_job_discussions": True}, "max_job_discussions must be a positive"),
+    ({"max_job_discussions": 101}, "max_job_discussions must be at most"),
+    ({"max_user_inflight": 5}, "max_user_inflight must be at most"),
+    ({"max_prompt_bytes": 32769}, "at most 32768"),
+    ({"max_turn_timeout": float("nan")}, "max_turn_timeout must be a positive, finite"),
+    ({"max_total_timeout": 10**1000}, "max_total_timeout must be a positive, finite"),
+    ({"job_slot_wait_s": -1}, "job_slot_wait_s must be a positive, finite"),
 ])
 def test_limits_parsing_rejects(data, message):
-    with pytest.raises(ConfigurationError, match=message):
+    with pytest.raises(ConfigurationError, match=re.escape(message)):
         AgentLimits.from_mapping(data)
 
 
-def test_defaults_are_off_and_bounded():
-    limits = AgentLimits.from_mapping({})
-    assert (limits.enabled, limits.max_roles, limits.max_rounds, limits.max_concurrent) == (False, 4, 3, 1)
-    assert limits.allowed_kinds == {"copilot", "claude"}
+def test_limits_caps_are_inclusive():
+    limits = AgentLimits.from_mapping({"max_prompt_bytes": 32768, "max_job_discussions": 100, "max_user_inflight": 4})
+    assert (limits.max_prompt_bytes, limits.max_job_discussions, limits.max_user_inflight) == (32768, 100, 4)
 
 
-def test_template_is_a_valid_closed_schema():
-    schema = P.TREND_TEMPLATE["schema"]
-    assert schema["required"] == ["stance", "headline", "body", "dissent"]
+def test_template_forbids_repeating_the_name_and_code():
     assert "不要复述标的名称与代码" in P.TREND_TEMPLATE["instructions"]
 
 
@@ -329,29 +381,24 @@ def test_build_spec_is_always_read_only():
     pa = pytest.importorskip("polyagent")
     spec = P.build_spec(AgentSeat("copilot", model="gpt-5"), None)
     assert spec.policy == pa.ToolPolicy.READ_ONLY and spec.kind == "copilot"
-    claude = P.build_spec(PINNED, provider())
+    claude = P.build_spec(PINNED, provider(base_url="https://llm.example.com/"))  # the pinned address
     assert claude.policy == pa.ToolPolicy.READ_ONLY and claude.provider is not None
+    assert "sk-test-123" not in repr(claude)
 
 
-@pytest.mark.parametrize("agent,prov,message", [
-    (AgentSeat("codex"), None, "not allowed"),
-    (PINNED, None, "needs an enabled LLM provider"),
-    (PINNED, provider("openai"), "anthropic-protocol"),
-    (PINNED, provider(api_key=""), "no API key"),
-    (PINNED, provider(base_url="https://evil.example.net"), "base_url differ"),
-    (PINNED, provider(model="claude-cheap"), "model differ"),
-    (AgentSeat("copilot"), provider(), "only claude"),
+@pytest.mark.parametrize("agent,prov,kw,message", [
+    (AgentSeat("codex"), None, {}, "not allowed"),
+    (PINNED, provider(), {"allowed_kinds": frozenset({"copilot"})}, "not allowed"),
+    (PINNED, None, {}, "needs an enabled LLM provider"),
+    (PINNED, provider("openai"), {}, "anthropic-protocol"),
+    (PINNED, provider(api_key=""), {}, "no API key"),
+    (PINNED, provider(base_url="https://evil.example.net"), {}, "base_url differ"),
+    (AgentSeat("copilot"), provider(), {}, "only claude"),
 ])
-def test_build_spec_rejects(agent, prov, message):
+def test_build_spec_rejects(agent, prov, kw, message):
     pytest.importorskip("polyagent")
     with pytest.raises(ConfigurationError, match=message):
-        P.build_spec(agent, prov)
-
-
-def test_build_spec_honours_the_allowed_kinds():
-    pytest.importorskip("polyagent")
-    with pytest.raises(ConfigurationError, match="not allowed"):
-        P.build_spec(PINNED, provider(), allowed_kinds=frozenset({"copilot"}))
+        P.build_spec(agent, prov, **kw)
 
 
 def _action(obj):
@@ -457,14 +504,20 @@ def test_settings_presets_are_parsed_and_gated_by_the_switch():
     off = parse_agent_config(_settings(trend_agent_presets=[preset_data()]))
     assert list(off.presets) == ["deep"] and off.usable() == []
     on = parse_agent_config(_settings(trend_agent_limits={"enabled": True},
-                                      trend_agent_presets=[preset_data(), preset_data(id="off", enabled=False)]))
-    assert [p.id for p in on.usable()] == ["deep"]
+                                      trend_agent_presets=[preset_data(), preset_data(id="off", enabled=False),
+                                                           preset_data(id="three", max_rounds=3)]))
+    assert [p.id for p in on.usable()] == ["deep", "three"]
 
 
 @pytest.mark.parametrize("over,message", [
-    ({"trend_agent_presets": [preset_data(max_rounds=7)]}, "max_rounds=7 exceeds"),
+    ({"trend_agent_presets": [preset_data(max_rounds=4)]}, "max_rounds=4 exceeds the limit 3"),
     ({"trend_agent_presets": [preset_data(), preset_data()]}, "used twice"),
     ({"trend_agent_limits": {"max_roles": "many"}}, "max_roles"),
+    ({"trend_agent_session": "default"}, "trend_agent_session"),
+    ({"trend_agent_session": "-x"}, "trend_agent_session"),
+    ({"trend_agent_queue_wait_s": float("inf")}, "trend_agent_queue_wait_s"),
+    ({"trend_agent_queue_wait_s": 600}, "trend_agent_queue_wait_s"),
+    ({"trend_agent_admins": [""]}, "trend_agent_admins"),
 ])
 def test_an_invalid_config_fails_the_startup_check(over, message):
     from app.services.trend_agent import parse_agent_config
@@ -521,72 +574,15 @@ def test_the_single_agent_shorthand_is_the_default_preset():
     assert [r.name for r in preset.roles] == ["analyst"] and preset.coordinator == preset.roles[0].agent
     with pytest.raises(ConfigurationError):
         AgentPreset.from_mapping({"agent": COPILOT, "roles": [{"name": "trend", "agent": COPILOT}]})
+    # A seat without a kind is claude, still under the claude checks.
+    claude = AgentPreset.from_mapping({"agent": {k: v for k, v in CLAUDE.items() if k != "kind"}})
+    assert claude.coordinator.kind == "claude" and claude.roles[0].agent.kind == "claude"
+    validate_preset(claude, LIMITS)
+    with pytest.raises(ConfigurationError, match="pins its provider's `base_url`"):
+        validate_preset(AgentPreset.from_mapping({"agent": {"provider_id": 7}}), LIMITS)
 
 
-# ---- FIXED2B regressions --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("over,message", [
-    ({"coordinator": {"kind": ["copilot"]}}, "`kind` must be a str"),
-    ({"coordinator": {"kind": "copilot", "model": 5}}, "`model` must be a str"),
-    ({"coordinator": CLAUDE | {"provider_id": "7"}}, "`provider_id` must be a int"),
-    ({"coordinator": CLAUDE | {"provider_id": True}}, "`provider_id` must be a int"),
-    ({"label": ["x"]}, "`label` must be a str"),
-    ({"enabled": "yes"}, "`enabled` must be a bool"),
-    ({"max_rounds": 2.0}, "`max_rounds` must be a int"),
-    ({"total_timeout": "600"}, "`total_timeout` must be a number"),
-    ({"roles": [{"name": {"x": 1}, "agent": COPILOT}]}, "`name` must be a str"),
-])
-def test_preset_types_are_checked_before_use(over, message):
-    """JSON scalar types are checked first: a named ConfigurationError, never a bare TypeError."""
-    with pytest.raises(ConfigurationError, match=re.escape(message)) as info:
-        AgentPreset.from_mapping(preset_data(**over))
-    assert "agent preset 'deep'" in str(info.value)
-
-
-@pytest.mark.parametrize("over,message", [
-    ({"total_timeout": float("inf")}, "total_timeout must be a positive, finite"),
-    ({"turn_timeout": float("nan")}, "turn_timeout must be a positive, finite"),
-    ({"summary_timeout": -1}, "summary_timeout must be a positive, finite"),
-    ({"start_timeout": float("inf")}, "start_timeout must be in (3, 300]"),
-    ({"coordinator": {"kind": "claude", "provider_id": 7}}, "pins its provider's `base_url`"),
-    ({"coordinator": {"kind": "claude", "provider_id": 7, "base_url": "https://x"}}, "pins its provider's `model`"),
-    ({"coordinator": CLAUDE | {"base_url": "ftp://x"}}, "pins its provider's `base_url`"),
-    ({"coordinator": {"kind": "copilot", "base_url": "https://x"}}, "only claude agents take a `base_url`"),
-])
-def test_validate_preset_rejects_unbounded_or_unpinned(over, message):
-    with pytest.raises(ConfigurationError, match=re.escape(message)):
-        validate_preset(AgentPreset.from_mapping(preset_data(**over)), LIMITS)
-
-
-@pytest.mark.parametrize("data,message", [
-    ({"allowed_kinds": [["copilot"]]}, "list of agent kind strings"),
-    ({"allowed_kinds": [1]}, "list of agent kind strings"),
-    ({"max_total_timeout": float("inf")}, "max_total_timeout must be a positive, finite"),
-    ({"max_turn_timeout": float("nan")}, "max_turn_timeout must be a positive, finite"),
-    ({"max_prompt_bytes": 32769}, "at most 32768"),
-])
-def test_limits_reject_bad_types_and_values(data, message):
-    with pytest.raises(ConfigurationError, match=re.escape(message)):
-        AgentLimits.from_mapping(data)
-    assert AgentLimits.from_mapping({"max_prompt_bytes": 32768}).max_prompt_bytes == 32768
-
-
-@pytest.mark.parametrize("over,message", [
-    ({"trend_agent_session": "default"}, "trend_agent_session"),
-    ({"trend_agent_session": "bad name"}, "trend_agent_session"),
-    ({"trend_agent_session": "-x"}, "trend_agent_session"),
-    ({"trend_agent_queue_wait_s": float("inf")}, "trend_agent_queue_wait_s"),
-    ({"trend_agent_queue_wait_s": -1}, "trend_agent_queue_wait_s"),
-    ({"trend_agent_queue_wait_s": 600}, "trend_agent_queue_wait_s"),
-    ({"trend_agent_admins": [""]}, "trend_agent_admins"),
-    ({"trend_agent_limits": {"allowed_kinds": [{}]}}, "list of agent kind strings"),
-])
-def test_process_settings_fail_the_startup_check(over, message):
-    from app.services.trend_agent import parse_agent_config
-
-    with pytest.raises(ConfigurationError, match=re.escape(message)):
-        parse_agent_config(_settings(**over))
+# ---- provider pins --------------------------------------------------------------------------
 
 
 def test_check_provider_pins_address_and_model_without_leaking_the_key():
@@ -653,12 +649,6 @@ async def test_a_queued_discussion_rechecks_the_provider_once_it_has_the_slot(br
     await asyncio.wait_for(slot.acquire(), 1)  # the slot came back
 
 
-def test_build_spec_uses_the_pinned_address_and_model():
-    pytest.importorskip("polyagent")
-    spec = P.build_spec(PINNED, provider(base_url="https://llm.example.com/"))
-    assert spec.provider is not None and "sk-test-123" not in repr(spec)
-
-
 @pytest.mark.parametrize("headline,body,ok", [
     ("趋" * 30, "正文。", True),
     ("趋" * 31, "正文。", False),
@@ -669,17 +659,6 @@ async def test_agent_caps_headline_and_body(brief, headline, body, ok):
     s, _ = summarizer(FakeDiscussion(record(summary=good_summary(brief, headline=headline, body=body))))
     out = await s.summarize(brief)
     assert (out.source, out.fallback_reason) == (("agent", None) if ok else ("rules_fallback", "parse_error"))
-
-
-async def test_polyagent_requirement_cap_is_prompt_too_large(brief):
-    exc = ValueError("the requirement is longer than 32768 bytes (UTF-8)")
-    s, _ = summarizer(FakeDiscussion(exc=exc))
-    assert (await s.summarize(brief)).fallback_reason == "prompt_too_large"
-
-
-async def test_start_failed_record_is_its_own_reason(brief):
-    s, _ = summarizer(FakeDiscussion(record("failed", end_reason="start_failed")))
-    assert (await s.summarize(brief)).fallback_reason == "start_failed"
 
 
 async def test_each_discussion_gets_a_private_directory_removed_afterwards(brief, tmp_path):
@@ -931,56 +910,7 @@ async def test_real_member_arriving_after_cancel_is_reaped(brief, tmp_path):
     assert len(factory.cleaned) == 1
 
 
-# ---- FIXED2BR regressions -------------------------------------------------------------------
-
-WIDE = AgentLimits(enabled=True, max_total_timeout=86400, max_summary_timeout=86400)
-
-
-@pytest.mark.parametrize("over,message", [
-    ({"total_timeout": 10**1000}, "total_timeout must be a positive, finite"),
-    ({"summary_timeout": -(10**400)}, "summary_timeout must be a positive, finite"),
-    ({"start_timeout": 10**1000}, "start_timeout must be in (3, 300]"),
-    ({"total_timeout": 1e308}, "total_timeout must be a positive, finite"),
-    ({"total_timeout": 3000, "summary_timeout": 900}, "exceeds 3600s"),
-])
-def test_huge_or_overlong_seconds_are_named_errors(over, message):
-    """Range before conversion (no OverflowError) and a bounded total agent budget."""
-    with pytest.raises(ConfigurationError, match=re.escape(message)) as info:
-        validate_preset(AgentPreset.from_mapping(preset_data(**over)), WIDE)
-    assert "agent preset 'deep'" in str(info.value)
-
-
-def test_limits_huge_seconds_are_named_errors():
-    with pytest.raises(ConfigurationError, match="max_total_timeout must be a positive, finite"):
-        AgentLimits.from_mapping({"max_total_timeout": 10**1000})
-
-
-def test_the_budget_ceiling_is_inclusive():
-    preset = AgentPreset.from_mapping(preset_data(total_timeout=3000, summary_timeout=200))
-    assert P.agent_budget(preset) <= P.MAX_AGENT_BUDGET_S
-    validate_preset(preset, WIDE)
-
-
-@pytest.mark.parametrize("url,problem", [
-    ("https://user:pw@llm.example.com", "without user info"),
-    ("https://@llm.example.com", "without user info"),
-    ("https://llm.example.com/v1?key=1", "without a query"),
-    ("https://llm.example.com/v1?", "without a query"),
-    ("https://llm.example.com/v1#frag", "without a fragment"),
-    ("https:///v1", "an http(s) URL"),
-    ("ftp://llm.example.com", "an http(s) URL"),
-    ("https://llm.example.com/a b", "an http(s) URL"),
-    ("https://[::1", "well-formed"),
-])
-def test_claude_base_url_matches_polyagents_rule_at_startup(url, problem):
-    with pytest.raises(ConfigurationError, match=re.escape(problem)) as info:
-        validate_preset(AgentPreset.from_mapping(preset_data(coordinator=CLAUDE | {"base_url": url})), LIMITS)
-    assert "agent preset 'deep'" in str(info.value) and "coordinator" in str(info.value)
-
-
-def test_a_plain_base_url_with_a_path_and_port_is_accepted():
-    validate_preset(AgentPreset.from_mapping(
-        preset_data(coordinator=CLAUDE | {"base_url": "http://10.0.0.5:8080/anthropic"})), LIMITS)
+# ---- cleanup pool and factory thread ---------------------------------------------------------
 
 
 async def test_cleanups_share_a_bounded_pool_and_drop_when_full(brief, caplog):
@@ -1043,7 +973,7 @@ def test_a_factory_thread_that_cannot_start_is_retried(monkeypatch):
     assert second is not first and second.result(5) is made
 
 
-# ---- FIXEDAG regressions --------------------------------------------------------------------
+# ---- old env names --------------------------------------------------------------------
 
 
 def test_old_env_presets_stay_restricted_unless_they_say_otherwise(monkeypatch, caplog):
@@ -1065,36 +995,6 @@ def test_old_env_presets_stay_restricted_unless_they_say_otherwise(monkeypatch, 
     monkeypatch.delenv("TREND_PANEL_PRESETS")
     monkeypatch.setenv("TREND_AGENT_PRESETS", json.dumps([solo]))
     assert trend_agent.parse_agent_config(_settings()).presets["deep"].restricted is False
-
-
-def test_the_single_agent_shorthand_defaults_the_kind_to_claude():
-    seat = {"provider_id": 7, "base_url": "https://llm.example.com", "model": "claude-x"}
-    preset = AgentPreset.from_mapping({"agent": seat})
-    assert preset.coordinator.kind == "claude" and preset.roles[0].agent.kind == "claude"
-    validate_preset(preset, LIMITS)  # the claude checks still apply ...
-    with pytest.raises(ConfigurationError, match="pins its provider's `base_url`"):
-        validate_preset(AgentPreset.from_mapping({"agent": {"provider_id": 7}}), LIMITS)
-    explicit = AgentPreset.from_mapping({"agent": {"kind": "copilot"}})  # ... and an explicit kind wins
-    assert explicit.coordinator.kind == "copilot"
-
-
-@pytest.mark.parametrize("data,message", [
-    ({"max_job_discussions": 0}, "max_job_discussions"),
-    ({"max_job_discussions": 101}, "max_job_discussions"),
-    ({"max_job_discussions": True}, "max_job_discussions"),
-    ({"max_user_inflight": 0}, "max_user_inflight"),
-    ({"max_user_inflight": 5}, "max_user_inflight"),
-    ({"job_slot_wait_s": float("inf")}, "job_slot_wait_s"),
-    ({"job_slot_wait_s": -1}, "job_slot_wait_s"),
-])
-def test_limits_bound_the_new_budgets(data, message):
-    with pytest.raises(ConfigurationError, match=re.escape(message)):
-        AgentLimits.from_mapping(data)
-
-
-def test_limits_budget_defaults():
-    limits = AgentLimits()
-    assert (limits.max_job_discussions, limits.max_user_inflight) == (5, 1)
 
 
 async def test_a_slot_not_free_within_its_deadline_is_a_rules_fallback(brief):

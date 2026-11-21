@@ -1,16 +1,16 @@
 from datetime import datetime
-from typing import ClassVar, cast
+from types import UnionType
+from typing import ClassVar, Literal, Union, cast, get_args, get_origin
 
 import pandas as pd
 import pytest
-from pydantic import BaseModel
 from core_data import Frequency
+from pydantic import BaseModel
 from sqlalchemy import delete
 
 from app.services.indicators import _WARMUP_FLOOR_BY_FREQ
 from app.services.screening import MarketDataProvider, ScreeningService, registry
 from app.services.screening.provider import SUPPORTED_FREQUENCIES
-from app.services.screening.service import ScreenJobSpec
 from app.services.screening.screeners.ma_angle import MaAngleParams, MaAngleScreener
 from app.services.screening.screeners.ma_angle_streak import (
     MaAngleStreakParams,
@@ -18,6 +18,7 @@ from app.services.screening.screeners.ma_angle_streak import (
 )
 from app.services.screening.screeners.ma_cross import MaCrossParams, MaCrossScreener
 from app.services.screening.screeners.price_ma import PriceMaParams, PriceMaScreener
+from app.services.screening.service import ScreenJobSpec
 
 
 def _df(closes: list[float]) -> pd.DataFrame:
@@ -57,7 +58,7 @@ def test_provider_lookback_window_carries_slack():
 
     provider = MarketDataProvider(fetch=fake_fetch)
     provider.fetch(["588000"], min_bars=52, freq="1w")
-    span = (datetime.now() - cast(datetime, captured["start"])).days
+    span = (datetime.now() - cast(datetime, captured["start"])).days  # noqa: DTZ005 — provider uses naive local time
     # 52 weekly bars span ~390 calendar days; the slack lifts it above that.
     assert span > 52 * 7.5
 
@@ -149,9 +150,71 @@ def test_provider_no_tdx_fallback_for_non_cn_equity_domains():
 # --- Registry (task 3.3) -------------------------------------------------
 
 
-def test_registry_get_and_list():
-    assert "ma_cross" in registry.list_names()
-    assert registry.get("ma_cross").name == "ma_cross"
+def _ui_type(annotation) -> str:
+    args = [a for a in get_args(annotation) if a is not type(None)]
+    if get_origin(annotation) in (Union, UnionType) and len(args) == 1:
+        annotation = args[0]
+    if get_origin(annotation) is Literal:
+        return "enum"
+    return {int: "int", float: "float"}.get(annotation, "string")
+
+
+def test_every_registered_screener_is_described_with_wired_param_ui():
+    # Driven by the live registry: a new screener is covered without editing
+    # this test, and a broken label / param hint / option list fails here.
+    names = registry.list_names()
+    descriptors = ScreeningService().describe_screeners()
+    assert names and len(names) == len(set(names))
+    assert [d["name"] for d in descriptors] == names
+    by_name = {d["name"]: d for d in descriptors}
+    assert by_name["swing"]["supported_frequencies"] == ["1d"]
+    assert by_name["trend_quadrant"]["frequencies"] == ["2h", "1d"]
+
+    for desc in descriptors:
+        name = desc["name"]
+        screener = registry.get(name)
+        assert screener.name == name
+        assert isinstance(desc["label"], str) and desc["label"].strip(), name
+        assert desc["label"] != name, f"{name} has no display label"
+        assert set(desc["frequencies"]) <= set(SUPPORTED_FREQUENCIES), name
+        assert set(desc["supported_frequencies"]) <= set(SUPPORTED_FREQUENCIES), name
+        assert desc["supported_frequencies"] == list(
+            getattr(screener, "supported_frequencies", ()) or ()
+        ), name
+        assert desc["frequencies"] == list(getattr(screener, "frequencies", ()) or ()), name
+
+        model = screener.params_model
+        defaults = model().model_dump()
+        schema = model.model_json_schema().get("properties", {})
+        by_param = {p["name"]: p for p in desc["params"]}
+        assert list(by_param) == list(model.model_fields), name
+        for pname, spec in by_param.items():
+            assert spec["type"] == _ui_type(model.model_fields[pname].annotation), (name, pname)
+            assert isinstance(spec["label"], str) and spec["label"].strip(), (name, pname)
+            assert spec["default"] == defaults[pname], (name, pname)
+            if "enum" in schema[pname]:
+                assert spec["type"] == "enum", (name, pname)
+                values = [o["value"] for o in spec["options"]]
+                assert set(values) == set(schema[pname]["enum"]), (name, pname)
+
+        ui = getattr(screener, "param_ui", {})
+        assert set(ui) <= set(by_param), f"{name} param_ui names unknown fields"
+        for pname, hint in ui.items():
+            spec = by_param[pname]
+            if "label" in hint:
+                assert hint["label"].strip() and spec["label"] == hint["label"], (name, pname)
+            if "help" in hint:
+                assert hint["help"].strip() and spec.get("help") == hint["help"], (name, pname)
+            if "options" in hint:
+                assert spec["type"] == "enum" and spec["options"] == hint["options"], (name, pname)
+                labels = [o["label"] for o in hint["options"]]
+                assert all(isinstance(lab, str) and lab.strip() for lab in labels), (name, pname)
+                assert len(set(labels)) == len(labels), (name, pname)
+                values = [o["value"] for o in hint["options"]]
+                assert len(set(values)) == len(values), (name, pname)
+                assert spec["default"] in values, (name, pname)
+                for value in values:
+                    assert getattr(model(**{pname: value}), pname) == value, (name, pname, value)
 
 
 def test_registry_unknown_lists_available():
@@ -187,28 +250,6 @@ def test_ma_cross_negative_days_for_falling():
     assert hit.snapshot["state"] == "dead"
 
 
-def test_ma_cross_min_value_filters_out():
-    screener = MaCrossScreener()
-    # Falling series is in a dead state (negative days), so a non-negative lower
-    # bound excludes it.
-    params = MaCrossParams(min_value=0)
-    assert screener.evaluate(_df(_FALLING), params) is None
-    # ...but a rising series in a golden state (positive days) passes it.
-    assert screener.evaluate(_df(_RISING), params) is not None
-
-
-def test_ma_cross_max_value_filters_out():
-    screener = MaCrossScreener()
-    # Rising series has positive days, so a negative upper bound excludes it.
-    assert screener.evaluate(_df(_RISING), MaCrossParams(max_value=-1)) is None
-
-
-def test_ma_cross_insufficient_bars():
-    screener = MaCrossScreener()
-    params = MaCrossParams()  # below the shared MIN_BARS warm-up threshold
-    assert screener.evaluate(_df([1, 2, 3]), params) is None
-
-
 # --- MA angle streak screener --------------------------------------------
 
 
@@ -229,19 +270,6 @@ def test_ma_angle_streak_negative_days_for_falling():
     assert hit.snapshot["direction"] == "down"
 
 
-def test_ma_angle_streak_bounds_filter():
-    screener = MaAngleStreakScreener()
-    # Falling series has negative days, so a non-negative lower bound excludes it.
-    assert screener.evaluate(_df(_FALLING), MaAngleStreakParams(min_value=0)) is None
-    # Rising series has positive days, so a negative upper bound excludes it.
-    assert screener.evaluate(_df(_RISING), MaAngleStreakParams(max_value=-1)) is None
-
-
-def test_ma_angle_streak_insufficient_bars():
-    screener = MaAngleStreakScreener()
-    assert screener.evaluate(_df([1, 2, 3]), MaAngleStreakParams()) is None
-
-
 def test_ma_cross_minute_freq_scales_to_trading_days():
     screener = MaCrossScreener()
     daily = screener.evaluate(_df(_RISING), MaCrossParams())
@@ -252,12 +280,33 @@ def test_ma_cross_minute_freq_scales_to_trading_days():
     assert minute.score == minute.snapshot["days"]
 
 
+# --- Shared bound / warm-up branches -------------------------------------
+
+
+_LIST_SCREENERS = [
+    (MaCrossScreener(), MaCrossParams),
+    (MaAngleStreakScreener(), MaAngleStreakParams),
+    (PriceMaScreener(), PriceMaParams),
+    (MaAngleScreener(), MaAngleParams),
+]
+
+
+@pytest.mark.parametrize(("screener", "params_cls"), _LIST_SCREENERS, ids=lambda v: getattr(v, "name", ""))
+def test_value_bounds_filter_on_the_signed_score(screener, params_cls):
+    # Rising → positive score, falling → negative: min_value=0 drops only the
+    # falling side, a negative max_value drops the rising side.
+    assert screener.evaluate(_df(_FALLING), params_cls(min_value=0)) is None
+    assert screener.evaluate(_df(_RISING), params_cls(min_value=0)) is not None
+    assert screener.evaluate(_df(_RISING), params_cls(max_value=-1)) is None
+
+
+@pytest.mark.parametrize(("screener", "params_cls"), _LIST_SCREENERS, ids=lambda v: getattr(v, "name", ""))
+def test_insufficient_bars_yield_no_hit(screener, params_cls):
+    # Below the shared MIN_BARS warm-up threshold.
+    assert screener.evaluate(_df([1, 2, 3]), params_cls()) is None
+
+
 # --- price_ma screener ---------------------------------------------------
-
-
-def test_price_ma_registered():
-    assert "price_ma" in registry.list_names()
-    assert registry.get("price_ma").name == "price_ma"
 
 
 def test_price_ma_lists_without_bounds():
@@ -289,27 +338,6 @@ def test_price_ma_negative_days_for_falling():
     assert hit.score < 0  # below the MA -> negative streak
 
 
-def test_price_ma_min_value_filters_out():
-    screener = PriceMaScreener()
-    # Falling series has negative days, so a positive lower bound excludes it.
-    params = PriceMaParams(min_value=1)
-    assert screener.evaluate(_df(_FALLING), params) is None
-    # Rising series (positive days) passes the same bound.
-    assert screener.evaluate(_df(_RISING), params) is not None
-
-
-def test_price_ma_max_value_filters_out():
-    screener = PriceMaScreener()
-    # Rising series has positive days, so a negative upper bound excludes it.
-    assert screener.evaluate(_df(_RISING), PriceMaParams(max_value=-1)) is None
-
-
-def test_price_ma_insufficient_bars():
-    screener = PriceMaScreener()
-    params = PriceMaParams()  # below the shared MIN_BARS warm-up threshold
-    assert screener.evaluate(_df([1, 2, 3]), params) is None
-
-
 def test_price_ma_minute_freq_scales_to_trading_days():
     screener = PriceMaScreener()
     daily = screener.evaluate(_df(_RISING), PriceMaParams())
@@ -321,11 +349,6 @@ def test_price_ma_minute_freq_scales_to_trading_days():
 
 
 # --- ma_angle screener ---------------------------------------------------
-
-
-def test_ma_angle_registered():
-    assert "ma_angle" in registry.list_names()
-    assert registry.get("ma_angle").name == "ma_angle"
 
 
 def test_ma_angle_positive_for_rising():
@@ -354,36 +377,6 @@ def test_ma_angle_negative_for_falling():
     assert hit.score < 0  # MA slopes down -> negative angle
 
 
-def test_ma_angle_min_value_filters_out():
-    screener = MaAngleScreener()
-    # Falling series has a negative angle, so a non-negative lower bound excludes it.
-    assert screener.evaluate(_df(_FALLING), MaAngleParams(min_value=0)) is None
-    # Rising series (positive angle) passes the same bound.
-    assert screener.evaluate(_df(_RISING), MaAngleParams(min_value=0)) is not None
-
-
-def test_ma_angle_max_value_filters_out():
-    screener = MaAngleScreener()
-    # Rising series has a positive angle, so a negative upper bound excludes it.
-    assert screener.evaluate(_df(_RISING), MaAngleParams(max_value=-1)) is None
-
-
-def test_ma_angle_insufficient_bars():
-    screener = MaAngleScreener()
-    params = MaAngleParams()  # MA20 -> needs at least 22 bars
-    assert screener.evaluate(_df([1, 2, 3]), params) is None
-
-
-def test_ma_angle_in_descriptors():
-    by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
-    assert "ma_angle" in by_name
-    params = {p["name"]: p for p in by_name["ma_angle"]["params"]}
-    assert params["period"]["type"] == "enum"
-    assert {o["value"] for o in params["period"]["options"]} == {20, 60}
-    assert params["min_value"]["type"] == "float"
-    assert params["max_value"]["type"] == "float"
-
-
 # --- Service end-to-end (task 5.4) ---------------------------------------
 
 
@@ -404,8 +397,7 @@ async def _seed():
     from app.crud import group as group_crud
     from app.crud import instrument as instrument_crud
     from app.crud.user import create_user, get_user_by_username
-    from app.models.instrument import Group, Holding, Instrument, InstrumentGroupLink
-    from app.models.instrument import InstrumentType
+    from app.models.instrument import Group, Holding, Instrument, InstrumentGroupLink, InstrumentType
 
     await init_db()
     async with async_session() as session:
@@ -459,22 +451,6 @@ async def test_service_ranks_and_filters(_seed):
     assert "IF2406" not in codes  # futures filtered out before fetch
 
 
-async def test_service_unknown_screener_reports_error(_seed):
-    from app.core.database import async_session
-
-    service = ScreeningService(provider=_FakeProvider({}))
-    async with async_session() as session:
-        outcomes = await service.run_batch(
-            session,
-            _seed["user_id"],
-            _seed["group_ids"],
-            [ScreenJobSpec("nope", "1d", {})],
-        )
-    # An unknown screener is a per-job error, not a raised exception.
-    assert outcomes[0].run is None
-    assert outcomes[0].error is not None
-
-
 # --- Multi-frequency screening (trend_quadrant) --------------------------
 
 
@@ -496,13 +472,6 @@ class _MultiFreqProvider:
             else:
                 skipped.append(code)
         return data, skipped
-
-
-def test_trend_quadrant_in_descriptors():
-    by_name = {d["name"]: d for d in ScreeningService().describe_screeners()}
-    assert "trend_quadrant" in by_name
-    assert by_name["trend_quadrant"]["label"] == "趋势象限"
-    assert by_name["trend_quadrant"]["params"] == []  # no tunable parameters
 
 
 async def test_service_multi_frequency_fetches_each_frequency(_seed):
@@ -755,7 +724,7 @@ class _RefProbeScreener:
     def evaluate(self, df, params, freq="1d", context=None):
         frame = context.frame("000985", "cn_index", freq) if context else None
         _RefProbeScreener.seen.append((freq, frame is not None, len(df)))
-        return None  # no hits — this probe only asserts wiring
+        # Returns None: no hits — this probe only asserts wiring.
 
 
 class _RefCountingProvider:
@@ -771,13 +740,22 @@ class _RefCountingProvider:
         return data, [c for c in codes if c not in data]
 
 
-async def test_reference_frames_fetched_once_and_shared(_seed):
-    from app.core.database import async_session
-    from app.services.screening.registry import registry
-    from app.services.screening.service import ScreenJobSpec
-
+@pytest.fixture
+def _ref_probe():
+    # Restore the registry exactly as found (added key removed, an overwritten
+    # one put back) even when the test fails.
+    saved = dict(registry._screeners)
     registry.register(_RefProbeScreener())
     _RefProbeScreener.seen = []
+    try:
+        yield
+    finally:
+        registry._screeners.clear()
+        registry._screeners.update(saved)
+
+
+async def test_reference_frames_fetched_once_and_shared(_seed, _ref_probe):
+    from app.core.database import async_session
 
     provider = _RefCountingProvider(
         {"588000": _df(_RISING), "000985": _df(_RISING)}

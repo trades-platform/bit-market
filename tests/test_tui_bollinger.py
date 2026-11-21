@@ -4,27 +4,11 @@ from __future__ import annotations
 
 from tui import bollinger as B
 
-
 # --- %B ---------------------------------------------------------------------
 
-def test_pct_b_at_lower_band_is_zero():
-    assert B.percent_b([10.0], [12.0], [10.0]) == 0.0
-
-
-def test_pct_b_at_mid_is_half():
-    assert B.percent_b([11.0], [12.0], [10.0]) == 0.5
-
-
-def test_pct_b_at_upper_band_is_one():
-    assert B.percent_b([12.0], [12.0], [10.0]) == 1.0
-
-
-def test_pct_b_above_upper_band_exceeds_one():
-    assert B.percent_b([13.0], [12.0], [10.0]) == 1.5
-
-
-def test_pct_b_below_lower_band_is_negative():
-    assert B.percent_b([9.0], [12.0], [10.0]) == -0.5
+def test_pct_b_uses_band_width_and_does_not_clamp():
+    for price, expected in [(9.0, -0.5), (10.0, 0.0), (12.0, 1.0), (13.0, 1.5)]:
+        assert B.percent_b([price], [12.0], [10.0]) == expected
 
 
 def test_pct_b_collapsed_band_is_mid():
@@ -139,16 +123,11 @@ def _rgb(h: str) -> tuple[int, int, int]:
 def test_percent_b_color_bands():
     # <0 green, 0–0.5 blue, 0.5–0.95 amber, >=0.95 red — boundaries inclusive on
     # the lower edge of each band.
-    assert B.percent_b_color(-0.5) == B._PB_GREEN_HI  # broke the lower band
-    assert B.percent_b_color(-0.01) == B._PB_GREEN_HI
-    assert B.percent_b_color(0.0) == B._PB_BLUE       # lower half starts at 0
-    assert B.percent_b_color(0.25) == B._PB_BLUE
-    assert B.percent_b_color(0.49) == B._PB_BLUE
-    assert B.percent_b_color(0.5) == B._PB_AMBER      # upper half starts at 0.5
-    assert B.percent_b_color(0.79) == B._PB_AMBER
-    assert B.percent_b_color(0.94) == B._PB_AMBER     # still amber below 0.95
-    assert B.percent_b_color(0.95) == B._PB_RED_HI    # near the upper band
-    assert B.percent_b_color(1.5) == B._PB_RED_HI     # over the upper band
+    for percent_b, color in [
+        (-0.01, B._PB_GREEN_HI), (0.0, B._PB_BLUE), (0.49, B._PB_BLUE),
+        (0.5, B._PB_AMBER), (0.94, B._PB_AMBER), (0.95, B._PB_RED_HI),
+    ]:
+        assert B.percent_b_color(percent_b) == color
 
 
 def test_percent_b_color_red_above_green_below():
