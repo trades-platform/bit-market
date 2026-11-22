@@ -31,6 +31,7 @@ from app.services.strategy.momentum import (
     replay,
 )
 from app.services.strategy.momentum.bars import Bars
+from app.services.strategy.momentum.policy import _rolling_rsrs
 from app.services.strategy.momentum.wavelet import anchored_wavelet_path
 from app.services.strategy.presentation import gate_note
 from tests.momentum_helpers import assert_close, bars, dec_list, eff_scenarios, frame_from_json, load_fixture
@@ -65,7 +66,7 @@ def test_blend_scores_match_source(preset):
 def test_rule_variants_share_the_eff375_signal():
     signal = get_preset("dual_slope_eff375").signal
     for key in ("dual_slope_eff375_rsrs_buffer", "dual_slope_eff375_rsrs_buffer_loose",
-                "dual_slope_eff375_wb", "dual_slope_eff375_b"):
+                "dual_slope_eff375_rsrs_buffer_z120", "dual_slope_eff375_wb", "dual_slope_eff375_b"):
         assert get_preset(key).signal == signal, key
     assert get_preset("dual_slope_eff625").signal.components[2].weight == 0.625
     assert get_preset("dual_slope_eff375_ms2").signal.min_survivors == 2
@@ -98,6 +99,8 @@ def test_wavelet_component_scores_match_source():
         lambda: WaveletBreadth(wavelet=True, basis="haar"),
         lambda: RsrsCashBuffer(weak_weight=0.0),
         lambda: RsrsCashBuffer(rsrs_window=1),
+        lambda: RsrsCashBuffer(z_window=1),
+        lambda: RsrsCashBuffer(z_window=True),
     ],
 )
 def test_unported_or_invalid_settings_are_rejected(build):
@@ -245,8 +248,6 @@ def _rsrs_view(rows: int, *, flat_low: bool = False) -> MarketView:
 
 
 def _rsrs_value(view: MarketView) -> float:
-    from app.services.strategy.momentum.policy import _rolling_rsrs
-
     tail = view.history("high", 65)
     return float(_rolling_rsrs(tail[["X"]].ffill(), view.history("low", 65)[["X"]].ffill(), 20).iloc[-1, 0])
 
@@ -268,6 +269,20 @@ def test_rsrs_buffer_degenerate_windows_size_at_par():
     assert RsrsCashBuffer(rsrs_threshold=1e9).factor("X", flat) == 1.0
     sixty = _rsrs_view(60)                            # exactly 3 x 20 rows: computed (here weak)
     assert RsrsCashBuffer(rsrs_threshold=1e9).factor("X", sixty) == 0.6
+
+
+def test_rsrs_buffer_z_window_reads_its_own_preload():
+    assert RsrsCashBuffer(rsrs_window=20, z_window=120).preload == 140
+    policy = RsrsCashBuffer(rsrs_window=5, z_window=16, rsrs_threshold=1e9)   # preload 21 > 3 x 5 + 5
+    # 20 rows already give a finite z (n + m - 1) but stay below the preload: par.
+    assert policy.factor("X", _rsrs_view(20)) == 1.0
+    assert policy.factor("X", _rsrs_view(21)) == 0.6
+    view = _rsrs_view(90)
+    r = float(_rolling_rsrs(view.history("high", 26)[["X"]], view.history("low", 26)[["X"]], 5, 16).iloc[-1, 0])
+    assert np.isfinite(r)
+    assert RsrsCashBuffer(rsrs_window=5, z_window=16, rsrs_threshold=r).factor("X", view) == 1.0
+    weak = RsrsCashBuffer(rsrs_window=5, z_window=16, rsrs_threshold=float(np.nextafter(r, np.inf)))
+    assert weak.factor("X", view) == 0.6
 
 
 def test_rsrs_buffer_rebalance_ask():

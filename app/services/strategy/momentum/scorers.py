@@ -189,42 +189,56 @@ def log_slope_score(close: pd.DataFrame, n: int = 25, annual: float = 250, weigh
 # --------------------------------------------------------------------------- rsrs_momentum
 
 
-@register_scorer("rsrs_momentum", inputs="ohlc", history=lambda n, params: 3 * n)
-def rsrs_momentum_score(bars: Bars, n: int = 25) -> pd.DataFrame:
-    """z-score over the last 2n bars of beta x R^2 of high on low over n bars.
+def _check_rsrs_momentum(params: dict[str, Any]) -> None:
+    zw = params["z_window"]
+    if zw is not None and (isinstance(zw, bool) or not isinstance(zw, int) or zw < 2):
+        raise ConfigurationError(f"scorer 'rsrs_momentum' z_window must be None or an integer >= 2, got {zw!r}")
 
-    The first raw value sits at index n - 1, so the first finite score is at index 3n - 2;
-    the declared history stays the source's conservative 3n. A flat-low window or a zero
-    z-window standard deviation gives NaN.
+
+# Registered like the source: z_window is a keyword of the function only, so the registered scorer
+# (strategy roles, trend insight, /strategies/meta role params) always uses 2n and history 3n.
+@register_scorer("rsrs_momentum", inputs="ohlc", history=lambda n, params: 3 * n)
+def rsrs_momentum_score(bars: Bars, n: int = 25, z_window: int | None = None) -> pd.DataFrame:
+    """z-score over the last m bars of beta x R^2 of high on low over n bars.
+
+    The z window m is ``z_window``, ``2n`` by default; ``z_window=None`` is bit-identical to
+    ``z_window=2 * n`` here (and, like every m, within rtol 1e-12 of the source's pandas rolling
+    kernel on non-degenerate series — not bit-identical to it). The registered scorer always uses
+    2n. The first raw value sits at index n - 1, so the first finite score is at index n + m - 2
+    (n + m - 1 bars); the registered history 3n (and ``RsrsCashBuffer.preload`` n + m) keeps one
+    bar of slack. Fewer than n + m - 1 bars, a flat-low window or a zero z-window standard
+    deviation give NaN.
     """
     _check_window("rsrs_momentum", n, 2)
+    _check_rsrs_momentum({"z_window": z_window})
+    m = 2 * n if z_window is None else z_window
     high, low = bars.high.to_numpy(dtype=float), bars.low.to_numpy(dtype=float)
+    z = np.full(high.shape, np.nan)
+    if len(high) < n + m - 1:                     # no z window can fill (and no huge window is built)
+        return pd.DataFrame(z, index=bars.high.index, columns=bars.high.columns)
     raw = np.full(high.shape, np.nan)
-    if len(high) >= n:
-        hw, lw = sliding_window_view(high, n, axis=0), sliding_window_view(low, n, axis=0)
-        lc = lw - lw.mean(axis=2, keepdims=True)
-        hc = hw - hw.mean(axis=2, keepdims=True)
-        sll = (lc * lc).sum(axis=2)
-        slh = (lc * hc).sum(axis=2)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            beta = slh / sll
-            r2 = np.where(sll > 0, slh * slh / (sll * (hc * hc).sum(axis=2)), np.nan)
-        raw[n - 1:] = beta * r2
-    # z-score over each 2n-bar window computed on that window alone (two-pass mean and population
+    hw, lw = sliding_window_view(high, n, axis=0), sliding_window_view(low, n, axis=0)
+    lc = lw - lw.mean(axis=2, keepdims=True)
+    hc = hw - hw.mean(axis=2, keepdims=True)
+    sll = (lc * lc).sum(axis=2)
+    slh = (lc * hc).sum(axis=2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        beta = slh / sll
+        r2 = np.where(sll > 0, slh * slh / (sll * (hc * hc).sum(axis=2)), np.nan)
+    raw[n - 1:] = beta * r2
+    # z-score over each m-bar window computed on that window alone (two-pass mean and population
     # std). pandas' rolling mean/std keep running sums, so their last bits depend on where the
     # frame starts; a per-window computation makes a bar's score a pure function of its own
     # window, which lets a resumed run (warm-up window only) reproduce a full replay exactly.
-    z = np.full(raw.shape, np.nan)
-    m = 2 * n
-    if len(raw) >= m:
-        # Extended precision: near-constant windows (std tiny next to the mean) otherwise lose
-        # most of their significant digits to cancellation.
-        wide = raw.astype(np.longdouble)
-        win = sliding_window_view(wide, m, axis=0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            mean = win.mean(axis=2)
-            std = np.sqrt(((win - mean[..., None]) ** 2).mean(axis=2))
-            z[m - 1:] = np.where(std > 0, (wide[m - 1:] - mean) / std, np.nan).astype(float)
+    # Windows starting before index n - 1 hold a NaN raw value, so z[:n + m - 2] stays NaN.
+    # Extended precision: near-constant windows (std tiny next to the mean) otherwise lose
+    # most of their significant digits to cancellation.
+    wide = raw.astype(np.longdouble)
+    win = sliding_window_view(wide, m, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = win.mean(axis=2)
+        std = np.sqrt(((win - mean[..., None]) ** 2).mean(axis=2))
+        z[m - 1:] = np.where(std > 0, (wide[m - 1:] - mean) / std, np.nan).astype(float)
     return pd.DataFrame(z, index=bars.high.index, columns=bars.high.columns)
 
 

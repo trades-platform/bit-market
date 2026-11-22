@@ -104,6 +104,7 @@ function frequencyOptions(screener: string): FrequencyOption[] {
           <span class="text-xs tabular-nums text-gray-300">{{ ci + 1 }}</span>
           <select
             :value="cond.screener"
+            :title="screeners.find((s) => s.name === cond.screener)?.description || undefined"
             @change="changeScreener(cond, ($event.target as HTMLSelectElement).value)"
             class="flex-1 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
           >
@@ -147,7 +148,7 @@ function frequencyOptions(screener: string): FrequencyOption[] {
             >
 
             <template v-for="param in screenerParams(cond.screener)" :key="param.name">
-              <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600">
+              <label class="flex shrink-0 items-center gap-1 text-xs text-gray-600" :title="param.help || undefined">
                 <span class="whitespace-nowrap">{{ param.label }}</span>
                 <select
                   v-if="param.type === 'enum'"
@@ -162,7 +163,7 @@ function frequencyOptions(screener: string): FrequencyOption[] {
                   v-else
                   v-model.number="p.params[param.name]"
                   type="number"
-                  placeholder="不限"
+                  :placeholder="param.placeholder || (param.default != null ? String(param.default) : '不限')"
                   :min="param.min ?? undefined"
                   :max="param.max ?? undefined"
                   :step="param.type === 'float' ? 'any' : 1"

@@ -131,7 +131,7 @@ def test_screener_catalog_serves_the_registry(seed):
     resp = client.get("/api/v1/screening/screeners", headers=auth_headers())
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    param_defaults = {"default": None, "min": None, "max": None, "help": None, "options": None}
+    param_defaults = {"default": None, "min": None, "max": None, "help": None, "placeholder": None, "options": None}
     assert body["screeners"] == [
         {
             "name": d["name"],

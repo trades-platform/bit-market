@@ -3,8 +3,8 @@
 Sources (read-only): ``quant-strategies/backtest/strategies/etf_momentum/dual_slope20_26.toml``
 (``dual_slope20_26``, ``dual_slope20_26_p2018``), ``dual_slope_rsrs.toml``
 (``dual_slope_rsrs_top2``, ``dual_slope_rsrs_defend``, ``dual_slope_rsrs_defend_hyst``) and
-``dual_slope_eff.toml`` (seven of its
-nine variants, see below), all on the ``cross_asset`` base (cash when nothing qualifies). Each
+``dual_slope_eff.toml`` (all eight of
+its variants, see below), all on the ``cross_asset`` base (cash when nothing qualifies). Each
 preset carries its TOML ``codes`` as its default pool, in TOML order (the tie-break order), used when
 a strategy's ``pool_kind`` is ``preset`` (design D19); a strategy pool overrides it. Exchange
 suffixes are dropped: bit-market identities are ``(type, code)``. Labels and help may describe the
@@ -12,7 +12,8 @@ default pool but never historical periods.
 
 A preset carries scoring and position rules, plus a default pool; the pool can be changed at run
 time (a group or list), so a source variant that differs from another only by its pool is not a
-preset of its own: ``dual_slope_eff375_pool9_rsrs_buffer`` and ``..._pool9_rsrs_buffer_loose`` are
+preset of its own: the source's former ``dual_slope_eff375_pool9_rsrs_buffer`` and
+``..._pool9_rsrs_buffer_loose`` (since unregistered there and folded into the 7-code variants) are
 ``dual_slope_eff375_rsrs_buffer`` / ``..._loose`` run on the 9-code pool (their other difference,
 ``t_plus_zero``, is not ported). A variant whose scoring differs keeps a key of its own without the
 pool suffix: the source ``dual_slope_eff625_pool9`` is ``dual_slope_eff625``, defaulting to its TOML
@@ -100,7 +101,8 @@ _EFF_HELP = (
 )
 _RSRS_HELP = "第一名自身 RSRS(20) 动量低于 {thr} 时仓位减至 60%, 其余 40% 持币; 持仓中 RSRS 状态翻转即按新仓位调仓。"
 _POOL9_VARIANT_HELP = (
-    "源另有 9 只池版本 ({key}), 规则相同, 运行时选 9 只池 ({pool}) 即可复现; 其 t_plus_zero/benchmark 不移植。"
+    "源原有的 9 只池版本 ({key}) 已取消注册并入本版, 规则相同, 运行时选 9 只池 ({pool}) 即可复现; "
+    "其 t_plus_zero/benchmark 不移植。"
 )
 
 
@@ -131,6 +133,13 @@ _EFF_PRESETS = (
         _EFF_HELP.format(w="0.375") + _RSRS_HELP.format(thr="-0.2") + "默认池 7 只: " + _POOL7_HELP + "。"
         + _POOL9_VARIANT_HELP.format(key="dual_slope_eff375_pool9_rsrs_buffer_loose", pool=_POOL9_HELP),
         _POOL7, policy=RsrsCashBuffer(rsrs_window=20, rsrs_threshold=-0.20, weak_weight=0.60),
+    ),
+    _eff_preset(
+        "dual_slope_eff375_rsrs_buffer_z120", "斜率效率轮动 · RSRS长参照(M=120)破0减至6成仓",
+        _EFF_HELP.format(w="0.375") + "第一名自身 RSRS(20) 动量低于 0 时仓位减至 60%, 其余 40% 持币; "
+        "持仓中 RSRS 状态翻转即按新仓位调仓。与 RSRS破0减至6成仓相同, 仅 RSRS 标准分的参照窗口由默认 "
+        "2×20=40 拉长到 M=120 (长参照), 需 20+120=140 根日线历史。默认池 7 只: " + _POOL7_HELP + "。",
+        _POOL7, policy=RsrsCashBuffer(rsrs_window=20, z_window=120, rsrs_threshold=0.0, weak_weight=0.60),
     ),
     _eff_preset(
         "dual_slope_eff625", "斜率效率轮动 · 效率权重0.625",

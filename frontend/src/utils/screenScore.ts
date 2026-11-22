@@ -63,6 +63,9 @@ export function screenColumnLabel(
     if (typeof params.n_primary === "number") parts.push(`主${params.n_primary}`)
     if (typeof params.n_secondary === "number") parts.push(`滤${params.n_secondary}`)
   }
+  if (screener === "rsrs_momentum" && typeof params.n === "number") {
+    parts.push(typeof params.z_window === "number" ? `N${params.n}/M${params.z_window}` : `N${params.n}`)
+  }
   parts.push(frequencyLabel)
   return parts.join(" ")
 }

@@ -50,6 +50,7 @@ export interface ScreenerParamSpec {
   min?: number | null
   max?: number | null
   help?: string | null
+  placeholder?: string | null
   options?: ScreenerParamOption[] | null
 }
 
