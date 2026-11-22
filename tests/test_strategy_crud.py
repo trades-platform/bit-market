@@ -280,6 +280,24 @@ def test_wrong_json_types_are_field_errors_never_crashes(field, value):
     assert message.split(":")[0].split(".")[0] == field, message
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None), ("   ", None), (" 实盘 ", "实盘"), ("😀" * 64, "😀" * 64),
+        ("\ufeff 主力\u3000", "主力"), ("\ufeff", None), ("主\ufeff力", "主\ufeff力"),
+        ("😀" * 65, ValidationError), ("\n", ValidationError), ("主力\t", ValidationError),
+        ("a\x7fb", ValidationError), ("a\ud800b", ValidationError),
+    ],
+    ids=repr,
+)
+def test_category_is_checked_raw_then_trimmed_then_measured(value, expected):
+    if expected is ValidationError:
+        with pytest.raises(ValidationError, match=r"^category"):
+            check_definition(strategy_values(category=value))
+    else:
+        assert check_definition(strategy_values(category=value))["category"] == expected
+
+
 @pytest.mark.parametrize("key", ["type", "code"])
 @pytest.mark.parametrize("value", [{}, 1], ids=repr)
 def test_wrong_pool_entry_types_are_member_errors(key, value):

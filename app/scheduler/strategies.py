@@ -292,6 +292,11 @@ def _signature(row: Strategy) -> str:
     return json.dumps({name: getattr(row, name) for name in FIELDS}, sort_keys=True, default=str)
 
 
+def _trigger_signature(definition: dict) -> str:
+    """The validated trigger only: the job is rebuilt (its next run recomputed) only when it changes."""
+    return json.dumps([definition["trigger_kind"], definition["trigger_params"]], sort_keys=True, default=str)
+
+
 class StrategyManager:
     """Keeps APScheduler in sync with the ``strategies`` table."""
 
@@ -305,6 +310,7 @@ class StrategyManager:
         self._runner = runner
         self._session_factory = session_factory
         self._signatures: dict[str, str] = {}
+        self._trigger_signatures: dict[str, str] = {}
         # Strategies whose manual one-shot was handed to the executor and has not finished yet.
         # A one-shot still waiting in the job store is found there instead, so a one-shot that
         # APScheduler drops (misfire, removal, failed add) is never mistaken for one in flight.
@@ -361,20 +367,34 @@ class StrategyManager:
             logger.error("strategy.reconcile.invalid_definition", strategy_id=row.id, error=str(exc))
             if self._scheduler.get_job(job_id) is not None:
                 self._scheduler.remove_job(job_id)
-            self._signatures.pop(job_id, None)
+            self._forget(job_id)
+            return
+        trigger_sig = _trigger_signature(definition)
+        name = f"strategy:{row.name}"
+        job = self._scheduler.get_job(job_id)
+        if job is not None and self._trigger_signatures.get(job_id) == trigger_sig:
+            # Only non-trigger fields changed (name, category, ...): keep the job and its next run.
+            if job.name != name:
+                self._scheduler.modify_job(job_id, name=name)
+            self._signatures[job_id] = _signature(row)
             return
         self._scheduler.add_job(
             self._run_scheduled,
             trigger=trigger,
             args=[row.id],
             id=job_id,
-            name=f"strategy:{row.name}",
+            name=name,
             max_instances=MAX_INSTANCES,
             misfire_grace_time=MISFIRE_GRACE_SECONDS,
             coalesce=True,
             replace_existing=True,
         )
         self._signatures[job_id] = _signature(row)
+        self._trigger_signatures[job_id] = trigger_sig
+
+    def _forget(self, job_id: str) -> None:
+        self._signatures.pop(job_id, None)
+        self._trigger_signatures.pop(job_id, None)
 
     def _fire_manual(self, row: Strategy) -> None:
         try:
@@ -410,6 +430,6 @@ class StrategyManager:
         for job in list(self._scheduler.get_jobs()):
             if _RECURRING.match(job.id) and job.id not in wanted:
                 self._scheduler.remove_job(job.id)
-                self._signatures.pop(job.id, None)
-        for stale in set(self._signatures) - wanted:
-            self._signatures.pop(stale, None)
+                self._forget(job.id)
+        for stale in (set(self._signatures) | set(self._trigger_signatures)) - wanted:
+            self._forget(stale)

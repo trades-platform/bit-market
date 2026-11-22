@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from app.services.strategy.momentum import (
+    PRESET_FAMILY_LABELS,
     PRESETS,
     ConfigurationError,
     CostModel,
@@ -336,3 +337,9 @@ def test_ratio_hysteresis_keeps_an_incumbent_within_the_margin():
     for bad in (-0.1, float("inf"), True, "0.1"):
         with pytest.raises(ConfigurationError):
             RatioHysteresis(margin_ratio=bad)
+
+
+def test_every_preset_belongs_to_a_registered_family():
+    for preset in PRESETS.values():
+        assert PRESET_FAMILY_LABELS.get(preset.family), preset.key
+    assert {p.family for p in PRESETS.values()} == set(PRESET_FAMILY_LABELS)

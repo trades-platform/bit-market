@@ -24,7 +24,7 @@ from app.services.strategy.momentum.policy import (
     RsrsCashBuffer,
     validate_weights,
 )
-from app.services.strategy.momentum.presets import PRESETS, get_preset
+from app.services.strategy.momentum.presets import PRESET_FAMILY_LABELS, PRESETS, get_preset
 from app.services.strategy.momentum.replay import (
     BookState,
     DayState,
@@ -60,6 +60,7 @@ from app.services.strategy.momentum.snapshot import CodeState, code_states
 __all__ = [
     "GATE_REASONS",
     "PRESETS",
+    "PRESET_FAMILY_LABELS",
     "Bars",
     "Blend",
     "BookState",

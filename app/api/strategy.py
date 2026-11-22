@@ -23,7 +23,7 @@ from app.models.instrument import InstrumentType
 from app.models.strategy import Strategy, StrategyPool, StrategyRun
 from app.models.user import User
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
-from app.services.strategy.momentum import PRESETS
+from app.services.strategy.momentum import PRESET_FAMILY_LABELS, PRESETS
 from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, ROLE_LABELS, build_history_view
 from app.services.strategy.runtime import POOL_NAMES_MAX_ENTRIES, pool_entry_names, preset_pool_members
 
@@ -37,6 +37,7 @@ MAX_HISTORY_DAYS = 2000
 
 class StrategyCreate(BaseModel):
     name: Any = None
+    category: Any = None
     preset: Any = None
     pool_kind: Any = None
     pool_id: Any = None
@@ -158,6 +159,7 @@ async def get_meta(db: Db, user: CurrentUser):
             roles.append(entry)
         presets.append({
             "key": key, "label": preset.label, "help": preset.help, "top_k": preset.top_k,
+            "family": preset.family, "family_label": PRESET_FAMILY_LABELS.get(preset.family, ""),
             "hold": {"min_hold": getattr(preset.hold, "min_hold", 0),
                      "force_sell_rank": getattr(preset.hold, "force_sell_rank", 0)},
             "history": preset.history, "roles": roles,
@@ -170,6 +172,10 @@ async def get_meta(db: Db, user: CurrentUser):
         })
     return {
         "presets": presets,
+        "preset_families": [
+            {"key": k, "label": v} for k, v in PRESET_FAMILY_LABELS.items()
+            if any(p.family == k for p in PRESETS.values())
+        ],
         "trigger_kinds": [strategy_crud.TRIGGER_KIND],
         "channels": channel_registry.list_names(),
         "defaults": {k: v for k, v in strategy_crud.FIELDS.items() if v is not None},

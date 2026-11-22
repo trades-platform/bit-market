@@ -122,6 +122,21 @@ async def _reconcile_cycle(scheduler, mgr):
     assert job.max_instances == 1 and job.misfire_grace_time == 120 and job.coalesce is True
     before = str(job.trigger)
 
+    # Non-trigger edits re-validate the row but keep the job and its next run (a sentinel).
+    sentinel = datetime(2099, 1, 2, 15, 30, tzinfo=scheduler.timezone)
+    scheduler.modify_job(f"strategy-{a}", next_run_time=sentinel)
+    for fields in ({"category": "观察", "name": "A2"}, {"category": None}):
+        await set_fields(a, **fields)
+        await mgr.reconcile()
+        job = scheduler.get_job(f"strategy-{a}")
+        assert job.next_run_time == sentinel and job.name == "strategy:A2"
+    await set_fields(a, category="a\nb")
+    await mgr.reconcile()
+    assert scheduler.get_job(f"strategy-{a}") is None
+    await set_fields(a, category="观察")
+    await mgr.reconcile()
+    assert scheduler.get_job(f"strategy-{a}") is not None
+
     await set_fields(a, trigger_params={"time": "16:05:00", "days": "weekdays"})
     await mgr.reconcile()
     assert str(scheduler.get_job(f"strategy-{a}").trigger) != before
