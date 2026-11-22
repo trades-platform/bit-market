@@ -13,6 +13,7 @@ import StrategyRunTable from "../components/strategy/StrategyRunTable.vue"
 import StrategyScoresPanel from "../components/strategy/StrategyScoresPanel.vue"
 import { useStrategies } from "../composables/useStrategies"
 import { useStrategyReplay } from "../composables/useStrategyReplay"
+import { distinctCategories } from "../utils/strategyFilter"
 import {
   lastRunClass,
   lastRunText,
@@ -50,6 +51,7 @@ const { strategies, meta, loading, error, runNow, load, refreshList, save, toggl
   })
 
 const strategy = computed(() => strategies.value.find((s) => s.id === strategyId.value) ?? null)
+const existingCategories = computed(() => distinctCategories(strategies.value))
 const missing = computed(() => !loading.value && meta.value !== null && !strategy.value)
 const preset = computed(() => meta.value?.presets.find((p) => p.key === strategy.value?.preset) ?? null)
 const notice = computed(() => (strategy.value ? runNow.value[strategy.value.id] ?? null : null))
@@ -223,7 +225,13 @@ onMounted(async () => {
           </div>
         </div>
         <dl class="flex flex-wrap gap-x-6 gap-y-1 text-xs">
-          <div class="flex gap-1"><dt class="text-gray-400">预设</dt><dd class="text-gray-700">{{ presetLabel(meta.presets, strategy.preset) }}</dd></div>
+          <div v-if="strategy.category" class="flex gap-1"><dt class="text-gray-400">分类</dt><dd class="text-gray-700">{{ strategy.category }}</dd></div>
+          <div class="flex gap-1">
+            <dt class="text-gray-400">预设</dt>
+            <dd class="text-gray-700">
+              {{ presetLabel(meta.presets, strategy.preset) }}<span v-if="preset?.family_label" class="text-gray-400"> · {{ preset?.family_label }}</span>
+            </dd>
+          </div>
           <div class="flex gap-1">
             <dt class="text-gray-400">标的池</dt>
             <dd :class="strategy.pool_missing || strategy.pool_size === 0 ? 'text-red-600' : 'text-gray-700'">{{ poolText(strategy, meta.presets) }}</dd>
@@ -332,6 +340,7 @@ onMounted(async () => {
       :pools="pools"
       :email-configs="emailConfigs"
       :initial="strategy"
+      :existing-categories="existingCategories"
       :saving="saving"
       :server-error="formError"
       @save="submit"

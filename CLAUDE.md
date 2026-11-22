@@ -615,6 +615,16 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   (`(1+R)^(252/N)-1`, N daily returns); the scorers' `annual: 250` is a slope scale, not that.
   `frontend/src/components/strategy/`). Strategies never
   appear in `scheduled_jobs`, `/scheduled-jobs/meta` or the 定时任务 tab.
+- **Families and category.** Every preset belongs to a registered family
+  (`MomentumConfig.family`, labels in `presets.PRESET_FAMILY_LABELS`); `/meta` gives each
+  preset `family`/`family_label` plus top-level `preset_families`. A strategy's optional
+  `category` (free text, column added by `init_db`): a raw control character (Cc) is
+  rejected before trimming, whitespace/U+FEFF is trimmed (linear `_trim_category`), blank
+  clears it to null, ≤64 code points. It is **not** in `RESET_FIELDS` (never resets the
+  account) and is not part of the trigger signature: a category- or name-only edit keeps the
+  scheduler job and its next run time. The list page's filter bar (search, category,
+  family, preset, pool, status) and the dialog's grouped, searchable preset dropdown are pure
+  client-side logic in `frontend/src/utils/strategyFilter.ts`.
 - **Pure core** `app/services/strategy/momentum/` (port of the source
   `etf_momentum` engine; parity fixtures in `tests/fixtures/momentum/`): scorers →
   dual-gated signal → selection → hold rule → policy, `replay` from the start date

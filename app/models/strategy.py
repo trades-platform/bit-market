@@ -24,6 +24,8 @@ class Strategy(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    # Optional operator label for filtering; like ``name`` it never resets the paper account.
+    category: Mapped[str | None] = mapped_column(String(64), nullable=True)
     preset: Mapped[str] = mapped_column(String(64), nullable=False)
     # 'preset' (the preset's default pool, D19) or 'pool' (a strategy pool, read live at each run).
     pool_kind: Mapped[str] = mapped_column(String(8), nullable=False, default="preset")

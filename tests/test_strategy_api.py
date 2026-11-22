@@ -122,6 +122,32 @@ def test_meta(owner):
     assert len(presets["dual_slope_eff625"]["pool"]) == 9
     assert not [k for k in presets if "pool9" in k], "pool-only variants are a run-time pool choice"
     assert [r["name"] for r in presets["dual_slope20_26"]["roles"]] == ["primary", "secondary"]
+    assert (presets["dual_slope_eff625"]["family"], presets["dual_slope_eff625"]["family_label"]) == (
+        "dual_slope_eff", "斜率效率轮动")
+    families = [f["key"] for f in meta["preset_families"]]
+    assert families == ["dual_slope", "dual_slope_rsrs", "dual_slope_eff"]
+    assert all(p["family"] in families for p in meta["presets"])
+
+
+def test_category_is_normalised_partially_updated_and_listed(owner):
+    resp = client.post("/api/v1/strategies", headers=owner, json=_body(category="  实盘跟踪  "))
+    assert resp.status_code == 201 and resp.json()["category"] == "实盘跟踪", resp.text
+    sid = resp.json()["id"]
+    url = f"/api/v1/strategies/{sid}"
+
+    def put(body):
+        resp = client.put(url, headers=owner, json=body)
+        assert resp.status_code == 200, resp.text
+        return resp.json()["category"]
+
+    assert put({"enabled": False}) == "实盘跟踪"
+    assert put({"category": None}) is None
+    assert put({"category": "主力"}) == "主力"
+    assert client.get(url, headers=owner).json()["category"] == "主力"
+    assert put({"category": "   "}) is None
+    resp = client.put(url, headers=owner, json={"category": "a\x7fb"})
+    assert resp.status_code == 422 and resp.json()["detail"].startswith("category")
+    assert client.get("/api/v1/strategies", headers=owner).json()[0]["category"] is None
 
 
 def test_create_read_update_delete(owner):
@@ -130,6 +156,7 @@ def test_create_read_update_delete(owner):
     created = resp.json()
     sid = created["id"]
     assert created["name"] == "S1" and created["pool_missing"] is False and created["last_run"] is None
+    assert created["category"] is None
     assert client.get("/api/v1/strategies", headers=owner).json()[0]["id"] == sid
     resp = client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"name": "S2", "top_k": 1})
     assert resp.status_code == 200 and resp.json()["name"] == "S2"

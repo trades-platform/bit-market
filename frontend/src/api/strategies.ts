@@ -41,6 +41,8 @@ export interface StrategyAlertParams {
 /** Every editable field of a strategy definition. */
 export interface StrategyDefinition {
   name: string
+  /** Optional operator label (trimmed, ≤64 code points); null = uncategorised. Never resets the account. */
+  category: string | null
   preset: string
   pool_kind: PoolKind
   pool_id: number | null
@@ -112,12 +114,22 @@ export interface StrategyPreset {
   hold: { min_hold: number; force_sell_rank: number }
   history: number
   roles: PresetRole[]
+  /** Display-only preset family key and its label (one of `StrategyMeta.preset_families`). */
+  family: string
+  family_label: string
   /** The default pool in source order (the tie-break order); names from the catalog where known. */
   pool: { type: InstrumentType; code: string; name: string }[]
 }
 
+export interface PresetFamily {
+  key: string
+  label: string
+}
+
 export interface StrategyMeta {
   presets: StrategyPreset[]
+  /** Families in display order, only those with at least one preset. */
+  preset_families: PresetFamily[]
   trigger_kinds: string[]
   channels: string[]
   defaults: Partial<StrategyDefinition>

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import math
+import unicodedata
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -34,6 +35,7 @@ _CUTOFF_WINDOW = timedelta(minutes=5)
 #: Every field a strategy definition carries, with its default (None = required).
 FIELDS: dict[str, Any] = {
     "name": None,
+    "category": None,
     "preset": None,
     "pool_kind": "preset",
     "pool_id": None,
@@ -55,8 +57,8 @@ FIELDS: dict[str, Any] = {
 }
 _REQUIRED = ("name", "preset", "start_date", "initial_capital")
 
-#: Fields whose change discards the stored paper account (design D18). Name, alert, schedule and
-#: enabled edits keep it; so do membership changes of a pool.
+#: Fields whose change discards the stored paper account (design D18). Name, category, alert,
+#: schedule and enabled edits keep it; so do membership changes of a pool.
 RESET_FIELDS = (
     "preset",
     "pool_kind",
@@ -104,6 +106,31 @@ def market_today() -> date:
 
 def _fail(field: str, message: str) -> None:
     raise ValidationError(f"{field}: {message}")
+
+
+def _trim_category(raw: str) -> str | None:
+    """Strip leading/trailing Unicode whitespace and U+FEFF (the set JS ``trim()`` strips once
+    control characters are refused), in linear time; an empty result is ``None``."""
+    lo, hi = 0, len(raw)
+    while lo < hi and (raw[lo].isspace() or raw[lo] == "\ufeff"):
+        lo += 1
+    while hi > lo and (raw[hi - 1].isspace() or raw[hi - 1] == "\ufeff"):
+        hi -= 1
+    return raw[lo:hi] or None
+
+
+def _check_category(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _fail("category", "must be a string of at most 64 characters or null")
+    # On the raw string: trimming first would turn "\n" into a clear and "主力\t" into "主力".
+    if any(unicodedata.category(ch) in ("Cc", "Cs") for ch in value):
+        _fail("category", "must not contain control characters")
+    category = _trim_category(value)
+    if category is not None and len(category) > 64:
+        _fail("category", "must be at most 64 characters")
+    return category
 
 
 def _choice(field: str, value: Any, options) -> str:
@@ -179,6 +206,7 @@ def check_definition(values: dict) -> dict:
     if not isinstance(name, str) or not name.strip() or len(name) > 255:
         _fail("name", "must be a non-empty string of at most 255 characters")
     out["name"] = name.strip()
+    out["category"] = _check_category(out["category"])
     _choice("preset", out["preset"], tuple(PRESETS))
     out["pool_id"] = _check_pool(out)
     start = out["start_date"]

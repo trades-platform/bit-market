@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue"
 import type { EmailConfig } from "../../api/emailConfigs"
 import type { Strategy, StrategyDefinition, StrategyMeta, StrategyTriggerParams } from "../../api/strategies"
 import type { StrategyPool } from "../../api/strategyPools"
+import { groupPresets, normalizeCategory } from "../../utils/strategyFilter"
 import TriggerParamsEditor from "../scheduler/TriggerParamsEditor.vue"
 import StrategyPoolEditor, { type PoolValue } from "./StrategyPoolEditor.vue"
 
@@ -13,6 +14,8 @@ const props = defineProps<{
   pools: StrategyPool[]
   emailConfigs: EmailConfig[]
   initial?: Strategy | null
+  /** Categories already in use, offered as one-click choices. */
+  existingCategories?: string[]
   saving?: boolean
   serverError?: string
 }>()
@@ -39,6 +42,8 @@ const defaults = props.meta.defaults
 const source = props.initial
 const form = reactive({
   name: source?.name ?? "",
+  // A stored value is already normalised, so it round-trips unchanged when only other fields change.
+  category: source?.category ?? "",
   preset: source?.preset ?? props.meta.presets[0]?.key ?? "",
   start_date: source?.start_date ?? defaultStart(),
   initial_capital: source?.initial_capital ?? 100_000,
@@ -70,21 +75,78 @@ const recipientsText = ref(
 
 const signalTime = computed(() => (signalMode.value === "close" ? "close" : cutoff.value))
 const preset = computed(() => props.meta.presets.find((p) => p.key === form.preset) ?? null)
+const normalizedCategory = computed(() => normalizeCategory(form.category))
+// Code points, as the server counts (a UTF-16 `maxlength` would refuse 33 valid 😀).
+const categoryTooLong = computed(() => [...(normalizedCategory.value ?? "")].length > 64)
+
+// The preset dropdown: `presetRoot` (trigger + panel) is its only interaction boundary (design D8).
 const presetOpen = ref(false)
+const presetQuery = ref("")
+const presetFamilyPick = ref("")
+const presetRoot = ref<HTMLElement | null>(null)
+const presetTrigger = ref<HTMLButtonElement | null>(null)
+const presetSearch = ref<HTMLInputElement | null>(null)
+const presetGroups = computed(() =>
+  groupPresets(props.meta.presets, props.meta.preset_families, presetQuery.value, presetFamilyPick.value),
+)
 
-function choosePreset(key: string) {
+function closePresetAndRefocus(): void {
+  presetOpen.value = false
+  void nextTick(() => presetTrigger.value?.focus())
+}
+
+function choosePreset(key: string): void {
   form.preset = key
-  presetOpen.value = false
+  closePresetAndRefocus()
 }
 
-function onPresetEscape(event: KeyboardEvent) {
-  if (!presetOpen.value) return
+// Document-level and in the capture phase: a click on a non-focusable part of the panel drops
+// focus to <body>, after which no event would reach handlers on the root itself.
+function onDocumentPointerDown(event: PointerEvent): void {
+  if (!presetRoot.value?.contains(event.target as Node)) presetOpen.value = false
+}
+
+function onDocumentFocusIn(event: FocusEvent): void {
+  if (!presetRoot.value?.contains(event.target as Node)) presetOpen.value = false
+}
+
+function onDocumentKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing) return
+  // Consumed by the open dropdown: closes only it, never the dialog or the page.
+  event.preventDefault()
   event.stopPropagation()
-  presetOpen.value = false
+  closePresetAndRefocus()
 }
 
-function onPresetFocusOut(event: FocusEvent) {
-  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) presetOpen.value = false
+const presetListeners = [
+  ["pointerdown", onDocumentPointerDown],
+  ["focusin", onDocumentFocusIn],
+  ["keydown", onDocumentKeyDown],
+] as const
+
+function setPresetListeners(on: boolean): void {
+  for (const [type, listener] of presetListeners) {
+    if (on) document.addEventListener(type, listener as EventListener, true)
+    else document.removeEventListener(type, listener as EventListener, true)
+  }
+}
+
+watch(presetOpen, (open) => {
+  setPresetListeners(open)
+  if (open) {
+    presetQuery.value = ""
+    presetFamilyPick.value = ""
+    void nextTick(() => presetSearch.value?.focus())
+  }
+})
+onBeforeUnmount(() => setPresetListeners(false))
+
+function onPresetSearchEnter(event: KeyboardEvent): void {
+  // An IME confirming a candidate: leave the key alone (it never submits the form mid-composition).
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  const first = presetGroups.value[0]?.presets[0]
+  if (first) choosePreset(first.key)
 }
 const emailSelected = computed(() => form.channels.includes("email"))
 
@@ -98,6 +160,7 @@ function toggleChannel(name: string, on: boolean): void {
 }
 
 function submit(): void {
+  if (categoryTooLong.value) return
   const recipients = recipientsText.value
     .split(/[\s,;]+/)
     .map((r) => r.trim())
@@ -108,6 +171,7 @@ function submit(): void {
   const time = String(triggerParams.value.time ?? "")
   emit("save", {
     name: form.name.trim(),
+    category: normalizedCategory.value,
     preset: form.preset,
     pool_kind: pool.value.kind,
     pool_id: pool.value.kind === "pool" ? pool.value.poolId : null,
@@ -147,6 +211,7 @@ function submit(): void {
       <div class="max-h-[75vh] space-y-5 overflow-y-auto px-5 py-4 text-sm">
         <p class="rounded bg-amber-50 px-3 py-2 text-xs text-amber-800">
           修改预设、标的池、资金、费用、整手、成交价、起始日或信号时间会清空已保存的模拟账户，下次运行从起始日重新回放；
+          修改名称、分类、告警或调度不会清空；
           所用标的池的成员变化不会清空（移出但仍持有的标的按规则卖出）。模拟盘按前复权价格计算
           （股数为复权口径，分红视为再投资，除权后历史股数/现金可能小幅变化），非实际账户持仓。
         </p>
@@ -157,35 +222,89 @@ function submit(): void {
             <input v-model="form.name" required maxlength="255" class="mt-1 w-full rounded border border-gray-300 px-3 py-2" />
           </label>
           <div class="block">
-            <span class="text-gray-700">预设</span>
-            <div class="relative mt-1" @focusout="onPresetFocusOut" @keydown.escape="onPresetEscape">
+            <label class="block">
+              <span class="text-gray-700">分类</span>
+              <input
+                v-model="form.category"
+                placeholder="可选，例如：实盘跟踪 / 观察对比"
+                class="mt-1 w-full rounded border px-3 py-2"
+                :class="categoryTooLong ? 'border-red-400' : 'border-gray-300'"
+              />
+            </label>
+            <span v-if="categoryTooLong" class="mt-1 block text-xs text-red-600">分类最多 64 个字符</span>
+            <div v-if="existingCategories?.length" class="mt-1 flex flex-wrap gap-1">
               <button
+                v-for="c in existingCategories"
+                :key="c"
+                type="button"
+                class="rounded px-1.5 text-xs"
+                :class="c === normalizedCategory ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'"
+                @click="form.category = c"
+              >
+                {{ c }}
+              </button>
+            </div>
+          </div>
+          <div class="block md:col-span-2">
+            <span class="text-gray-700">预设</span>
+            <div ref="presetRoot" class="relative mt-1">
+              <button
+                ref="presetTrigger"
                 type="button"
                 class="flex w-full items-center justify-between gap-2 rounded border border-gray-300 bg-white px-3 py-2 text-left"
+                :aria-expanded="presetOpen"
                 @click="presetOpen = !presetOpen"
               >
                 <span class="truncate">
                   {{ preset?.label ?? form.preset }}
                   <span class="ml-1 text-xs text-gray-400">{{ form.preset }}</span>
+                  <span v-if="preset?.family_label" class="ml-1 text-xs text-gray-400">· {{ preset.family_label }}</span>
                 </span>
                 <span class="text-gray-400">▾</span>
               </button>
-              <ul
-                v-if="presetOpen"
-                class="absolute z-10 mt-1 max-h-64 w-full overflow-y-auto rounded border border-gray-200 bg-white py-1 shadow-lg"
-              >
-                <li v-for="p in meta.presets" :key="p.key">
-                  <button
-                    type="button"
-                    class="block w-full px-3 py-1.5 text-left"
-                    :class="p.key === form.preset ? 'bg-blue-50 text-blue-700' : 'hover:bg-gray-100'"
-                    @click="choosePreset(p.key)"
-                  >
-                    {{ p.label }}
-                    <span class="ml-1 text-xs text-gray-400">{{ p.key }}</span>
-                  </button>
-                </li>
-              </ul>
+              <div v-if="presetOpen" class="absolute z-10 mt-1 w-full rounded border border-gray-200 bg-white shadow-lg">
+                <div class="space-y-2 border-b border-gray-100 p-2">
+                  <input
+                    ref="presetSearch"
+                    v-model="presetQuery"
+                    type="search"
+                    placeholder="搜索预设名称 / key / 规则说明…"
+                    class="w-full rounded border border-gray-300 px-2 py-1"
+                    @keydown.enter="onPresetSearchEnter"
+                  />
+                  <div class="flex flex-wrap gap-1 text-xs">
+                    <button
+                      v-for="f in [{ key: '', label: '全部' }, ...meta.preset_families]"
+                      :key="f.key"
+                      type="button"
+                      class="rounded px-2 py-0.5"
+                      :class="presetFamilyPick === f.key ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'"
+                      @click="presetFamilyPick = f.key"
+                    >
+                      {{ f.label }}
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-64 overflow-y-auto py-1">
+                  <section v-for="g in presetGroups" :key="g.key">
+                    <p class="px-3 pt-2 text-xs text-gray-400">{{ g.label }}</p>
+                    <ul>
+                      <li v-for="p in g.presets" :key="p.key">
+                        <button
+                          type="button"
+                          class="block w-full px-3 py-1.5 text-left"
+                          :class="p.key === form.preset ? 'bg-blue-50 text-blue-700' : 'hover:bg-gray-100'"
+                          @click="choosePreset(p.key)"
+                        >
+                          {{ p.label }}
+                          <span class="ml-1 text-xs text-gray-400">{{ p.key }}</span>
+                        </button>
+                      </li>
+                    </ul>
+                  </section>
+                  <p v-if="!presetGroups.length" class="px-3 py-2 text-xs text-gray-500">没有匹配的预设</p>
+                </div>
+              </div>
             </div>
             <span v-if="preset" class="mt-1 block text-xs text-gray-500">{{ preset.help }}（持仓 {{ preset.top_k }} 只）</span>
           </div>
@@ -320,7 +439,7 @@ function submit(): void {
         <p v-if="serverError" class="mr-auto rounded bg-red-50 px-3 py-1.5 text-sm text-red-700">{{ serverError }}</p>
         <span v-else class="mr-auto" />
         <button type="button" class="rounded border border-gray-300 px-4 py-2 text-sm text-gray-600" @click="emit('close')">取消</button>
-        <button type="submit" class="rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50" :disabled="saving">
+        <button type="submit" class="rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50" :disabled="saving || categoryTooLong">
           {{ saving ? "保存中…" : "保存" }}
         </button>
       </footer>

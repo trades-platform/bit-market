@@ -43,6 +43,13 @@ from app.services.strategy.momentum.replay import MomentumConfig, PoolEntry
 from app.services.strategy.momentum.selection import RatioHysteresis, WaveletBreadth
 from app.services.strategy.momentum.signal import Blend, Component, DualMomentum, Role
 
+#: The preset families, one per source TOML, in display order (served as ``preset_families``).
+PRESET_FAMILY_LABELS: dict[str, str] = {
+    "dual_slope": "斜率双门控",
+    "dual_slope_rsrs": "斜率 + RSRS",
+    "dual_slope_eff": "斜率效率轮动",
+}
+
 _SLOPE = {"weights": "quadratic", "annual": 250}
 
 #: Labels from the source TOML comments.
@@ -104,7 +111,7 @@ def _eff_preset(key: str, label: str, help: str, pool, *, weight: float = 0.375,
         extra["selection"] = selection
     return MomentumConfig(
         key=key, label=label, signal=_slope_eff(weight, min_survivors), top_k=1, hold=MinHold(2, 0),
-        help=help, pool=pool, **extra,
+        help=help, pool=pool, family="dual_slope_eff", **extra,
     )
 
 
@@ -165,6 +172,7 @@ PRESETS: dict[str, MomentumConfig] = {
         help="主评分 20 日加权对数斜率须在 (0, 3), 过滤评分 26 日须在 (0, 10); 前 1 全仓; 最短持有 2 根。"
         "默认池 7 只: 黄金、纳指、创业板、德国、石油LOF、豆粕、日经。",
         pool=_POOL7,
+        family="dual_slope",
     ),
     "dual_slope20_26_p2018": MomentumConfig(
         key="dual_slope20_26_p2018",
@@ -175,6 +183,7 @@ PRESETS: dict[str, MomentumConfig] = {
         help="参数与 dual_slope20_26 完全相同, 默认池为 5 只精简池: 黄金、纳指、创业板、德国、石油LOF; "
         "不限定起始日期——回放从策略的起始日开始。",
         pool=_POOL5,
+        family="dual_slope",
     ),
     "dual_slope_rsrs_top2": MomentumConfig(
         key="dual_slope_rsrs_top2",
@@ -188,6 +197,7 @@ PRESETS: dict[str, MomentumConfig] = {
         help="主评分 22 日加权对数斜率须在 (0, 5), RSRS(20) z 值须 > 0.1; 前 2 各 50%, 只 1 只达标时另一半持币; "
         "最短持有 1 根 (即无最短持有保护)。默认池 7 只: 黄金、纳指、创业板、德国、石油LOF、豆粕、日经。",
         pool=_POOL7,
+        family="dual_slope_rsrs",
     ),
     "dual_slope_rsrs_defend": MomentumConfig(
         key="dual_slope_rsrs_defend",
@@ -201,6 +211,7 @@ PRESETS: dict[str, MomentumConfig] = {
         help="主评分 25 日加权对数斜率须在 (0, 5), RSRS(25) z 值须 > 0.1; 前 1 全仓; 最短持有 2 根。"
         "默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债; 改用自定义标的池时国债不会自动加入。",
         pool=_POOL_DEFEND,
+        family="dual_slope_rsrs",
     ),
     "dual_slope_rsrs_defend_hyst": MomentumConfig(
         key="dual_slope_rsrs_defend_hyst",
@@ -215,6 +226,7 @@ PRESETS: dict[str, MomentumConfig] = {
         help="与 25 斜率 + RSRS · 防守相同, 另加相对滞后换仓: 在位者分数落后第一名不超过 15% (相对 |最高分|) "
         "就不换仓。默认池 5 只(含国债): 黄金、豆粕、纳指、创业板、国债。",
         pool=_POOL_DEFEND,
+        family="dual_slope_rsrs",
     ),
     **{p.key: p for p in _EFF_PRESETS},
 }

@@ -8,6 +8,7 @@ import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyList from "../components/strategy/StrategyList.vue"
 import StrategyPoolPanel from "../components/strategy/StrategyPoolPanel.vue"
 import { type RunNowState, useStrategies } from "../composables/useStrategies"
+import { distinctCategories, emptyFilters } from "../utils/strategyFilter"
 import { legacyStrategyRedirect, strategyDetailRoute } from "../utils/strategyRoutes"
 
 // The 策略 list; each strategy's detail is its own page (admin-strategy-detail), opened in a new tab.
@@ -25,6 +26,9 @@ const emailConfigs = ref<EmailConfig[]>([])
 const dialog = shallowRef<{ initial: Strategy | null } | null>(null)
 const saving = shallowRef(false)
 const formError = shallowRef("")
+// Held here, not in the list, so the filters survive the 策略 ↔ 标的池 tab switch (not a reload).
+const filters = ref(emptyFilters())
+const existingCategories = computed(() => distinctCategories(strategies.value))
 
 const TABS = [
   { key: "strategies", label: "策略" },
@@ -161,8 +165,11 @@ onMounted(async () => {
     </template>
     <template v-else-if="meta">
       <StrategyList
+        v-model:filters="filters"
         :strategies="strategies"
         :presets="meta.presets"
+        :preset-families="meta.preset_families"
+        :pools="pools"
         :run-now="runNow"
         @create="openCreate"
         @edit="openEdit"
@@ -178,6 +185,7 @@ onMounted(async () => {
       :pools="pools"
       :email-configs="emailConfigs"
       :initial="dialog.initial"
+      :existing-categories="existingCategories"
       :saving="saving"
       :server-error="formError"
       @save="submit"

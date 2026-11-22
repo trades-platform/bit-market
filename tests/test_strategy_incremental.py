@@ -201,10 +201,14 @@ async def test_reset_relevant_edit_discards_days_and_rename_keeps_them():
     user = await ensure_user("roundfive", "roundfivepw123")
     sid = await insert_strategy()
     await run_on(sid, DATES[-2])
+    before = [(d.date, d.book_key) for d in await stored_days(sid)]
     async with async_session() as db:
         row = await db.get(Strategy, sid)
-        await update_strategy(db, row, {"name": "renamed", "alert_enabled": True}, user_id=user.id)
-    assert await stored_days(sid)
+        await update_strategy(db, row, {"name": "renamed", "category": "观察", "alert_enabled": True},
+                              user_id=user.id)
+    assert before and [(d.date, d.book_key) for d in await stored_days(sid)] == before
+    run_id, _ = await run_on(sid, DATES[-1])
+    assert (await get_run(run_id)).run_kind == "advance"
     async with async_session() as db:
         row = await db.get(Strategy, sid)
         await update_strategy(db, row, {"commission_rate": 0.0005}, user_id=user.id)

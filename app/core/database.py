@@ -103,7 +103,10 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
             "run_requested_by_id": "INTEGER",
         },
         "instruments": {"market": "VARCHAR(32)"},
-        "strategies": {"pool_id": "INTEGER REFERENCES strategy_pools(id) ON DELETE RESTRICT"},
+        "strategies": {
+            "pool_id": "INTEGER REFERENCES strategy_pools(id) ON DELETE RESTRICT",
+            "category": "VARCHAR(64)",
+        },
         "strategy_runs": {
             "run_kind": "VARCHAR(16)",
             "days_committed": "INTEGER",

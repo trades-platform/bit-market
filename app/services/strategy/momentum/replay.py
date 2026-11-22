@@ -94,7 +94,7 @@ class MomentumConfig:
     """One strategy definition: a signal plus the replaceable selection/hold/policy layers.
 
     ``pool`` is the source's default pool in source order (the tie-break order), used by strategies
-    with ``pool_kind = "preset"`` (design D19)."""
+    with ``pool_kind = "preset"`` (design D19). ``family`` only groups presets for display."""
 
     key: str
     label: str
@@ -105,6 +105,8 @@ class MomentumConfig:
     policy: PositionPolicy = field(default_factory=EqualWeight)
     help: str = ""
     pool: tuple[PoolEntry, ...] = ()
+    #: Display-only preset family (a ``PRESET_FAMILY_LABELS`` key); never reaches a computation.
+    family: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1:
