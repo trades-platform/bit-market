@@ -30,10 +30,13 @@ from app.services.indicators import get_engine, min_bars_for
 
 _DEFAULT_FREQUENCY = Frequency.DAILY.value
 
-#: Longest indicator window any built-in screener can be configured with
-#: (MA60 / BB60). Used only to size the *fetch* window, so every batch stores a
-#: uniformly-deep entry in the shared kline cache regardless of which screeners
-#: it happens to run. Raise this if a screener gains a longer window.
+#: Longest indicator window the uniform fetch floor is sized for (MA60 / BB60).
+#: Used only to size the *fetch* window, so every batch stores a uniformly-deep
+#: entry in the shared kline cache regardless of which screeners it runs. A task
+#: whose ``required_bars`` exceeds the floor (``rsrs_momentum`` with N+M > 120 on
+#: 1w/1M) deepens its frequency's request, but the shared cache does not track
+#: depth: a fresh, shallower cached entry is served as-is and short instruments
+#: are skipped (accepted). Raise this if a screener's default needs more.
 _DEEPEST_SCREENER_WINDOW = 60
 
 
@@ -603,6 +606,8 @@ def _describe_screener(screener: Any) -> dict[str, Any]:
         }
         if hint.get("help"):
             spec["help"] = hint["help"]
+        if hint.get("placeholder"):
+            spec["placeholder"] = hint["placeholder"]
 
         if "enum" in prop:
             spec["type"] = "enum"

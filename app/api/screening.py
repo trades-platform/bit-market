@@ -115,6 +115,7 @@ class ScreenerParamSpec(BaseModel):
     min: float | None = None
     max: float | None = None
     help: str | None = None
+    placeholder: str | None = None
     options: list[dict[str, Any]] | None = None
 
 

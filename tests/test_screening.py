@@ -205,6 +205,8 @@ def test_every_registered_screener_is_described_with_wired_param_ui():
                 assert hint["label"].strip() and spec["label"] == hint["label"], (name, pname)
             if "help" in hint:
                 assert hint["help"].strip() and spec.get("help") == hint["help"], (name, pname)
+            if "placeholder" in hint:
+                assert hint["placeholder"].strip() and spec.get("placeholder") == hint["placeholder"], (name, pname)
             if "options" in hint:
                 assert spec["type"] == "enum" and spec["options"] == hint["options"], (name, pname)
                 labels = [o["label"] for o in hint["options"]]

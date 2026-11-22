@@ -8,9 +8,10 @@ Run with the *source* project's interpreter, from the bit-market repo root:
 It reuses ``generate.py``'s panels, encoders and broker capture, loads the variants straight from
 the source ``dual_slope_eff.toml`` (``load_variants``, so the fixture follows the source definitions,
 not a transcription) and never modifies the source tree. Scenarios are keyed by the bit-market preset
-(``SOURCE_KEYS`` maps a renamed one to its TOML key). The two source variants that differ from a
-preset only by their pool and ``t_plus_zero`` (``dual_slope_eff375_pool9_rsrs_buffer*``) have no
-preset; the generator asserts they equal ``dual_slope_eff375_rsrs_buffer*`` in everything else.
+(``SOURCE_KEYS`` maps a renamed one to its TOML key). The two former source variants that differed
+from a preset only by their pool and ``t_plus_zero`` (``dual_slope_eff375_pool9_rsrs_buffer*``, since
+unregistered in the source) have no preset; where a source checkout still lists them the generator
+asserts they equal ``dual_slope_eff375_rsrs_buffer*`` in everything else.
 Output: ``eff.json.gz``
 
 - ``scorers``: a seeded OHLC panel (gaps, a non-positive close, a flat stretch), the source
@@ -28,7 +29,9 @@ alone, without the benchmark the source runner would add: in the source the benc
 the clock (extra bars move windows, hold ages and rebalance days), whereas bit-market's timeline is
 the pool members' date union, so parity holds only on a calendar the pool members share — as here.
 The generator asserts the scenarios cover what the tests promise: weak-RSRS 60% entries and held-seat rebalances for both
-thresholds, pool-wide blanking by ``min_survivors``, W re-ranking and B entry blocks.
+thresholds and for the long z-window (``z120``) buffer, pool-wide blanking by ``min_survivors``, W
+re-ranking and B entry blocks. The ``z120`` scenarios start later on the same panels: its warm-up is
+``20 + 120`` bars.
 """
 
 from __future__ import annotations
@@ -70,6 +73,8 @@ def source_spec(key: str, codes):
 
 def check_pool_only_variants():
     for variant, preset in POOL_ONLY_VARIANTS.items():
+        if variant not in SPECS:
+            continue
         a = replace(SPECS[variant], key="x", name="x", codes=("A",), t_plus_zero=()).to_config()
         b = replace(SPECS[preset], key="x", name="x", codes=("A",), t_plus_zero=()).to_config()
         assert a == b, f"{variant} differs from {preset} beyond its pool"
@@ -210,7 +215,7 @@ def _changed_seats(src):
 
 def coverage(scenarios):
     flags = {k: False for k in ("rsrs_weak", "rsrs_rebalance", "rsrs_loose_weak", "rsrs_loose_rebalance",
-                                "pool9", "ms2_blanked", "wavelet_reorders", "breadth_blocks_b", "breadth_blocks_wb",
+                                "rsrs_z120_weak", "rsrs_z120_rebalance", "pool9", "ms2_blanked", "wavelet_reorders", "breadth_blocks_b", "breadth_blocks_wb",
                                 "no_bar")}
     by = {sc["name"]: sc for sc in scenarios}
     for sc in scenarios:
@@ -224,6 +229,10 @@ def coverage(scenarios):
             weak, reb = _changed_seats(src)
             flags["rsrs_loose_weak"] |= weak
             flags["rsrs_loose_rebalance"] |= reb
+        if key.endswith("rsrs_buffer_z120"):
+            weak, reb = _changed_seats(src)
+            flags["rsrs_z120_weak"] |= weak
+            flags["rsrs_z120_rebalance"] |= reb
         if len(sc["config"]["codes"]) == 9:
             flags["pool9"] = True
         twin = by.get(sc["name"].replace(key, "dual_slope_eff375"))
@@ -249,7 +258,10 @@ def coverage(scenarios):
 POOL7 = ["A", "B", "C", "D", "E", "F", "G"]
 POOL9 = [*POOL7, "H", "I"]
 SEVEN_POOL_KEYS = ("dual_slope_eff375", "dual_slope_eff375_rsrs_buffer", "dual_slope_eff375_rsrs_buffer_loose",
-                   "dual_slope_eff375_ms2", "dual_slope_eff375_wb", "dual_slope_eff375_b")
+                   "dual_slope_eff375_rsrs_buffer_z120", "dual_slope_eff375_ms2", "dual_slope_eff375_wb",
+                   "dual_slope_eff375_b")
+#: Start bar per panel for the long z-window preset (warm-up 20 + 120); the others keep theirs.
+Z120_START = {"p7": 160, "p7b": 150}
 NINE_POOL_KEYS = ("dual_slope_eff375", "dual_slope_eff625")
 
 
@@ -258,12 +270,12 @@ def main():
     payload = {"scorers": scorer_goldens(), "wavelet": wavelet_goldens()}
     scenarios = []
     p7 = base.random_panel(707, POOL7, 420, zero_volume=(["A", "C"], 0.03), dropped=("D", 0.03))
-    s7 = p7["A"].index[80]
     for key in SEVEN_POOL_KEYS:
+        s7 = p7["A"].index[Z120_START["p7"] if key.endswith("z120") else 80]
         scenarios.append(scenario(f"p7_{key}", "p7", p7, POOL7, key, s7))
     p7b = base.random_panel(717, POOL7, 360, boundary_gap=("G", 30, 75))
-    s7b = p7b["A"].index[70]
     for key in SEVEN_POOL_KEYS:
+        s7b = p7b["A"].index[Z120_START["p7b"] if key.endswith("z120") else 70]
         scenarios.append(scenario(f"p7b_{key}", "p7b", p7b, POOL7, key, s7b, fill="next_open"))
     p9 = base.random_panel(909, POOL9, 400, zero_volume=(["B", "H"], 0.03), dropped=("I", 0.03))
     s9 = p9["A"].index[75]

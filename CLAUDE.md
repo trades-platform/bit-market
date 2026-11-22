@@ -635,6 +635,14 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   rejects (`no_bar`), no top-up of held targets. Prices are **forward-adjusted**
   (scores and fills): share counts are adjusted units, dividends are implicitly
   reinvested, and past shares/cash can shift slightly after an ex-dividend date.
+- **RSRS z-window (z120).** `rsrs_momentum_score(bars, n, z_window=None)` z-scores over M =
+  `z_window` (default 2N, bit-identical to before); like the source, the registered scorer keeps
+  history 3N and no params (role params stay `{}`), callers pass `z_window` directly.
+  `RsrsCashBuffer.z_window` makes `preload` = w + M; preset `dual_slope_eff375_rsrs_buffer_z120`
+  (w=20, M=120, history 140). The 指标筛选 `rsrs_momentum` screener exposes `n` (2–40) and
+  `z_window` (2–210, placeholder 默认 2N), needs N+M bars, snapshot `{rsrs, n, z_window}`, column
+  `N20` / `N20/M120`; on 1w/1M N+M > 120 deepens a cold fetch, but a fresh shallower cached entry
+  is served as-is (short codes skipped — accepted).
 - **Execution** in the scheduler process (`app/scheduler/strategies.py`):
   `StrategyManager` reconciles every 60 s — recurring `strategy-<id>` jobs, and
   manual one-shots `strategy-manual-<id>-<token>` driven by

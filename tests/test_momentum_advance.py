@@ -131,7 +131,7 @@ def test_every_preset_is_covered_by_the_fixtures():
 @pytest.mark.parametrize("preset", sorted(PRESETS))
 @pytest.mark.parametrize("fill", ["close", "open"])
 def test_replay_equals_replay_plus_advance_on_a_long_panel(preset, fill):
-    frames = daily_frames(n=420, seed=11)
+    frames = daily_frames(n=max(420, 360 + get_preset(preset).history), seed=11)
     # A suspension inside the window and a gap at the split exercise the carried forward-fill.
     frames["510500"] = frames["510500"].drop(frames["510500"].index[300:306])
     config = get_preset(preset)

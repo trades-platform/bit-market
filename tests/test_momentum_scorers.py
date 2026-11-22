@@ -110,6 +110,36 @@ def test_rsrs_declared_history_is_3n():
     assert Role("rsrs_momentum", 20).history == 60
 
 
+@pytest.mark.parametrize("z_window", [14, 120])
+def test_rsrs_z_window_boundary_and_source_parity(z_window):
+    from app.services.strategy.momentum.policy import _rolling_rsrs
+
+    n, bars = 20, _rsrs_bars(200)
+    first = n + z_window - 2
+    out = rsrs_momentum_score(bars, n, z_window=z_window)["A"]
+    assert out.iloc[:first].isna().all() and np.isfinite(out.iloc[first:]).all()
+    # n + m - 1 rows give exactly one value, the same bits as the full frame's (window purity).
+    tail = Bars(*(f.iloc[first + 1 - (n + z_window - 1):first + 1] for f in (bars.open, bars.high, bars.low, bars.close)))
+    assert rsrs_momentum_score(tail, n, z_window=z_window)["A"].iloc[-1] == out.iloc[first]
+    short = Bars(*(f.iloc[:first] for f in (bars.open, bars.high, bars.low, bars.close)))
+    assert rsrs_momentum_score(short, n, z_window=z_window)["A"].isna().all()
+    src = _rolling_rsrs(bars.high, bars.low, n, z_window)["A"]
+    assert_close(out.to_numpy(), src.to_numpy(), rtol=1e-12)
+
+
+def test_rsrs_z_window_default_identity_history_and_validation():
+    bars = _rsrs_bars()
+    assert rsrs_momentum_score(bars, 20, z_window=40).equals(rsrs_momentum_score(bars, 20))
+    assert rsrs_momentum_score(bars, 20, z_window=10**12)["A"].isna().all()   # unfillable: no huge window
+    # Registered like the source: z_window is a function keyword only, never a role param.
+    assert Role("rsrs_momentum", 20).params == {} and Role("rsrs_momentum", 20).history == 60
+    with pytest.raises(ConfigurationError):
+        Role("rsrs_momentum", 20, params={"z_window": 120})
+    for bad in (1, True, 2.5, "120"):
+        with pytest.raises(ConfigurationError):
+            rsrs_momentum_score(bars, 20, z_window=bad)
+
+
 def test_rsrs_constant_z_window_is_nan():
     n = 5
     low = pd.DataFrame({"A": np.arange(10.0, 50.0)})
