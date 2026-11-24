@@ -13,8 +13,10 @@ import { strategyDetailRoute } from "../../utils/strategyRoutes"
 import StrategyPoolDialog from "./StrategyPoolDialog.vue"
 
 // The 标的池 tab: strategy pools (global) with create / edit / delete; the parent reloads on `changed`.
+// A plain click on a strategy using a pool asks the page to show its detail (`open`, stepping through
+// that pool's strategies); the link still opens the detail page in a new tab on middle/Ctrl+click.
 defineProps<{ pools: StrategyPool[]; presets: StrategyPreset[] }>()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; open: [strategyId: number, navIds: number[]] }>()
 
 const dialog = shallowRef<{ initial: StrategyPool | null } | null>(null)
 const saving = shallowRef(false)
@@ -86,7 +88,13 @@ async function remove(pool: StrategyPool): Promise<void> {
             <td class="px-3 py-2 text-gray-600">
               <span v-if="!p.used_by.length" class="text-gray-400">—</span>
               <span v-for="(s, i) in p.used_by" :key="s.id">
-                <router-link :to="strategyDetailRoute(s.id)" target="_blank" class="text-gray-700 hover:text-blue-700">{{ s.name }}</router-link><span v-if="i < p.used_by.length - 1">、</span>
+                <router-link v-slot="{ href }" :to="strategyDetailRoute(s.id)" custom>
+                  <a
+                    :href="href"
+                    class="text-gray-700 hover:text-blue-700"
+                    @click.left.exact.prevent="emit('open', s.id, p.used_by.map((u) => u.id))"
+                  >{{ s.name }}</a>
+                </router-link><span v-if="i < p.used_by.length - 1">、</span>
               </span>
             </td>
             <td class="px-3 py-2 text-gray-600">{{ formatLocalDateTime(p.updated_at) }}</td>

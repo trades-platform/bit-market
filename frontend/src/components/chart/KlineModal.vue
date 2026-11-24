@@ -76,6 +76,9 @@ function onKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
     // Our own group popover is a nested layer: one Escape closes it and returns
     // here, rather than dismissing the whole chart in a single press.
+    // preventDefault marks the key consumed, so a dialog underneath (e.g. the strategy detail)
+    // never acts on it, whatever the order of the window listeners.
+    e.preventDefault()
     if (groupMenuOpen.value) {
       groupMenuOpen.value = false
       return

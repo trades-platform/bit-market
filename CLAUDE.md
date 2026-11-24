@@ -609,7 +609,13 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   Preset members missing from the instruments catalog are kept (type `etf`, preset
   label, derived routing), never dropped. UI: 系统管理 → 策略 (list `/admin/strategies`;
   each strategy's detail at `/admin/strategies/:id?tab=positions|nav|scores|runs`, default
-  `positions`, opened in a new tab; the legacy `?id=N` redirects there; the 净值曲线 tab's
+  `positions` — bookmarks, alert links and Ctrl/⌘/middle-click open it; a plain click on the list,
+  a run notice's 查看详情 or a pool's 使用中的策略 opens the same detail (`StrategyDetailHeader` +
+  `StrategyDetailBody`, shared with the page) in a full-screen dialog over the list
+  (`StrategyDetailModal.vue`, `z-[45]` above the sidebar, below the form/K-line dialogs at `z-50`),
+  reusing the list's strategies/meta (no extra request); ‹ › / ←→ A D step through the sequence it
+  was opened from (snapshot; deleted ids drop out), keeping the tab, 区间 and calendar step; Esc
+  closes it, and keys are ignored while the edit form or a K-line chart is open above it; the legacy `?id=N` redirects there; the 净值曲线 tab's
   drawdown and its return calendar (after quant-live's: 日收益 Monday–Friday grid / 月收益 3×4 /
   年收益 3-column grid on wider steps, drilling down) are computed in the browser from the
   stored history within the selected window, `frontend/src/utils/navStats.ts`. A window fetches one day more than it shows to

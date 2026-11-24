@@ -256,3 +256,5 @@ export function useStrategyReplay(
     loadDetail,
   }
 }
+
+export type StrategyReplay = ReturnType<typeof useStrategyReplay>
