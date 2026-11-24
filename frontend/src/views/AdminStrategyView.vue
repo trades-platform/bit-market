@@ -10,7 +10,13 @@ import StrategyFormDialog from "../components/strategy/StrategyFormDialog.vue"
 import StrategyList from "../components/strategy/StrategyList.vue"
 import StrategyPoolPanel from "../components/strategy/StrategyPoolPanel.vue"
 import { type RunNowState, useStrategies } from "../composables/useStrategies"
-import { distinctCategories, emptyFilters, filterStrategies } from "../utils/strategyFilter"
+import {
+  type StrategySort,
+  distinctCategories,
+  emptyFilters,
+  filterStrategies,
+  sortStrategies,
+} from "../utils/strategyFilter"
 import { type StrategyTab, legacyStrategyRedirect, strategyDetailRoute } from "../utils/strategyRoutes"
 
 // The 策略 list. A plain click on a strategy opens its detail in a full-screen dialog over the list
@@ -52,8 +58,9 @@ const emailConfigs = ref<EmailConfig[]>([])
 const dialog = shallowRef<{ initial: Strategy | null } | null>(null)
 const saving = shallowRef(false)
 const formError = shallowRef("")
-// Held here, not in the list, so the filters survive the 策略 ↔ 标的池 tab switch (not a reload).
+// Held here, not in the list, so the filters and the sort survive the 策略 ↔ 标的池 tab switch (not a reload).
 const filters = ref(emptyFilters())
+const sort = shallowRef<StrategySort>(null)
 const existingCategories = computed(() => distinctCategories(strategies.value))
 
 /** The detail dialog: the sequence it steps through (a snapshot taken when it opened), else closed. */
@@ -65,9 +72,11 @@ const detailModal = ref<InstanceType<typeof StrategyDetailModal> | null>(null)
 /** The dialog's own action errors (refresh, enable/disable): never the list's, nor another strategy's. */
 const detailError = shallowRef("")
 watch([detail, detailId], () => (detailError.value = ""))
-/** The ids the list currently shows (its filters), in its order. */
+/** The ids the list currently shows (its filters), in its (sorted) order. */
 const visibleIds = computed(() =>
-  meta.value ? filterStrategies(strategies.value, filters.value, meta.value.presets).map((s) => s.id) : [],
+  meta.value
+    ? sortStrategies(filterStrategies(strategies.value, filters.value, meta.value.presets), sort.value).map((s) => s.id)
+    : [],
 )
 
 function openDetail(id: number, navIds: number[], options: { tab?: StrategyTab; runId?: number | null } = {}): void {
@@ -79,7 +88,9 @@ function openDetail(id: number, navIds: number[], options: { tab?: StrategyTab; 
 
 /** A run-now notice's 查看详情: its run history, stepping through the list as filtered (or all of it). */
 function openNotice(notice: RunNowState): void {
-  const ids = visibleIds.value.includes(notice.strategyId) ? visibleIds.value : strategies.value.map((s) => s.id)
+  const ids = visibleIds.value.includes(notice.strategyId)
+    ? visibleIds.value
+    : sortStrategies(strategies.value, sort.value).map((s) => s.id)
   openDetail(notice.strategyId, ids, { tab: "runs", runId: notice.phase === "served" ? notice.runId : null })
 }
 
@@ -240,6 +251,7 @@ onMounted(async () => {
     <template v-else-if="meta">
       <StrategyList
         v-model:filters="filters"
+        v-model:sort="sort"
         :strategies="strategies"
         :presets="meta.presets"
         :preset-families="meta.preset_families"

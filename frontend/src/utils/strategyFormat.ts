@@ -1,6 +1,6 @@
 /** Display helpers shared by the 策略 tab components. */
 
-import type { AlertStatus, RunStatus, Strategy, StrategyPreset } from "../api/strategies"
+import type { AlertStatus, RunStatus, Strategy, StrategyPreset, StrategyReturns } from "../api/strategies"
 
 export function fmtNum(value: number | null | undefined, digits = 4): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—"
@@ -30,6 +30,27 @@ export function fmtShares(value: number | null | undefined): string {
   return Number.isInteger(value)
     ? value.toLocaleString()
     : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
+/** A 0..1 return as a signed percentage (`+1.25%` / `-0.83%` / `0.00%`). */
+export function fmtReturn(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—"
+  return `${value > 0 ? "+" : ""}${(value * 100).toFixed(2)}%`
+}
+
+/** A-share colours: red up, green down. */
+export function returnClass(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "text-gray-400"
+  if (value > 0) return "text-red-600"
+  if (value < 0) return "text-green-600"
+  return "text-gray-700"
+}
+
+/** Which day `day` is: 今日, MM-DD within the current year, else the full date; "" when none. */
+export function returnDayHint(r: StrategyReturns): string {
+  if (!r.day_as_of) return ""
+  if (r.day_is_today) return "今日"
+  return r.day_as_of.slice(0, 4) === r.month_period.slice(0, 4) ? r.day_as_of.slice(5) : r.day_as_of
 }
 
 export const RUN_STATUS_LABELS: Record<RunStatus, string> = { ok: "成功", skipped: "跳过", error: "失败" }

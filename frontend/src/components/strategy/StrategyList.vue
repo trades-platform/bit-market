@@ -6,17 +6,30 @@ import type { RunNowState } from "../../composables/useStrategies"
 import {
   type CategoryFilter,
   type PoolFilter,
+  type SortField,
   type StatusFilter,
   type StrategyFilters,
+  type StrategySort,
   categoryOptions,
   emptyFilters,
   filterStrategies,
   isFiltered,
+  nextSort,
   poolOptions,
   presetFamily,
   presetOptions,
+  sortStrategies,
 } from "../../utils/strategyFilter"
-import { lastRunClass, lastRunText, poolText, presetLabel, signalTimeLabel } from "../../utils/strategyFormat"
+import {
+  fmtReturn,
+  lastRunClass,
+  lastRunText,
+  poolText,
+  presetLabel,
+  returnClass,
+  returnDayHint,
+  signalTimeLabel,
+} from "../../utils/strategyFormat"
 import { strategyDetailRoute } from "../../utils/strategyRoutes"
 
 // The strategy table: one row per strategy with its last run; every action is emitted. A plain click
@@ -31,8 +44,9 @@ const props = defineProps<{
   runNow: Record<number, RunNowState>
 }>()
 
-// Owned by the page, so it outlives this list across the 策略 ↔ 标的池 tab switch.
+// Owned by the page, so they outlive this list across the 策略 ↔ 标的池 tab switch.
 const filters = defineModel<StrategyFilters>("filters", { required: true })
+const sort = defineModel<StrategySort>("sort", { required: true })
 
 const emit = defineEmits<{
   create: []
@@ -65,13 +79,35 @@ const preset = computed({ get: () => filters.value.preset, set: (preset: string)
 const pool = computed({ get: () => filters.value.pool, set: (pool: PoolFilter) => patch({ pool }) })
 const status = computed({ get: () => filters.value.status, set: (status: StatusFilter) => patch({ status }) })
 
-const visible = computed(() => filterStrategies(props.strategies, filters.value, props.presets))
+// Sorted, so the detail dialog steps through the strategies in the order shown.
+const visible = computed(() => sortStrategies(filterStrategies(props.strategies, filters.value, props.presets), sort.value))
 const categoryChoices = computed(() => categoryOptions(props.strategies, filters.value.category))
 const presetChoices = computed(() =>
   presetOptions(props.presets, props.strategies, filters.value.family, filters.value.preset),
 )
 const poolChoices = computed(() => poolOptions(props.pools, props.strategies, filters.value.pool))
-const filtered = computed(() => isFiltered(filters.value))
+const resettable = computed(() => isFiltered(filters.value) || sort.value !== null)
+/** Every strategy's `month_period` is the server's current month: any row names it. */
+const monthPeriod = computed(() => props.strategies[0]?.returns?.month_period ?? "")
+
+function reset(): void {
+  filters.value = emptyFilters()
+  sort.value = null
+}
+
+function sortBy(field: SortField): void {
+  sort.value = nextSort(sort.value, field)
+}
+
+function ariaSort(field: SortField): "ascending" | "descending" | "none" {
+  if (sort.value?.field !== field) return "none"
+  return sort.value.dir === "asc" ? "ascending" : "descending"
+}
+
+function sortArrow(field: SortField): string {
+  if (sort.value?.field !== field) return "↕"
+  return sort.value.dir === "asc" ? "↑" : "↓"
+}
 
 function open(id: number): void {
   emit("open", id, visible.value.map((s) => s.id))
@@ -128,8 +164,8 @@ function waiting(s: Strategy): boolean {
       <button
         type="button"
         class="rounded border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
-        :disabled="!filtered"
-        @click="filters = emptyFilters()"
+        :disabled="!resettable"
+        @click="reset"
       >
         重置
       </button>
@@ -145,6 +181,28 @@ function waiting(s: Strategy): boolean {
             <th class="px-3 py-2 font-medium">标的池</th>
             <th class="px-3 py-2 font-medium">起始日</th>
             <th class="px-3 py-2 font-medium">信号</th>
+            <th class="px-3 py-2 text-right font-medium" :aria-sort="ariaSort('day')">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 hover:text-gray-900"
+                :class="{ 'text-gray-900': sort?.field === 'day' }"
+                title="最新入账日相对前一入账日的收益；点击排序（高→低 / 低→高 / 默认）"
+                @click="sortBy('day')"
+              >
+                日收益<span :class="sort?.field === 'day' ? '' : 'text-gray-300'">{{ sortArrow("day") }}</span>
+              </button>
+            </th>
+            <th class="px-3 py-2 text-right font-medium" :aria-sort="ariaSort('month')">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 hover:text-gray-900"
+                :class="{ 'text-gray-900': sort?.field === 'month' }"
+                :title="`${monthPeriod ? `${monthPeriod} ` : '本月'}累计收益；点击排序（高→低 / 低→高 / 默认）`"
+                @click="sortBy('month')"
+              >
+                本月收益<span :class="sort?.field === 'month' ? '' : 'text-gray-300'">{{ sortArrow("month") }}</span>
+              </button>
+            </th>
             <th class="px-3 py-2 font-medium">最近运行</th>
             <th class="px-3 py-2 font-medium">告警</th>
             <th class="px-3 py-2 font-medium">状态</th>
@@ -176,6 +234,19 @@ function waiting(s: Strategy): boolean {
             <td class="px-3 py-2" :class="s.pool_missing || s.pool_size === 0 ? 'text-red-600' : 'text-gray-600'">{{ poolText(s, presets) }}</td>
             <td class="px-3 py-2 text-gray-600">{{ s.start_date }}</td>
             <td class="px-3 py-2 text-gray-600">{{ signalTimeLabel(s.signal_time) }}</td>
+            <td class="px-3 py-2 text-right font-medium tabular-nums whitespace-nowrap" :class="returnClass(s.returns?.day)">
+              {{ fmtReturn(s.returns?.day) }}
+              <span v-if="s.returns?.day_as_of" class="block text-xs font-normal text-gray-400" :title="`入账日 ${s.returns.day_as_of}`">
+                {{ returnDayHint(s.returns) }}
+              </span>
+            </td>
+            <td
+              class="px-3 py-2 text-right font-medium tabular-nums whitespace-nowrap"
+              :class="returnClass(s.returns?.month)"
+              :title="s.returns?.month_period ? `${s.returns.month_period} 累计收益` : undefined"
+            >
+              {{ fmtReturn(s.returns?.month) }}
+            </td>
             <td class="px-3 py-2" :class="lastRunClass(s)">{{ lastRunText(s) }}</td>
             <td class="px-3 py-2 text-gray-600">{{ s.alert_enabled ? "开" : "关" }}</td>
             <td class="px-3 py-2">

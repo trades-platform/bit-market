@@ -607,7 +607,12 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   `group` / `list` kinds are converted at startup (`migrate_legacy_pools`, run by `init_db`) into
   same-named pools, re-keying the stored days so the accounts survive.
   Preset members missing from the instruments catalog are kept (type `etf`, preset
-  label, derived routing), never dropped. UI: 系统管理 → 策略 (list `/admin/strategies`;
+  label, derived routing), never dropped. UI: 系统管理 → 策略 (list `/admin/strategies`; every
+  strategy row carries `returns` (`crud.strategy.strategy_returns`, one indexed query on
+  `(strategy_id, date, nav)`, by the 净值 tab's valid-NAV / NAV-1.0 rules): `day` = latest stored day
+  vs the one before (`day_as_of`, `day_is_today`), `month` = market-month-to-date (`month_period`),
+  null until the month has a stored day; the list's 日收益 / 本月收益 headers sort ↓ / ↑ / default
+  with empty values last, and the detail dialog steps in that order;
   each strategy's detail at `/admin/strategies/:id?tab=positions|nav|scores|runs`, default
   `positions` — bookmarks, alert links and Ctrl/⌘/middle-click open it; a plain click on the list,
   a run notice's 查看详情 or a pool's 使用中的策略 opens the same detail (`StrategyDetailHeader` +
