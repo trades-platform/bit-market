@@ -5,6 +5,7 @@ import {
   type StrategyMeta,
   createStrategy,
   deleteStrategy,
+  getStrategy,
   getStrategyMeta,
   listStrategies,
   listStrategyRuns,
@@ -40,12 +41,24 @@ export function stampKey(value: string): string {
  * Run-now is asynchronous: the API stores a request stamp and the scheduler process serves it within
  * about a minute. The tab polls the newest *manual* run until its `served_request_at` reaches the
  * stamp — scheduled runs never carry one, so they cannot be mistaken for the requested run.
+ *
+ * The list page loads everything with `load`; a one-strategy page (the detail page) instead calls
+ * `loadMeta` and `loadOne`, and passes `refreshServed` so a served run re-reads only its strategy.
  */
-export function useStrategies(options: { onServed?: (strategyId: number, runId: number) => void } = {}) {
+export function useStrategies(
+  options: {
+    onServed?: (strategyId: number, runId: number) => void
+    /** What to re-read once a run-now request is served (default: the whole list). */
+    refreshServed?: (strategyId: number) => Promise<void>
+  } = {},
+) {
   const strategies = ref<Strategy[]>([])
   const meta = shallowRef<StrategyMeta | null>(null)
   const loading = shallowRef(false)
   const error = shallowRef("")
+  const metaLoading = shallowRef(false)
+  const metaError = shallowRef("")
+  let metaPending: Promise<boolean> | null = null
   const runNow = ref<Record<number, RunNowState>>({})
   const timers = new Map<number, number>()
 
@@ -63,6 +76,37 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
     } finally {
       loading.value = false
     }
+  }
+
+  /**
+   * The metadata alone. Its own state (`metaLoading`/`metaError`), so a failure neither blocks nor
+   * outlives a later success; callers while one is in flight share it (one `/meta` request).
+   */
+  function loadMeta(): Promise<boolean> {
+    if (metaPending) return metaPending
+    metaLoading.value = true
+    metaError.value = ""
+    metaPending = (async () => {
+      try {
+        meta.value = await getStrategyMeta()
+        metaError.value = ""
+        return true
+      } catch (err) {
+        metaError.value = strategyErrorMessage(err, "加载策略元数据失败")
+        return false
+      } finally {
+        metaLoading.value = false
+        metaPending = null
+      }
+    })()
+    return metaPending
+  }
+
+  /** One strategy, merged into `strategies`; rethrows so the caller can tell a 404 from a failure. */
+  async function loadOne(id: number): Promise<Strategy> {
+    const row = await getStrategy(id)
+    replace(row)
+    return row
   }
 
   async function refreshList(): Promise<void> {
@@ -148,7 +192,7 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
       if (run?.served_request_at && stampKey(run.served_request_at) >= stampKey(requestedAt)) {
         stopTracking(strategyId)
         setState(strategyId, { phase: "served", runId: run.id, message: `运行 #${run.id} 已完成` })
-        await refreshList()
+        await (options.refreshServed ? options.refreshServed(strategyId) : refreshList())
         // A newer request started meanwhile (it tracks under a new generation) or the view is gone.
         if (disposed || generations.has(strategyId)) return
         options.onServed?.(strategyId, run.id)
@@ -236,11 +280,15 @@ export function useStrategies(options: { onServed?: (strategyId: number, runId: 
     // Read-only views: state changes only through the actions below.
     strategies: computed(() => strategies.value),
     meta: computed(() => meta.value),
+    metaLoading: computed(() => metaLoading.value),
+    metaError: computed(() => metaError.value),
     ids,
     loading: computed(() => loading.value),
     error,
     runNow: computed(() => runNow.value),
     load,
+    loadMeta,
+    loadOne,
     refreshList,
     save,
     toggle,

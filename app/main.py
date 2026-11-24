@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -136,6 +137,11 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Compress JSON bodies (e.g. a long strategy history: ~1.8 MB → ~170 KB) for clients that reach
+    # uvicorn directly; behind nginx the response arrives already encoded and is passed through.
+    # Starlette never compresses text/event-stream, so SSE stays incremental. Added before the timing
+    # middleware so that one wraps it (the last added is outermost) and its line includes compression.
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     app.add_middleware(RequestTimingMiddleware)
 
     app.include_router(api_router, prefix=settings.api_prefix)

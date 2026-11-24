@@ -329,6 +329,198 @@ async def test_history_reads_no_market_data(owner, monkeypatch):
     assert client.get(f"/api/v1/strategies/{sid}/history", headers=owner).status_code == 200
 
 
+async def test_history_body_matches_the_stored_views_and_bounds_the_window(owner):
+    from sqlalchemy import select
+
+    from app.models.strategy import StrategyDay
+    from app.services.strategy.presentation import build_history_view
+
+    sid = await insert_strategy()
+    await _runner(FakeMarketData(daily_frames()), AT_CLOSE).run(sid, "manual")
+    async with async_session() as db:
+        views = (await db.execute(
+            select(StrategyDay.view).where(StrategyDay.strategy_id == sid).order_by(StrategyDay.date)
+        )).scalars().all()
+    resp = client.get(f"/api/v1/strategies/{sid}/history", headers=owner)
+    assert resp.headers["content-type"] == "application/json" and resp.headers["content-encoding"] == "gzip"
+    # Read raw and built off the loop, the body is still what the ORM path built.
+    assert resp.json() == build_history_view(sid, list(views))
+    last = client.get(f"/api/v1/strategies/{sid}/history?days=1", headers=owner).json()
+    assert last == build_history_view(sid, list(views[-1:]))
+    # A window asks for one day more than it shows: the largest window must be accepted.
+    assert client.get(f"/api/v1/strategies/{sid}/history?days=2001", headers=owner).json() == resp.json()
+    for days in (0, 2002):
+        assert client.get(f"/api/v1/strategies/{sid}/history?days={days}", headers=owner).status_code == 422
+
+
+async def test_history_survives_a_hand_edited_non_finite_value(owner):
+    from sqlalchemy import select
+
+    from app.models.strategy import StrategyDay
+
+    sid = await insert_strategy()
+    await _runner(FakeMarketData(daily_frames()), AT_CLOSE).run(sid, "manual")
+    async with async_session() as db:
+        day = (await db.execute(
+            select(StrategyDay).where(StrategyDay.strategy_id == sid).order_by(StrategyDay.date.desc()).limit(1)
+        )).scalar_one()
+        view = json.loads(json.dumps(day.view))
+        view["rows"][0]["score"] = float("nan")
+        view["nav"] = float("inf")
+        day.view = view  # stored as the non-standard JSON tokens NaN / Infinity
+        await db.commit()
+        code = view["rows"][0]["code"]
+    resp = client.get(f"/api/v1/strategies/{sid}/history", headers=owner)
+    assert resp.status_code == 200 and "NaN" not in resp.text and "Infinity" not in resp.text
+    assert resp.json()["series"][code]["score"][-1] is None
+    assert resp.json()["nav"][-1] is None
+
+
+async def test_strategy_rows_count_pool_members_and_name_the_last_run(owner):
+    shared = await make_pool(["510300", "159915"], name="共享池")
+    empty = await make_pool([], name="空池")
+    a = await insert_strategy(name="A", pool_kind="pool", pool_id=shared)
+    b = await insert_strategy(name="B", pool_kind="pool", pool_id=shared)
+    c = await insert_strategy(name="C", pool_kind="pool", pool_id=empty)
+    d = await insert_strategy(name="D", pool_kind="preset", pool_id=None)
+    async with async_session() as db:
+        for i in range(2):
+            db.add(StrategyRun(strategy_id=a, trigger="manual", started_at=at(8, i), status="ok",
+                               result={"headline": f"a{i}"}))
+        await db.commit()
+    rows = {r["id"]: r for r in client.get("/api/v1/strategies", headers=owner).json()}
+    assert {k: (rows[k]["pool_name"], rows[k]["pool_size"]) for k in (a, b, c, d)} == {
+        a: ("共享池", 2), b: ("共享池", 2), c: ("空池", 0), d: (None, None)}
+    newest = client.get(f"/api/v1/strategies/{a}/runs", headers=owner).json()["runs"][0]
+    assert rows[a]["last_run"]["id"] == newest["id"] and newest["headline"] == "a1"
+    assert rows[b]["last_run"] is None
+    for sid in (a, c, d):
+        one = client.get(f"/api/v1/strategies/{sid}", headers=owner).json()
+        assert {k: one[k] for k in ("pool_name", "pool_size", "last_run")} == {
+            k: rows[sid][k] for k in ("pool_name", "pool_size", "last_run")}
+    assert not any(rows[k]["pool_missing"] for k in (a, b, c, d))
+
+
+async def test_strategy_rows_flag_a_deleted_pool_and_take_the_highest_run_id(owner):
+    from sqlalchemy import update
+
+    from app.crud.strategy import last_runs
+
+    pool = await make_pool(["510300"], name="池")
+    sid = await insert_strategy(name="E", pool_kind="pool", pool_id=pool)
+    async with async_session() as db:
+        # Same started_at: the newest is the highest id, not whichever the database meets first.
+        for i in range(3):
+            db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=at(8), status="ok",
+                               result={"headline": f"e{i}"}))
+        # A pool strategy whose pool is gone (the FK restricts deletes, so: a hand/legacy-edited row).
+        await db.execute(update(Strategy).where(Strategy.id == sid).values(pool_id=None))
+        await db.commit()
+        newest = (await last_runs(db, [sid]))[sid].id
+        assert await last_runs(db, []) == {}
+    rows = {r["id"]: r for r in client.get("/api/v1/strategies", headers=owner).json()}
+    assert rows[sid]["pool_missing"] is True and rows[sid]["pool_size"] is None
+    assert rows[sid]["last_run"]["id"] == newest
+    runs = client.get(f"/api/v1/strategies/{sid}/runs", headers=owner).json()["runs"]
+    assert newest == max(r["id"] for r in runs) and runs[0]["headline"] == "e2"
+
+
+async def test_run_list_headline_is_read_without_the_result(owner):
+    sid = await insert_strategy()
+    from sqlalchemy import inspect, update
+
+    from app.crud.strategy import last_runs, list_runs
+
+    results = [None, {}, {"headline": None}, {"headline": "目标 510300"}, {"headline": 7},
+               {"headline": True}, {"headline": False}, {"headline": "true"}, [],
+               {"headline": {"a": [1]}}, {"headline": ["x"]}]
+    async with async_session() as db:
+        for i, result in enumerate(results):
+            db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=at(8, i), status="ok", result=result))
+        await db.commit()
+    runs = client.get(f"/api/v1/strategies/{sid}/runs", headers=owner).json()["runs"]
+    expected = [(r or {}).get("headline") for r in results]
+    assert [r["headline"] for r in reversed(runs)] == expected
+    assert [type(r["headline"]) for r in reversed(runs)] == [type(h) for h in expected]
+    assert all("result" not in r for r in runs)
+
+    # A result hand-edited into text that is not JSON: no headline, the page still loads.
+    async with async_session() as db:
+        await db.execute(update(StrategyRun.__table__).where(StrategyRun.id == runs[0]["id"])
+                         .values(result="{not json"))
+        await db.commit()
+    resp = client.get(f"/api/v1/strategies/{sid}/runs", headers=owner)
+    assert resp.status_code == 200 and resp.json()["runs"][0]["headline"] is None
+    assert [r["headline"] for r in resp.json()["runs"][1:]] == [r["headline"] for r in runs[1:]]
+
+    async with async_session() as db:
+        listed = [run for run, _ in await list_runs(db, sid)]
+        newest = (await last_runs(db, [sid]))[sid]
+        assert listed and all("result" in inspect(run).unloaded for run in listed + [newest])
+
+
+async def test_meta_reads_the_catalog_once_for_every_preset(owner, monkeypatch):
+    from app.services.strategy import runtime
+
+    calls = []
+    real = runtime._catalog_rows
+
+    async def counting(db, codes, *, user_id=None):
+        calls.append(len(codes))
+        return await real(db, codes, user_id=user_id)
+
+    monkeypatch.setattr(runtime, "_catalog_rows", counting)
+    assert client.get("/api/v1/strategies/meta", headers=owner).status_code == 200
+    assert len(calls) == 1
+
+
+# --------------------------------------------------------------------------- transport
+
+
+def test_responses_are_compressed_inside_the_timing_middleware():
+    from fastapi.middleware.gzip import GZipMiddleware
+
+    from app.core.middleware import RequestTimingMiddleware
+
+    stack = [m.cls for m in app.user_middleware]
+    # The first entry is the outermost: the timing line includes compression.
+    assert stack.index(RequestTimingMiddleware) < stack.index(GZipMiddleware)
+
+
+def test_large_json_is_gzipped_and_event_streams_are_not():
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    # The real app's middleware stack in front of two probe routes (its SPA catch-all would shadow
+    # routes added to the app itself).
+    probe = FastAPI()
+    probe.user_middleware = list(app.user_middleware)
+
+    @probe.get("/big")
+    async def big():
+        return {"values": list(range(2000))}
+
+    @probe.get("/small")
+    async def small():
+        return {"ok": True}
+
+    @probe.get("/sse")
+    async def sse():
+        async def events():
+            for i in range(50):
+                yield f"data: {'x' * 100} {i}\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    probe_client = TestClient(probe)
+    resp = probe_client.get("/big")
+    assert resp.headers.get("content-encoding") == "gzip" and resp.json()["values"][-1] == 1999
+    assert "content-encoding" not in probe_client.get("/big", headers={"Accept-Encoding": "identity"}).headers
+    assert "content-encoding" not in probe_client.get("/small").headers
+    resp = probe_client.get("/sse")
+    assert "content-encoding" not in resp.headers and resp.text.count("data: ") == 50
+
+
 async def test_pool_api_reads_permissions_404s_and_nulls(owner, read_token):
     pool_id = await make_pool(["510300", "159915"], name="读池")
     assert client.get("/api/v1/strategy-pools").status_code == 401

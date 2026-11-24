@@ -7,6 +7,7 @@ present strategy rows the same way (design D11).
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -517,8 +518,13 @@ _SERIES_KEYS = (
 )
 
 
-def build_history_view(strategy_id: int, views: list[dict]) -> dict | None:
-    """Columnar history of the stored days for the API (D18; replaces the on-demand replay)."""
+def build_history_view(strategy_id: int, views: list[dict], *, normalize: bool = True) -> dict | None:
+    """Columnar history of the stored days for the API (D18; replaces the on-demand replay).
+
+    ``normalize=False`` skips the final :func:`to_jsonable` pass: stored views were normalised when
+    written (:func:`day_view`) and come back from JSON, so only a hand-edited row can hold a value
+    JSON cannot carry (see :func:`history_json`).
+    """
     if not views:
         return None
     last = views[-1]
@@ -543,36 +549,53 @@ def build_history_view(strategy_id: int, views: list[dict]) -> dict | None:
                 target[f"{r}_raw"].append(None if row is None else row.get(f"{r}_raw"))
                 target[f"{r}_gate"].append(None if row is None else row.get(f"{r}_gate"))
     rows = last["rows"]
-    return to_jsonable(
-        {
-            "strategy_id": strategy_id,
-            "as_of": last["date"],
-            "signal_basis": last["signal_basis"],
-            "synthesized_last_day": bool(last.get("synthesized")),
-            "cutoff": last.get("cutoff"),
-            "late": bool(last.get("late")),
-            "conventions": last["notes"][:2],
-            "dates": [v["date"] for v in views],
-            "nav": [v["nav"] for v in views],
-            "portfolio_value": [v["portfolio_value"] for v in views],
-            "cash": [v["cash"] for v in views],
-            "target_cash_weight": [v["target_cash_weight"] for v in views],
-            "actual_cash_weight": [v["actual_cash_weight"] for v in views],
-            "codes": codes,
-            "members": [members[c] for c in codes],
-            "roles": roles,
-            "series": series,
-            "trades": [t for v in views for t in v["trades"]],
-            "summary": {
-                "headline": last["headline"],
-                "notes": last["notes"],
-                "positions": [r for r in rows if r["shares"] > 0],
-                "rows": rows,
-                "cash": last["cash"],
-                "portfolio_value": last["portfolio_value"],
-                "nav": last["nav"],
-                "outcome": last["outcome"],
-                "late_start": last.get("late_start", []),
-            },
-        }
-    )
+    out = {
+        "strategy_id": strategy_id,
+        "as_of": last["date"],
+        "signal_basis": last["signal_basis"],
+        "synthesized_last_day": bool(last.get("synthesized")),
+        "cutoff": last.get("cutoff"),
+        "late": bool(last.get("late")),
+        "conventions": last["notes"][:2],
+        "dates": [v["date"] for v in views],
+        "nav": [v["nav"] for v in views],
+        "portfolio_value": [v["portfolio_value"] for v in views],
+        "cash": [v["cash"] for v in views],
+        "target_cash_weight": [v["target_cash_weight"] for v in views],
+        "actual_cash_weight": [v["actual_cash_weight"] for v in views],
+        "codes": codes,
+        "members": [members[c] for c in codes],
+        "roles": roles,
+        "series": series,
+        "trades": [t for v in views for t in v["trades"]],
+        "summary": {
+            "headline": last["headline"],
+            "notes": last["notes"],
+            "positions": [r for r in rows if r["shares"] > 0],
+            "rows": rows,
+            "cash": last["cash"],
+            "portfolio_value": last["portfolio_value"],
+            "nav": last["nav"],
+            "outcome": last["outcome"],
+            "late_start": last.get("late_start", []),
+        },
+    }
+    return to_jsonable(out) if normalize else out
+
+
+def history_json(strategy_id: int, raw_views: list[Any]) -> bytes:
+    """The ``/history`` response body from the stored ``view`` column as read (JSON text, or an
+    already decoded mapping): decode, build, encode — CPU-bound, so the API runs it in a thread.
+
+    Strict JSON is attempted first; a stored non-finite float (only a hand-edited row can hold one)
+    falls back to the :func:`to_jsonable` pass, which turns it into ``null`` as before.
+    """
+    views = [json.loads(v) if isinstance(v, (str, bytes, bytearray)) else v for v in raw_views]
+    out = build_history_view(strategy_id, views, normalize=False)
+    if out is None:
+        return b"null"
+    try:
+        text = json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (ValueError, TypeError):
+        text = json.dumps(to_jsonable(out), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return text.encode()
