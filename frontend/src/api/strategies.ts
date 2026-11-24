@@ -88,6 +88,20 @@ export interface Strategy extends StrategyDefinition {
   pool_size: number | null
   pool_missing: boolean
   last_run: StrategyRunSummary | null
+  returns: StrategyReturns
+}
+
+/**
+ * The list's returns, by the 净值 tab's rules (valid NAVs only, NAV 1.0 before the first day):
+ * `day` is the latest stored day (`day_as_of`) against the one before it; `month` is the current
+ * market month (`month_period`, YYYY-MM) so far, null while that month has no stored day.
+ */
+export interface StrategyReturns {
+  day: number | null
+  day_as_of: string | null
+  day_is_today: boolean
+  month: number | null
+  month_period: string
 }
 
 export interface PresetRole {

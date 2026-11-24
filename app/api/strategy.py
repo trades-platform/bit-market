@@ -84,7 +84,11 @@ def _run_summary(run: StrategyRun | None) -> dict | None:
 
 
 def _strategy_dict(
-    row: Strategy, pool: StrategyPool | None, pool_size: int | None, last_run: StrategyRun | None
+    row: Strategy,
+    pool: StrategyPool | None,
+    pool_size: int | None,
+    last_run: StrategyRun | None,
+    returns: dict | None,
 ) -> dict:
     return {
         "id": row.id,
@@ -99,21 +103,24 @@ def _strategy_dict(
         "pool_size": pool_size if pool is not None else None,
         "pool_missing": row.pool_kind == "pool" and pool is None,
         "last_run": _run_summary(last_run),
+        "returns": returns,
     }
 
 
 async def _strategies_out(db: AsyncSession, rows: list[Strategy], last: dict[int, StrategyRun]) -> list[dict]:
-    """The API form of ``rows``: their pools and member counts read in one query each."""
+    """The API form of ``rows``: their pools, member counts and returns read in one query each."""
     pool_ids = sorted({r.pool_id for r in rows if r.pool_id is not None})
     pools = (
         {p.id: p for p in (await db.execute(select(StrategyPool).where(StrategyPool.id.in_(pool_ids)))).scalars()}
         if pool_ids else {}
     )
     sizes = await strategy_crud.pool_sizes(db, list(pools))
+    returns = await strategy_crud.strategy_returns(db, [r.id for r in rows])
     out = []
     for r in rows:
         pool = pools.get(r.pool_id) if r.pool_id is not None else None
-        out.append(_strategy_dict(r, pool, sizes.get(pool.id, 0) if pool is not None else None, last.get(r.id)))
+        size = sizes.get(pool.id, 0) if pool is not None else None
+        out.append(_strategy_dict(r, pool, size, last.get(r.id), returns.get(r.id)))
     return out
 
 

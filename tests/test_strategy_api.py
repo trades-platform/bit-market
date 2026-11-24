@@ -545,3 +545,147 @@ async def test_pool_api_reads_permissions_404s_and_nulls(owner, read_token):
     assert resp.status_code == 201 and resp.json()["members"] == []
     resp = client.put(f"/api/v1/strategy-pools/{pool_id}", headers=owner, json={"name": "读池2"})
     assert resp.status_code == 200 and [m["code"] for m in resp.json()["members"]] == ["510300", "159915"]
+
+
+# --------------------------------------------------------------------------- list returns
+
+
+async def _days(sid: int, navs: dict[str, float]) -> None:
+    from datetime import date
+
+    from app.models.strategy import StrategyDay
+
+    async with async_session() as db:
+        for day, nav in navs.items():
+            db.add(StrategyDay(strategy_id=sid, date=date.fromisoformat(day), book_key="k", nav=nav,
+                               portfolio_value=nav, cash=0.0, state={}, view={}))
+        await db.commit()
+
+
+def _today(monkeypatch, day: str) -> None:
+    from datetime import date
+
+    monkeypatch.setattr("app.crud.strategy.market_today", lambda: date.fromisoformat(day))
+
+
+def _returns(owner, sid: int) -> dict:
+    listed = {r["id"]: r["returns"] for r in client.get("/api/v1/strategies", headers=owner).json()}
+    assert client.get(f"/api/v1/strategies/{sid}", headers=owner).json()["returns"] == listed[sid]
+    return listed[sid]
+
+
+async def test_returns_of_a_strategy_never_run(owner, monkeypatch):
+    _today(monkeypatch, "2026-11-03")
+    sid = await insert_strategy()
+    assert _returns(owner, sid) == {
+        "day": None, "day_as_of": None, "day_is_today": False, "month": None, "month_period": "2026-11"}
+    created = client.post("/api/v1/strategies", headers=owner, json=_body(name="new")).json()
+    assert created["returns"]["day"] is None and created["returns"]["month"] is None
+
+
+async def test_returns_of_a_single_day_start_from_the_initial_capital(owner, monkeypatch):
+    sid = await insert_strategy()
+    await _days(sid, {"2026-11-03": 1.02})
+    _today(monkeypatch, "2026-11-03")
+    r = _returns(owner, sid)
+    assert r["day"] == pytest.approx(0.02) and r["month"] == pytest.approx(0.02)
+    assert r["day_as_of"] == "2026-11-03" and r["day_is_today"] is True
+    _today(monkeypatch, "2026-11-04")  # next morning, before the close is committed
+    r = _returns(owner, sid)
+    assert r["day"] == pytest.approx(0.02) and r["month"] == pytest.approx(0.02)
+    assert r["day_is_today"] is False
+
+
+async def test_returns_across_a_month_and_kept_by_put(owner, monkeypatch):
+    _today(monkeypatch, "2026-11-04")
+    sid = await insert_strategy()
+    await _days(sid, {"2026-10-30": 1.10, "2026-10-31": 1.20, "2026-11-03": 1.26, "2026-11-04": 1.197})
+    r = _returns(owner, sid)
+    assert r["day"] == pytest.approx(1.197 / 1.26 - 1) and r["month"] == pytest.approx(1.197 / 1.20 - 1)
+    assert r["day_as_of"] == "2026-11-04" and r["day_is_today"] is True and r["month_period"] == "2026-11"
+    for change in ({"name": "renamed"}, {"enabled": False}):
+        resp = client.put(f"/api/v1/strategies/{sid}", headers=owner, json=change)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["returns"] == r
+
+
+async def test_a_month_without_a_stored_day_has_no_month_return(owner, monkeypatch):
+    stale = await insert_strategy(name="stale")
+    old = await insert_strategy(name="old")
+    await _days(stale, {"2026-10-30": 1.10, "2026-10-31": 1.20})
+    await _days(old, {"2025-06-02": 0.9})
+    _today(monkeypatch, "2026-11-02")  # the month's first session, before its close is committed
+    r = _returns(owner, stale)
+    assert r["day"] == pytest.approx(1.20 / 1.10 - 1) and r["day_as_of"] == "2026-10-31"
+    assert r["day_is_today"] is False and r["month"] is None
+    r = _returns(owner, old)
+    assert r["day"] == pytest.approx(-0.1) and r["day_as_of"] == "2025-06-02" and r["month"] is None
+
+
+async def test_returns_skip_invalid_navs_and_future_days(owner, monkeypatch):
+    from app.crud.strategy import strategy_returns
+
+    _today(monkeypatch, "2026-11-04")
+    sid = await insert_strategy(name="dirty")
+    bad = await insert_strategy(name="bad")
+    await _days(sid, {"2026-10-31": 1.20, "2026-11-02": 0.0, "2026-11-03": -1.0, "2026-11-04": 1.32,
+                      "2026-12-01": 2.0})
+    await _days(bad, {"2026-11-03": 0.0, "2026-11-04": float("inf")})
+    r = _returns(owner, sid)
+    assert r["day"] == pytest.approx(1.32 / 1.20 - 1) and r["month"] == pytest.approx(1.32 / 1.20 - 1)
+    assert r["day_as_of"] == "2026-11-04"
+    assert _returns(owner, bad) == {
+        "day": None, "day_as_of": None, "day_is_today": False, "month": None, "month_period": "2026-11"}
+    async with async_session() as db:
+        assert await strategy_returns(db, []) == {}
+
+
+async def test_a_resetting_put_clears_the_returns(owner, monkeypatch):
+    _today(monkeypatch, "2026-11-04")
+    sid = await insert_strategy()
+    await _days(sid, {"2026-11-03": 1.05, "2026-11-04": 1.10})
+    assert _returns(owner, sid)["day"] is not None
+    resp = client.put(f"/api/v1/strategies/{sid}", headers=owner, json={"initial_capital": 200_000.0})
+    assert resp.status_code == 200, resp.text
+    r = resp.json()["returns"]
+    assert r["day"] is None and r["month"] is None and r["day_as_of"] is None
+
+
+async def test_returns_across_a_year_and_month_edges():
+    from datetime import date
+
+    from app.crud.strategy import _month_bounds, strategy_returns
+
+    assert _month_bounds(date(2026, 12, 15)) == (date(2026, 12, 1), date(2027, 1, 1))
+    year_end = await insert_strategy(name="year-end")
+    first = await insert_strategy(name="first-session")
+    fresh = await insert_strategy(name="fresh")
+    skip = await insert_strategy(name="skip-bad-month-end")
+    await _days(year_end, {"2026-12-30": 1.0, "2026-12-31": 1.05})
+    await _days(first, {"2026-10-30": 1.10, "2026-10-31": 1.20, "2026-11-02": 1.26})
+    await _days(fresh, {"2026-11-02": 1.02, "2026-11-03": 1.08})
+    await _days(skip, {"2026-10-30": 1.10, "2026-10-31": 0.0, "2026-11-03": 1.21})
+    async with async_session() as db:
+        r = (await strategy_returns(db, [year_end], today=date(2027, 1, 4)))[year_end]
+        assert r["day"] == pytest.approx(0.05) and r["day_as_of"] == "2026-12-31"
+        assert r["month"] is None and r["month_period"] == "2027-01"
+        r = (await strategy_returns(db, [year_end], today=date(2026, 12, 31)))[year_end]
+        assert r["month"] == pytest.approx(0.05) and r["day_is_today"] is True
+        out = await strategy_returns(db, [first, fresh, skip], today=date(2026, 11, 3))
+    assert out[first]["day"] == pytest.approx(1.26 / 1.20 - 1) and out[first]["month"] == out[first]["day"]
+    assert out[fresh]["day"] == pytest.approx(1.08 / 1.02 - 1) and out[fresh]["month"] == pytest.approx(0.08)
+    assert out[skip]["day"] == pytest.approx(0.1) and out[skip]["month"] == pytest.approx(0.1)
+
+
+async def test_returns_overflow_to_none_and_every_requested_id_is_answered():
+    from datetime import date
+
+    from app.crud.strategy import strategy_returns
+
+    sid = await insert_strategy()
+    await _days(sid, {"2026-10-30": 1e-300, "2026-11-03": 1e100})
+    async with async_session() as db:
+        out = await strategy_returns(db, [sid, 999_999], today=date(2026, 11, 3))
+    assert out[sid]["day"] is None and out[sid]["month"] is None and out[sid]["day_as_of"] == "2026-11-03"
+    assert out[999_999] == {
+        "day": None, "day_as_of": None, "day_is_today": False, "month": None, "month_period": "2026-11"}

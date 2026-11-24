@@ -20,6 +20,10 @@ export interface StrategyFilters {
   status: StatusFilter
 }
 
+/** A click on a return column's header: ↓ high to low, then ↑ low to high, then the default order. */
+export type SortField = "day" | "month"
+export type StrategySort = { field: SortField; dir: "desc" | "asc" } | null
+
 export interface FilterOption {
   value: string
   label: string
@@ -150,6 +154,30 @@ export function filterStrategies(
       [s.name, s.category ?? "", preset?.label ?? "", s.preset, preset?.family_label ?? "", s.pool_name ?? ""],
       f.search,
     )
+  })
+}
+
+export function nextSort(current: StrategySort, field: SortField): StrategySort {
+  if (current?.field !== field) return { field, dir: "desc" }
+  return current.dir === "desc" ? { field, dir: "asc" } : null
+}
+
+/**
+ * `list` by the sorted return (null = ids ascending). Strategies without that return come last in
+ * either direction; equal values (and the ones without) keep ids ascending.
+ */
+export function sortStrategies(list: readonly Strategy[], sort: StrategySort): Strategy[] {
+  if (!sort) return [...list].sort((a, b) => a.id - b.id)
+  const value = (s: Strategy): number | null => {
+    const v = s.returns?.[sort.field]
+    return typeof v === "number" && Number.isFinite(v) ? v : null
+  }
+  const sign = sort.dir === "desc" ? -1 : 1
+  return [...list].sort((a, b) => {
+    const va = value(a)
+    const vb = value(b)
+    if (va === null || vb === null) return va === vb ? a.id - b.id : va === null ? 1 : -1
+    return va === vb ? a.id - b.id : sign * (va - vb)
   })
 }
 

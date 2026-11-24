@@ -466,6 +466,87 @@ async def list_day_views_raw(db: AsyncSession, strategy_id: int, *, limit: int |
     return list(reversed(list((await db.execute(stmt)).scalars())))
 
 
+def _valid_nav(value: Any) -> float | None:
+    """The NAV when usable (finite and positive, the browser's ``isValidNav``), else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _ratio_return(end: float, start: float | None) -> float | None:
+    """``end / start - 1`` when finite (extreme hand-edited NAVs can overflow), else None."""
+    if start is None:
+        return None
+    value = end / start - 1
+    return value if math.isfinite(value) else None
+
+
+def _month_bounds(today: date) -> tuple[date, date]:
+    start = today.replace(day=1)
+    return start, (start + timedelta(days=32)).replace(day=1)
+
+
+async def strategy_returns(
+    db: AsyncSession, strategy_ids: list[int], *, today: date | None = None
+) -> dict[int, dict]:
+    """strategy id → the list's latest-day and month-to-date returns, in one query.
+
+    Same convention as the browser's ``periodReturns`` (``utils/navStats.ts``): only valid NAVs
+    count, and the account starts from NAV 1.0 before its first stored day. ``day`` is the latest
+    stored day against the one before it (or 1.0); ``month`` is the latest day of the current month
+    against the last day before the month (or 1.0), None when the month has no stored day yet.
+    Each value is one or two index lookups on ``uq_strategy_days_strategy_date`` (scalar columns
+    only: ``state``/``view`` are never read)."""
+    if not strategy_ids:
+        return {}
+    today = today or market_today()
+    month_start, next_month = _month_bounds(today)
+    valid = (StrategyDay.nav > 0, StrategyDay.nav < 1e308)
+
+    def newest(column, *conditions, offset: int = 0):
+        stmt = (
+            select(column)
+            .where(StrategyDay.strategy_id == Strategy.id, *valid, *conditions)
+            .order_by(StrategyDay.date.desc())
+            .limit(1)
+        )
+        if offset:
+            stmt = stmt.offset(offset)
+        return stmt.correlate(Strategy).scalar_subquery()
+
+    before_next = StrategyDay.date < next_month
+    stmt = select(
+        Strategy.id,
+        newest(StrategyDay.date, before_next).label("last_date"),
+        newest(StrategyDay.nav, before_next).label("last_nav"),
+        newest(StrategyDay.nav, before_next, offset=1).label("prev_nav"),
+        newest(StrategyDay.nav, StrategyDay.date < month_start).label("start_nav"),
+    ).where(Strategy.id.in_(strategy_ids))
+    period = f"{today.year:04d}-{today.month:02d}"
+    # A strategy deleted meanwhile still gets the empty form (the API type is never null).
+    out: dict[int, dict] = {
+        sid: {"day": None, "day_as_of": None, "day_is_today": False, "month": None, "month_period": period}
+        for sid in strategy_ids
+    }
+    for sid, last_date, last_nav, prev_nav, start_nav in (await db.execute(stmt)).all():
+        last = _valid_nav(last_nav)
+        day = month = None
+        if last is not None and last_date is not None:
+            day = _ratio_return(last, _valid_nav(prev_nav) if prev_nav is not None else 1.0)
+            if last_date >= month_start:
+                month = _ratio_return(last, _valid_nav(start_nav) if start_nav is not None else 1.0)
+        has_day = last is not None and last_date is not None
+        out[sid] = {
+            "day": day,
+            "day_as_of": last_date.isoformat() if has_day else None,
+            "day_is_today": has_day and last_date == today,
+            "month": month,
+            "month_period": period,
+        }
+    return out
+
+
 async def pool_sizes(db: AsyncSession, pool_ids: list[int]) -> dict[int, int]:
     """pool id → member count, in one query (pools without members are absent)."""
     if not pool_ids:
