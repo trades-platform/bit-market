@@ -43,6 +43,8 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
 - Health: `GET /api/v1/health` → `{"status": "ok"}`
 - Swagger UI: `/docs`
 - ReDoc: `/redoc`
+- Responses over 1 KB are gzipped by the app (`GZipMiddleware`, level 5; inside the timing
+  middleware; `text/event-stream` is never compressed), so direct uvicorn/Vite clients get it too.
 
 ## Authentication
 
@@ -587,7 +589,9 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   (`app/api/strategy.py`: meta (each preset's default pool named from the **caller's own** catalog,
   else the preset label — the editor shows these names as the caller's; a run of a preset pool still
   reads the whole catalog), CRUD, `POST /{id}/run` → 202 `{requested_at}`,
-  runs list/detail, `GET /{id}/history` — stored days, no fetch, `POST /pool-names` — the list
+  runs list/detail, `GET /{id}/history` — stored days, no fetch (`?days` ≤ 2001 = a 2000-day window +
+  its probe day; omitted = every day; only the raw `view` JSON is read, decoded/built/encoded in a
+  thread and returned as is), `POST /pool-names` — the list
   editor's display names: the **caller's own** catalog → preset label → quote chain (a run still
   reads the whole catalog), read-only, ≤200 entries, quote bounded to 5 s / 2 concurrent lookups
   off the event loop; each entry has `name` and `status` `ok | not_found | unavailable` (busy /
@@ -611,7 +615,11 @@ bcrypt's minimum cost — both set up in `tests/conftest.py`, which explains why
   stored history within the selected window, `frontend/src/utils/navStats.ts`. A window fetches one day more than it shows to
   learn whether earlier days exist (`utils/replayWindow.ts`): only a window holding the whole history
   is measured from the initial capital (NAV 1.0, also the first drawdown peak); a cut window starts
-  at its first NAV. Annualised at 252 days/year, the source backtest's performance convention
+  at its first NAV. The detail page loads per tab (`composables/useStrategyReplay.ts`): 持仓 reads
+  `days=1` (or any loaded window), 净值/评分 share one cached window per 区间, 运行记录 loads only
+  on its tab; the strategy (`GET /{id}`), `/meta` and that tab start together, and the edit form's
+  pools/email configs/categories load when it opens. Over 300 days the score chart marks only the
+  day a code becomes target/held. Annualised at 252 days/year, the source backtest's performance convention
   (`(1+R)^(252/N)-1`, N daily returns); the scorers' `annual: 250` is a slope scale, not that.
   `frontend/src/components/strategy/`). Strategies never
   appear in `scheduled_jobs`, `/scheduled-jobs/meta` or the 定时任务 tab.

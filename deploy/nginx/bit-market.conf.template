@@ -65,8 +65,11 @@ server {
 
     client_max_body_size 10m;
 
+    # The API compresses its own JSON (GZipMiddleware): nginx passes an already
+    # encoded response through untouched, so this mainly covers the SPA files.
     gzip on;
     gzip_vary on;
+    gzip_comp_level 5;
     gzip_min_length 1024;
     gzip_types text/plain text/css application/javascript application/json image/svg+xml;
 
@@ -83,6 +86,11 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
+        # Room for a large JSON body (a long strategy history) in memory, so it
+        # is not spooled to a proxy temp file (the defaults are 8 x 4k/8k).
+        proxy_buffer_size 16k;
+        proxy_buffers 16 64k;
+        proxy_busy_buffers_size 128k;
     }
 
     # Vite emits content-hashed files under /assets — safe to cache forever.

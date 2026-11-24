@@ -32,9 +32,12 @@ interface CodeSeries {
 }
 let perCode = new Map<string, CodeSeries>()
 let helpers: ISeriesApi<"Line">[] = []
+/** Beyond this many days, a code's ●/■ marks only the day it becomes target/held. */
+const SPARSE_MARKERS_AFTER = 300
 /** Each code's full marker list, restored when the code is shown again. */
 const markerCache = new Map<string, SeriesMarker<Time>[]>()
 
+const sparseMarkers = computed(() => props.replay.dates.length > SPARSE_MARKERS_AFTER)
 const names = computed(() => new Map(props.replay.members.map((m) => [m.code, m.name])))
 const colors = computed(() => codeColors(props.replay.codes))
 const legend = computed(() =>
@@ -199,9 +202,14 @@ function render(): void {
       return line
     })
     const marks: SeriesMarker<Time>[] = []
+    // A long window marks only the day a code becomes target/held (a mark per day would bury the lines
+    // and slow the chart); the hover table still shows every day.
+    const sparse = sparseMarkers.value
+    const mark = (on: readonly unknown[], i: number): boolean =>
+      Boolean(on[i]) && (!sparse || !on[i - 1])
     times.forEach((time, i) => {
-      if (series.target[i]) marks.push({ time, position: "aboveBar", shape: "circle", color, size: 0.6 })
-      if (series.held[i]) marks.push({ time, position: "belowBar", shape: "square", color, size: 0.6 })
+      if (mark(series.target, i)) marks.push({ time, position: "aboveBar", shape: "circle", color, size: 0.6 })
+      if (mark(series.held, i)) marks.push({ time, position: "belowBar", shape: "square", color, size: 0.6 })
     })
     const markers = lines[0] ? createSeriesMarkers(lines[0], hidden.value.has(code) ? [] : marks) : null
     perCode.set(code, { lines, markers })
@@ -231,7 +239,9 @@ watch([chart, () => props.replay, () => props.preset], render)
   <div class="space-y-2">
     <div class="flex flex-wrap items-center gap-3 text-xs">
       <span class="text-gray-500"><template v-for="(label, i) in roleLabels" :key="i">{{ i ? "　" : "" }}{{ paneName(i) }}：{{ label }}</template>（门控前原始分）</span>
-      <span class="text-gray-400">● 当日目标　■ 当日持有　淡色 = 未通过门控　虚线 = 门控阈值</span>
+      <span class="text-gray-400">
+        {{ sparseMarkers ? "● 转为目标日　■ 转为持有日（区间较长，仅标进入日；悬浮逐日显示）" : "● 当日目标　■ 当日持有" }}　淡色 = 未通过门控　虚线 = 门控阈值
+      </span>
       <span v-if="replay.synthesized_last_day" class="rounded bg-purple-100 px-1.5 py-0.5 text-purple-700">
         最后一日 {{ replay.as_of }} 为盘中合成（截至 {{ replay.cutoff }}）
       </span>

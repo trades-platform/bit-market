@@ -220,6 +220,24 @@ async def preset_pool_members(db: AsyncSession, preset_key: str, *, user_id: int
     return await _fill_missing_names(db, _check_identity(members))
 
 
+async def preset_pools_members(
+    db: AsyncSession, preset_keys: list[str], *, user_id: int
+) -> dict[str, list[UniverseMember]]:
+    """:func:`preset_pool_members` for several presets (``/strategies/meta``), with one catalog
+    query for all of them; each pool is then checked and named exactly as there."""
+    pools = {}
+    for key in preset_keys:
+        entries = get_preset(key).pool
+        pools[key] = ([(e.type, e.code) for e in entries], {e.code: e.label for e in entries})
+    codes = list(dict.fromkeys(c for pool_codes, _ in pools.values() for _, c in pool_codes))
+    found = await _catalog_rows(db, codes, user_id=user_id)
+    out = {}
+    for key, (pool_codes, labels) in pools.items():
+        members = _named_members(found, pool_codes, labels)
+        out[key] = await _fill_missing_names(db, _check_identity(members))
+    return out
+
+
 async def _resolve_entries(
     db: AsyncSession, pool_codes: list[tuple[str, str]], labels: Mapping[str, str]
 ) -> list[UniverseMember]:
@@ -240,12 +258,28 @@ async def _catalog_members(
     ``user_id`` limits the catalog to that user's instruments (their names may be their own notes).
     A run passes none: strategies are global and read the whole catalog, as they always have.
     """
-    codes = [c for _, c in pool_codes]
-    stmt = select(Instrument.type, Instrument.code, Instrument.name, Instrument.market).where(Instrument.code.in_(codes))
+    found = await _catalog_rows(db, [c for _, c in pool_codes], user_id=user_id)
+    return _named_members(found, pool_codes, labels)
+
+
+async def _catalog_rows(
+    db: AsyncSession, codes: list[str], *, user_id: int | None = None
+) -> dict[tuple[str, str], tuple[str, str | None]]:
+    """``(type, code)`` → ``(name, stored market)`` of the catalog rows for ``codes``."""
+    stmt = select(Instrument.type, Instrument.code, Instrument.name, Instrument.market).where(
+        Instrument.code.in_(codes)
+    )
     if user_id is not None:
         stmt = stmt.where(Instrument.user_id == user_id)
     rows = (await db.execute(stmt)).all()
-    found = {(str(t), str(c)): (str(n or ""), m) for t, c, n, m in rows}
+    return {(str(t), str(c)): (str(n or ""), m) for t, c, n, m in rows}
+
+
+def _named_members(
+    found: Mapping[tuple[str, str], tuple[str, str | None]],
+    pool_codes: list[tuple[str, str]],
+    labels: Mapping[str, str],
+) -> list[UniverseMember]:
     members = []
     for type_value, code in pool_codes:
         name, stored = found.get((type_value, code), ("", None))

@@ -11,14 +11,22 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, delete, or_, select, update
+from sqlalchemy import Text, case, delete, func, or_, select, type_coerce, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.crud.exceptions import ValidationError
 from app.crud.strategy_pool import pool_members
-from app.models.strategy import DEFAULT_TRIGGER_PARAMS, Strategy, StrategyDay, StrategyPool, StrategyRun
+from app.models.strategy import (
+    DEFAULT_TRIGGER_PARAMS,
+    Strategy,
+    StrategyDay,
+    StrategyPool,
+    StrategyPoolMember,
+    StrategyRun,
+)
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.scheduler.triggers import build_trigger, parse_clock
 from app.services.strategy.momentum import PRESETS, ConfigurationError, CostModel, validate_cutoff
@@ -372,16 +380,41 @@ async def request_run(db: AsyncSession, strategy: Strategy) -> datetime:
     return stored
 
 
+def _json_scalar(value: Any, json_type: str | None) -> Any:
+    """A ``json_extract`` result as ``json.loads`` would have produced it (SQLite returns booleans as
+    0/1 and objects/arrays as JSON text)."""
+    if json_type in ("object", "array"):
+        return json.loads(value)
+    if json_type == "true":
+        return True
+    if json_type == "false":
+        return False
+    return value
+
+
 async def list_runs(
     db: AsyncSession, strategy_id: int, *, limit: int = 50, before: int | None = None, trigger: str | None = None
-) -> list[StrategyRun]:
-    stmt = select(StrategyRun).where(StrategyRun.strategy_id == strategy_id)
+) -> list[tuple[StrategyRun, Any]]:
+    """``(run, headline)`` newest first; the run's ``result`` JSON is not loaded (deferred), only its
+    ``headline`` is extracted — the same value as ``(run.result or {}).get("headline")``. A ``result``
+    that is not valid JSON text (hand-edited) reads as no headline instead of failing the page:
+    SQLite's ``CASE`` only evaluates ``json_extract`` once ``json_valid`` holds."""
+    valid = func.json_valid(StrategyRun.result)
+    stmt = (
+        select(
+            StrategyRun,
+            case((valid, func.json_extract(StrategyRun.result, "$.headline")), else_=None),
+            case((valid, func.json_type(StrategyRun.result, "$.headline")), else_=None),
+        )
+        .options(defer(StrategyRun.result))
+        .where(StrategyRun.strategy_id == strategy_id)
+    )
     if before is not None:
         stmt = stmt.where(StrategyRun.id < before)
     if trigger is not None:
         stmt = stmt.where(StrategyRun.trigger == trigger)
     stmt = stmt.order_by(StrategyRun.id.desc()).limit(limit)
-    return list((await db.execute(stmt)).scalars())
+    return [(run, _json_scalar(value, kind)) for run, value, kind in (await db.execute(stmt)).all()]
 
 
 async def get_run(db: AsyncSession, strategy_id: int, run_id: int) -> StrategyRun | None:
@@ -392,15 +425,17 @@ async def get_run(db: AsyncSession, strategy_id: int, run_id: int) -> StrategyRu
 
 
 async def last_runs(db: AsyncSession, strategy_ids: list[int]) -> dict[int, StrategyRun]:
-    """The newest run of each strategy (for the list view)."""
-    out: dict[int, StrategyRun] = {}
-    for sid in strategy_ids:
-        run = await db.scalar(
-            select(StrategyRun).where(StrategyRun.strategy_id == sid).order_by(StrategyRun.id.desc()).limit(1)
-        )
-        if run is not None:
-            out[sid] = run
-    return out
+    """The newest run of each strategy (for the list view), in one query; ``result`` is deferred
+    (never loaded: the summary does not show it)."""
+    if not strategy_ids:
+        return {}
+    newest = (
+        select(func.max(StrategyRun.id))
+        .where(StrategyRun.strategy_id.in_(strategy_ids))
+        .group_by(StrategyRun.strategy_id)
+    )
+    stmt = select(StrategyRun).options(defer(StrategyRun.result)).where(StrategyRun.id.in_(newest))
+    return {run.strategy_id: run for run in (await db.execute(stmt)).scalars()}
 
 
 async def latest_day(db: AsyncSession, strategy_id: int) -> StrategyDay | None:
@@ -415,4 +450,30 @@ async def list_days(db: AsyncSession, strategy_id: int, *, limit: int | None = N
     if limit is not None:
         stmt = stmt.limit(limit)
     return list(reversed(list((await db.execute(stmt)).scalars())))
+
+
+async def list_day_views_raw(db: AsyncSession, strategy_id: int, *, limit: int | None = None) -> list[Any]:
+    """The stored days' ``view`` JSON in date order (the last ``limit`` when given), as read: the
+    text is not decoded here (``state`` is not read at all), so the caller can decode it off the
+    event loop."""
+    stmt = (
+        select(type_coerce(StrategyDay.view, Text))
+        .where(StrategyDay.strategy_id == strategy_id)
+        .order_by(StrategyDay.date.desc())
+    )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(reversed(list((await db.execute(stmt)).scalars())))
+
+
+async def pool_sizes(db: AsyncSession, pool_ids: list[int]) -> dict[int, int]:
+    """pool id → member count, in one query (pools without members are absent)."""
+    if not pool_ids:
+        return {}
+    stmt = (
+        select(StrategyPoolMember.pool_id, func.count())
+        .where(StrategyPoolMember.pool_id.in_(pool_ids))
+        .group_by(StrategyPoolMember.pool_id)
+    )
+    return {pid: n for pid, n in (await db.execute(stmt)).all()}
 

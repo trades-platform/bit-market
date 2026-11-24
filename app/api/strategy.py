@@ -7,25 +7,26 @@ the stored daily states (design D18); the web process never computes a strategy.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user, require_write
 from app.core.database import get_db
 from app.crud import strategy as strategy_crud
 from app.crud.exceptions import ValidationError
-from app.crud.strategy_pool import pool_members
 from app.models.instrument import InstrumentType
 from app.models.strategy import Strategy, StrategyPool, StrategyRun
 from app.models.user import User
 from app.services.scheduler.channels import bootstrap_channels, channel_registry
 from app.services.strategy.momentum import PRESET_FAMILY_LABELS, PRESETS
-from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, ROLE_LABELS, build_history_view
-from app.services.strategy.runtime import POOL_NAMES_MAX_ENTRIES, pool_entry_names, preset_pool_members
+from app.services.strategy.presentation import HIT_FIELDS, JOB_NAME, ROLE_LABELS, history_json
+from app.services.strategy.runtime import POOL_NAMES_MAX_ENTRIES, pool_entry_names, preset_pools_members
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
 
@@ -82,8 +83,9 @@ def _run_summary(run: StrategyRun | None) -> dict | None:
     }
 
 
-async def _strategy_out(db: AsyncSession, row: Strategy, user: User, last_run: StrategyRun | None = None) -> dict:
-    pool = await db.get(StrategyPool, row.pool_id) if row.pool_id is not None else None
+def _strategy_dict(
+    row: Strategy, pool: StrategyPool | None, pool_size: int | None, last_run: StrategyRun | None
+) -> dict:
     return {
         "id": row.id,
         **{field: getattr(row, field) for field in strategy_crud.FIELDS},
@@ -94,13 +96,34 @@ async def _strategy_out(db: AsyncSession, row: Strategy, user: User, last_run: S
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
         "pool_name": pool.name if pool is not None else None,
-        "pool_size": len(await pool_members(db, pool.id)) if pool is not None else None,
+        "pool_size": pool_size if pool is not None else None,
         "pool_missing": row.pool_kind == "pool" and pool is None,
         "last_run": _run_summary(last_run),
     }
 
 
-def _run_out(run: StrategyRun, *, full: bool) -> dict:
+async def _strategies_out(db: AsyncSession, rows: list[Strategy], last: dict[int, StrategyRun]) -> list[dict]:
+    """The API form of ``rows``: their pools and member counts read in one query each."""
+    pool_ids = sorted({r.pool_id for r in rows if r.pool_id is not None})
+    pools = (
+        {p.id: p for p in (await db.execute(select(StrategyPool).where(StrategyPool.id.in_(pool_ids)))).scalars()}
+        if pool_ids else {}
+    )
+    sizes = await strategy_crud.pool_sizes(db, list(pools))
+    out = []
+    for r in rows:
+        pool = pools.get(r.pool_id) if r.pool_id is not None else None
+        out.append(_strategy_dict(r, pool, sizes.get(pool.id, 0) if pool is not None else None, last.get(r.id)))
+    return out
+
+
+async def _strategy_out(db: AsyncSession, row: Strategy, last_run: StrategyRun | None = None) -> dict:
+    return (await _strategies_out(db, [row], {row.id: last_run} if last_run is not None else {}))[0]
+
+
+def _run_out(run: StrategyRun, *, full: bool, headline: Any = None) -> dict:
+    """``full`` adds the stored ``result``; otherwise ``headline`` (read without loading ``result``,
+    see ``strategy_crud.list_runs``) is given by the caller."""
     out = {
         "id": run.id,
         "strategy_id": run.strategy_id,
@@ -127,11 +150,10 @@ def _run_out(run: StrategyRun, *, full: bool) -> dict:
         "days_committed": run.days_committed,
         "committed_through": _iso(run.committed_through),
     }
-    result = run.result or {}
     if full:
-        out["result"] = result
+        out["result"] = run.result or {}
     else:
-        out["headline"] = result.get("headline")
+        out["headline"] = headline
     return out
 
 
@@ -146,6 +168,7 @@ async def _get_or_404(db: AsyncSession, strategy_id: int) -> Strategy:
 async def get_meta(db: Db, user: CurrentUser):
     bootstrap_channels()
     presets = []
+    pools = await preset_pools_members(db, list(PRESETS), user_id=user.id)
     for key, preset in PRESETS.items():
         roles = []
         blend = {c.name: c for c in getattr(preset.signal, "components", ())}
@@ -167,7 +190,7 @@ async def get_meta(db: Db, user: CurrentUser):
             # catalog (else the preset label): the editor shows these names as the caller's.
             "pool": [
                 {"type": m.type, "code": m.code, "name": m.name}
-                for m in await preset_pool_members(db, key, user_id=user.id)
+                for m in pools[key]
             ],
         })
     return {
@@ -215,7 +238,7 @@ async def pool_names(body: PoolNamesRequest, db: Db, user: CurrentUser):
 async def list_strategies(db: Db, user: CurrentUser):
     rows = await strategy_crud.list_strategies(db)
     last = await strategy_crud.last_runs(db, [r.id for r in rows])
-    return [await _strategy_out(db, r, user, last.get(r.id)) for r in rows]
+    return await _strategies_out(db, rows, last)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write)])
@@ -227,14 +250,14 @@ async def create_strategy(
         row = await strategy_crud.create_strategy(db, values, user_id=user.id)
     except ValidationError as exc:
         raise _unprocessable(exc) from exc
-    return await _strategy_out(db, row, user)
+    return await _strategy_out(db, row)
 
 
 @router.get("/{strategy_id}")
 async def get_strategy(strategy_id: int, db: Db, user: CurrentUser):
     row = await _get_or_404(db, strategy_id)
     last = await strategy_crud.last_runs(db, [row.id])
-    return await _strategy_out(db, row, user, last.get(row.id))
+    return await _strategy_out(db, row, last.get(row.id))
 
 
 @router.put("/{strategy_id}", dependencies=[Depends(require_write)])
@@ -248,7 +271,7 @@ async def update_strategy(
         row = await strategy_crud.update_strategy(db, row, changes, user_id=user.id)
     except ValidationError as exc:
         raise _unprocessable(exc) from exc
-    return await _strategy_out(db, row, user)
+    return await _strategy_out(db, row)
 
 
 @router.delete("/{strategy_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write)])
@@ -277,8 +300,8 @@ async def list_runs(
     await _get_or_404(db, strategy_id)
     runs = await strategy_crud.list_runs(db, strategy_id, limit=limit, before=before, trigger=trigger)
     return {
-        "runs": [_run_out(r, full=False) for r in runs],
-        "next_before": runs[-1].id if len(runs) == limit else None,
+        "runs": [_run_out(r, full=False, headline=headline) for r, headline in runs],
+        "next_before": runs[-1][0].id if len(runs) == limit else None,
     }
 
 
@@ -298,9 +321,17 @@ async def get_history(
     strategy_id: int,
     db: Db,
     user: CurrentUser,
-    days: Annotated[int | None, Query(ge=1, le=MAX_HISTORY_DAYS)] = None,
+    # A window asks for one day more than it shows (to learn whether earlier days exist), hence + 1.
+    # Omitted = every stored day, however many.
+    days: Annotated[int | None, Query(ge=1, le=MAX_HISTORY_DAYS + 1)] = None,
 ):
-    """The stored daily states (D18): no market data is fetched; ``null`` before the first run."""
+    """The stored daily states (D18): no market data is fetched; ``null`` before the first run.
+
+    Only the ``view`` column is read, as raw JSON text; decoding, the columnar build and encoding
+    run in a thread (CPU-bound on a long history), and the body is returned as is (no
+    ``jsonable_encoder`` pass).
+    """
     await _get_or_404(db, strategy_id)
-    rows = await strategy_crud.list_days(db, strategy_id, limit=days)
-    return build_history_view(strategy_id, [r.view for r in rows])
+    raw = await strategy_crud.list_day_views_raw(db, strategy_id, limit=days)
+    body = await asyncio.to_thread(history_json, strategy_id, raw)
+    return Response(content=body, media_type="application/json")
