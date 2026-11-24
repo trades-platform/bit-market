@@ -527,10 +527,12 @@ function klineNext() {
 function onEsc(e: KeyboardEvent) {
   if (e.key !== "Escape") return
   if (showFilter.value) {
+    e.preventDefault()
     showFilter.value = false
     return
   }
   if (kline.value || showGrid.value) return
+  e.preventDefault()
   emit("close")
 }
 

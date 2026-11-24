@@ -19,8 +19,10 @@ import {
 import { lastRunClass, lastRunText, poolText, presetLabel, signalTimeLabel } from "../../utils/strategyFormat"
 import { strategyDetailRoute } from "../../utils/strategyRoutes"
 
-// The strategy table: one row per strategy with its last run; every action is emitted. The detail
-// opens in its own browser tab (a real link, so middle-click and 在新标签页中打开 work too).
+// The strategy table: one row per strategy with its last run; every action is emitted. A plain click
+// on a strategy's name or 详细结果 asks the page to show its detail (`open`, with the ids the table
+// shows, in order, to step through); both are real links to the detail page, so middle-click,
+// Ctrl/⌘+click and 在新标签页中打开 still open that page in a new tab.
 const props = defineProps<{
   strategies: Strategy[]
   presets: StrategyPreset[]
@@ -34,6 +36,7 @@ const filters = defineModel<StrategyFilters>("filters", { required: true })
 
 const emit = defineEmits<{
   create: []
+  open: [strategyId: number, navIds: number[]]
   edit: [strategy: Strategy]
   run: [strategy: Strategy]
   toggle: [strategy: Strategy]
@@ -69,6 +72,10 @@ const presetChoices = computed(() =>
 )
 const poolChoices = computed(() => poolOptions(props.pools, props.strategies, filters.value.pool))
 const filtered = computed(() => isFiltered(filters.value))
+
+function open(id: number): void {
+  emit("open", id, visible.value.map((s) => s.id))
+}
 
 function familyLabel(key: string): string {
   return props.presets.find((p) => p.key === key)?.family_label ?? ""
@@ -147,8 +154,10 @@ function waiting(s: Strategy): boolean {
         <tbody>
           <tr v-for="s in visible" :key="s.id" class="border-t border-gray-100 hover:bg-blue-50/40">
             <td class="px-3 py-2 font-medium">
-              <router-link :to="strategyDetailRoute(s.id)" target="_blank" class="text-gray-900 no-underline hover:text-blue-700 hover:underline">
-                {{ s.name }}
+              <router-link v-slot="{ href }" :to="strategyDetailRoute(s.id)" custom>
+                <a :href="href" class="text-gray-900 no-underline hover:text-blue-700 hover:underline" @click.left.exact.prevent="open(s.id)">
+                  {{ s.name }}
+                </a>
               </router-link>
               <button
                 v-if="s.category"
@@ -179,12 +188,14 @@ function waiting(s: Strategy): boolean {
             </td>
             <td class="px-3 py-2">
               <div class="flex flex-wrap gap-1">
-                <router-link
-                  :to="strategyDetailRoute(s.id)"
-                  target="_blank"
-                  class="rounded border border-gray-300 px-2 py-0.5 text-xs text-gray-700 no-underline hover:bg-gray-50"
-                >
-                  详细结果
+                <router-link v-slot="{ href }" :to="strategyDetailRoute(s.id)" custom>
+                  <a
+                    :href="href"
+                    class="rounded border border-gray-300 px-2 py-0.5 text-xs text-gray-700 no-underline hover:bg-gray-50"
+                    @click.left.exact.prevent="open(s.id)"
+                  >
+                    详细结果
+                  </a>
                 </router-link>
                 <button
                   type="button"

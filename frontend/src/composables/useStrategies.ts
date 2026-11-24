@@ -47,7 +47,11 @@ export function stampKey(value: string): string {
  */
 export function useStrategies(
   options: {
-    onServed?: (strategyId: number, runId: number) => void
+    /**
+     * A run-now request was served (after `refreshServed`). `updatedAtChanged`: that re-read moved the
+     * strategy's `updated_at` (a view that reloads its history on such a change has done so already).
+     */
+    onServed?: (strategyId: number, runId: number, updatedAtChanged: boolean) => void
     /** What to re-read once a run-now request is served (default: the whole list). */
     refreshServed?: (strategyId: number) => Promise<void>
   } = {},
@@ -130,12 +134,14 @@ export function useStrategies(
     return row
   }
 
-  async function toggle(strategy: Strategy): Promise<void> {
-    error.value = ""
+  /** `report` routes the failure elsewhere (a dialog's own banner) instead of the shared `error`. */
+  async function toggle(strategy: Strategy, report?: (message: string) => void): Promise<void> {
+    const show = report ?? ((message: string) => (error.value = message))
+    show("")
     try {
       replace(await updateStrategy(strategy.id, { enabled: !strategy.enabled }))
     } catch (err) {
-      error.value = strategyErrorMessage(err, "切换启用状态失败")
+      show(strategyErrorMessage(err, "切换启用状态失败"))
     }
   }
 
@@ -158,6 +164,10 @@ export function useStrategies(
   const generations = new Map<number, number>()
   let nextGeneration = 0
   let disposed = false
+
+  function updatedAt(strategyId: number): string | null | undefined {
+    return strategies.value.find((s) => s.id === strategyId)?.updated_at
+  }
 
   function isCurrent(strategyId: number, generation: number): boolean {
     return !disposed && generations.get(strategyId) === generation
@@ -192,10 +202,12 @@ export function useStrategies(
       if (run?.served_request_at && stampKey(run.served_request_at) >= stampKey(requestedAt)) {
         stopTracking(strategyId)
         setState(strategyId, { phase: "served", runId: run.id, message: `运行 #${run.id} 已完成` })
+        const before = updatedAt(strategyId)
         await (options.refreshServed ? options.refreshServed(strategyId) : refreshList())
         // A newer request started meanwhile (it tracks under a new generation) or the view is gone.
         if (disposed || generations.has(strategyId)) return
-        options.onServed?.(strategyId, run.id)
+        const after = updatedAt(strategyId)
+        options.onServed?.(strategyId, run.id, before !== undefined && after !== undefined && before !== after)
         return
       }
     } catch {

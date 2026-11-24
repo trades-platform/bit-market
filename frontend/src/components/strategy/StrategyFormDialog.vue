@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import type { EmailConfig } from "../../api/emailConfigs"
 import type { Strategy, StrategyDefinition, StrategyMeta, StrategyTriggerParams } from "../../api/strategies"
 import type { StrategyPool } from "../../api/strategyPools"
@@ -141,6 +141,20 @@ watch(presetOpen, (open) => {
 })
 onBeforeUnmount(() => setPresetListeners(false))
 
+// Escape closes the form, after any inner layer had its turn: the preset dropdown consumes its own
+// Escape (stopPropagation, before it bubbles to the window). A held key (repeat: the dropdown took the
+// first press), a modified Escape, an IME composition or a save in flight keeps the form open. The
+// consumed key is marked (preventDefault) so a dialog underneath never acts on it too.
+function onWindowKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.defaultPrevented) return
+  if (event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (presetOpen.value || props.saving) return
+  event.preventDefault()
+  emit("close")
+}
+onMounted(() => window.addEventListener("keydown", onWindowKeyDown))
+onBeforeUnmount(() => window.removeEventListener("keydown", onWindowKeyDown))
+
 function onPresetSearchEnter(event: KeyboardEvent): void {
   // An IME confirming a candidate: leave the key alone (it never submits the form mid-composition).
   if (event.isComposing || event.keyCode === 229) return
@@ -197,7 +211,7 @@ function submit(): void {
 
 <template>
   <div
-    class="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center"
+    class="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 p-4 sm:items-center"
     role="dialog"
     aria-modal="true"
     @click.self="emit('close')"
