@@ -1,9 +1,10 @@
 """In-app alert feed endpoints (populated by the scheduler's ``db`` channel)."""
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,10 +45,25 @@ class AlertTaskOption(BaseModel):
     job_display_name: str
 
 
+class AlertHitFieldMeta(BaseModel):
+    name: str
+    label: str
+    template: str
+
+
+class AlertJobTypeMeta(BaseModel):
+    name: str
+    label: str
+    alerting: bool
+    hit_fields: list[AlertHitFieldMeta]
+
+
 class AlertFilterOptionsResponse(BaseModel):
     job_names: list[str]
     tasks: list[AlertTaskOption]
     frequencies: list[str]
+    job_types: list[AlertJobTypeMeta]
+    strategy_ids: list[int]
 
 
 def _to_response(alert: Alert) -> AlertResponse:
@@ -81,19 +97,19 @@ def _clean_str(value: str | None) -> str | None:
 
 @router.get("", response_model=list[AlertResponse])
 async def list_alerts(
+    _: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db)],
     unread_only: bool = False,
-    start: datetime | None = Query(default=None, description="起始时间（含），ISO 8601"),
-    end: datetime | None = Query(default=None, description="结束时间（含），ISO 8601"),
-    job_name: str | None = Query(default=None, max_length=128, description="按任务类型筛选"),
-    job_display_name: str | None = Query(default=None, max_length=255, description="按具体任务名称筛选"),
-    frequency: str | None = Query(default=None, max_length=16, description="按 K 线周期筛选"),
-    q: str | None = Query(default=None, max_length=200, description="按代码、名称、任务或内容关键词搜索"),
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    _: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db),
-) -> list[AlertResponse]:
-    alerts = await alert_crud.list_alerts(
+    start: Annotated[datetime | None, Query(description="起始时间（含），ISO 8601")] = None,
+    end: Annotated[datetime | None, Query(description="结束时间（含），ISO 8601")] = None,
+    job_name: Annotated[str | None, Query(max_length=128, description="按任务类型筛选")] = None,
+    job_display_name: Annotated[str | None, Query(max_length=255, description="按具体任务名称筛选")] = None,
+    frequency: Annotated[str | None, Query(max_length=16, description="按 K 线周期筛选")] = None,
+    q: Annotated[str | None, Query(max_length=200, description="按代码、名称、任务或内容关键词搜索")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Response:
+    rows = await alert_crud.list_alerts_raw(
         session,
         unread_only=unread_only,
         start=_to_naive_utc(start),
@@ -105,7 +121,8 @@ async def list_alerts(
         limit=limit,
         offset=offset,
     )
-    return [_to_response(a) for a in alerts]
+    body = await asyncio.to_thread(alert_crud.alerts_json, rows)
+    return Response(content=body, media_type="application/json")
 
 
 @router.get("/filter-options", response_model=AlertFilterOptionsResponse)

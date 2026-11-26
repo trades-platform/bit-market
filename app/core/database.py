@@ -131,6 +131,10 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
                         raise
     # create_all builds a model's indexes only with a new table; an added column needs its own.
     conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_strategies_pool_id ON strategies (pool_id)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_alerts_created_at_id ON alerts (created_at, id)")
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_alerts_read_at_created_at_id ON alerts (read_at, created_at, id)"
+    )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
