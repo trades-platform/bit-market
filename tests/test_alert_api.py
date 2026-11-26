@@ -356,3 +356,49 @@ async def test_alert_feed_indexes_eliminate_temp_btree_sort():
             plan = " ".join(str(r[-1]) for r in (await db.execute(text(sql), params)).all())
             assert "ix_alerts_" in plan
             assert "USE TEMP B-TREE" not in plan
+
+
+async def test_alert_conditional_etag_polling():
+    headers = auth_headers()
+    a1 = await _add_alert({"job_name": "momentum_strategy", "code": "510300"})
+
+    r1 = client.get("/api/v1/alerts", headers=headers)
+    assert r1.status_code == 200
+    etag1 = r1.headers.get("etag")
+    assert etag1 and etag1.startswith('W/"')
+
+    # Unchanged DB + identical query -> 304 Not Modified with empty body.
+    r_304 = client.get("/api/v1/alerts", headers={**headers, "If-None-Match": etag1})
+    assert r_304.status_code == 304
+    assert r_304.content == b""
+    assert r_304.headers.get("etag") == etag1
+
+    # Different filter signature with the same If-None-Match must NOT 304.
+    r_diff_filter = client.get(
+        "/api/v1/alerts",
+        params={"unread_only": True},
+        headers={**headers, "If-None-Match": etag1},
+    )
+    assert r_diff_filter.status_code == 200
+    assert r_diff_filter.headers.get("etag") != etag1
+
+    # Marking read invalidates ETag.
+    client.post(f"/api/v1/alerts/{a1}/read", headers=headers)
+    r_after_read = client.get("/api/v1/alerts", headers={**headers, "If-None-Match": etag1})
+    assert r_after_read.status_code == 200
+    etag2 = r_after_read.headers.get("etag")
+    assert etag2 and etag2 != etag1
+
+    # Inserting a new alert invalidates ETag again.
+    a2 = await _add_alert({"job_name": "momentum_strategy", "code": "518880"})
+    r_after_insert = client.get("/api/v1/alerts", headers={**headers, "If-None-Match": etag2})
+    assert r_after_insert.status_code == 200
+    assert [row["id"] for row in r_after_insert.json()] == [a2, a1]
+    etag3 = r_after_insert.headers.get("etag")
+    assert etag3 and etag3 != etag2
+
+    # Deleting invalidates ETag again.
+    client.delete(f"/api/v1/alerts/{a1}", headers=headers)
+    r_after_del = client.get("/api/v1/alerts", headers={**headers, "If-None-Match": etag3})
+    assert r_after_del.status_code == 200
+    assert [row["id"] for row in r_after_del.json()] == [a2]

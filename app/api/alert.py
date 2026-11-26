@@ -1,10 +1,11 @@
 """In-app alert feed endpoints (populated by the scheduler's ``db`` channel)."""
 
 import asyncio
+import hashlib
 from datetime import datetime, timezone
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -95,6 +96,21 @@ def _clean_str(value: str | None) -> str | None:
     return stripped or None
 
 
+def _strip_weak_etag(tag: str) -> str:
+    t = tag.strip()
+    return t[2:].strip() if t.startswith(("W/", "w/")) else t
+
+
+def _etag_matches(if_none_match: str | None, current_etag: str) -> bool:
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    target = _strip_weak_etag(current_etag)
+    return any(_strip_weak_etag(part) == target for part in raw.split(",") if part.strip())
+
+
 @router.get("", response_model=list[AlertResponse])
 async def list_alerts(
     _: Annotated[User, Depends(get_current_user)],
@@ -108,21 +124,41 @@ async def list_alerts(
     q: Annotated[str | None, Query(max_length=200, description="按代码、名称、任务或内容关键词搜索")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
+    norm_start = _to_naive_utc(start)
+    norm_end = _to_naive_utc(end)
+    norm_job = _clean_str(job_name)
+    norm_task = _clean_str(job_display_name)
+    norm_freq = _clean_str(frequency)
+    norm_q = _clean_str(q)
+
+    sig_src = (
+        f"{int(unread_only)}|{norm_start}|{norm_end}|{norm_job}|{norm_task}|"
+        f"{norm_freq}|{norm_q}|{limit}|{offset}"
+    )
+    sig = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
+    max_id, total, unread = await alert_crud.alerts_fingerprint(session)
+    etag = f'W/"{max_id}:{total}:{unread}:{sig}"'
+    cache_headers = {"ETag": etag, "Cache-Control": "private, no-store"}
+
+    if _etag_matches(if_none_match, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=cache_headers)
+
     rows = await alert_crud.list_alerts_raw(
         session,
         unread_only=unread_only,
-        start=_to_naive_utc(start),
-        end=_to_naive_utc(end),
-        job_name=_clean_str(job_name),
-        job_display_name=_clean_str(job_display_name),
-        frequency=_clean_str(frequency),
-        q=_clean_str(q),
+        start=norm_start,
+        end=norm_end,
+        job_name=norm_job,
+        job_display_name=norm_task,
+        frequency=norm_freq,
+        q=norm_q,
         limit=limit,
         offset=offset,
     )
     body = await asyncio.to_thread(alert_crud.alerts_json, rows)
-    return Response(content=body, media_type="application/json")
+    return Response(content=body, media_type="application/json", headers=cache_headers)
 
 
 @router.get("/filter-options", response_model=AlertFilterOptionsResponse)

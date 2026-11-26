@@ -335,6 +335,21 @@ async def count_unread(session: AsyncSession) -> int:
     return int((await session.execute(stmt)).scalar_one())
 
 
+async def alerts_fingerprint(session: AsyncSession) -> tuple[int, int, int]:
+    """Return ``(max_id, total_count, unread_count)`` using index/PK metadata only.
+
+    Because ``alerts.id`` is ``AUTOINCREMENT``, ``payload`` is immutable, and ``read_at`` transitions
+    only from ``NULL`` to non-``NULL``, this 3-tuple changes on every insert, mark-read, or delete.
+    """
+    max_id, total = (
+        await session.execute(
+            select(func.coalesce(func.max(Alert.id), 0), func.count()).select_from(Alert)
+        )
+    ).one()
+    unread = await count_unread(session)
+    return int(max_id), int(total), unread
+
+
 async def get_alert(session: AsyncSession, alert_id: int) -> Alert | None:
     return (
         await session.execute(select(Alert).where(Alert.id == alert_id))

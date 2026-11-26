@@ -16,9 +16,9 @@ import {
   isCashTarget,
   clearReadAlerts,
   deleteAlert,
-  listAlerts,
   markAlertRead,
   markAllAlertsRead,
+  pollAlerts,
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
 import { type JobHitField } from "../api/scheduledJobs"
@@ -99,6 +99,86 @@ const frequencyFilter = ref("")
 const keywordFilter = ref("")
 let loadSeq = 0
 let keywordTimer: ReturnType<typeof setTimeout> | null = null
+
+// Auto-refresh preferences (persisted in localStorage) and lightweight ETag state.
+const AUTO_REFRESH_STORAGE_KEY = "alerts.autoRefresh"
+type AutoRefreshIntervalSec = 15 | 30 | 60
+const AUTO_REFRESH_INTERVALS: { value: AutoRefreshIntervalSec; label: string }[] = [
+  { value: 15, label: "15秒" },
+  { value: 30, label: "30秒" },
+  { value: 60, label: "60秒" },
+]
+
+function loadAutoRefreshPrefs(): { enabled: boolean; intervalSec: AutoRefreshIntervalSec } {
+  try {
+    const raw = localStorage.getItem(AUTO_REFRESH_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { enabled?: unknown; intervalSec?: unknown }
+      const sec =
+        parsed.intervalSec === 15 || parsed.intervalSec === 30 || parsed.intervalSec === 60
+          ? parsed.intervalSec
+          : 30
+      return { enabled: parsed.enabled === true, intervalSec: sec }
+    }
+  } catch {
+    // Ignore corrupt localStorage entries and use defaults.
+  }
+  return { enabled: false, intervalSec: 30 }
+}
+
+const initialAutoPrefs = loadAutoRefreshPrefs()
+const autoRefreshEnabled = ref(initialAutoPrefs.enabled)
+const autoRefreshIntervalSec = ref<AutoRefreshIntervalSec>(initialAutoPrefs.intervalSec)
+const lastRefreshedTime = ref("")
+const newAlertToast = ref<{ count: number; time: string } | null>(null)
+const highlightedIds = ref<Set<number>>(new Set())
+
+let lastEtag = ""
+let knownMaxId: number | null = null
+let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+let highlightTimer: ReturnType<typeof setTimeout> | null = null
+
+function persistAutoRefreshPrefs(): void {
+  try {
+    localStorage.setItem(
+      AUTO_REFRESH_STORAGE_KEY,
+      JSON.stringify({
+        enabled: autoRefreshEnabled.value,
+        intervalSec: autoRefreshIntervalSec.value,
+      }),
+    )
+  } catch {
+    // Ignore storage quota / privacy errors.
+  }
+}
+
+function formatHMS(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function isHighlighted(id: number): boolean {
+  return highlightedIds.value.has(id)
+}
+
+function triggerNewAlertFeedback(freshIds: number[], nowStr: string): void {
+  newAlertToast.value = { count: freshIds.length, time: nowStr }
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    newAlertToast.value = null
+    toastTimer = null
+  }, 6000)
+
+  const next = new Set(highlightedIds.value)
+  for (const id of freshIds) next.add(id)
+  highlightedIds.value = next
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlightedIds.value = new Set()
+    highlightTimer = null
+  }, 5000)
+}
 
 function describeError(err: unknown, fallback: string): string {
   if (err instanceof AxiosError) {
@@ -187,16 +267,76 @@ const frequencyOptions = computed(() => {
   return options
 })
 
-async function load(): Promise<void> {
-  if (keywordTimer) {
+function stopAutoRefreshTimer(): void {
+  if (autoRefreshTimer) {
+    clearTimeout(autoRefreshTimer)
+    autoRefreshTimer = null
+  }
+}
+
+function scheduleNextAutoRefresh(): void {
+  stopAutoRefreshTimer()
+  if (!autoRefreshEnabled.value) return
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+  autoRefreshTimer = setTimeout(() => {
+    autoRefreshTimer = null
+    void runAutoRefreshTick()
+  }, autoRefreshIntervalSec.value * 1000)
+}
+
+async function runAutoRefreshTick(): Promise<void> {
+  if (!autoRefreshEnabled.value) return
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+  if (!loading.value && !busy.value && !endLocal.value) {
+    await load({ silent: true, keepBaseline: true })
+  }
+  scheduleNextAutoRefresh()
+}
+
+function toggleAutoRefresh(): void {
+  autoRefreshEnabled.value = !autoRefreshEnabled.value
+  persistAutoRefreshPrefs()
+  if (autoRefreshEnabled.value) {
+    scheduleNextAutoRefresh()
+  } else {
+    stopAutoRefreshTimer()
+  }
+}
+
+function onAutoRefreshIntervalChange(): void {
+  persistAutoRefreshPrefs()
+  if (autoRefreshEnabled.value) {
+    scheduleNextAutoRefresh()
+  }
+}
+
+function onVisibilityChange(): void {
+  if (!autoRefreshEnabled.value) return
+  if (document.visibilityState === "hidden") {
+    stopAutoRefreshTimer()
+  } else {
+    void runAutoRefreshTick()
+  }
+}
+
+async function load(opts?: { silent?: boolean; keepBaseline?: boolean }): Promise<void> {
+  const silent = opts?.silent === true
+  const keepBaseline = opts?.keepBaseline === true
+  if (!silent && keywordTimer) {
     clearTimeout(keywordTimer)
     keywordTimer = null
   }
+  if (!keepBaseline) {
+    lastEtag = ""
+    knownMaxId = null
+  }
   const seq = ++loadSeq
-  loading.value = true
-  error.value = ""
+  if (!silent) {
+    loading.value = true
+    error.value = ""
+  }
   try {
-    const data = await listAlerts({
+    const res = await pollAlerts({
       unreadOnly: unreadOnly.value,
       start: toIso(startLocal.value),
       end: toIso(endLocal.value),
@@ -205,14 +345,34 @@ async function load(): Promise<void> {
       frequency: frequencyFilter.value || undefined,
       q: keywordFilter.value.trim() || undefined,
       limit: 200,
+      ifNoneMatch: silent && lastEtag ? lastEtag : undefined,
     })
     if (seq !== loadSeq) return
+    const nowStr = formatHMS(new Date())
+    lastRefreshedTime.value = nowStr
+    if (res.etag) lastEtag = res.etag
+    if (res.notModified) return
+
+    const data = res.alerts
+    if (silent && knownMaxId !== null) {
+      const freshIds = data.filter((a) => a.id > knownMaxId!).map((a) => a.id)
+      if (freshIds.length > 0) {
+        triggerNewAlertFeedback(freshIds, nowStr)
+        void loadFilterOptions()
+      }
+    }
+    const batchMax = data.reduce((m, a) => Math.max(m, a.id), 0)
+    knownMaxId = knownMaxId === null ? batchMax : Math.max(knownMaxId, batchMax)
     alerts.value = data
+    if (silent) error.value = ""
   } catch (err) {
     if (seq !== loadSeq) return
-    error.value = describeError(err, "加载告警失败")
+    if (!silent) {
+      error.value = describeError(err, "加载告警失败")
+    }
   } finally {
-    if (seq === loadSeq) loading.value = false
+    if (!silent && seq === loadSeq) loading.value = false
+    if (!silent && autoRefreshEnabled.value) scheduleNextAutoRefresh()
   }
 }
 
@@ -252,7 +412,7 @@ function resetFilters(): void {
 }
 
 async function refreshAll(): Promise<void> {
-  await load()
+  await load({ keepBaseline: true })
   void loadFilterOptions()
 }
 
@@ -732,6 +892,7 @@ function toggleUnreadOnly(): void {
 }
 
 onMounted(async () => {
+  document.addEventListener("visibilitychange", onVisibilityChange)
   // Sequence metadata after the primary feed fetch so HTTP/1.1 reuses one
   // established keep-alive connection instead of opening parallel TCP sockets.
   await load()
@@ -739,7 +900,11 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", onVisibilityChange)
   if (keywordTimer) clearTimeout(keywordTimer)
+  stopAutoRefreshTimer()
+  if (toastTimer) clearTimeout(toastTimer)
+  if (highlightTimer) clearTimeout(highlightTimer)
 })
 </script>
 
@@ -781,7 +946,7 @@ onBeforeUnmount(() => {
           <select
             v-model="taskNameFilter"
             class="mt-1 min-w-40 max-w-60 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900"
-            @change="load"
+            @change="() => load()"
           >
             <option value="">全部任务</option>
             <option v-for="opt in taskNameOptions" :key="opt.value" :value="opt.value">
@@ -794,7 +959,7 @@ onBeforeUnmount(() => {
           <select
             v-model="frequencyFilter"
             class="mt-1 min-w-28 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900"
-            @change="load"
+            @change="() => load()"
           >
             <option value="">全部周期</option>
             <option v-for="opt in frequencyOptions" :key="opt.value" :value="opt.value">
@@ -810,14 +975,14 @@ onBeforeUnmount(() => {
             placeholder="搜索代码 / 名称 / 任务 / 内容…"
             class="mt-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm text-gray-900 placeholder:text-gray-400"
             @input="onKeywordInput"
-            @keyup.enter="load"
+            @keyup.enter="() => load()"
           />
         </label>
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-            @click="load"
+            @click="() => load()"
           >
             应用
           </button>
@@ -851,6 +1016,16 @@ onBeforeUnmount(() => {
             class="inline-flex items-center rounded-full bg-blue-600 px-2 py-0.5 text-xs font-medium text-white"
           >
             {{ unreadCount }} 未读
+          </span>
+          <span v-if="lastRefreshedTime" class="text-gray-400">
+            更新于 {{ lastRefreshedTime }}
+          </span>
+          <span
+            v-if="autoRefreshEnabled && endLocal"
+            class="text-amber-600"
+            title="指定了固定结束时间时暂停轮询；清空结束时间即可恢复实时追加"
+          >
+            · 自动刷新已暂停（已设结束时间）
           </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -890,6 +1065,42 @@ onBeforeUnmount(() => {
           >
             清除已读
           </button>
+          <div class="inline-flex items-center">
+            <button
+              type="button"
+              :class="[
+                'inline-flex items-center gap-1.5 border px-3 py-1.5 text-sm transition-colors',
+                autoRefreshEnabled ? 'rounded-l-md' : 'rounded-md',
+                autoRefreshEnabled
+                  ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
+                  : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50',
+              ]"
+              @click="toggleAutoRefresh"
+            >
+              <span
+                :class="[
+                  'h-2 w-2 rounded-full',
+                  autoRefreshEnabled
+                    ? endLocal
+                      ? 'bg-amber-500'
+                      : 'animate-pulse bg-emerald-500'
+                    : 'bg-gray-300',
+                ]"
+              />
+              自动刷新
+            </button>
+            <select
+              v-if="autoRefreshEnabled"
+              v-model.number="autoRefreshIntervalSec"
+              aria-label="自动刷新间隔"
+              class="-ml-px rounded-r-md border border-emerald-600 bg-white px-2 py-1.5 text-sm text-emerald-800 focus:outline-none"
+              @change="onAutoRefreshIntervalChange"
+            >
+              <option v-for="iv in AUTO_REFRESH_INTERVALS" :key="iv.value" :value="iv.value">
+                {{ iv.label }}
+              </option>
+            </select>
+          </div>
           <button
             type="button"
             class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
@@ -899,6 +1110,22 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+    </div>
+
+    <div
+      v-if="newAlertToast"
+      class="flex items-center justify-between rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+    >
+      <span>
+        刚刚新增 <strong>{{ newAlertToast.count }}</strong> 条告警记录（{{ newAlertToast.time }}）
+      </span>
+      <button
+        type="button"
+        class="text-xs font-medium text-emerald-700 hover:underline"
+        @click="newAlertToast = null"
+      >
+        关闭
+      </button>
     </div>
 
     <p v-if="error" class="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ error }}</p>
@@ -948,8 +1175,12 @@ onBeforeUnmount(() => {
           <template v-for="a in alerts" :key="a.id">
             <tr
               :class="[
-                'transition-colors hover:bg-gray-50',
-                a.read_at === null ? 'bg-blue-50/40' : '',
+                'transition-colors duration-500 hover:bg-gray-50',
+                isHighlighted(a.id)
+                  ? 'bg-emerald-50/80 ring-1 ring-inset ring-emerald-300'
+                  : a.read_at === null
+                    ? 'bg-blue-50/40'
+                    : '',
               ]"
             >
               <td class="w-10 px-4 py-2.5 text-center">
