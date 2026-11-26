@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { AxiosError } from "axios"
 import type { RouteLocationRaw } from "vue-router"
 import {
   type Alert,
+  type AlertFilterOptions,
   type AlertTarget,
+  type AlertTaskOption,
   type InstrumentTarget,
   alertFrequency,
   alertTargets,
+  batchDeleteAlerts,
+  getAlertFilterOptions,
   instrumentTargets,
   isCashTarget,
   clearReadAlerts,
@@ -42,6 +46,14 @@ const busy = ref(false)
 // Per-job field declarations, keyed by job_name. Empty until the scheduler meta
 // resolves, which the feed does not wait for -- see loadHitFields.
 const hitFields = ref<Record<string, JobHitField[]>>({})
+// Known alerting job types (name -> human label) from scheduler + strategy meta.
+const jobTypeLabels = ref<Record<string, string>>({ momentum_strategy: "动量策略" })
+// Stored distinct job types / named tasks / frequencies across all alerts.
+const serverFilterOptions = ref<AlertFilterOptions>({
+  job_names: [],
+  tasks: [],
+  frequencies: [],
+})
 // Ids of the strategies that still exist: a strategy alert links to its strategy only then.
 const strategyIds = ref<Set<number>>(new Set())
 
@@ -75,10 +87,16 @@ function todayStart(): string {
   return toLocalInput(d)
 }
 
-// Time-range filter (datetime-local values, i.e. the operator's local time).
-// Defaults: from today 00:00 to the current moment.
+// Time-range & attribute filters.
+// Defaults: from today 00:00 to the current moment, all tasks/frequencies.
 const startLocal = ref(todayStart())
 const endLocal = ref(toLocalInput(new Date()))
+const jobNameFilter = ref("")
+const taskNameFilter = ref("")
+const frequencyFilter = ref("")
+const keywordFilter = ref("")
+let loadSeq = 0
+let keywordTimer: ReturnType<typeof setTimeout> | null = null
 
 function describeError(err: unknown, fallback: string): string {
   if (err instanceof AxiosError) {
@@ -95,30 +113,208 @@ function toIso(local: string): string | undefined {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString()
 }
 
+const hasActiveFilter = computed(
+  () =>
+    unreadOnly.value ||
+    jobNameFilter.value !== "" ||
+    taskNameFilter.value !== "" ||
+    frequencyFilter.value !== "" ||
+    keywordFilter.value.trim() !== "",
+)
+
+const jobTypeOptions = computed(() => {
+  const names = new Set<string>(Object.keys(jobTypeLabels.value))
+  for (const jn of serverFilterOptions.value.job_names) if (jn) names.add(jn)
+  for (const a of alerts.value) if (a.job_name) names.add(a.job_name)
+  if (jobNameFilter.value) names.add(jobNameFilter.value)
+
+  return [...names]
+    .map((name) => {
+      const label = jobTypeLabels.value[name]
+      return { value: name, label: label ? `${label} (${name})` : name }
+    })
+    .sort((a, b) => a.label.localeCompare(b.label, "zh-CN"))
+})
+
+const allKnownTasks = computed<AlertTaskOption[]>(() => {
+  const byKey = new Map<string, AlertTaskOption>()
+  for (const t of serverFilterOptions.value.tasks) {
+    if (t.job_display_name) byKey.set(`${t.job_name ?? ""}\u0000${t.job_display_name}`, t)
+  }
+  for (const a of alerts.value) {
+    if (a.job_display_name) {
+      byKey.set(`${a.job_name ?? ""}\u0000${a.job_display_name}`, {
+        job_name: a.job_name,
+        job_display_name: a.job_display_name,
+      })
+    }
+  }
+  return [...byKey.values()]
+})
+
+const taskNameOptions = computed(() => {
+  const scoped = jobNameFilter.value
+    ? allKnownTasks.value.filter((t) => t.job_name === jobNameFilter.value)
+    : allKnownTasks.value
+  const names = [...new Set(scoped.map((t) => t.job_display_name))].sort((a, b) =>
+    a.localeCompare(b, "zh-CN"),
+  )
+  const options = names.map((name) => ({ value: name, label: name }))
+  if (taskNameFilter.value && !names.includes(taskNameFilter.value)) {
+    options.push({ value: taskNameFilter.value, label: `${taskNameFilter.value}（无匹配）` })
+  }
+  return options
+})
+
+const frequencyOptions = computed(() => {
+  const seen = new Set<string>()
+  const options: { value: string; label: string }[] = []
+  for (const iv of ALL_INTERVALS) {
+    seen.add(iv.value)
+    options.push({ value: iv.value, label: iv.label })
+  }
+  const extra = new Set<string>(serverFilterOptions.value.frequencies)
+  for (const a of alerts.value) {
+    const f = frequencyOf(a)
+    if (f) extra.add(f)
+  }
+  if (frequencyFilter.value) extra.add(frequencyFilter.value)
+  for (const f of [...extra].sort()) {
+    if (!seen.has(f)) options.push({ value: f, label: freqLabel(f) })
+  }
+  return options
+})
+
 async function load(): Promise<void> {
+  if (keywordTimer) {
+    clearTimeout(keywordTimer)
+    keywordTimer = null
+  }
+  const seq = ++loadSeq
   loading.value = true
   error.value = ""
   try {
-    alerts.value = await listAlerts({
+    const data = await listAlerts({
       unreadOnly: unreadOnly.value,
       start: toIso(startLocal.value),
       end: toIso(endLocal.value),
+      jobName: jobNameFilter.value || undefined,
+      jobDisplayName: taskNameFilter.value || undefined,
+      frequency: frequencyFilter.value || undefined,
+      q: keywordFilter.value.trim() || undefined,
       limit: 200,
     })
+    if (seq !== loadSeq) return
+    alerts.value = data
   } catch (err) {
+    if (seq !== loadSeq) return
     error.value = describeError(err, "加载告警失败")
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
-function resetRange(): void {
-  startLocal.value = todayStart()
-  endLocal.value = toLocalInput(new Date())
+async function loadFilterOptions(): Promise<void> {
+  try {
+    serverFilterOptions.value = await getAlertFilterOptions()
+  } catch {
+    // Best-effort: dropdowns still populate from scheduler meta and visible alerts.
+  }
+}
+
+function clearTimeRange(): void {
+  startLocal.value = ""
+  endLocal.value = ""
   void load()
 }
 
+function resetFilters(): void {
+  startLocal.value = todayStart()
+  endLocal.value = toLocalInput(new Date())
+  jobNameFilter.value = ""
+  taskNameFilter.value = ""
+  frequencyFilter.value = ""
+  keywordFilter.value = ""
+  unreadOnly.value = false
+  void load()
+}
+
+function refreshAll(): void {
+  void load()
+  void loadFilterOptions()
+}
+
+function onJobTypeChange(): void {
+  if (
+    jobNameFilter.value &&
+    taskNameFilter.value &&
+    !allKnownTasks.value.some(
+      (t) => t.job_name === jobNameFilter.value && t.job_display_name === taskNameFilter.value,
+    )
+  ) {
+    taskNameFilter.value = ""
+  }
+  void load()
+}
+
+function onKeywordInput(): void {
+  if (keywordTimer) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(() => {
+    keywordTimer = null
+    void load()
+  }, 250)
+}
+
 const unreadCount = computed(() => alerts.value.filter((a) => a.read_at === null).length)
+
+const selectedIds = ref<Set<number>>(new Set())
+
+function isSelected(id: number): boolean {
+  return selectedIds.value.has(id)
+}
+
+function toggleSelect(id: number): void {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+
+const selectedCount = computed(() => selectedIds.value.size)
+const allSelected = computed(
+  () => alerts.value.length > 0 && alerts.value.every((a) => selectedIds.value.has(a.id)),
+)
+const someSelected = computed(() => selectedCount.value > 0 && !allSelected.value)
+
+function toggleSelectAll(): void {
+  selectedIds.value = allSelected.value
+    ? new Set()
+    : new Set(alerts.value.map((a) => a.id))
+}
+
+// Prune selection and expanded rows when the visible feed changes so batch
+// actions never operate on hidden alerts.
+watch(
+  () => alerts.value.map((a) => a.id).join(","),
+  () => {
+    const present = new Set(alerts.value.map((a) => a.id))
+    let selChanged = false
+    const nextSelected = new Set<number>()
+    for (const id of selectedIds.value) {
+      if (present.has(id)) nextSelected.add(id)
+      else selChanged = true
+    }
+    if (selChanged) selectedIds.value = nextSelected
+
+    let expChanged = false
+    const nextExpanded = new Set<number>()
+    for (const id of expanded.value) {
+      if (present.has(id)) nextExpanded.add(id)
+      else expChanged = true
+    }
+    if (expChanged) expanded.value = nextExpanded
+  },
+)
 
 function jobLabel(a: Alert): string {
   return a.job_display_name || a.job_name || (a.job_id != null ? `任务 #${a.job_id}` : "（未知任务）")
@@ -476,8 +672,33 @@ async function onClearRead(): Promise<void> {
   try {
     await clearReadAlerts()
     await load()
+    void loadFilterOptions()
   } catch (err) {
     error.value = describeError(err, "清除已读失败")
+  } finally {
+    busy.value = false
+  }
+}
+
+async function onBatchDelete(): Promise<void> {
+  const ids = alerts.value.filter((a) => selectedIds.value.has(a.id)).map((a) => a.id)
+  if (ids.length === 0) return
+  if (!window.confirm(`确认删除选中的 ${ids.length} 条告警记录？`)) return
+  const wasAtLimit = alerts.value.length >= 200
+  busy.value = true
+  error.value = ""
+  try {
+    await batchDeleteAlerts(ids)
+    selectedIds.value = new Set()
+    if (wasAtLimit) {
+      await load()
+    } else {
+      const removed = new Set(ids)
+      alerts.value = alerts.value.filter((a) => !removed.has(a.id))
+    }
+    void loadFilterOptions()
+  } catch (err) {
+    error.value = describeError(err, "批量删除失败")
   } finally {
     busy.value = false
   }
@@ -487,6 +708,7 @@ async function onDelete(a: Alert): Promise<void> {
   try {
     await deleteAlert(a.id)
     alerts.value = alerts.value.filter((x) => x.id !== a.id)
+    void loadFilterOptions()
   } catch (err) {
     error.value = describeError(err, "删除失败")
   }
@@ -514,33 +736,44 @@ async function loadHitFields(): Promise<void> {
     listStrategies(),
   ])
   const fields: Record<string, JobHitField[]> = {}
+  const labels: Record<string, string> = { momentum_strategy: "动量策略" }
   if (jobs.status === "fulfilled") {
-    for (const j of jobs.value.job_names) fields[j.name] = j.hit_fields
+    for (const j of jobs.value.job_names) {
+      fields[j.name] = j.hit_fields
+      if (j.hit_fields.length > 0) labels[j.name] = j.label
+    }
   }
   if (strategyMeta.status === "fulfilled") {
     const { job_name, hit_fields } = strategyMeta.value.alert_presentation
     fields[job_name] = hit_fields
+    labels[job_name] = "动量策略"
   }
   hitFields.value = fields
+  jobTypeLabels.value = labels
   strategyIds.value = new Set(strategies.status === "fulfilled" ? strategies.value.map((s) => s.id) : [])
 }
 
 onMounted(() => {
   void load()
   void loadHitFields()
+  void loadFilterOptions()
+})
+
+onBeforeUnmount(() => {
+  if (keywordTimer) clearTimeout(keywordTimer)
 })
 </script>
 
 <template>
   <section class="space-y-4">
-    <div class="flex flex-wrap items-end justify-between gap-3">
+    <div class="space-y-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3">
       <div class="flex flex-wrap items-end gap-3">
         <label class="flex flex-col text-xs font-medium text-gray-500">
           起始时间
           <input
             v-model="startLocal"
             type="datetime-local"
-            class="mt-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm"
+            class="mt-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900"
           />
         </label>
         <label class="flex flex-col text-xs font-medium text-gray-500">
@@ -548,67 +781,144 @@ onMounted(() => {
           <input
             v-model="endLocal"
             type="datetime-local"
-            class="mt-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm"
+            class="mt-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900"
           />
         </label>
-        <button
-          type="button"
-          class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-          @click="load"
-        >
-          应用
-        </button>
-        <button
-          v-if="startLocal || endLocal"
-          type="button"
-          class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
-          @click="resetRange"
-        >
-          重置为今日
-        </button>
+        <label class="flex flex-col text-xs font-medium text-gray-500">
+          任务类型
+          <select
+            v-model="jobNameFilter"
+            class="mt-1 min-w-36 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900"
+            @change="onJobTypeChange"
+          >
+            <option value="">全部类型</option>
+            <option v-for="opt in jobTypeOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <label class="flex flex-col text-xs font-medium text-gray-500">
+          任务名称
+          <select
+            v-model="taskNameFilter"
+            class="mt-1 min-w-40 max-w-60 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900"
+            @change="load"
+          >
+            <option value="">全部任务</option>
+            <option v-for="opt in taskNameOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <label class="flex flex-col text-xs font-medium text-gray-500">
+          K线周期
+          <select
+            v-model="frequencyFilter"
+            class="mt-1 min-w-28 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900"
+            @change="load"
+          >
+            <option value="">全部周期</option>
+            <option v-for="opt in frequencyOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <label class="flex min-w-52 flex-1 flex-col text-xs font-medium text-gray-500">
+          关键词
+          <input
+            v-model="keywordFilter"
+            type="search"
+            placeholder="搜索代码 / 名称 / 任务 / 内容…"
+            class="mt-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm text-gray-900 placeholder:text-gray-400"
+            @input="onKeywordInput"
+            @keyup.enter="load"
+          />
+        </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
+            @click="load"
+          >
+            应用
+          </button>
+          <button
+            v-if="startLocal || endLocal"
+            type="button"
+            class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
+            @click="clearTimeRange"
+          >
+            不限时间
+          </button>
+          <button
+            type="button"
+            class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
+            @click="resetFilters"
+          >
+            重置
+          </button>
+        </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <span
-          v-if="unreadCount > 0"
-          class="mr-1 inline-flex items-center rounded-full bg-blue-600 px-2 py-0.5 text-xs font-medium text-white"
-        >
-          {{ unreadCount }} 未读
-        </span>
-        <button
-          type="button"
-          :class="[
-            'rounded-md border px-3 py-1.5 text-sm transition-colors',
-            unreadOnly
-              ? 'border-blue-600 bg-blue-50 text-blue-700'
-              : 'border-gray-300 text-gray-700 hover:bg-gray-50',
-          ]"
-          @click="toggleUnreadOnly"
-        >
-          只看未读
-        </button>
-        <button
-          type="button"
-          :disabled="busy || unreadCount === 0"
-          class="rounded-md border border-gray-300 px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-50 disabled:opacity-40"
-          @click="onMarkAllRead"
-        >
-          全部标记已读
-        </button>
-        <button
-          type="button"
-          :disabled="busy"
-          class="rounded-md border border-red-300 px-3 py-1.5 text-sm text-red-700 hover:bg-red-50 disabled:opacity-40"
-          @click="onClearRead"
-        >
-          清除已读
-        </button>
-        <button
-          type="button"
-          class="rounded-md border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
-          @click="load"
-        >
-          刷新
-        </button>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-200/80 pt-2.5">
+        <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+          <span>
+            共 <strong class="text-gray-800">{{ alerts.length }}</strong> 条{{
+              alerts.length >= 200 ? "（仅显示最新 200 条）" : ""
+            }}
+          </span>
+          <span
+            v-if="unreadCount > 0"
+            class="inline-flex items-center rounded-full bg-blue-600 px-2 py-0.5 text-xs font-medium text-white"
+          >
+            {{ unreadCount }} 未读
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            :class="[
+              'rounded-md border px-3 py-1.5 text-sm transition-colors',
+              unreadOnly
+                ? 'border-blue-600 bg-white text-blue-700 font-medium'
+                : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50',
+            ]"
+            @click="toggleUnreadOnly"
+          >
+            只看未读
+          </button>
+          <button
+            type="button"
+            :disabled="busy || unreadCount === 0"
+            class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-blue-700 hover:bg-blue-50 disabled:opacity-40"
+            @click="onMarkAllRead"
+          >
+            全部标记已读
+          </button>
+          <button
+            type="button"
+            :disabled="busy || selectedCount === 0"
+            class="rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm text-red-700 hover:bg-red-50 disabled:opacity-40"
+            @click="onBatchDelete"
+          >
+            {{ selectedCount > 0 ? `批量删除（${selectedCount}）` : "批量删除" }}
+          </button>
+          <button
+            type="button"
+            :disabled="busy"
+            class="rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm text-red-700 hover:bg-red-50 disabled:opacity-40"
+            @click="onClearRead"
+          >
+            清除已读
+          </button>
+          <button
+            type="button"
+            class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50"
+            @click="refreshAll"
+          >
+            刷新
+          </button>
+        </div>
       </div>
     </div>
 
@@ -622,14 +932,32 @@ onMounted(() => {
       <svg class="h-8 w-8 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
         <path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0" />
       </svg>
-      <p class="text-sm text-gray-500">暂无告警记录</p>
-      <p class="text-xs text-gray-400">定时任务命中并配置了 db 通知渠道时，会在此显示。</p>
+      <template v-if="hasActiveFilter || startLocal || endLocal">
+        <p class="text-sm text-gray-500">未找到匹配的告警记录</p>
+        <p class="text-xs text-gray-400">可尝试调整筛选条件，或点击「不限时间」扩大查询范围。</p>
+      </template>
+      <template v-else>
+        <p class="text-sm text-gray-500">暂无告警记录</p>
+        <p class="text-xs text-gray-400">定时任务命中并配置了 db 通知渠道时，会在此显示。</p>
+      </template>
     </div>
 
     <div v-else class="overflow-hidden rounded-lg border border-gray-200 shadow-sm">
       <table class="min-w-full divide-y divide-gray-200 text-sm">
         <thead class="bg-gray-50 text-left text-xs font-medium uppercase tracking-wide text-gray-500">
           <tr>
+            <th class="w-10 px-4 py-2.5 text-center">
+              <input
+                type="checkbox"
+                class="cursor-pointer rounded border-gray-300"
+                :checked="allSelected"
+                :indeterminate="someSelected"
+                :disabled="busy"
+                aria-label="全选告警"
+                title="全选 / 取消全选"
+                @change="toggleSelectAll"
+              />
+            </th>
             <th class="px-4 py-2.5">时间</th>
             <th class="px-4 py-2.5">任务</th>
             <th class="px-4 py-2.5">内容</th>
@@ -645,6 +973,16 @@ onMounted(() => {
                 a.read_at === null ? 'bg-blue-50/40' : '',
               ]"
             >
+              <td class="w-10 px-4 py-2.5 text-center">
+                <input
+                  type="checkbox"
+                  class="cursor-pointer rounded border-gray-300"
+                  :checked="isSelected(a.id)"
+                  :disabled="busy"
+                  :aria-label="`选择告警 #${a.id}`"
+                  @change="toggleSelect(a.id)"
+                />
+              </td>
               <td class="whitespace-nowrap px-4 py-2.5 text-gray-500">
                 {{ formatLocalDateTime(a.created_at) }}
               </td>
@@ -700,7 +1038,7 @@ onMounted(() => {
               </td>
             </tr>
             <tr v-if="isExpanded(a)" :class="a.read_at === null ? 'bg-blue-50/20' : 'bg-gray-50/60'">
-              <td colspan="5" class="px-4 py-2">
+              <td colspan="6" class="px-4 py-2">
                 <template v-for="tbl in [targetTable(a)]" :key="a.id">
                   <ul v-if="notesOf(a).length" class="mb-1.5 list-disc pl-4 text-xs text-gray-500">
                     <li v-for="note in notesOf(a)" :key="note">{{ note }}</li>

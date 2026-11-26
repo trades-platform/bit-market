@@ -3,11 +3,122 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.scheduled_job import Alert
+from app.services.scheduler.jobs import bootstrap_jobs
+from app.services.scheduler.registry import job_registry
+from app.services.strategy.presentation import JOB_NAME as STRATEGY_JOB_NAME
+
+# Display labels shown in AdminAlertView / email rendering for raw enum values stored in payloads.
+# Matching these lets keyword search find what the operator sees on screen (e.g. "上轨", "死叉后阳线").
+_ENUM_SEARCH_LABELS: tuple[tuple[str, str, str], ...] = (
+    ("band", "upper", "上轨"),
+    ("band", "lower", "下轨"),
+    ("side", "below", "下方"),
+    ("side", "above", "上方"),
+    ("direction", "golden", "金叉"),
+    ("direction", "dead", "死叉"),
+    ("pattern", "dead_bullish", "死叉后阳线"),
+    ("pattern", "golden_bearish", "金叉后阴线"),
+    ("pattern", "any", "叉后反向K线"),
+    ("trend", "up", "向上"),
+    ("trend", "down", "向下"),
+    ("trend", "short_up_long_down", "短上长下"),
+    ("trend", "short_down_long_up", "短下长上"),
+    ("prev_trend", "up", "向上"),
+    ("prev_trend", "down", "向下"),
+    ("prev_trend", "short_up_long_down", "短上长下"),
+    ("prev_trend", "short_down_long_up", "短下长上"),
+    ("trend_strength", "strong", "偏强"),
+    ("trend_strength", "normal", "中性"),
+    ("trend_strength", "weak", "偏弱"),
+    ("trend_divergence", "bearish", "顶背离"),
+    ("trend_divergence", "bullish", "底背离"),
+    ("summary_source", "agent", "agent 讨论"),
+    ("summary_source", "panel", "agent 讨论"),
+    ("summary_source", "llm", "API 模型 LLM"),
+    ("summary_source", "rules", "规则模板"),
+    ("summary_source", "rules_fallback", "规则模板(回退)"),
+)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _job_label_pairs() -> list[tuple[str, str]]:
+    bootstrap_jobs()
+    pairs = [(spec.name, spec.label) for spec in job_registry.specs()]
+    pairs.append((STRATEGY_JOB_NAME, "动量策略"))
+    return pairs
+
+
+def _keyword_clause(term: str, term_idx: int = 0):
+    """Match a single search token against decoded JSON text values or rendered enum/job labels."""
+    lowered = term.lower()
+    pat_param = f"pat_{term_idx}"
+    clauses = [
+        text(
+            f"EXISTS ("
+            f"SELECT 1 FROM json_tree(alerts.payload) AS jt "
+            f"WHERE jt.type = 'text' "
+            f"AND COALESCE(CAST(jt.key AS TEXT), '') NOT IN ('market', 'type', 'frequency') "
+            f"AND jt.atom LIKE :{pat_param} ESCAPE '\\'"
+            f")"
+        ).bindparams(**{pat_param: f"%{_escape_like(term)}%"})
+    ]
+
+    matched_pairs: list[tuple[str, str]] = [
+        (key, raw) for key, raw, label in _ENUM_SEARCH_LABELS if lowered in label.lower()
+    ]
+    for job_key, job_label in _job_label_pairs():
+        if lowered in job_label.lower():
+            matched_pairs.append(("job_name", job_key))
+
+    for idx, (field_key, raw_val) in enumerate(dict.fromkeys(matched_pairs)):
+        k_param = f"ek_{term_idx}_{idx}"
+        v_param = f"ev_{term_idx}_{idx}"
+        clauses.append(
+            text(
+                f"EXISTS ("
+                f"SELECT 1 FROM json_tree(alerts.payload) AS jt "
+                f"WHERE jt.type = 'text' AND CAST(jt.key AS TEXT) = :{k_param} AND jt.atom = :{v_param}"
+                f")"
+            ).bindparams(**{k_param: field_key, v_param: raw_val})
+        )
+    return or_(*clauses)
+
+
+def _frequency_clause(frequency: str):
+    """Mirror frontend ``alertFrequency(payload)`` across universe-scan and single-target shapes."""
+    return text(
+        """
+        CASE
+          WHEN json_type(alerts.payload, '$.matched') = 'array' THEN (
+            EXISTS (
+              SELECT 1 FROM json_each(alerts.payload, '$.matched') AS m
+              WHERE json_type(m.value, '$.frequency') = 'text'
+                AND json_extract(m.value, '$.frequency') = :freq
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(alerts.payload, '$.matched') AS m
+              WHERE json_type(m.value, '$.frequency') = 'text'
+                AND json_extract(m.value, '$.frequency') != ''
+                AND json_extract(m.value, '$.frequency') != :freq
+            )
+          )
+          ELSE (
+            json_type(alerts.payload, '$.code') = 'text'
+            AND json_type(alerts.payload, '$.frequency') = 'text'
+            AND json_extract(alerts.payload, '$.frequency') = :freq
+          )
+        END
+        """
+    ).bindparams(freq=frequency)
 
 
 async def list_alerts(
@@ -16,10 +127,14 @@ async def list_alerts(
     unread_only: bool = False,
     start: datetime | None = None,
     end: datetime | None = None,
+    job_name: str | None = None,
+    job_display_name: str | None = None,
+    frequency: str | None = None,
+    q: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[Alert]:
-    """Return alerts newest-first, optionally only unread and within a time range.
+    """Return alerts newest-first, filtered by status, time range, task, frequency, and keyword.
 
     ``start`` / ``end`` are compared against ``created_at`` (naive UTC).
     """
@@ -30,8 +145,82 @@ async def list_alerts(
         stmt = stmt.where(Alert.created_at >= start)
     if end is not None:
         stmt = stmt.where(Alert.created_at <= end)
+    if job_name:
+        stmt = stmt.where(func.json_extract(Alert.payload, "$.job_name") == job_name)
+    if job_display_name:
+        stmt = stmt.where(
+            func.json_extract(Alert.payload, "$.job_display_name") == job_display_name
+        )
+    if frequency:
+        stmt = stmt.where(_frequency_clause(frequency))
+    if q and q.strip():
+        terms = [t for t in q.strip().split() if t][:8]
+        for idx, term in enumerate(terms):
+            stmt = stmt.where(_keyword_clause(term, idx))
     stmt = stmt.limit(limit).offset(offset)
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def list_filter_options(session: AsyncSession) -> dict[str, Any]:
+    """Return distinct job types, named tasks, and frequencies recorded across stored alerts."""
+    task_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT
+                  CASE WHEN json_type(alerts.payload, '$.job_name') = 'text'
+                    THEN json_extract(alerts.payload, '$.job_name') END AS job_name,
+                  CASE WHEN json_type(alerts.payload, '$.job_display_name') = 'text'
+                    THEN json_extract(alerts.payload, '$.job_display_name') END AS job_display_name
+                FROM alerts
+                """
+            )
+        )
+    ).all()
+
+    job_names = sorted({r[0] for r in task_rows if r[0]})
+    tasks = sorted(
+        [
+            {"job_name": r[0] or None, "job_display_name": r[1]}
+            for r in task_rows
+            if r[1] and r[1].strip()
+        ],
+        key=lambda item: (item["job_display_name"], item["job_name"] or ""),
+    )
+
+    freq_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT freq FROM (
+                  SELECT
+                    CASE
+                      WHEN json_type(alerts.payload, '$.matched') = 'array' THEN (
+                        SELECT CASE WHEN COUNT(DISTINCT f) = 1 THEN MIN(f) END
+                        FROM (
+                          SELECT json_extract(m.value, '$.frequency') AS f
+                          FROM json_each(alerts.payload, '$.matched') AS m
+                          WHERE json_type(m.value, '$.frequency') = 'text'
+                            AND json_extract(m.value, '$.frequency') != ''
+                        )
+                      )
+                      WHEN json_type(alerts.payload, '$.code') = 'text'
+                        AND json_type(alerts.payload, '$.frequency') = 'text'
+                        AND json_extract(alerts.payload, '$.frequency') != ''
+                      THEN json_extract(alerts.payload, '$.frequency')
+                    END AS freq
+                  FROM alerts
+                ) WHERE freq IS NOT NULL
+                """
+            )
+        )
+    ).scalars().all()
+
+    return {
+        "job_names": job_names,
+        "tasks": tasks,
+        "frequencies": list(freq_rows),
+    }
 
 
 async def count_unread(session: AsyncSession) -> int:
@@ -65,6 +254,20 @@ async def mark_all_read(session: AsyncSession) -> int:
 async def delete_alert(session: AsyncSession, alert: Alert) -> None:
     await session.delete(alert)
     await session.commit()
+
+
+async def delete_alerts(session: AsyncSession, alert_ids: list[int]) -> int:
+    """Delete the given alerts by id (ignoring missing ids); return rows removed."""
+    ids = list(dict.fromkeys(alert_ids))
+    if not ids:
+        return 0
+    deleted = 0
+    for i in range(0, len(ids), 500):
+        chunk = ids[i : i + 500]
+        result = await session.execute(delete(Alert).where(Alert.id.in_(chunk)))
+        deleted += int(result.rowcount or 0)
+    await session.commit()
+    return deleted
 
 
 async def clear_read(session: AsyncSession) -> int:

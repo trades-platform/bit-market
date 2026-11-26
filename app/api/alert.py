@@ -1,10 +1,10 @@
 """In-app alert feed endpoints (populated by the scheduler's ``db`` channel)."""
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user, require_write
@@ -31,6 +31,25 @@ class MarkAllReadResponse(BaseModel):
     updated: int
 
 
+class BatchDeleteAlertsRequest(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=1000)
+
+
+class BatchDeleteAlertsResponse(BaseModel):
+    deleted: int
+
+
+class AlertTaskOption(BaseModel):
+    job_name: str | None
+    job_display_name: str
+
+
+class AlertFilterOptionsResponse(BaseModel):
+    job_names: list[str]
+    tasks: list[AlertTaskOption]
+    frequencies: list[str]
+
+
 def _to_response(alert: Alert) -> AlertResponse:
     payload = dict(alert.payload or {})
     return AlertResponse(
@@ -53,11 +72,22 @@ def _to_naive_utc(value: datetime | None) -> datetime | None:
     return value
 
 
+def _clean_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 @router.get("", response_model=list[AlertResponse])
 async def list_alerts(
     unread_only: bool = False,
     start: datetime | None = Query(default=None, description="起始时间（含），ISO 8601"),
     end: datetime | None = Query(default=None, description="结束时间（含），ISO 8601"),
+    job_name: str | None = Query(default=None, max_length=128, description="按任务类型筛选"),
+    job_display_name: str | None = Query(default=None, max_length=255, description="按具体任务名称筛选"),
+    frequency: str | None = Query(default=None, max_length=16, description="按 K 线周期筛选"),
+    q: str | None = Query(default=None, max_length=200, description="按代码、名称、任务或内容关键词搜索"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     _: User = Depends(get_current_user),
@@ -68,10 +98,22 @@ async def list_alerts(
         unread_only=unread_only,
         start=_to_naive_utc(start),
         end=_to_naive_utc(end),
+        job_name=_clean_str(job_name),
+        job_display_name=_clean_str(job_display_name),
+        frequency=_clean_str(frequency),
+        q=_clean_str(q),
         limit=limit,
         offset=offset,
     )
     return [_to_response(a) for a in alerts]
+
+
+@router.get("/filter-options", response_model=AlertFilterOptionsResponse)
+async def filter_options(
+    _: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> AlertFilterOptionsResponse:
+    return AlertFilterOptionsResponse(**(await alert_crud.list_filter_options(session)))
 
 
 @router.get("/unread-count")
@@ -104,6 +146,21 @@ async def clear_read(
     session: AsyncSession = Depends(get_db),
 ) -> MarkAllReadResponse:
     return MarkAllReadResponse(updated=await alert_crud.clear_read(session))
+
+
+@router.post(
+    "/batch-delete",
+    response_model=BatchDeleteAlertsResponse,
+    dependencies=[Depends(require_write)],
+)
+async def batch_delete_alerts(
+    body: BatchDeleteAlertsRequest,
+    _: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> BatchDeleteAlertsResponse:
+    return BatchDeleteAlertsResponse(
+        deleted=await alert_crud.delete_alerts(session, body.ids)
+    )
 
 
 async def _get_or_404(session: AsyncSession, alert_id: int) -> Alert:

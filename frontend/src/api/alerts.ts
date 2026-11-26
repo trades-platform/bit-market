@@ -94,10 +94,25 @@ export function alertFrequency(payload: AlertPayload): string | undefined {
   return values.size === 1 ? [...values][0] : undefined
 }
 
+export interface AlertTaskOption {
+  job_name: string | null
+  job_display_name: string
+}
+
+export interface AlertFilterOptions {
+  job_names: string[]
+  tasks: AlertTaskOption[]
+  frequencies: string[]
+}
+
 export async function listAlerts(params?: {
   unreadOnly?: boolean
   start?: string
   end?: string
+  jobName?: string
+  jobDisplayName?: string
+  frequency?: string
+  q?: string
   limit?: number
   offset?: number
 }): Promise<Alert[]> {
@@ -106,10 +121,19 @@ export async function listAlerts(params?: {
       unread_only: params?.unreadOnly ?? false,
       start: params?.start || undefined,
       end: params?.end || undefined,
+      job_name: params?.jobName || undefined,
+      job_display_name: params?.jobDisplayName || undefined,
+      frequency: params?.frequency || undefined,
+      q: params?.q?.trim() || undefined,
       limit: params?.limit ?? 50,
       offset: params?.offset ?? 0,
     },
   })
+  return data
+}
+
+export async function getAlertFilterOptions(): Promise<AlertFilterOptions> {
+  const { data } = await client.get<AlertFilterOptions>("/alerts/filter-options")
   return data
 }
 
@@ -135,4 +159,9 @@ export async function clearReadAlerts(): Promise<number> {
 
 export async function deleteAlert(id: number): Promise<void> {
   await client.delete(`/alerts/${id}`)
+}
+
+export async function batchDeleteAlerts(ids: number[]): Promise<number> {
+  const { data } = await client.post<{ deleted: number }>("/alerts/batch-delete", { ids })
+  return data.deleted
 }
