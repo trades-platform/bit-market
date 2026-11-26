@@ -1,5 +1,6 @@
 import client from "./client"
 import { type InstrumentType } from "./instruments"
+import { type JobHitField } from "./scheduledJobs"
 
 /**
  * One instrument an alert matched.
@@ -99,10 +100,19 @@ export interface AlertTaskOption {
   job_display_name: string
 }
 
+export interface AlertJobTypeMeta {
+  name: string
+  label: string
+  alerting: boolean
+  hit_fields: JobHitField[]
+}
+
 export interface AlertFilterOptions {
   job_names: string[]
   tasks: AlertTaskOption[]
   frequencies: string[]
+  job_types: AlertJobTypeMeta[]
+  strategy_ids: number[]
 }
 
 export async function listAlerts(params?: {

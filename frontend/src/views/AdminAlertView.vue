@@ -21,8 +21,7 @@ import {
   markAllAlertsRead,
 } from "../api/alerts"
 import { type InstrumentType } from "../api/instruments"
-import { type JobHitField, getSchedulerMeta } from "../api/scheduledJobs"
-import { getStrategyMeta, listStrategies } from "../api/strategies"
+import { type JobHitField } from "../api/scheduledJobs"
 import ConstituentDialog from "../components/chart/ConstituentDialog.vue"
 import KlineGridModal from "../components/chart/KlineGridModal.vue"
 import KlineModal from "../components/chart/KlineModal.vue"
@@ -53,6 +52,8 @@ const serverFilterOptions = ref<AlertFilterOptions>({
   job_names: [],
   tasks: [],
   frequencies: [],
+  job_types: [],
+  strategy_ids: [],
 })
 // Ids of the strategies that still exist: a strategy alert links to its strategy only then.
 const strategyIds = ref<Set<number>>(new Set())
@@ -88,9 +89,10 @@ function todayStart(): string {
 }
 
 // Time-range & attribute filters.
-// Defaults: from today 00:00 to the current moment, all tasks/frequencies.
+// Defaults: from today 00:00 with an open upper bound ("") so clicking 刷新
+// always picks up newly generated alerts without freezing at page-open time.
 const startLocal = ref(todayStart())
-const endLocal = ref(toLocalInput(new Date()))
+const endLocal = ref("")
 const jobNameFilter = ref("")
 const taskNameFilter = ref("")
 const frequencyFilter = ref("")
@@ -216,9 +218,19 @@ async function load(): Promise<void> {
 
 async function loadFilterOptions(): Promise<void> {
   try {
-    serverFilterOptions.value = await getAlertFilterOptions()
+    const data = await getAlertFilterOptions()
+    serverFilterOptions.value = data
+    const fields: Record<string, JobHitField[]> = {}
+    const labels: Record<string, string> = { momentum_strategy: "动量策略" }
+    for (const jt of data.job_types) {
+      fields[jt.name] = jt.hit_fields
+      if (jt.alerting) labels[jt.name] = jt.label
+    }
+    hitFields.value = fields
+    jobTypeLabels.value = labels
+    strategyIds.value = new Set(data.strategy_ids)
   } catch {
-    // Best-effort: dropdowns still populate from scheduler meta and visible alerts.
+    // Best-effort: feed and fallback target columns still render without metadata.
   }
 }
 
@@ -230,7 +242,7 @@ function clearTimeRange(): void {
 
 function resetFilters(): void {
   startLocal.value = todayStart()
-  endLocal.value = toLocalInput(new Date())
+  endLocal.value = ""
   jobNameFilter.value = ""
   taskNameFilter.value = ""
   frequencyFilter.value = ""
@@ -239,8 +251,8 @@ function resetFilters(): void {
   void load()
 }
 
-function refreshAll(): void {
-  void load()
+async function refreshAll(): Promise<void> {
+  await load()
   void loadFilterOptions()
 }
 
@@ -719,43 +731,10 @@ function toggleUnreadOnly(): void {
   void load()
 }
 
-/**
- * Load each job's field declaration.
- *
- * Deliberately not awaited by `load`: the alert list does not need it, and
- * blocking the common case -- scanning the feed, expanding nothing -- on a
- * second request would be a poor trade. Until it resolves, expanded targets use
- * the same fallback an unregistered job takes, then re-render when it lands.
- * A failure is swallowed for the same reason: it costs detail, not the feed.
- */
-async function loadHitFields(): Promise<void> {
-  // Strategy alerts declare their presentation through /strategies/meta; merged into the same map.
-  const [jobs, strategyMeta, strategies] = await Promise.allSettled([
-    getSchedulerMeta(),
-    getStrategyMeta(),
-    listStrategies(),
-  ])
-  const fields: Record<string, JobHitField[]> = {}
-  const labels: Record<string, string> = { momentum_strategy: "动量策略" }
-  if (jobs.status === "fulfilled") {
-    for (const j of jobs.value.job_names) {
-      fields[j.name] = j.hit_fields
-      if (j.hit_fields.length > 0) labels[j.name] = j.label
-    }
-  }
-  if (strategyMeta.status === "fulfilled") {
-    const { job_name, hit_fields } = strategyMeta.value.alert_presentation
-    fields[job_name] = hit_fields
-    labels[job_name] = "动量策略"
-  }
-  hitFields.value = fields
-  jobTypeLabels.value = labels
-  strategyIds.value = new Set(strategies.status === "fulfilled" ? strategies.value.map((s) => s.id) : [])
-}
-
-onMounted(() => {
-  void load()
-  void loadHitFields()
+onMounted(async () => {
+  // Sequence metadata after the primary feed fetch so HTTP/1.1 reuses one
+  // established keep-alive connection instead of opening parallel TCP sockets.
+  await load()
   void loadFilterOptions()
 })
 

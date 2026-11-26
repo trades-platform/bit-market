@@ -304,7 +304,7 @@ async def test_task_frequency_and_keyword_filters():
     assert query_ids(q="515000 下轨") == []
     assert query_ids(q="50%") == [a_strategy]
 
-    # Filter options endpoint reflects stored distinct job types, tasks, and frequencies.
+    # Filter options endpoint reflects stored distinct job types, tasks, frequencies, and presentation meta.
     opts = client.get("/api/v1/alerts/filter-options", headers=headers)
     assert opts.status_code == 200
     body = opts.json()
@@ -315,3 +315,44 @@ async def test_task_frequency_and_keyword_filters():
         "全天候轮动",
     }
     assert set(body["frequencies"]) == {"60m", "1d"}
+    by_type = {jt["name"]: jt for jt in body["job_types"]}
+    assert by_type["momentum_strategy"]["alerting"] is True
+    assert len(by_type["momentum_strategy"]["hit_fields"]) > 0
+    assert by_type["boll_band_touch"]["label"] == "布林轨触碰"
+    assert isinstance(body["strategy_ids"], list)
+
+
+async def test_alert_feed_indexes_eliminate_temp_btree_sort():
+    from sqlalchemy import text
+
+    from app.core.database import async_session
+
+    async with async_session() as db:
+        idx_rows = (await db.execute(text("PRAGMA index_list(alerts)"))).all()
+        idx_names = {r[1] for r in idx_rows}
+        assert "ix_alerts_created_at_id" in idx_names
+        assert "ix_alerts_read_at_created_at_id" in idx_names
+
+        for sql, params in (
+            (
+                (
+                    "EXPLAIN QUERY PLAN SELECT id FROM alerts "
+                    "WHERE created_at >= :s ORDER BY created_at DESC, id DESC LIMIT 200"
+                ),
+                {"s": "2026-01-01 00:00:00"},
+            ),
+            (
+                (
+                    "EXPLAIN QUERY PLAN SELECT id FROM alerts "
+                    "WHERE read_at IS NULL AND created_at >= :s ORDER BY created_at DESC, id DESC LIMIT 200"
+                ),
+                {"s": "2026-01-01 00:00:00"},
+            ),
+            (
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM alerts WHERE read_at IS NULL",
+                {},
+            ),
+        ):
+            plan = " ".join(str(r[-1]) for r in (await db.execute(text(sql), params)).all())
+            assert "ix_alerts_" in plan
+            assert "USE TEMP B-TREE" not in plan
