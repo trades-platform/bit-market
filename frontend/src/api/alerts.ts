@@ -115,7 +115,7 @@ export interface AlertFilterOptions {
   strategy_ids: number[]
 }
 
-export async function listAlerts(params?: {
+export interface ListAlertsParams {
   unreadOnly?: boolean
   start?: string
   end?: string
@@ -125,8 +125,18 @@ export async function listAlerts(params?: {
   q?: string
   limit?: number
   offset?: number
-}): Promise<Alert[]> {
-  const { data } = await client.get<Alert[]>("/alerts", {
+}
+
+export interface PollAlertsResult {
+  notModified: boolean
+  alerts: Alert[]
+  etag: string | null
+}
+
+export async function pollAlerts(
+  params?: ListAlertsParams & { ifNoneMatch?: string },
+): Promise<PollAlertsResult> {
+  const res = await client.get<Alert[]>("/alerts", {
     params: {
       unread_only: params?.unreadOnly ?? false,
       start: params?.start || undefined,
@@ -138,8 +148,19 @@ export async function listAlerts(params?: {
       limit: params?.limit ?? 50,
       offset: params?.offset ?? 0,
     },
+    headers: params?.ifNoneMatch ? { "If-None-Match": params.ifNoneMatch } : undefined,
+    validateStatus: (s) => s === 200 || s === 304,
   })
-  return data
+  const etag = typeof res.headers?.etag === "string" ? res.headers.etag : null
+  if (res.status === 304) {
+    return { notModified: true, alerts: [], etag }
+  }
+  return { notModified: false, alerts: res.data, etag }
+}
+
+export async function listAlerts(params?: ListAlertsParams): Promise<Alert[]> {
+  const res = await pollAlerts(params)
+  return res.alerts
 }
 
 export async function getAlertFilterOptions(): Promise<AlertFilterOptions> {
