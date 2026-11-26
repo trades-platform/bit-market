@@ -171,6 +171,51 @@ async def test_delete_alert():
     assert client.delete(f"/api/v1/alerts/{aid}", headers=auth_headers()).status_code == 404
 
 
+async def test_batch_delete_alerts():
+    a1 = await _add_alert({"code": "1"})
+    a2 = await _add_alert({"code": "2"})
+    a3 = await _add_alert({"code": "3"})
+    client.post(f"/api/v1/alerts/{a1}/read", headers=auth_headers())
+
+    # Duplicate and already-missing IDs are ignored; both read and unread selected rows are deleted.
+    resp = client.post(
+        "/api/v1/alerts/batch-delete",
+        json={"ids": [a1, a3, a1, 999999]},
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted": 2}
+
+    remaining = client.get("/api/v1/alerts", headers=auth_headers()).json()
+    assert [a["id"] for a in remaining] == [a2]
+
+
+async def test_batch_delete_validation_and_permissions():
+    from app.core.database import async_session
+    from app.crud.pat import create_pat
+    from app.crud.user import get_user_by_username
+
+    assert client.post("/api/v1/alerts/batch-delete", json={"ids": [1]}).status_code == 401
+    assert (
+        client.post("/api/v1/alerts/batch-delete", json={"ids": []}, headers=auth_headers()).status_code
+        == 422
+    )
+
+    aid = await _add_alert({"code": "1"})
+    async with async_session() as session:
+        user = await get_user_by_username(session, USER[0])
+        assert user is not None
+        _pat, ro_token = await create_pat(session, user.id, "ro-alert", scope="read")
+
+    resp = client.post(
+        "/api/v1/alerts/batch-delete",
+        json={"ids": [aid]},
+        headers={"Authorization": f"Bearer {ro_token}"},
+    )
+    assert resp.status_code == 403
+    assert len(client.get("/api/v1/alerts", headers=auth_headers()).json()) == 1
+
+
 async def test_time_range_filter():
     from datetime import datetime
 
@@ -187,3 +232,86 @@ async def test_time_range_filter():
     assert resp.status_code == 200
     codes = [a["payload"]["code"] for a in resp.json()]
     assert codes == ["mid"]
+
+
+async def test_task_frequency_and_keyword_filters():
+    headers = auth_headers()
+    a_single = await _add_alert(
+        {
+            "job_name": "boll_band_touch",
+            "job_display_name": "科技ETF监控",
+            "code": "515000",
+            "name": "科技ETF",
+            "band": "upper",
+            "frequency": "60m",
+        }
+    )
+    a_group = await _add_alert(
+        {
+            "job_name": "ma_cross_candle",
+            "job_display_name": "宽基交叉扫描",
+            "matched": [
+                {
+                    "code": "510300",
+                    "name": "沪深300ETF",
+                    "pattern": "dead_bullish",
+                    "frequency": "1d",
+                },
+                {
+                    "code": "AAPL",
+                    "name": "苹果",
+                    "pattern": "dead_bullish",
+                    "frequency": "1d",
+                },
+            ],
+            "scanned": 10,
+            "matched_count": 2,
+        }
+    )
+    a_strategy = await _add_alert(
+        {
+            "job_name": "momentum_strategy",
+            "job_display_name": "全天候轮动",
+            "headline": "2026-11-26 · 目标 518880 黄金ETF 50% · 净值 1.1200",
+            "notes": ["模拟盘: 收盘信号"],
+            "matched": [
+                {"code": "518880", "name": "黄金ETF", "frequency": "1d", "action": "买入"},
+            ],
+        }
+    )
+
+    def query_ids(**params) -> list[int]:
+        resp = client.get("/api/v1/alerts", headers=headers, params=params)
+        assert resp.status_code == 200
+        return [a["id"] for a in resp.json()]
+
+    # Filter by job_name (task type) and job_display_name (task instance).
+    assert query_ids(job_name="momentum_strategy") == [a_strategy]
+    assert query_ids(job_display_name="科技ETF监控") == [a_single]
+
+    # Filter by frequency across both flat single-target and `matched` array shapes.
+    assert query_ids(frequency="60m") == [a_single]
+    assert query_ids(frequency="1d") == [a_strategy, a_group]
+    assert query_ids(frequency="5m") == []
+
+    # Keyword search: ASCII case-insensitive code, UTF-8 Chinese text, rendered enum/job labels,
+    # multi-token AND, and SQL LIKE `%` escaping.
+    assert query_ids(q="aapl") == [a_group]
+    assert query_ids(q="沪深300") == [a_group]
+    assert query_ids(q="死叉后阳线") == [a_group]
+    assert query_ids(q="布林") == [a_single]
+    assert query_ids(q="515000 上轨") == [a_single]
+    assert query_ids(q="515000 下轨") == []
+    assert query_ids(q="50%") == [a_strategy]
+
+    # Filter options endpoint reflects stored distinct job types, tasks, and frequencies.
+    opts = client.get("/api/v1/alerts/filter-options", headers=headers)
+    assert opts.status_code == 200
+    body = opts.json()
+    assert set(body["job_names"]) == {"boll_band_touch", "ma_cross_candle", "momentum_strategy"}
+    assert {t["job_display_name"] for t in body["tasks"]} == {
+        "科技ETF监控",
+        "宽基交叉扫描",
+        "全天候轮动",
+    }
+    assert set(body["frequencies"]) == {"60m", "1d"}
