@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -24,6 +24,14 @@ from app.core.config import get_settings
 from app.core.database import init_db
 from app.core.logging import init_logging
 from app.main import configure_market_data
+from app.scheduler.analytics_maintenance import (
+    PRUNE_INTERVAL_SECONDS,
+    PRUNE_STARTUP_DELAY_SECONDS,
+    SWEEPER_INTERVAL_SECONDS,
+    RetrySweeper,
+    run_prune_once,
+    startup_maintenance,
+)
 from app.scheduler.manager import MAX_INSTANCES, MISFIRE_GRACE_SECONDS, SchedulerManager
 from app.scheduler.prewarm import LOOKAHEAD_SECONDS, KlinePrewarmer
 from app.scheduler.strategies import RECONCILE_SECONDS as STRATEGY_RECONCILE_SECONDS
@@ -55,8 +63,8 @@ async def _run() -> None:
     Path("data").mkdir(exist_ok=True)
     await init_db()
     # Analytics DB: alias errors refuse startup; other failures degrade gracefully.
-    # Batch 5 wires analytics_maintenance startup expiry & sweeper/prune loops here.
     await init_analytics_db()
+    await startup_maintenance()
 
     bootstrap_jobs()
     bootstrap_channels()
@@ -87,6 +95,7 @@ async def _run() -> None:
     runtime.start_chained = start_chained
     manager = SchedulerManager(scheduler, runtime)
     prewarmer = KlinePrewarmer(kline)
+    retry_sweeper = RetrySweeper(manager)
 
     # Managed strategies: their own table, runner and reconcile; never in scheduled_jobs.
     strategy_manager = StrategyManager(scheduler, StrategyRunner(settings))
@@ -120,6 +129,26 @@ async def _run() -> None:
         trigger="interval",
         seconds=PREWARM_INTERVAL_SECONDS,
         id="__prewarm__",
+        max_instances=1,
+        coalesce=True,
+    )
+    # Daily indicator analytics maintenance: retry sweeper (every 5 min) and
+    # retention prune + WAL/disk/calendar checks (5 min after startup, then every 6h).
+    scheduler.add_job(
+        retry_sweeper.run_once,
+        trigger="interval",
+        seconds=SWEEPER_INTERVAL_SECONDS,
+        id="__analytics_retry_sweeper__",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_prune_once,
+        trigger="interval",
+        seconds=PRUNE_INTERVAL_SECONDS,
+        next_run_time=datetime.now(ZoneInfo(TIMEZONE))
+        + timedelta(seconds=PRUNE_STARTUP_DELAY_SECONDS),
+        id="__analytics_prune__",
         max_instances=1,
         coalesce=True,
     )

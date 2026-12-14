@@ -40,6 +40,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -57,17 +58,28 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Connection as SyncConnection
+from sqlalchemy.engine import RootTransaction
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.analytics_db import (
     _COMMIT_GUARD_KEY,
     _DEADLINE_HOOKS_FLAG_KEY,
+    EXTERNAL_NATIVE_TX_INFO_KEY,
+    SA_OWN_SAVEPOINT_INFO_KEY,
+    SA_OWNS_NATIVE_TX_INFO_KEY,
     AnalyticsDatabase,
     AnalyticsDbUnavailable,
+    _bind_identity,
+    _binds_agree,
+    checkpoint_flock,
     get_analytics_db,
+    prove_and_rollback_sqlite_sa_tx_atomic,
     raise_if_checkin_cancelled,
+    resolve_ckpt_lock_identity,
     set_busy_timeout,
+    sync_conn_raw_sqlite_in_tx,
 )
 from app.core.config import get_settings
 from app.models.analytics import (
@@ -532,6 +544,47 @@ def _make_tx_now(
 # -------------------------------------------- shared deadline & retry wrapper
 
 
+_ANALYTICS_EXTRA_ROUTING_CLAUSES = (
+    DailyIndicatorSettledCovered,
+    DailyIndicatorRetryIntent,
+    DailyIndicator,
+)
+
+
+@asynccontextmanager
+async def _guard_session_get_bind(
+    sess: AsyncSession,
+    expected_bind_identity: tuple[Path | None, Any] | None,
+):
+    """Runtime execution guard: every ``get_bind`` inside a fenced write tx MUST match ``expected_bind_identity``."""
+    if expected_bind_identity is None:
+        yield
+        return
+    expected_lock, expected_sync_eng = expected_bind_identity
+    sync_sess = sess.sync_session
+    had_inst_attr = "get_bind" in sync_sess.__dict__
+    orig_get_bind = sync_sess.get_bind
+
+    def _checked_get_bind(*args: Any, **kwargs: Any) -> Any:
+        b = orig_get_bind(*args, **kwargs)
+        b_lock, b_sync_eng = _bind_identity(b)
+        if not _binds_agree(expected_lock, expected_sync_eng, b_lock, b_sync_eng):
+            raise ValueError(
+                f"session routed SQL to mismatched bind: "
+                f"expected={expected_lock!r}, got={b_lock!r}"
+            )
+        return b
+
+    sync_sess.get_bind = _checked_get_bind  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        if had_inst_attr:
+            sync_sess.get_bind = orig_get_bind  # type: ignore[method-assign]
+        else:
+            sync_sess.__dict__.pop("get_bind", None)
+
+
 @asynccontextmanager
 async def _session_scope(
     *,
@@ -540,13 +593,25 @@ async def _session_scope(
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     is_read: bool = False,
+    expected_bind_identity: tuple[Path | None, Any] | None = None,
 ):
+    resolved_identity = expected_bind_identity
+    if session is not None and resolved_identity is None:
+        lock_path, sync_eng, _ = resolve_ckpt_lock_identity(
+            db=db,
+            session=session,
+            mapper=DailyIndicatorRun,
+            clause=DailyIndicatorRun.__table__,
+            extra_clauses=_ANALYTICS_EXTRA_ROUTING_CLAUSES,
+        )
+        resolved_identity = (lock_path, sync_eng)
     if deadline is not None and clock() >= deadline:
         if is_read:
             raise AnalyticsDbUnavailable(code="query_budget_exceeded")
         raise DbBusyError("db_busy")
     if session is not None:
-        yield session
+        async with _guard_session_get_bind(session, resolved_identity):
+            yield session
         return
     mgr = db if db is not None else get_analytics_db()
     try:
@@ -601,6 +666,7 @@ async def _run_write_tx[T](
     session: AsyncSession | None = None,
     deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    expected_bind_identity: tuple[Path | None, Any] | None = None,
 ) -> T:
     """Execute ``fn`` inside ``BEGIN IMMEDIATE`` with shared deadline & busy retries.
 
@@ -614,13 +680,30 @@ async def _run_write_tx[T](
     ``OP_AutoCommit``). Connection-scoped SQLite hooks are cleared synchronously
     by the permanent pool ``checkin`` hook before the handle returns to the pool.
     """
+    if session is not None and expected_bind_identity is None:
+        # Single-shot bind resolution BEFORE deadline/SQL so mismatched binds fail fast
+        # and the same resolved identity pins every runtime get_bind() inside this tx.
+        lock_path, sync_eng, _ = resolve_ckpt_lock_identity(
+            db=db,
+            session=session,
+            mapper=DailyIndicatorRun,
+            clause=DailyIndicatorRun.__table__,
+            extra_clauses=_ANALYTICS_EXTRA_ROUTING_CLAUSES,
+        )
+        expected_bind_identity = (lock_path, sync_eng)
     if deadline is not None and clock() >= deadline:
         raise DbBusyError("db_busy")
-    async with _session_scope(db=db, session=session, deadline=deadline, clock=clock) as sess:
+    async with _session_scope(
+        db=db,
+        session=session,
+        deadline=deadline,
+        clock=clock,
+        expected_bind_identity=expected_bind_identity,
+    ) as sess:
         for attempt in range(MAX_BUSY_ATTEMPTS):
             if deadline is not None and clock() >= deadline:
                 raise DbBusyError("db_busy")
-            if sess.in_transaction():
+            while sess.in_transaction():
                 await sess.rollback()
                 raise_if_checkin_cancelled(sess)
             aio_driver: Any = None
@@ -1148,6 +1231,191 @@ async def _has_unverified_fresh_rows_in_tx(
     return row is not None
 
 
+def _raw_connection_in_tx(bind: AsyncConnection | SyncConnection) -> bool:
+    """Best-effort check whether ``bind``'s underlying DBAPI SQLite handle has an active tx."""
+    sync_conn: Any = bind.sync_connection if isinstance(bind, AsyncConnection) else bind
+    if sync_conn is None or getattr(sync_conn, "closed", False):
+        return False
+    if sync_conn.in_transaction():
+        return True
+    return sync_conn_raw_sqlite_in_tx(sync_conn)
+
+
+def _root_session_tx(session: AsyncSession) -> Any:
+    stx = getattr(session.sync_session, "_transaction", None)
+    if stx is None:
+        return None
+    root = stx
+    while getattr(root, "parent", None) is not None:
+        root = root.parent
+    return root
+
+
+def _has_external_native_tx(sync_conn: Any) -> bool:
+    """Return True if ``sync_conn`` holds a native SQLite tx not opened by SQLAlchemy itself.
+
+    Catches raw driver ``BEGIN IMMEDIATE`` started either before SQLAlchemy's
+    logical ``begin`` OR after ``await session.connection()`` created a logical
+    root without executing SQL (normal and ``AUTOCOMMIT`` modes), while allowing
+    native transactions opened through SQLAlchemy itself (including explicit
+    ``await session.execute(text('BEGIN IMMEDIATE'))`` on ``AUTOCOMMIT``) to
+    proceed to atomic live ownership verification and rollback via
+    :func:`prove_and_rollback_sqlite_sa_tx_atomic`.
+    """
+    if (
+        sync_conn is None
+        or getattr(sync_conn, "closed", False)
+        or getattr(sync_conn, "invalidated", False)
+    ):
+        return False
+    if not sync_conn_raw_sqlite_in_tx(sync_conn):
+        return False
+    info = sync_conn.info
+    if info.get(EXTERNAL_NATIVE_TX_INFO_KEY) is True:
+        return True
+    if info.get(SA_OWNS_NATIVE_TX_INFO_KEY) is not True:
+        return True
+    sp_name = info.get(SA_OWN_SAVEPOINT_INFO_KEY)
+    return not (isinstance(sp_name, str) and bool(sp_name))
+
+
+def _session_owns_connection_tx(
+    session: AsyncSession, bind: AsyncConnection | SyncConnection
+) -> bool:
+    """Return True only when ``session`` itself opened and owns ``bind``'s root transaction.
+
+    Walks nested ``SessionTransaction`` parents so a session-owned root with one
+    or more ``session.begin_nested()`` savepoints (in normal or ``AUTOCOMMIT``
+    mode) is recognized as session-owned. Returns False for any externally
+    started transaction on ``bind`` (including ``engine.begin()``, raw
+    SQLAlchemy ``BEGIN IMMEDIATE``, savepoint modes, ``rollback_only``, and
+    native driver ``BEGIN IMMEDIATE`` started before or after logical autobegin).
+    """
+    if not session.in_transaction():
+        return False
+    sync_conn: Any = bind.sync_connection if isinstance(bind, AsyncConnection) else bind
+    if sync_conn is None or getattr(sync_conn, "closed", False):
+        return False
+    if _has_external_native_tx(sync_conn):
+        return False
+    root_stx = _root_session_tx(session)
+    if root_stx is None:
+        return False
+    conn_map = getattr(root_stx, "_connections", None)
+    if not isinstance(conn_map, dict):
+        return False
+    entry = conn_map.get(sync_conn)
+    if entry is None or len(entry) < 3:
+        return False
+    _, trans, owns_tx = entry[0], entry[1], entry[2]
+    if not (isinstance(trans, RootTransaction) and bool(owns_tx)):
+        return False
+    if not getattr(trans, "is_active", False):
+        return False
+    return trans is getattr(sync_conn, "_transaction", None)
+
+
+async def _prepare_caller_session_before_ckpt_lock(
+    session: AsyncSession,
+    *,
+    bind: Any,
+) -> None:
+    """Ensure ``session`` holds no SQLite transaction before acquiring ``ckpt.lock`` (``LOCK_SH``).
+
+    Uses the caller's already-resolved writer ``bind`` (single-shot resolution).
+    - Rejects externally-owned active transactions on an ``AsyncConnection`` /
+      ``Connection`` bind or any checked-out connection — including plain
+      ``AsyncSession(bind=conn)``, ``conditional_savepoint``,
+      ``create_savepoint``, ``rollback_only``, native driver ``BEGIN IMMEDIATE``
+      started before or after ``await session.connection()``, and unobserved
+      driver ``ROLLBACK`` + replacement ``BEGIN IMMEDIATE`` — with
+      :class:`RuntimeError` without rolling back the caller's outer connection
+      transaction.
+    - For session-owned native SQLite transactions (including explicit
+      ``AUTOCOMMIT`` ``BEGIN IMMEDIATE`` and nested savepoints), proves live
+      ownership and rolls back SQLite atomically via
+      :func:`prove_and_rollback_sqlite_sa_tx_atomic` (single worker callback,
+      zero intermediate awaits or savepoint re-seeding), then finalizes the
+      SQLAlchemy root transaction cleanly so neither cancellation nor
+      ``SQLITE_AUTH`` can leave a broken savepoint stack or active writer.
+    """
+    is_conn_bind = isinstance(bind, (AsyncConnection, SyncConnection))
+
+    if is_conn_bind:
+        assert isinstance(bind, (AsyncConnection, SyncConnection))
+        if bind.in_transaction() or _raw_connection_in_tx(bind):
+            if not _session_owns_connection_tx(session, bind):
+                raise RuntimeError(
+                    "acquire_run cannot run on a session bound to a connection with an "
+                    "active external transaction; commit or roll back the outer connection first"
+                )
+            sync_conn: Any = (
+                bind.sync_connection if isinstance(bind, AsyncConnection) else bind
+            )
+            if (
+                sync_conn_raw_sqlite_in_tx(sync_conn)
+                and not await prove_and_rollback_sqlite_sa_tx_atomic(sync_conn)
+            ):
+                raise RuntimeError(
+                    "acquire_run cannot run on a session bound to a connection with an "
+                    "active external transaction; commit or roll back the outer connection first"
+                )
+    elif session.in_transaction():
+        root_stx = _root_session_tx(session)
+        conn_map = getattr(root_stx, "_connections", None) if root_stx is not None else None
+        if isinstance(conn_map, dict):
+            unique_conns: list[Any] = []
+            seen_conns: set[int] = set()
+            for entry in conn_map.values():
+                if not entry:
+                    continue
+                sync_conn_c = entry[0]
+                if id(sync_conn_c) in seen_conns:
+                    continue
+                seen_conns.add(id(sync_conn_c))
+                unique_conns.append(sync_conn_c)
+
+            # Pass 1: pure static check across all connections before touching any handle.
+            for sync_conn_c in unique_conns:
+                if _has_external_native_tx(sync_conn_c):
+                    raise RuntimeError(
+                        "acquire_run cannot run on a session whose connection holds an "
+                        "active external native transaction; commit or roll back it first"
+                    )
+
+            # Pass 2: atomic prove + native rollback per active SQLite handle.
+            # Because prove+rollback is atomic per handle (T-163 L2), even if a
+            # later connection fails verification, any earlier verified connection
+            # is already cleanly rolled back with its nested SA state cancelled.
+            for sync_conn_c in unique_conns:
+                if (
+                    sync_conn_raw_sqlite_in_tx(sync_conn_c)
+                    and not await prove_and_rollback_sqlite_sa_tx_atomic(sync_conn_c)
+                ):
+                    raise RuntimeError(
+                        "acquire_run cannot run on a session whose connection holds an "
+                        "active external native transaction; commit or roll back it first"
+                    )
+
+    while session.in_transaction():
+        root_tx = session.get_transaction()
+        if root_tx is not None:
+            await root_tx.rollback()
+        else:
+            await session.rollback()
+        raise_if_checkin_cancelled(session)
+
+    if is_conn_bind:
+        assert isinstance(bind, (AsyncConnection, SyncConnection))
+        if bind.in_transaction() or _raw_connection_in_tx(bind):
+            raise RuntimeError(
+                "acquire_run cannot run on a session bound to a connection with an "
+                "active external transaction; commit or roll back the outer connection first"
+            )
+
+    raise_if_checkin_cancelled(session)
+
+
 async def acquire_run(
     session_date: date,
     scope_key: str,
@@ -1189,6 +1457,23 @@ async def acquire_run(
        0-row claim or update rolls back the entire transaction and returns
        ``intent_stale``.
 
+    Caller-supplied ``session`` / ``db`` semantics (preserving strict
+    ``ckpt.lock -> SQLite lock`` ordering and writer-lock identity):
+    - When ``session`` is provided, ``ckpt.lock`` is resolved against the routed
+      writer bind returned by ``session.get_bind(...)`` for ``DailyIndicatorRun``;
+      if ``session.bind``, any other routed probe, or ``db`` disagrees with that
+      writer bind, raises :class:`ValueError` before acquiring any lock or writing.
+    - Any open session-owned transaction (including explicit ``AUTOCOMMIT``
+      ``BEGIN IMMEDIATE`` and nested savepoints created via
+      ``session.begin_nested()``) is fully rolled back before acquiring
+      ``ckpt.lock`` (``LOCK_SH``), matching :func:`_run_write_tx`.
+    - Any externally-owned active transaction on a bound or checked-out
+      connection — including ``engine.begin()``, raw SQLAlchemy or native driver
+      ``BEGIN IMMEDIATE`` started before or after ``await session.connection()``
+      (normal or ``AUTOCOMMIT``), and savepoint-joined sessions — is rejected
+      with :class:`RuntimeError` before touching ``session.rollback()`` or
+      ``ckpt.lock``, preserving the caller's outer transaction intact.
+
     For full-scope keys (``scope:{type}:{exchange|catalogue}``), refreshes
     ``daily_indicator_settled_covered`` in the same transaction.
     """
@@ -1196,6 +1481,47 @@ async def acquire_run(
     window_end_utc = _to_naive_utc(window_end)
     new_run_token = str(uuid.uuid4())
     full_scope = parse_full_scope_key(scope_key)
+    ckpt_lock_path, locked_sync_eng, locked_bind = resolve_ckpt_lock_identity(
+        db=db,
+        session=session,
+        mapper=DailyIndicatorRun,
+        clause=DailyIndicatorRun.__table__,
+        extra_clauses=_ANALYTICS_EXTRA_ROUTING_CLAUSES,
+    )
+    locked_bind_identity: tuple[Path | None, Any] | None = (
+        (ckpt_lock_path, locked_sync_eng) if session is not None else None
+    )
+    inmem_key = id(
+        locked_sync_eng
+        if locked_sync_eng is not None
+        else (db if db is not None else get_analytics_db())
+    )
+
+    async def _run_under_ckpt_lock(op: Callable[[AsyncSession], Awaitable[AcquireRunResult]]) -> AcquireRunResult:
+        # Strict lock order: ckpt.lock (LOCK_SH) -> SQLite lock (never reversed).
+        # Reject externally-owned connection transactions and unwind session-owned
+        # transactions BEFORE polling for LOCK_SH so acquire_run never waits on
+        # ckpt.lock while holding a SQLite lock.
+        if session is not None:
+            await _prepare_caller_session_before_ckpt_lock(session, bind=locked_bind)
+        try:
+            async with checkpoint_flock(
+                ckpt_lock_path,
+                shared=True,
+                deadline=deadline,
+                clock=clock,
+                inmem_key=inmem_key,
+            ):
+                return await _run_write_tx(
+                    op,
+                    db=db,
+                    session=session,
+                    deadline=deadline,
+                    clock=clock,
+                    expected_bind_identity=locked_bind_identity,
+                )
+        except TimeoutError as exc:
+            raise DbBusyError("db_busy") from exc
 
     if intent is None:
         if deadline is not None and clock() >= deadline:
@@ -1298,9 +1624,7 @@ async def acquire_run(
                 roster_hash=row.roster_hash,
             )
 
-        return await _run_write_tx(
-            _op_plain, db=db, session=session, deadline=deadline, clock=clock
-        )
+        return await _run_under_ckpt_lock(_op_plain)
 
     # --- Intent-bearing acquisition (D10 strict order: busy -> eligibility/cap -> claim) ---
     if deadline is not None and clock() >= deadline:
@@ -1483,9 +1807,7 @@ async def acquire_run(
             roster_hash=upd_row.roster_hash,
         )
 
-    result = await _run_write_tx(
-        _op_intent, db=db, session=session, deadline=deadline, clock=clock
-    )
+    result = await _run_under_ckpt_lock(_op_intent)
     if result.outcome == "busy":
         await revert_to_pending(
             intent.intent_id,
@@ -1735,19 +2057,20 @@ async def heartbeat(
             raise LostLeaseError("lost_lease")
 
         committed_lease: datetime = row.lease_until
-        if holding_lock:
-            lock_res = await sess.execute(
-                update(AnalyticsLock)
-                .where(
-                    AnalyticsLock.name == lock_name,
-                    AnalyticsLock.holder_run_id == run_id,
-                    AnalyticsLock.holder_token == run_token,
-                    AnalyticsLock.lease_until > now_utc,
-                )
-                .values(lease_until=committed_lease)
+        # Always keep analytics_locks in lockstep if this (run_id, run_token)
+        # holds the live lock (defense-in-depth against acquire_lock handoff races).
+        lock_res = await sess.execute(
+            update(AnalyticsLock)
+            .where(
+                AnalyticsLock.name == lock_name,
+                AnalyticsLock.holder_run_id == run_id,
+                AnalyticsLock.holder_token == run_token,
+                AnalyticsLock.lease_until > now_utc,
             )
-            if lock_res.rowcount != 1:
-                raise LostLeaseError("lost_lock")
+            .values(lease_until=committed_lease)
+        )
+        if holding_lock and lock_res.rowcount != 1:
+            raise LostLeaseError("lost_lock")
         return committed_lease
 
     return await _run_write_tx(
@@ -3287,6 +3610,141 @@ async def reject_pending_intent(
             .values(state="rejected", reject_reason=reason)
         )
         return res.rowcount == 1
+
+    return await _run_write_tx(
+        _op, db=db, session=session, deadline=deadline, clock=clock
+    )
+
+
+@dataclass(frozen=True)
+class PendingIntentTransition:
+    """Atomic sweeper evaluation + transition result for a ``pending`` intent (D10)."""
+
+    outcome: Literal["dispatching", "retired", "busy", "stale"]
+    dispatch_token: str | None = None
+    reason: str | None = None
+
+
+async def evaluate_and_transition_pending_intent(
+    intent_id: int,
+    now: datetime,
+    *,
+    cutoff: date | None = None,
+    venue: str = "cn",
+    window_open_fn: Callable[[date], bool] | None = None,
+    dispatch_token: str | None = None,
+    db: AnalyticsDatabase | None = None,
+    session: AsyncSession | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> PendingIntentTransition:
+    """Atomically recheck claim-order eligibility and transition a ``pending`` intent (D10).
+
+    Executes inside ONE ``BEGIN IMMEDIATE`` writer transaction so a concurrent
+    manual/scheduled ``acquire_run`` can never commit between the eligibility read
+    and retirement/dispatch CAS:
+    1. If ``(session_date, scope_key)`` is ``running`` with ``lease_until > now``
+       -> leave intent ``pending`` and return ``outcome="busy"`` (NEVER retire!).
+    2. If window/cutoff closed, cap >= 3, or permanently ineligible -> atomically
+       ``UPDATE ... SET state='retired', reject_reason=... WHERE state='pending'``.
+    3. Otherwise -> atomically ``UPDATE ... SET state='dispatching', dispatch_token=...,
+       dispatched_at=now WHERE state='pending'``.
+    """
+    tx_now = _make_tx_now(now, clock)
+    token = dispatch_token if dispatch_token is not None else str(uuid.uuid4())
+    spec = get_venue(venue)
+    tz = ZoneInfo(spec.timezone)
+
+    async def _op(sess: AsyncSession) -> PendingIntentTransition:
+        now_utc = tx_now()
+        eff_cutoff = _effective_cutoff(now_utc, cutoff)
+        intent = (
+            await sess.execute(
+                select(DailyIndicatorRetryIntent).where(
+                    DailyIndicatorRetryIntent.intent_id == intent_id,
+                    DailyIndicatorRetryIntent.state == "pending",
+                )
+            )
+        ).scalar_one_or_none()
+        if intent is None:
+            return PendingIntentTransition(outcome="stale")
+
+        run = (
+            await sess.execute(
+                select(DailyIndicatorRun).where(
+                    DailyIndicatorRun.session_date == intent.session_date,
+                    DailyIndicatorRun.scope_key == intent.scope_key,
+                )
+            )
+        ).scalar_one_or_none()
+
+        # Priority (1): Temporary active lease -> keep pending, NEVER retire!
+        if (
+            run is not None
+            and run.status == "running"
+            and run.lease_until is not None
+            and run.lease_until > now_utc
+        ):
+            return PendingIntentTransition(outcome="busy")
+
+        # Priority (2): Window / cutoff / cap / permanent eligibility.
+        retire_reason: str | None = None
+        if run is None:
+            retire_reason = "not_eligible"
+        elif intent.session_date < eff_cutoff or (
+            window_open_fn is not None and not window_open_fn(intent.session_date)
+        ):
+            retire_reason = "window_closed"
+        else:
+            eff_status = "interrupted" if run.status == "running" else run.status
+            if intent.kind == "reconcile":
+                if int(run.reconcile_runs or 0) >= MAX_RETRY_INTENT_RUNS:
+                    retire_reason = "cap_reached"
+                elif eff_status not in ("unreconciled", "interrupted"):
+                    retire_reason = "not_eligible"
+            elif intent.kind == "verify":
+                local_now = now_utc.replace(tzinfo=UTC).astimezone(tz)
+                verify_dt = datetime.combine(intent.session_date, spec.verify_at, tzinfo=tz)
+                if int(run.verify_runs or 0) >= MAX_RETRY_INTENT_RUNS:
+                    retire_reason = "cap_reached"
+                elif (
+                    local_now < verify_dt
+                    or run.verified_at is not None
+                    or eff_status == "non_session"
+                    or run.roster_state != "ready"
+                    or not await _has_unverified_fresh_rows_in_tx(
+                        sess, int(run.run_id), intent.session_date
+                    )
+                ):
+                    retire_reason = "not_eligible"
+            else:
+                retire_reason = "not_eligible"
+
+        if retire_reason is not None:
+            res = await sess.execute(
+                update(DailyIndicatorRetryIntent)
+                .where(
+                    DailyIndicatorRetryIntent.intent_id == intent_id,
+                    DailyIndicatorRetryIntent.state == "pending",
+                )
+                .values(state="retired", reject_reason=retire_reason)
+            )
+            if res.rowcount != 1:
+                return PendingIntentTransition(outcome="stale")
+            return PendingIntentTransition(outcome="retired", reason=retire_reason)
+
+        # Priority (3): Eligible -> atomically mark dispatching with fresh UUID4 token.
+        res = await sess.execute(
+            update(DailyIndicatorRetryIntent)
+            .where(
+                DailyIndicatorRetryIntent.intent_id == intent_id,
+                DailyIndicatorRetryIntent.state == "pending",
+            )
+            .values(state="dispatching", dispatch_token=token, dispatched_at=now_utc)
+        )
+        if res.rowcount != 1:
+            return PendingIntentTransition(outcome="stale")
+        return PendingIntentTransition(outcome="dispatching", dispatch_token=token)
 
     return await _run_write_tx(
         _op, db=db, session=session, deadline=deadline, clock=clock

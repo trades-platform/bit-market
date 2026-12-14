@@ -114,22 +114,29 @@ def _parse_sqlite_file_uri(db: str) -> tuple[Path | None, str]:
     return Path(os.fsdecode(truncated)), qs
 
 
-def sqlite_url_to_path(url: str) -> Path | None:
+def sqlite_url_to_path(url: str | URL) -> Path | None:
     """Return the exact filesystem path a SQLite URL opens, else ``None``.
 
-    Uses SQLAlchemy's installed SQLite dialect ``create_connect_args`` so URI
-    activation (including duplicate ``uri`` query parameters), ``#fragment``
+    Accepts either a URL string or an already-parsed SQLAlchemy :class:`URL`
+    object (avoiding lossy ``render_as_string()`` + re-parsing when a filename
+    contains a literal ``?`` decoded from ``%3F``). Uses SQLAlchemy's installed
+    SQLite dialect ``create_connect_args`` so URI activation, ``#fragment``
     stripping, raw-byte ``%xx`` decoding, and ``%00`` C-string truncation match
     what ``create_async_engine`` / SQLite actually open. Returns ``None`` for
     non-SQLite URLs, unopenable URI flags, raw NULs, non-local URI authorities,
     and in-memory SQLite forms.
     """
-    if "\x00" in url:
-        return None
-    try:
-        parsed = make_url(url)
-    except (ArgumentError, TypeError, ValueError):
-        return None
+    if isinstance(url, URL):
+        parsed = url
+        if parsed.database and "\x00" in parsed.database:
+            return None
+    else:
+        if "\x00" in url:
+            return None
+        try:
+            parsed = make_url(url)
+        except (ArgumentError, TypeError, ValueError):
+            return None
     resolved = _sqlite_connect_args(parsed)
     if resolved is None:
         return None

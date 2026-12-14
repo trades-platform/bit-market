@@ -38,22 +38,31 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import inspect
 import os
 import sqlite3
 import struct
 import threading
 import time
+import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import structlog
 from fastapi import HTTPException, status
+from sqlalchemy import Engine as SyncEngine
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import event, text
+from sqlalchemy import insert as sa_insert
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import select as sa_select
+from sqlalchemy import update as sa_update
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.engine.url import URL
 from sqlalchemy.ext.asyncio import (
@@ -91,6 +100,468 @@ JOURNAL_SIZE_LIMIT_BYTES = 4_194_304
 #: Keys in SQLAlchemy ``connection_record.info`` for per-attempt deadline hooks.
 _DEADLINE_HOOKS_FLAG_KEY = "_analytics_deadline_hooks_flag"
 _COMMIT_GUARD_KEY = "_analytics_commit_deadline_guard"
+SA_OWNS_NATIVE_TX_INFO_KEY = "_analytics_sa_owns_native_tx"
+EXTERNAL_NATIVE_TX_INFO_KEY = "_analytics_external_native_tx"
+_PRE_EXEC_IN_TX_INFO_KEY = "_analytics_pre_exec_native_in_tx"
+SA_OWN_SAVEPOINT_INFO_KEY = "_analytics_sa_own_savepoint"
+_PENDING_TX_OPENING_SP_INFO_KEY = "_analytics_pending_tx_opening_sp"
+_TX_OPENED_BY_SA_SP_INFO_KEY = "_analytics_tx_opened_by_sa_sp"
+_REARM_SP_AFTER_RB_INFO_KEY = "_analytics_rearm_sp_after_rb"
+
+#: Canonical realpaths of alias-validated analytics DB files whose SQLite engines
+#: participate in native-tx ownership tracking (primary & unrelated SQLite engines
+#: are excluded so they execute ZERO extra SAVEPOINTs and keep 100% stock semantics).
+_ANALYTICS_DB_REALPATHS: set[str] = set()
+#: Explicitly opted-in engines (including pathless ``:memory:`` engines) kept weakly
+#: so clearing ``_TRACKED_ENGINE_CACHE`` never drops explicit registrations while
+#: disposed engines remain garbage-collectible.
+_EXPLICIT_TRACKED_ENGINES: weakref.WeakSet[Any] = weakref.WeakSet()
+_TRACKED_ENGINE_CACHE: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+
+
+def register_analytics_tx_tracking(target: Any) -> None:
+    """Opt an analytics DB path or SQLAlchemy engine into native-tx ownership tracking."""
+    if target is None:
+        return
+    if isinstance(target, (str, Path)):
+        _ANALYTICS_DB_REALPATHS.add(os.path.realpath(target))
+        _TRACKED_ENGINE_CACHE.clear()
+        return
+    sync_eng = getattr(target, "sync_engine", target)
+    with suppress(TypeError):
+        _EXPLICIT_TRACKED_ENGINES.add(sync_eng)
+    url = getattr(sync_eng, "url", None)
+    if url is not None:
+        path = sqlite_url_to_path(url)
+        if path is not None:
+            _ANALYTICS_DB_REALPATHS.add(os.path.realpath(path))
+    _TRACKED_ENGINE_CACHE.clear()
+    with suppress(TypeError):
+        _TRACKED_ENGINE_CACHE[sync_eng] = True
+
+
+def _is_analytics_tracked_conn(sync_conn: Any) -> bool:
+    """Return True iff ``sync_conn`` belongs to an analytics SQLite engine.
+
+    Primary DB engines (``app/core/database.py``) and unrelated SQLite engines
+    are negatively cached as ``False`` in ``_TRACKED_ENGINE_CACHE`` (cleared on
+    any dynamic registration), avoiding per-query URL/realpath overhead while
+    executing zero tracking SQL or info mutations.
+    """
+    if (
+        sync_conn is None
+        or sync_conn.dialect.name != "sqlite"
+        or sync_conn.closed
+        or sync_conn.invalidated
+    ):
+        return False
+    sync_eng = getattr(sync_conn, "engine", None)
+    if sync_eng is None:
+        return False
+    if sync_eng in _ENGINE_MANAGERS or sync_eng in _EXPLICIT_TRACKED_ENGINES:
+        return True
+    cached = _TRACKED_ENGINE_CACHE.get(sync_eng)
+    if cached is not None:
+        return cached
+    url = getattr(sync_eng, "url", None)
+    if url is None:
+        with suppress(TypeError):
+            _TRACKED_ENGINE_CACHE[sync_eng] = False
+        return False
+    path = sqlite_url_to_path(url)
+    tracked = path is not None and os.path.realpath(path) in _ANALYTICS_DB_REALPATHS
+    with suppress(TypeError):
+        _TRACKED_ENGINE_CACHE[sync_eng] = tracked
+    return tracked
+
+
+def _clear_native_tx_tracking(info: dict[Any, Any] | None) -> None:
+    if info is None:
+        return
+    info.pop(SA_OWNS_NATIVE_TX_INFO_KEY, None)
+    info.pop(EXTERNAL_NATIVE_TX_INFO_KEY, None)
+    info.pop(_PRE_EXEC_IN_TX_INFO_KEY, None)
+    info.pop(SA_OWN_SAVEPOINT_INFO_KEY, None)
+    info.pop(_PENDING_TX_OPENING_SP_INFO_KEY, None)
+    info.pop(_TX_OPENED_BY_SA_SP_INFO_KEY, None)
+    info.pop(_REARM_SP_AFTER_RB_INFO_KEY, None)
+
+
+def sync_conn_raw_sqlite_in_tx(sync_conn: Any) -> bool:
+    """Return True if ``sync_conn``'s underlying native ``sqlite3`` handle has an active tx.
+
+    Exception-safe: returns ``False`` if the handle is closed, invalidated, or
+    inaccessible so SQLAlchemy engine listeners can never raise out of
+    ``Connection.begin()`` or statement execution.
+    """
+    try:
+        if (
+            sync_conn is None
+            or getattr(sync_conn, "closed", False)
+            or getattr(sync_conn, "invalidated", False)
+        ):
+            return False
+        dbapi_conn = getattr(sync_conn, "_dbapi_connection", None)
+        if dbapi_conn is None:
+            return False
+        drv = getattr(dbapi_conn, "driver_connection", None)
+        if drv is None:
+            drv = getattr(dbapi_conn, "dbapi_connection", None)
+        raw_sqlite = getattr(drv, "_conn", None) if drv is not None else None
+        if raw_sqlite is None and drv is not None:
+            raw_sqlite = getattr(drv, "_connection", drv)
+        return bool(getattr(raw_sqlite, "in_transaction", False))
+    except (sqlite3.Error, AttributeError, RuntimeError, TypeError):
+        return False
+
+
+def _exec_savepoint_sync(sync_conn: Any, sql: str) -> bool:
+    dbapi_conn = getattr(sync_conn, "_dbapi_connection", None)
+    if dbapi_conn is None:
+        return False
+    cur = dbapi_conn.cursor()
+    try:
+        cur.execute(sql)
+        return True
+    finally:
+        with suppress(Exception):
+            cur.close()
+
+
+def _push_sa_own_savepoint_sync(sync_conn: Any) -> str | None:
+    name = f"_bm_sa_own_{uuid.uuid4().hex[:16]}"
+    if _exec_savepoint_sync(sync_conn, f"SAVEPOINT {name}"):
+        return name
+    return None
+
+
+def _cancel_sync_conn_nested_txs(sync_conn: Any) -> None:
+    """Synchronously mark already-rolled-back SQLAlchemy ``NestedTransaction``s inactive."""
+    nt = getattr(sync_conn, "_nested_transaction", None)
+    if nt is not None:
+        with suppress(Exception):
+            nt._cancel()
+
+
+async def prove_and_rollback_sqlite_sa_tx_atomic(sync_conn: Any) -> bool:
+    """Atomically prove live SA ownership and roll back ``sync_conn``'s native SQLite tx.
+
+    Executes ``EXPLAIN ROLLBACK`` (checking ``ROLLBACK`` authorization with zero
+    side effects), ``ROLLBACK TO SAVEPOINT <marker>`` (NEVER ``RELEASE``, so it
+    can NEVER commit even if outermost; proves the live native SQLite transaction
+    is still the one SQLAlchemy opened and fails with ``no such savepoint`` and
+    zero side effects on external/replaced transactions), and ``native.rollback()``
+    inside ONE uninterruptible ``aiosqlite`` worker callback.
+
+    Fault & cancellation guarantees:
+    - If ``asyncio.CancelledError`` fires while the worker callback is mid-flight,
+      the coroutine waits via shielded polling until the tiny worker callback
+      completes so the worker is never abandoned mid-rollback, then synchronously
+      cancels SQLAlchemy's ``NestedTransaction`` state before re-raising
+      ``CancelledError`` (zero active writer, zero close error, zero pool leak).
+    - If a stateful authorizer allows ``EXPLAIN ROLLBACK`` + ``ROLLBACK TO`` and
+      then denies the actual ``ROLLBACK``, the worker closes the native handle so
+      SQLite C unconditionally rolls back all pending writes and releases the
+      writer lock immediately, and the coroutine invalidates ``sync_conn`` via
+      ``greenlet_spawn`` so ``AsyncSession.close()`` succeeds cleanly and returns
+      the pool slot.
+    """
+    if (
+        sync_conn is None
+        or getattr(sync_conn, "closed", False)
+        or getattr(sync_conn, "invalidated", False)
+    ):
+        return False
+    info = sync_conn.info
+    sp_name = info.get(SA_OWN_SAVEPOINT_INFO_KEY)
+    if not isinstance(sp_name, str) or not sp_name:
+        return False
+    dbapi_conn = getattr(sync_conn, "_dbapi_connection", None)
+    if dbapi_conn is None:
+        return False
+    drv = getattr(dbapi_conn, "driver_connection", None)
+    if drv is None:
+        drv = getattr(dbapi_conn, "dbapi_connection", None)
+    if drv is None:
+        return False
+    native = getattr(drv, "_conn", None)
+    proven_owned = [False]
+    rolled_back = [False]
+    closed_on_fault = [False]
+
+    def _atomic_on_worker() -> tuple[bool, BaseException | None]:
+        raw = native if native is not None else drv
+        # 1. Pre-check ROLLBACK authorization BEFORE touching any savepoint.
+        # 2. Prove live SA ownership via ROLLBACK TO SAVEPOINT (NEVER RELEASE!
+        #    Cannot commit under any nesting order; zero side effects if missing).
+        try:
+            raw.execute("EXPLAIN ROLLBACK").fetchall()
+            raw.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+        except sqlite3.Error as exc:
+            return False, exc
+        proven_owned[0] = True
+        # 3. Ownership 100% proven: roll back atomically in the SAME worker turn.
+        try:
+            raw.rollback()
+            rolled_back[0] = True
+            return True, None
+        except sqlite3.Error as rb_exc:
+            # Stateful authorizer allowed precheck + ROLLBACK TO then denied
+            # actual ROLLBACK: closing native handle makes SQLite C unconditionally
+            # roll back all pending writes and release the writer lock immediately.
+            with suppress(Exception):
+                raw.close()
+            closed_on_fault[0] = True
+            return False, rb_exc
+
+    cancelled_exc: asyncio.CancelledError | None = None
+    err: BaseException | None = None
+
+    if native is not None and hasattr(drv, "_execute"):
+        worker_task = asyncio.ensure_future(drv._execute(_atomic_on_worker))
+        try:
+            _, err = await asyncio.shield(worker_task)
+        except asyncio.CancelledError as c_exc:
+            cancelled_exc = c_exc
+            while not worker_task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(worker_task)
+            with suppress(BaseException):
+                _, err = worker_task.result()
+    elif inspect.iscoroutinefunction(getattr(drv, "execute", None)):
+        async def _run_async_drv() -> tuple[bool, BaseException | None]:
+            cur = await drv.cursor()
+            try:
+                await cur.execute("EXPLAIN ROLLBACK")
+                await cur.fetchall()
+                await cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+            except sqlite3.Error as exc:
+                return False, exc
+            finally:
+                with suppress(Exception):
+                    await cur.close()
+            proven_owned[0] = True
+            try:
+                await drv.rollback()
+                rolled_back[0] = True
+                return True, None
+            except sqlite3.Error as rb_exc:
+                with suppress(Exception):
+                    await drv.close()
+                closed_on_fault[0] = True
+                return False, rb_exc
+
+        worker_task = asyncio.ensure_future(_run_async_drv())
+        try:
+            _, err = await asyncio.shield(worker_task)
+        except asyncio.CancelledError as c_exc:
+            cancelled_exc = c_exc
+            while not worker_task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(worker_task)
+            with suppress(BaseException):
+                _, err = worker_task.result()
+    else:
+        _, err = _atomic_on_worker()
+
+    if closed_on_fault[0]:
+        _cancel_sync_conn_nested_txs(sync_conn)
+        _clear_native_tx_tracking(info)
+
+        async def _settle_invalidate() -> None:
+            nonlocal cancelled_exc
+            inv_task = asyncio.ensure_future(greenlet_spawn(sync_conn.invalidate))
+            while not inv_task.done():
+                try:
+                    await asyncio.shield(inv_task)
+                except asyncio.CancelledError as inv_cancel_exc:
+                    if cancelled_exc is None:
+                        cancelled_exc = inv_cancel_exc
+                except Exception:  # noqa: BLE001 - logged once below; never mask cancelled_exc
+                    break
+            if inv_task.done() and not inv_task.cancelled():
+                inv_err = inv_task.exception()
+                if inv_err is not None:
+                    logger.warning(
+                        "analytics_db.fault_invalidate_failed",
+                        error=f"{type(inv_err).__name__}: {inv_err}",
+                    )
+
+        await _settle_invalidate()
+        # If a one-shot pool invalidate listener raised before detaching the handle,
+        # retry invalidation once so session.close() does not touch the closed SQLite handle.
+        if not sync_conn.invalidated and not sync_conn.closed:
+            await _settle_invalidate()
+        if cancelled_exc is not None:
+            raise cancelled_exc
+        return False
+
+    if rolled_back[0]:
+        _cancel_sync_conn_nested_txs(sync_conn)
+        _clear_native_tx_tracking(info)
+        if cancelled_exc is not None:
+            raise cancelled_exc
+        return True
+
+    if cancelled_exc is not None:
+        raise cancelled_exc
+    if err is not None and "no such savepoint" in str(err).lower():
+        info[EXTERNAL_NATIVE_TX_INFO_KEY] = True
+        info[SA_OWNS_NATIVE_TX_INFO_KEY] = False
+        info.pop(SA_OWN_SAVEPOINT_INFO_KEY, None)
+    return False
+
+
+def _record_post_exec_native_tx(sync_conn: Any, statement: Any = None) -> None:
+    info = sync_conn.info
+    pre_in_tx = info.pop(_PRE_EXEC_IN_TX_INFO_KEY, None)
+    pending_sp = info.pop(_PENDING_TX_OPENING_SP_INFO_KEY, False)
+    rearm_sp = info.pop(_REARM_SP_AFTER_RB_INFO_KEY, False)
+    post_in_tx = sync_conn_raw_sqlite_in_tx(sync_conn)
+    if not post_in_tx:
+        _clear_native_tx_tracking(info)
+        return
+    # Push the ownership marker ONLY AFTER SQLAlchemy has already started a
+    # native SQLite transaction (NEVER on an idle handle!), OR right after a
+    # verified rollback_savepoint on a tx-opening SA savepoint (T-163 L1).
+    if (pre_in_tx is False or rearm_sp) and not info.get(EXTERNAL_NATIVE_TX_INFO_KEY):
+        sp_name = _push_sa_own_savepoint_sync(sync_conn)
+        if sp_name is not None:
+            info[SA_OWNS_NATIVE_TX_INFO_KEY] = True
+            info[SA_OWN_SAVEPOINT_INFO_KEY] = sp_name
+            if pending_sp and isinstance(statement, str):
+                parts = statement.strip().split()
+                if len(parts) >= 2:
+                    info[_TX_OPENED_BY_SA_SP_INFO_KEY] = parts[-1]
+
+
+@event.listens_for(SyncEngine, "begin")
+def _on_sqlite_engine_begin(sync_conn: Any) -> None:
+    """Record whether a native SQLite tx already existed before SQLAlchemy's logical ``begin``."""
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        in_tx = sync_conn_raw_sqlite_in_tx(sync_conn)
+        _clear_native_tx_tracking(sync_conn.info)
+        sync_conn.info[SA_OWNS_NATIVE_TX_INFO_KEY] = False
+        sync_conn.info[EXTERNAL_NATIVE_TX_INFO_KEY] = in_tx
+
+
+@event.listens_for(SyncEngine, "savepoint")
+def _on_sqlite_engine_savepoint(sync_conn: Any, _name: Any) -> None:
+    """Record (with ZERO SQL) when ``begin_nested()`` is about to open an idle native tx."""
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        info = sync_conn.info
+        if (
+            not sync_conn_raw_sqlite_in_tx(sync_conn)
+            and not info.get(EXTERNAL_NATIVE_TX_INFO_KEY)
+            and not info.get(SA_OWNS_NATIVE_TX_INFO_KEY)
+        ):
+            info[_PENDING_TX_OPENING_SP_INFO_KEY] = True
+
+
+@event.listens_for(SyncEngine, "rollback_savepoint")
+def _on_sqlite_engine_rollback_savepoint(
+    sync_conn: Any, name: Any, _context: Any
+) -> None:
+    """Re-arm marker ONLY when rolling back the tx-opening ``begin_nested()`` savepoint (T-163 L1).
+
+    Never fires for inner savepoints or normal DML-first transactions, and
+    verifies the existing marker via ``ROLLBACK TO SAVEPOINT`` (a strict subset
+    of rolling back ``name``) so an unobserved driver replacement cannot re-arm.
+    """
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        info = sync_conn.info
+        if (
+            isinstance(name, str)
+            and info.get(_TX_OPENED_BY_SA_SP_INFO_KEY) == name
+            and info.get(SA_OWNS_NATIVE_TX_INFO_KEY) is True
+            and not info.get(EXTERNAL_NATIVE_TX_INFO_KEY)
+        ):
+            sp_name = info.get(SA_OWN_SAVEPOINT_INFO_KEY)
+            if isinstance(sp_name, str) and sp_name:
+                try:
+                    _exec_savepoint_sync(sync_conn, f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    info[_REARM_SP_AFTER_RB_INFO_KEY] = True
+                except (sqlite3.Error, AttributeError, RuntimeError, TypeError):
+                    info[EXTERNAL_NATIVE_TX_INFO_KEY] = True
+                    info[SA_OWNS_NATIVE_TX_INFO_KEY] = False
+                    info.pop(SA_OWN_SAVEPOINT_INFO_KEY, None)
+                    info.pop(_REARM_SP_AFTER_RB_INFO_KEY, None)
+
+
+@event.listens_for(SyncEngine, "before_cursor_execute")
+def _on_sqlite_engine_before_cursor_execute(
+    sync_conn: Any,
+    _cursor: Any,
+    _statement: Any,
+    _parameters: Any,
+    _context: Any,
+    _executemany: Any,
+) -> None:
+    """Record pre-execute native tx state and clear stale flags when native tx has ended."""
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        in_tx = sync_conn_raw_sqlite_in_tx(sync_conn)
+        info = sync_conn.info
+        info[_PRE_EXEC_IN_TX_INFO_KEY] = in_tx
+        if not in_tx:
+            # Clear stale EXTERNAL / SA_OWNS flags once the native tx has ended (T-157 L1).
+            info[SA_OWNS_NATIVE_TX_INFO_KEY] = False
+            info[EXTERNAL_NATIVE_TX_INFO_KEY] = False
+            info.pop(SA_OWN_SAVEPOINT_INFO_KEY, None)
+            info.pop(_TX_OPENED_BY_SA_SP_INFO_KEY, None)
+            info.pop(_REARM_SP_AFTER_RB_INFO_KEY, None)
+        elif not info.get(SA_OWNS_NATIVE_TX_INFO_KEY):
+            info[EXTERNAL_NATIVE_TX_INFO_KEY] = True
+
+
+@event.listens_for(SyncEngine, "after_cursor_execute")
+def _on_sqlite_engine_after_cursor_execute(
+    sync_conn: Any,
+    _cursor: Any,
+    statement: Any,
+    _parameters: Any,
+    _context: Any,
+    _executemany: Any,
+) -> None:
+    """Mark native SQLite transactions opened by SQLAlchemy itself (including AUTOCOMMIT BEGIN)."""
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        _record_post_exec_native_tx(sync_conn, statement)
+
+
+@event.listens_for(SyncEngine, "handle_error")
+def _on_sqlite_engine_handle_error(exception_context: Any) -> None:
+    with suppress(Exception):
+        sync_conn = getattr(exception_context, "connection", None)
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        _record_post_exec_native_tx(
+            sync_conn, getattr(exception_context, "statement", None)
+        )
+
+
+@event.listens_for(SyncEngine, "commit")
+def _on_sqlite_engine_commit(sync_conn: Any) -> None:
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        _clear_native_tx_tracking(sync_conn.info)
+
+
+@event.listens_for(SyncEngine, "rollback")
+def _on_sqlite_engine_rollback(sync_conn: Any) -> None:
+    with suppress(Exception):
+        if not _is_analytics_tracked_conn(sync_conn):
+            return
+        _clear_native_tx_tracking(sync_conn.info)
 
 #: Weak registry mapping each analytics ``sync_engine`` to its owning manager.
 _ENGINE_MANAGERS: weakref.WeakKeyDictionary[Any, AnalyticsDatabase] = weakref.WeakKeyDictionary()
@@ -408,6 +879,334 @@ def _acquire_file_lock(
     except Exception:
         os.close(fd)
         raise
+
+
+_INMEM_CKPT_LOCKS: dict[int, threading.Lock] = {}
+_INMEM_CKPT_LOCKS_GUARD = threading.Lock()
+
+
+def _inmem_lock_for(key: int) -> threading.Lock:
+    with _INMEM_CKPT_LOCKS_GUARD:
+        lock = _INMEM_CKPT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INMEM_CKPT_LOCKS[key] = lock
+        return lock
+
+
+def _url_to_ckpt_lock_path(url_obj: Any) -> Path | None:
+    """Canonicalize any file-backed SQLite URL or ``sqlalchemy.engine.URL`` to ``realpath(<db>).ckpt.lock``.
+
+    Passes :class:`sqlalchemy.engine.URL` objects directly to :func:`sqlite_url_to_path`
+    without calling ``render_as_string()`` so literal ``?`` characters in filenames
+    (e.g. decoded from ``%3F`` in ``file:`` URIs) are never re-split as query strings.
+    """
+    if url_obj is None:
+        return None
+    resolved = sqlite_url_to_path(url_obj if isinstance(url_obj, URL) else str(url_obj))
+    if resolved is None:
+        return None
+    return Path(f"{os.path.realpath(resolved)}.ckpt.lock")
+
+
+def _bind_identity(bind: Any) -> tuple[Path | None, Any]:
+    """Return ``(canonical_ckpt_lock_path_or_None, canonical_sync_engine)`` for a SQLAlchemy bind."""
+    url_obj = getattr(bind, "url", None)
+    if url_obj is None:
+        url_obj = getattr(getattr(bind, "engine", None), "url", None)
+    if url_obj is None:
+        raise ValueError("cannot resolve ckpt.lock path: session bind has no database URL")
+    lock_path = _url_to_ckpt_lock_path(url_obj)
+    eng = getattr(bind, "engine", bind)
+    sync_eng = getattr(eng, "sync_engine", eng)
+    return lock_path, sync_eng
+
+
+def _binds_agree(
+    lock_a: Path | None, sync_eng_a: Any, lock_b: Path | None, sync_eng_b: Any
+) -> bool:
+    if lock_a != lock_b:
+        return False
+    if lock_a is None and lock_b is None:
+        return sync_eng_a is not None and sync_eng_a is sync_eng_b
+    return True
+
+
+def _resolve_db_ckpt_lock_path(db: AnalyticsDatabase) -> Path | None:
+    if db._engine_path is not None:
+        return Path(f"{os.path.realpath(db._engine_path)}.ckpt.lock")
+    url_str, _, _ = db._resolve_urls()
+    return _url_to_ckpt_lock_path(url_str)
+
+
+def _append_dml_probes(
+    query_args: list[tuple[str, dict[str, Any]]],
+    *,
+    prefix: str,
+    target: Any,
+    resolved_mapper: Any,
+) -> None:
+    if target is None:
+        return
+    for label, builder in (
+        ("sqlite_insert", lambda t: sqlite_dialect.insert(t)),
+        (
+            "sqlite_upsert",
+            lambda t: sqlite_dialect.insert(t).on_conflict_do_nothing(),
+        ),
+        ("insert", lambda t: sa_insert(t)),
+        ("update", lambda t: sa_update(t)),
+        ("delete", lambda t: sa_delete(t)),
+        ("select", lambda t: sa_select(t)),
+    ):
+        with suppress(Exception):
+            stmt = builder(target)
+            query_args.append(
+                (f"{prefix}{label}", {"mapper": resolved_mapper, "clause": stmt})
+            )
+            if resolved_mapper is not None:
+                query_args.append((f"{prefix}{label}_clause", {"clause": stmt}))
+
+
+def _extract_session_bind(
+    session: AsyncSession,
+    *,
+    mapper: Any = None,
+    clause: Any = None,
+    extra_clauses: Sequence[Any] = (),
+) -> Any:
+    """Resolve the authoritative SQLite writer bind via ``get_bind()``, failing closed on disagreement.
+
+    Prefers routed ``sync_session.get_bind(...)`` / ``session.get_bind(...)`` over
+    raw ``session.bind``. Probes dialect-specific SQLite upserts
+    (``sqlite.insert`` / ``on_conflict_do_nothing``), generic ``insert`` /
+    ``update`` / ``delete`` / ``select``, ``(mapper, clause)``, ``BEGIN
+    IMMEDIATE`` SQL, and default ``get_bind()``, and cross-checks declared
+    ``session.bind`` / ``sync_session.bind``; raises :class:`ValueError` on any
+    mismatch.
+    """
+    sync_sess = getattr(session, "sync_session", None)
+    resolved_mapper = mapper
+    if mapper is not None:
+        with suppress(Exception):
+            insp = sa_inspect(mapper)
+            if getattr(insp, "is_mapper", False):
+                resolved_mapper = insp
+
+    get_bind_fns: list[Callable[..., Any]] = []
+    if sync_sess is not None and callable(getattr(sync_sess, "get_bind", None)):
+        get_bind_fns.append(sync_sess.get_bind)
+    if callable(getattr(session, "get_bind", None)):
+        get_bind_fns.append(session.get_bind)
+
+    query_args: list[tuple[str, dict[str, Any]]] = []
+    if mapper is not None:
+        _append_dml_probes(
+            query_args, prefix="orm_", target=mapper, resolved_mapper=resolved_mapper
+        )
+    if clause is not None:
+        _append_dml_probes(
+            query_args, prefix="tbl_", target=clause, resolved_mapper=resolved_mapper
+        )
+    for idx, extra in enumerate(extra_clauses):
+        if extra is None:
+            continue
+        extra_mapper = None
+        with suppress(Exception):
+            insp = sa_inspect(extra)
+            if getattr(insp, "is_mapper", False):
+                extra_mapper = insp
+        _append_dml_probes(
+            query_args,
+            prefix=f"extra{idx}_",
+            target=extra,
+            resolved_mapper=extra_mapper,
+        )
+    if resolved_mapper is not None or clause is not None:
+        query_args.append(("routed", {"mapper": resolved_mapper, "clause": clause}))
+    if clause is not None and resolved_mapper is not None:
+        query_args.append(("clause", {"clause": clause}))
+        query_args.append(("mapper", {"mapper": resolved_mapper}))
+    query_args.append(("begin_sql", {"clause": text("BEGIN IMMEDIATE")}))
+    query_args.append(("default", {}))
+
+    probes: list[tuple[str, Any]] = []
+    for fn in get_bind_fns:
+        for label, kw in query_args:
+            with suppress(Exception):
+                b = fn(**kw)
+                if b is not None:
+                    probes.append((label, b))
+
+    attr_binds: list[tuple[str, Any]] = []
+    for attr_label, obj in (("session.bind", session), ("sync_session.bind", sync_sess)):
+        if obj is None:
+            continue
+        ab = getattr(obj, "bind", None)
+        if ab is not None:
+            attr_binds.append((attr_label, ab))
+
+    if not probes:
+        if attr_binds:
+            return attr_binds[0][1]
+        raise ValueError("cannot resolve ckpt.lock path: session has no bound engine or connection")
+
+    primary_label, primary_bind = probes[0]
+    primary_lock, primary_sync_eng = _bind_identity(primary_bind)
+
+    for other_label, other_bind in (*probes[1:], *attr_binds):
+        other_lock, other_sync_eng = _bind_identity(other_bind)
+        if not _binds_agree(primary_lock, primary_sync_eng, other_lock, other_sync_eng):
+            raise ValueError(
+                f"mismatched session bindings ({primary_label}={primary_lock!r}, "
+                f"{other_label}={other_lock!r})"
+            )
+
+    return primary_bind
+
+
+def resolve_ckpt_lock_identity(
+    *,
+    db: AnalyticsDatabase | None = None,
+    session: AsyncSession | None = None,
+    mapper: Any = None,
+    clause: Any = None,
+    extra_clauses: Sequence[Any] = (),
+) -> tuple[Path | None, Any, Any]:
+    """Resolve ``(ckpt_lock_path, sync_engine, writer_bind)`` in a SINGLE pass.
+
+    Always resolves against the actual SQLite writer bind via
+    ``session.get_bind(...)`` when ``session is not None`` and validates that
+    all routed probes, ``session.bind``, and ``db`` agree (failing closed with
+    :class:`ValueError` on mismatch). Returning the full tuple lets callers
+    derive flock path, in-memory key, pre-lock session checks, and runtime
+    ``get_bind`` pinning from ONE resolution (never calling
+    ``_extract_session_bind`` twice for the same operation).
+    """
+    if session is not None:
+        bind = _extract_session_bind(
+            session, mapper=mapper, clause=clause, extra_clauses=extra_clauses
+        )
+        sess_lock, sess_sync = _bind_identity(bind)
+        if db is not None:
+            db_lock = _resolve_db_ckpt_lock_path(db)
+            db_sync = (
+                getattr(db._engine, "sync_engine", db._engine)
+                if db._engine is not None
+                else None
+            )
+            if not _binds_agree(sess_lock, sess_sync, db_lock, db_sync):
+                raise ValueError(
+                    f"mismatched db and session bindings: db={db_lock!r}, session={sess_lock!r}"
+                )
+        return sess_lock, sess_sync, bind
+    mgr = db if db is not None else get_analytics_db()
+    db_lock = _resolve_db_ckpt_lock_path(mgr)
+    db_sync = (
+        getattr(mgr._engine, "sync_engine", mgr._engine)
+        if mgr._engine is not None
+        else None
+    )
+    return db_lock, db_sync, mgr._engine
+
+
+def resolve_ckpt_lock_path(
+    *,
+    db: AnalyticsDatabase | None = None,
+    session: AsyncSession | None = None,
+    mapper: Any = None,
+    clause: Any = None,
+    extra_clauses: Sequence[Any] = (),
+) -> Path | None:
+    """Resolve canonical ``realpath(<analytics_db_path>).ckpt.lock``, or ``None`` for ``:memory:``.
+
+    Always resolves against the actual SQLite writer bind via ``session.get_bind(...)``
+    when ``session is not None``. When ``session.bind`` or ``db`` is also supplied,
+    validates that all resolved lock / engine identities agree and raises
+    :class:`ValueError` on mismatch before any lock or write occurs.
+    """
+    lock_path, _, _ = resolve_ckpt_lock_identity(
+        db=db,
+        session=session,
+        mapper=mapper,
+        clause=clause,
+        extra_clauses=extra_clauses,
+    )
+    return lock_path
+
+
+@asynccontextmanager
+async def checkpoint_flock(
+    lock_path: Path | None,
+    *,
+    shared: bool = False,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    poll_s: float = 0.005,
+    inmem_key: int = 0,
+) -> AsyncIterator[None]:
+    """Acquire ``<analytics_db_path>.ckpt.lock`` via non-blocking ``flock`` polling.
+
+    Uses reader-writer semantics:
+    - ``acquire_run`` acquires ``LOCK_SH`` (``shared=True``) so concurrent run
+      acquisitions remain parallel on multi-slot pools.
+    - ``checkpoint_truncate_if_idle`` acquires ``LOCK_EX`` (``shared=False``)
+      around each ``<= 50 ms`` slice, strictly serializing checkpoint entry with
+      every ``acquire_run`` across tasks, threads, and OS processes.
+
+    Lock order is strictly ``ckpt.lock -> SQLite lock``. Falls back to a per-key
+    in-process lock only for ``:memory:`` databases.
+    """
+    if lock_path is None:
+        tlock = _inmem_lock_for(inmem_key)
+        acquired = False
+        try:
+            while True:
+                if tlock.acquire(blocking=False):
+                    acquired = True
+                    break
+                if deadline is not None:
+                    rem = deadline - clock()
+                    if rem <= 0.0:
+                        raise TimeoutError("timed out waiting for in-memory ckpt lock")
+                    step = min(poll_s, rem)
+                else:
+                    step = poll_s
+                await asyncio.sleep(max(0.0, step))
+            yield
+        finally:
+            if acquired:
+                tlock.release()
+        return
+
+    lock_mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    locked = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, lock_mode)
+                locked = True
+                break
+            except BlockingIOError:
+                if deadline is not None:
+                    rem = deadline - clock()
+                    if rem <= 0.0:
+                        raise TimeoutError(
+                            f"timed out waiting for checkpoint lock {lock_path}"
+                        ) from None
+                    step = min(poll_s, rem)
+                else:
+                    step = poll_s
+                await asyncio.sleep(max(0.0, step))
+        yield
+    finally:
+        if locked:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
 
 
 def _set_no_ckpt_on_close_sync(conn: sqlite3.Connection, enabled: bool) -> None:
@@ -1018,6 +1817,8 @@ class AnalyticsDatabase:
             max_overflow=self._max_overflow,
         )
         _ENGINE_MANAGERS[engine.sync_engine] = self
+        register_analytics_tx_tracking(abs_path)
+        register_analytics_tx_tracking(engine.sync_engine)
 
         @event.listens_for(engine.sync_engine, "do_connect")
         def _before_connect(_dialect, _conn_rec, _cargs, _cparams):
@@ -1102,6 +1903,7 @@ class AnalyticsDatabase:
                 if flag is not None:
                     flag[0] = False
                 connection_record.info.pop(_COMMIT_GUARD_KEY, None)
+                _clear_native_tx_tracking(connection_record.info)
             if dbapi_connection is not None:
                 try:
                     _clear_sqlite_hooks_dbapi(dbapi_connection)
@@ -1131,6 +1933,7 @@ class AnalyticsDatabase:
                 if flag is not None:
                     flag[0] = False
                 connection_record.info.pop(_COMMIT_GUARD_KEY, None)
+                _clear_native_tx_tracking(connection_record.info)
             _clear_sqlite_hooks_dbapi(dbapi_connection)
             cursor = dbapi_connection.cursor()
             try:
@@ -1317,6 +2120,7 @@ class AnalyticsDatabase:
         # (e.g. PermissionError on an inaccessible ancestor during stat) degrade.
         try:
             abs_path = check_analytics_aliases(analytics_url, primary_url, rate_limit_db_path)
+            register_analytics_tx_tracking(abs_path)
         except AnalyticsAliasError:
             raise
         except OSError as exc:
@@ -1430,12 +2234,36 @@ class AnalyticsDatabase:
         """
         closed = False
         try:
-            await AsyncSession.close(session)
+            # Snapshot fairies BEFORE AsyncSession.close / sync_conn.close may clear
+            # sync_conn._dbapi_connection while failing inside a broken invalidate hook.
+            tracked_fairies: list[Any] = []
+            for sync_conn in active_conns:
+                fairy = getattr(sync_conn, "_dbapi_connection", None)
+                if fairy is not None:
+                    tracked_fairies.append(fairy)
+            with suppress(Exception):
+                await AsyncSession.close(session)
             for sync_conn in active_conns:
                 if not sync_conn.closed:
-                    await greenlet_spawn(sync_conn.invalidate)
+                    with suppress(Exception):
+                        await greenlet_spawn(sync_conn.invalidate)
                     if not sync_conn.closed:
-                        await greenlet_spawn(sync_conn.close)
+                        with suppress(Exception):
+                            await greenlet_spawn(sync_conn.close)
+            # Last-resort pool slot recovery if a permanent pool `invalidate` listener
+            # aborted `_finalize_fairy` before `connection_record.checkin()`.
+            for fairy in tracked_fairies:
+                rec = getattr(fairy, "_connection_record", None)
+                fairy_ref = getattr(rec, "fairy_ref", None) if rec is not None else None
+                if rec is not None and fairy_ref is not None and fairy_ref() is fairy:
+                    dead_dbapi = getattr(rec, "dbapi_connection", None)
+                    if dead_dbapi is not None:
+                        rec.dbapi_connection = None
+                        self._schedule_close_aborted_dbapi(dead_dbapi)
+                    fairy.dbapi_connection = None
+                    with suppress(Exception):
+                        await greenlet_spawn(rec.checkin)
+                    fairy._connection_record = None
             closed = True
         finally:
             if closed:
@@ -1477,6 +2305,7 @@ class AnalyticsDatabase:
         token = object()
         self._active_sessions[token] = asyncio.current_task()
         session: AsyncSession | None = None
+        body_exc: BaseException | None = None
         try:
             session = self._sessionmaker()
             if checkout_timeout is not None:
@@ -1495,15 +2324,20 @@ class AnalyticsDatabase:
                 if (deadline - eff_clock()) <= 0:
                     raise AnalyticsDbUnavailable(code="query_budget_exceeded")
             yield session
-        except AnalyticsIncompatibleError:
+        except AnalyticsIncompatibleError as exc:
+            body_exc = exc
             self._available = False
             self._unavailable_code = "analytics_incompatible"
             self._last_init_attempt = self._clock()
             raise
-        except AnalyticsNotInitializedError:
+        except AnalyticsNotInitializedError as exc:
+            body_exc = exc
             self._available = False
             self._unavailable_code = "analytics_not_initialized"
             self._last_init_attempt = self._clock()
+            raise
+        except BaseException as exc:
+            body_exc = exc
             raise
         finally:
             if session is None:
@@ -1527,16 +2361,64 @@ class AnalyticsDatabase:
                 try:
                     await session.close()
                     closed = True
-                except BaseException:
-                    # CancelledError (BaseException) or close error interrupted
-                    # session.close() before releasing the checked-out connection.
-                    # Keep ``token`` registered under a tracked cleanup task until
-                    # the session AND any still-open tracked Connections close.
-                    close_task = asyncio.create_task(
-                        self._cleanup_aborted_session(token, session, active_conns)
-                    )
-                    self._active_sessions[token] = close_task
-                    raise
+                except BaseException as close_exc:
+                    if body_exc is not None:
+                        # An exception or CancelledError is already propagating out of the
+                        # context body. Always settle connection/pool cleanup under a shield
+                        # so checkedout() and active sessions drain to 0, while enforcing:
+                        # - If body_exc is already CancelledError, preserve that original
+                        #   CancelledError (never replace it with a second CancelledError or
+                        #   secondary close error during initial close or recovery).
+                        # - If body_exc is a non-cancellation exception, a fresh CancelledError
+                        #   (during initial close, shielded recovery, or deferred checkin)
+                        #   takes precedence after cleanup settles; otherwise body_exc resumes.
+                        if not isinstance(close_exc, asyncio.CancelledError):
+                            logger.warning(
+                                "analytics_db.session_close_failed",
+                                error=f"{type(close_exc).__name__}: {close_exc}",
+                                masked_by=type(body_exc).__name__,
+                            )
+                        cleanup_task = asyncio.create_task(
+                            self._cleanup_aborted_session(token, session, active_conns)
+                        )
+                        self._active_sessions[token] = cleanup_task
+                        cleanup_cancel: asyncio.CancelledError | None = None
+                        while not cleanup_task.done():
+                            try:
+                                await asyncio.shield(cleanup_task)
+                            except asyncio.CancelledError as c_exc:
+                                if cleanup_cancel is None:
+                                    cleanup_cancel = c_exc
+                            except Exception:  # noqa: BLE001 - logged once below
+                                break
+                        if cleanup_task.done() and not cleanup_task.cancelled():
+                            cleanup_err = cleanup_task.exception()
+                            if cleanup_err is not None:
+                                logger.warning(
+                                    "analytics_db.aborted_session_cleanup_failed",
+                                    error=f"{type(cleanup_err).__name__}: {cleanup_err}",
+                                )
+                        cur_task = asyncio.current_task()
+                        deferred_cancel = (
+                            self._deferred_checkin_cancels.pop(cur_task, None)
+                            if cur_task is not None
+                            else None
+                        )
+                        if not isinstance(body_exc, asyncio.CancelledError):
+                            if isinstance(close_exc, asyncio.CancelledError):
+                                raise
+                            if cleanup_cancel is not None:
+                                raise cleanup_cancel
+                            if deferred_cancel is not None:
+                                raise deferred_cancel
+                    else:
+                        # No body exception was active: preserve background tracked
+                        # cleanup task and propagate close_exc (e.g. shutdown drain).
+                        close_task = asyncio.create_task(
+                            self._cleanup_aborted_session(token, session, active_conns)
+                        )
+                        self._active_sessions[token] = close_task
+                        raise
                 finally:
                     if closed:
                         self._active_sessions.pop(token, None)
@@ -1547,7 +2429,9 @@ class AnalyticsDatabase:
                             if cur_task is not None
                             else None
                         )
-                        if deferred_cancel is not None:
+                        if deferred_cancel is not None and not isinstance(
+                            body_exc, asyncio.CancelledError
+                        ):
                             raise deferred_cancel
 
     async def _wait_until_drained(self, waiter: asyncio.Event, timeout_s: float) -> bool:
@@ -1588,6 +2472,204 @@ class AnalyticsDatabase:
             if row is None:
                 return (0, 0, 0)
             return (int(row[0]), int(row[1]), int(row[2]))
+
+    async def checkpoint_truncate_if_idle(
+        self,
+        now_utc: datetime,
+        *,
+        deadline: float | None = None,
+        budget_s: float | None = None,
+        slice_ms: int = 50,
+        yield_s: float = 0.015,
+    ) -> tuple[int, int, int] | None:
+        """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` fenced against live scan leases (D9/D10).
+
+        Returns ``None`` if a live run lease (``status='running' AND lease_until > now_utc``)
+        is observed before or during checkpoint execution (never running ``TRUNCATE``
+        alongside a live run lease), or ``(busy, log, checkpointed)`` otherwise.
+
+        Each ``<= slice_ms`` SQLite busy-wait slice installs a 1-opcode native
+        progress handler backed by a short-lived autocommit read-only SQLite
+        handle (which does not pin the WAL), aborting ``TRUNCATE`` in <1 ms if
+        an ``acquire_run`` committed right before ``TRUNCATE`` started, and yields
+        briefly between ``busy=1`` slices so any arriving ``acquire_run`` commits
+        promptly and preempts further checkpoint attempts.
+        """
+        effective_deadline = deadline
+        if effective_deadline is None and budget_s is not None:
+            effective_deadline = self._clock() + budget_s
+        if effective_deadline is None:
+            effective_deadline = self._clock() + 30.0
+
+        naive_now = (
+            now_utc.astimezone(UTC).replace(tzinfo=None)
+            if now_utc.tzinfo is not None
+            else now_utc
+        )
+        now_str = naive_now.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+        if self._engine_path is None and (
+            not await self.ensure_available() or self._engine_path is None
+        ):
+            return None
+        abs_path = self._engine_path
+        ro_uri = _ro_uri(abs_path)
+        lock_path = Path(f"{os.path.realpath(abs_path)}.ckpt.lock")
+        clock = self._clock
+        slice_budget_s = max(0.001, slice_ms / 1000.0)
+
+        last_result: tuple[int, int, int] | None = None
+        while clock() < effective_deadline:
+            if (effective_deadline - clock()) <= 0.0:
+                break
+
+            # Lock order: ckpt.lock (LOCK_EX) -> SQLite lock (never reversed).
+            # Bound the ENTIRE LOCK_EX hold — including pool checkout AND busy_timeout —
+            # by `slice_deadline = min(effective_deadline, now + slice_budget_s)` so an
+            # occupied pool never stretches LOCK_EX past ~slice_ms (~50 ms).
+            status = "slice_budget"
+            res: tuple[int, int, int] | None = None
+            try:
+                async with checkpoint_flock(
+                    lock_path, shared=False, deadline=effective_deadline, clock=clock
+                ):
+                    now_after_lock = clock()
+                    slice_deadline = min(
+                        effective_deadline, now_after_lock + slice_budget_s
+                    )
+                    slice_rem_s = slice_deadline - now_after_lock
+                    if slice_rem_s <= 0.0:
+                        break
+
+                    try:
+                        async with self.analytics_session(
+                            deadline=slice_deadline, pool_timeout=slice_rem_s
+                        ) as session:
+                            rem_after_checkout_ms = int(
+                                (slice_deadline - clock()) * 1000
+                            )
+                            if rem_after_checkout_ms <= 0:
+                                status, res = "slice_budget", None
+                            else:
+                                sa_conn = await session.connection()
+                                raw_adapted = await sa_conn.get_raw_connection()
+                                raw_aio = getattr(
+                                    raw_adapted, "driver_connection", None
+                                )
+                                if raw_aio is None or not hasattr(
+                                    raw_aio, "_execute"
+                                ):
+                                    return None
+
+                                def _run_fenced_slice(
+                                    _aio: Any = raw_aio,
+                                    _ms: int = rem_after_checkout_ms,
+                                    _slice_dl: float = slice_deadline,
+                                ) -> tuple[str, tuple[int, int, int] | None]:
+                                    native: sqlite3.Connection | None = getattr(
+                                        _aio, "_conn", None
+                                    )
+                                    if native is None:
+                                        return ("aborted", None)
+                                    ro_conn = sqlite3.connect(
+                                        ro_uri, uri=True, isolation_level=None
+                                    )
+                                    try:
+                                        ro_conn.execute("PRAGMA busy_timeout = 0")
+
+                                        def _has_live_lease() -> bool:
+                                            hit = ro_conn.execute(
+                                                "SELECT 1 FROM daily_indicator_runs "
+                                                "WHERE status = 'running' AND lease_until > ? LIMIT 1",
+                                                (now_str,),
+                                            ).fetchone()
+                                            return hit is not None
+
+                                        if _has_live_lease():
+                                            return ("live_lease", None)
+
+                                        # Cap busy_timeout to remaining slice_deadline budget.
+                                        cur_rem_ms = max(
+                                            1,
+                                            min(
+                                                _ms,
+                                                int((_slice_dl - clock()) * 1000),
+                                            ),
+                                        )
+                                        native.execute(
+                                            f"PRAGMA busy_timeout = {cur_rem_ms}"
+                                        )
+                                        aborted_for_lease = False
+                                        probe_error: BaseException | None = None
+
+                                        def _progress_cb() -> int:
+                                            nonlocal aborted_for_lease, probe_error
+                                            if clock() >= _slice_dl:
+                                                return 1
+                                            try:
+                                                if _has_live_lease():
+                                                    aborted_for_lease = True
+                                                    return 1
+                                            except Exception as exc:  # noqa: BLE001 - preserve & re-raise real fault
+                                                probe_error = exc
+                                                return 1
+                                            return 0
+
+                                        native.set_progress_handler(_progress_cb, 1)
+                                        try:
+                                            row = native.execute(
+                                                "PRAGMA wal_checkpoint(TRUNCATE)"
+                                            ).fetchone()
+                                        except sqlite3.OperationalError as exc:
+                                            if probe_error is not None:
+                                                raise probe_error from exc
+                                            if "interrupted" in str(exc).lower():
+                                                if aborted_for_lease:
+                                                    return ("live_lease", None)
+                                                if clock() >= effective_deadline:
+                                                    return ("deadline", None)
+                                                return ("slice_budget", None)
+                                            raise
+                                        finally:
+                                            native.set_progress_handler(None, 0)
+                                        if probe_error is not None:
+                                            raise probe_error
+                                        if row is None:
+                                            return ("done", (0, 0, 0))
+                                        return (
+                                            "ok",
+                                            (int(row[0]), int(row[1]), int(row[2])),
+                                        )
+                                    finally:
+                                        with suppress(Exception):
+                                            ro_conn.close()
+
+                                status, res = await raw_aio._execute(_run_fenced_slice)
+                    except AnalyticsDbUnavailable as exc:
+                        if exc.code == "query_budget_exceeded":
+                            if clock() >= effective_deadline:
+                                return last_result
+                            status, res = "slice_budget", None
+                        else:
+                            raise
+            except TimeoutError:
+                return last_result
+
+            if status == "live_lease":
+                return None
+            if status in ("deadline", "aborted"):
+                return last_result
+            if res is not None:
+                last_result = res
+                if res[0] == 0:
+                    return res
+
+            rem_s = effective_deadline - clock()
+            if rem_s <= 0.0:
+                break
+            await asyncio.sleep(min(yield_s, rem_s))
+
+        return last_result
 
     async def dispose_analytics_engine(
         self,
@@ -1697,6 +2779,17 @@ async def checkpoint_truncate(
     budget_s: float | None = None,
 ) -> tuple[int, int, int]:
     return await _default_db.checkpoint_truncate(deadline=deadline, budget_s=budget_s)
+
+
+async def checkpoint_truncate_if_idle(
+    now_utc: datetime,
+    *,
+    deadline: float | None = None,
+    budget_s: float | None = None,
+) -> tuple[int, int, int] | None:
+    return await _default_db.checkpoint_truncate_if_idle(
+        now_utc, deadline=deadline, budget_s=budget_s
+    )
 
 
 async def dispose_analytics_engine(
