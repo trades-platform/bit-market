@@ -334,9 +334,9 @@ async def get_history(
 ):
     """The stored daily states (D18): no market data is fetched; ``null`` before the first run.
 
-    Only the ``view`` column is read, as raw JSON text; decoding, the columnar build and encoding
-    run in a thread (CPU-bound on a long history), and the body is returned as is (no
-    ``jsonable_encoder`` pass).
+    Only the ``view`` column is read (raw zlib-compressed BLOBs or legacy JSON text); decompression,
+    decoding, the columnar build and encoding run in a thread (CPU-bound on a long history), and the
+    body is returned as is (no ``jsonable_encoder`` pass).
     """
     await _get_or_404(db, strategy_id)
     raw = await strategy_crud.list_day_views_raw(db, strategy_id, limit=days)

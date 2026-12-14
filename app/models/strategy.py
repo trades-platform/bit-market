@@ -14,6 +14,7 @@ from datetime import date, datetime
 from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.compressed_json import CompressedJSON
 from app.core.database import Base
 
 DEFAULT_TRIGGER_PARAMS = {"time": "15:30:00", "days": "weekdays"}
@@ -115,7 +116,8 @@ class StrategyRun(Base):
     order_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     alert_status: Mapped[str] = mapped_column(String(16), nullable=False, default="not_requested")
     alert_channels: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    headline: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict | None] = mapped_column(CompressedJSON, nullable=True)
     # 'bootstrap' (full replay), 'advance' (resumed from the stored book) or 'preview' (stored nothing).
     run_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     days_committed: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -140,10 +142,10 @@ class StrategyDay(Base):
     nav: Mapped[float] = mapped_column(Float, nullable=False)
     portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, nullable=False)
-    # The resumable book after the day (runtime.book_to_json); only the latest day's is read back.
-    state: Mapped[dict] = mapped_column(JSON, nullable=False)
-    # What the UI and alerts show for the day (presentation.day_view).
-    view: Mapped[dict] = mapped_column(JSON, nullable=False)
+    # The resumable book after the day (runtime.book_to_json); only the latest day's is kept ({} on older days).
+    state: Mapped[dict] = mapped_column(CompressedJSON, nullable=False)
+    # What the UI and alerts show for the day (presentation.day_view; slim v2 on historical days).
+    view: Mapped[dict] = mapped_column(CompressedJSON, nullable=False)
     run_id: Mapped[int | None] = mapped_column(
         ForeignKey("strategy_runs.id", ondelete="SET NULL"), nullable=True
     )
