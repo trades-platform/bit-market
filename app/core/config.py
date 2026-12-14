@@ -1,10 +1,16 @@
+import json
+import os
 import secrets
 import sys
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote_to_bytes
 
-from pydantic import model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine.url import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 # Placeholder defaults for secrets that MUST be overridden in production.
 _DEFAULT_JWT_SECRET = "change-me-to-a-random-secret"
@@ -31,6 +37,204 @@ _PRODUCTION_REQUIRED: tuple[tuple[str, str, str, str], ...] = (
 #: ``trend_agent_<suffix>`` settings that still accept their old ``trend_panel_<suffix>`` name.
 AGENT_SETTING_SUFFIXES = ("limits", "presets", "session", "admins", "queue_wait_s")
 
+#: Exchange domains supported for ``universe_source=exchange`` daily indicator scans in v1.
+SUPPORTED_EXCHANGE_DOMAINS = frozenset({"cn_stock", "etf"})
+#: Exchanges within the v1 CN venue.
+SUPPORTED_CN_EXCHANGES = frozenset({"SSE", "SZSE"})
+
+_ANALYTICS_SQLITE_DRIVERS = frozenset({"sqlite", "sqlite+aiosqlite"})
+
+
+def _sqlite_connect_args(parsed: URL) -> tuple[str, bool] | None:
+    """Resolve ``(database_arg, uri_enabled)`` via SQLAlchemy's own SQLite dialect.
+
+    Delegating directly to the installed dialect's ``create_connect_args`` ensures
+    alias checking agrees identically with what ``create_async_engine`` /
+    ``create_engine`` actually passes to ``aiosqlite``/``sqlite3`` (including
+    duplicate ``uri`` query parameters and invalid boolean values).
+    """
+    from sqlalchemy.dialects.sqlite import aiosqlite as sqla_aiosqlite
+    from sqlalchemy.dialects.sqlite import pysqlite as sqla_pysqlite
+
+    if parsed.drivername == "sqlite+aiosqlite":
+        dialect = sqla_aiosqlite.dialect()
+    elif parsed.drivername in ("sqlite", "sqlite+pysqlite"):
+        dialect = sqla_pysqlite.dialect()
+    else:
+        return None
+    try:
+        cargs, cparams = dialect.create_connect_args(parsed)
+    except (ArgumentError, TypeError, ValueError):
+        return None
+    if not cargs or not isinstance(cargs[0], str):
+        return None
+    return cargs[0], bool(cparams.get("uri", False))
+
+
+def _parse_sqlite_file_uri_raw(db: str) -> tuple[bytes | None, str]:
+    """Parse a SQLite ``file:`` URI into raw unquoted path bytes and query string.
+
+    Follows RFC 8089 / SQLite §3.1: strips raw ``#fragment`` before splitting
+    ``?query`` or percent-decoding, validates local authority (empty or
+    case-insensitive ``localhost``), and returns the raw percent-decoded bytes
+    (prior to NUL truncation or UTF-8 validation) so callers can either mirror
+    SQLite's C byte/NUL semantics (for primary DB alias matching) or strictly
+    reject ``%00`` / non-UTF-8 bytes (for ``analytics_database_url``).
+    """
+    raw = db[len("file:"):]
+    raw_no_frag, _, _frag = raw.partition("#")
+    path_part, _, qs = raw_no_frag.partition("?")
+    if path_part.startswith("//"):
+        rest = path_part[2:]
+        authority, sep, path_tail = rest.partition("/")
+        if authority.lower() not in ("", "localhost") or not sep or not path_tail:
+            return None, qs
+        raw_bytes = b"/" + unquote_to_bytes(path_tail)
+    else:
+        if not path_part:
+            return None, qs
+        raw_bytes = unquote_to_bytes(path_part)
+    return raw_bytes, qs
+
+
+def _parse_sqlite_file_uri(db: str) -> tuple[Path | None, str]:
+    """Parse a SQLite ``file:`` URI into ``(path, query_string)`` matching SQLite C semantics.
+
+    Uses ``unquote_to_bytes`` -> C-string truncation at ``b"\\x00"`` ->
+    ``os.fsdecode`` (POSIX surrogateescape) so non-UTF-8 percent-escaped bytes
+    (e.g. ``%FF``) and ``%00`` truncation resolve to the exact OS filename and
+    inode that SQLite opens.
+    """
+    raw_bytes, qs = _parse_sqlite_file_uri_raw(db)
+    if raw_bytes is None:
+        return None, qs
+    truncated = raw_bytes.split(b"\x00", 1)[0]
+    if not truncated or truncated in (b":memory:", b"/:memory:"):
+        return None, qs
+    return Path(os.fsdecode(truncated)), qs
+
+
+def sqlite_url_to_path(url: str) -> Path | None:
+    """Return the exact filesystem path a SQLite URL opens, else ``None``.
+
+    Uses SQLAlchemy's installed SQLite dialect ``create_connect_args`` so URI
+    activation (including duplicate ``uri`` query parameters), ``#fragment``
+    stripping, raw-byte ``%xx`` decoding, and ``%00`` C-string truncation match
+    what ``create_async_engine`` / SQLite actually open. Returns ``None`` for
+    non-SQLite URLs, unopenable URI flags, raw NULs, non-local URI authorities,
+    and in-memory SQLite forms.
+    """
+    if "\x00" in url:
+        return None
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, TypeError, ValueError):
+        return None
+    resolved = _sqlite_connect_args(parsed)
+    if resolved is None:
+        return None
+    db, uri_enabled = resolved
+    if not db or db == ":memory:" or "\x00" in db:
+        return None
+    if uri_enabled and db.startswith("file:"):
+        path, qs = _parse_sqlite_file_uri(db)
+        if path is None or "memory" in parse_qs(qs).get("mode", []):
+            return None
+        return path
+    return Path(db)
+
+
+def validate_analytics_database_url(url: str) -> Path:
+    """Validate ``analytics_database_url`` and return its filesystem path.
+
+    Accepts only file-backed ``sqlite:///...`` or ``sqlite+aiosqlite:///...``
+    URLs. Rejects ``file:`` without ``uri=true``, duplicate/ambiguous ``uri``
+    parameters, ``%00`` / raw NUL bytes, undecodable non-UTF-8 ``%xx`` escapes,
+    non-local ``file://`` authorities, and unsupported drivers or query options
+    so alias checking, migration, and engine creation always open the exact
+    same resolved path.
+    """
+    if "\x00" in url:
+        raise ValueError("analytics_database_url must not contain NUL bytes")
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"analytics_database_url is not a valid SQLAlchemy URL (got {url!r})"
+        ) from exc
+
+    if parsed.drivername not in _ANALYTICS_SQLITE_DRIVERS:
+        raise ValueError(
+            "analytics_database_url must use a file-backed 'sqlite' or "
+            f"'sqlite+aiosqlite' URL (got driver {parsed.drivername!r})"
+        )
+
+    extra_keys = set(parsed.query.keys()) - {"uri"}
+    if extra_keys:
+        raise ValueError(
+            "analytics_database_url does not permit query parameters "
+            f"{sorted(extra_keys)} (got {url!r})"
+        )
+
+    raw_uri_param = parsed.query.get("uri")
+    if isinstance(raw_uri_param, (list, tuple)):
+        raise ValueError(  # noqa: TRY004 - Pydantic requires ValueError for ValidationError
+            f"analytics_database_url must not specify duplicate 'uri' parameters (got {url!r})"
+        )
+
+    raw_db = parsed.database
+    if not raw_db or raw_db == ":memory:" or "\x00" in raw_db:
+        raise ValueError(
+            f"analytics_database_url must be a file-backed SQLite URL (got {url!r})"
+        )
+
+    resolved = _sqlite_connect_args(parsed)
+    if resolved is None:
+        raise ValueError(
+            f"analytics_database_url is not a valid SQLite URL (got {url!r})"
+        )
+    db, uri_enabled = resolved
+    if not db or db == ":memory:" or "\x00" in db:
+        raise ValueError(
+            f"analytics_database_url must be a file-backed SQLite URL (got {url!r})"
+        )
+
+    if raw_db.startswith("file:"):
+        if not uri_enabled:
+            raise ValueError(
+                "analytics_database_url using 'file:' syntax requires '?uri=true' "
+                f"(or use a plain filesystem path; got {url!r})"
+            )
+        raw_bytes, qs = _parse_sqlite_file_uri_raw(db)
+        if qs:
+            raise ValueError(
+                "analytics_database_url 'file:' URI must not contain URI query "
+                f"options (got {url!r})"
+            )
+        if raw_bytes is None:
+            raise ValueError(
+                "analytics_database_url must be a file-backed local SQLite URI "
+                f"(got {url!r})"
+            )
+        if b"\x00" in raw_bytes:
+            raise ValueError(
+                f"analytics_database_url must not contain NUL bytes (got {url!r})"
+            )
+        try:
+            decoded = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "analytics_database_url 'file:' URI contains undecodable non-UTF-8 "
+                f"percent-escaped bytes (got {url!r})"
+            ) from exc
+        if not decoded or decoded in (":memory:", "/:memory:"):
+            raise ValueError(
+                f"analytics_database_url must be a file-backed SQLite URL (got {url!r})"
+            )
+        return Path(decoded)
+
+    return Path(db)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
@@ -55,6 +259,20 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["*"]
     api_prefix: str = "/api/v1"
     database_url: str = "sqlite+aiosqlite:///./data/bit-market.db"
+    # Dedicated analytics SQLite database for daily indicator snapshots, run
+    # ledger, persisted rosters, retry intents, and locks. Must be file-backed
+    # SQLite and distinct from database_url and rate_limit_db_path.
+    analytics_database_url: str = "sqlite+aiosqlite:///./data/analytics.db"
+    # Retention window in calendar days for daily indicator snapshots (20-400).
+    daily_indicator_retention_days: int = Field(default=90, ge=20, le=400)
+    # Usernames allowed admin access to analytics run errors and private ledgers
+    # (must also authenticate with a write-scoped credential).
+    analytics_admins: list[str] = []
+    # Exchange domains enabled for ``universe_source=exchange`` scans.
+    daily_indicator_exchange_domains: list[str] = ["cn_stock"]
+    # Optional per-domain, per-exchange baseline roster anchors (JSON object),
+    # e.g. ``{"etf": {"SSE": 500, "SZSE": 400}}``. Required for ``etf`` when enabled.
+    daily_indicator_roster_baseline: dict[str, dict[str, int]] = Field(default_factory=dict)
     jwt_secret: str = _DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24 * 365
@@ -173,6 +391,101 @@ class Settings(BaseSettings):
     trend_panel_session: str | None = None
     trend_panel_admins: list[str] | None = None
     trend_panel_queue_wait_s: float | None = None
+
+    @field_validator("daily_indicator_retention_days", mode="before")
+    @classmethod
+    def _reject_bool_retention_days(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic requires ValueError for ValidationError
+                "daily_indicator_retention_days must be an integer, not a bool"
+            )
+        return v
+
+    @field_validator("daily_indicator_roster_baseline", mode="before")
+    @classmethod
+    def _coerce_roster_baseline(cls, v: Any) -> Any:
+        if v is None:
+            return {}
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped:
+                return {}
+            v = json.loads(stripped)
+        if isinstance(v, dict):
+            for domain, exchanges in v.items():
+                if isinstance(exchanges, dict):
+                    for exch, count in exchanges.items():
+                        if isinstance(count, bool):
+                            raise ValueError(  # noqa: TRY004 - Pydantic ValidationError
+                                f"daily_indicator_roster_baseline[{domain!r}][{exch!r}] "
+                                "must be a positive integer, not a bool"
+                            )
+        return v
+
+    @model_validator(mode="after")
+    def _validate_analytics_settings(self) -> "Settings":
+        analytics_path = validate_analytics_database_url(self.analytics_database_url)
+        paths: list[tuple[str, str]] = [
+            ("analytics_database_url", os.path.realpath(analytics_path))
+        ]
+        primary_path = sqlite_url_to_path(self.database_url)
+        if primary_path is not None:
+            paths.append(("database_url", os.path.realpath(primary_path)))
+        if self.rate_limit_db_path:
+            paths.append(("rate_limit_db_path", os.path.realpath(self.rate_limit_db_path)))
+        for i in range(len(paths)):
+            for j in range(i + 1, len(paths)):
+                name_a, real_a = paths[i]
+                name_b, real_b = paths[j]
+                if real_a == real_b:
+                    raise ValueError(
+                        f"{name_a} and {name_b} must resolve to distinct files "
+                        f"(both resolve to {real_a!r})"
+                    )
+
+        seen_domains: list[str] = []
+        for domain in self.daily_indicator_exchange_domains:
+            if domain not in SUPPORTED_EXCHANGE_DOMAINS:
+                raise ValueError(
+                    f"unsupported daily_indicator_exchange_domains entry {domain!r} "
+                    f"(allowed: {', '.join(sorted(SUPPORTED_EXCHANGE_DOMAINS))})"
+                )
+            if domain not in seen_domains:
+                seen_domains.append(domain)
+        self.daily_indicator_exchange_domains = seen_domains
+
+        for domain, exchanges in self.daily_indicator_roster_baseline.items():
+            if domain not in SUPPORTED_EXCHANGE_DOMAINS:
+                raise ValueError(
+                    f"unsupported domain {domain!r} in daily_indicator_roster_baseline"
+                )
+            if not isinstance(exchanges, dict):
+                raise ValueError(  # noqa: TRY004 - Pydantic requires ValueError for ValidationError
+                    f"daily_indicator_roster_baseline[{domain!r}] must be an object"
+                )
+            for exch, count in exchanges.items():
+                if exch not in SUPPORTED_CN_EXCHANGES:
+                    raise ValueError(
+                        f"unsupported exchange {exch!r} in "
+                        f"daily_indicator_roster_baseline[{domain!r}] "
+                        f"(allowed: {', '.join(sorted(SUPPORTED_CN_EXCHANGES))})"
+                    )
+                if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                    raise ValueError(
+                        f"daily_indicator_roster_baseline[{domain!r}][{exch!r}] "
+                        "must be a positive integer"
+                    )
+
+        if "etf" in self.daily_indicator_exchange_domains:
+            etf_baseline = self.daily_indicator_roster_baseline.get("etf")
+            if not etf_baseline or not SUPPORTED_CN_EXCHANGES.issubset(etf_baseline.keys()):
+                raise ValueError(
+                    "daily_indicator_roster_baseline.etf must configure positive integer "
+                    "baselines for both SSE and SZSE when 'etf' is enabled in "
+                    "daily_indicator_exchange_domains"
+                )
+
+        return self
 
     @model_validator(mode="after")
     def _agent_setting_aliases(self) -> "Settings":

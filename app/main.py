@@ -95,9 +95,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     data_dir = Path("data")
     data_dir.mkdir(exist_ok=True)
 
+    from app.core.analytics_db import dispose_analytics_engine, init_analytics_db
     from app.core.database import init_db
 
     await init_db()
+    # Analytics DB: alias errors refuse startup; other errors degrade to 503.
+    await init_analytics_db()
 
     # Seed the benchmark-index catalogue (insert-missing only, so operator
     # edits survive restarts) now that init_db has created the table.
@@ -110,6 +113,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        # Drain active analytics DB sessions before tearing down executors.
+        await dispose_analytics_engine()
         # Tear down the screening process pool so reloads/shutdowns don't leak
         # the forkserver and its worker processes.
         from app.api.trend_insight import shutdown_executor

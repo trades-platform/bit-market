@@ -1,7 +1,9 @@
 # bit-market FastAPI backend (uvicorn). Rendered by scripts/deploy.sh.
-# Secrets (JWT_SECRET, ENCRYPTION_KEY, TICKFLOW_API_KEY, ...) are read by the
-# app from __ROOT__/.env via pydantic-settings; APP_ENV is forced here so the
-# production-secret validation kicks in.
+# Secrets (JWT_SECRET, ENCRYPTION_KEY, TICKFLOW_API_KEY, ...) and analytics DB
+# settings (ANALYTICS_DATABASE_URL, ANALYTICS_ADMINS) are read from __ROOT__/.env
+# via pydantic-settings; both API and scheduler must point at the same analytics
+# DB path. See deploy/README.md for backups, downtime upgrades, and release gates.
+# APP_ENV is forced here so the production-secret validation kicks in.
 #
 # Upgrading an existing deploy to the keep-alive version (--timeout-keep-alive
 # 75 below plus the nginx upstream pool) is a one-time sequence; see

@@ -22,10 +22,10 @@ momentum strategies for A-shares, ETFs, indices, sectors, futures and HK/US stoc
 app/
 ├── main.py            # app, lifespan (init_db, presets check), middleware, static files
 ├── api/               # one APIRouter per domain, aggregated in router.py under /api/v1
-├── core/              # config.py, database.py, auth/security, rate_limit.py,
+├── core/              # config.py, database.py, analytics_db.py, auth/security, rate_limit.py,
 │                      # tickflow_admission.py, markets.py (market domains), middleware/timing
 ├── crud/              # DB access + save-time validation per domain
-├── models/            # SQLAlchemy models
+├── models/            # SQLAlchemy models (analytics/ uses AnalyticsBase on data/analytics.db)
 ├── scheduler/         # scheduler process: __main__.py, manager.py (jobs), strategies.py, prewarm.py
 └── services/
     ├── screening/     # screeners + MarketDataProvider (the paced tickflow path)
@@ -67,7 +67,8 @@ passwords at bcrypt's minimum cost; it explains both at each site.
 
 ## Authentication & Conventions
 
-- Web sessions use JWT (login → access/refresh), treated as full `write` scope.
+- Web sessions use JWT (login → access/refresh), treated as full `write` scope; every JWT embeds
+  `sid = users.subject_id` verified on both request auth and `/auth/refresh` (re-login once after deploy).
 - Personal access tokens: `Authorization: Bearer bmpat_…`, stored as a SHA-256 hash, default scope
   `read`, individually revocable. A `read` token gets `403` on every state-changing endpoint.
   A minted token is printed once — use it over TLS only.
@@ -80,10 +81,15 @@ passwords at bcrypt's minimum cost; it explains both at each site.
 
 ## Cross-Cutting Invariants & Red Lines
 
-- **SQLite only, additive migrations.** `app/core/database.py` sets WAL, `synchronous=NORMAL`,
-  `busy_timeout=30000`, `foreign_keys=ON`. `init_db` runs `create_all`, which never alters an
-  existing table: a new column on an existing table must also be added to `_add_missing_columns`.
-  PostgreSQL is neither supported nor tested.
+- **SQLite only, additive migrations & identity columns.** `app/core/database.py` sets WAL,
+  `synchronous=NORMAL`, `busy_timeout=30000`, `foreign_keys=ON`. `init_db` runs `create_all`, which
+  never alters an existing table: new columns must also be added to `_add_missing_columns`.
+  Non-reusable UUID4 identities (`users.subject_id`, `groups.uuid`, `scheduled_jobs.incarnation`)
+  carry unique indexes and DB-level `AFTER INSERT` RFC 4122 UUID4 triggers; PostgreSQL is unsupported.
+- **Analytics DB (`data/analytics.db`, `app/core/analytics_db.py`).** File-backed SQLite distinct
+  (realpath + inode) from `database_url` and `rate_limit_db_path`. Only `init_analytics_db()` under
+  `analytics.db.migrate.lock` runs DDL / `user_version` / `journal_mode=WAL` (stop old processes
+  before version upgrades); runtime connections only check version/WAL and set connection PRAGMAs.
 - **tickflow rate limit (load-bearing).** Hard **120 requests/min per API key**, sliding window;
   a batch is served in parallel, so batch many codes per request (`screening_fetch_chunk_size`).
   Every tickflow request of the screening provider (and its `fetch_one`) is admitted by one

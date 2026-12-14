@@ -1,5 +1,6 @@
 from datetime import datetime
 from enum import Enum
+from uuid import uuid4
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -64,6 +65,10 @@ class Group(Base):
     )
     type: Mapped[InstrumentType] = mapped_column(String(16), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    #: Non-reusable RFC 4122 UUID4 identity (forms analytics ``group:<uuid>`` scope keys).
+    uuid: Mapped[str | None] = mapped_column(
+        String(36), unique=True, index=True, nullable=True, default=lambda: str(uuid4())
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     instrument_links: Mapped[list["InstrumentGroupLink"]] = relationship(

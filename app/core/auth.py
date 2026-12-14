@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -25,15 +25,19 @@ class Principal:
 
 
 
-def create_access_token(username: str, settings: Settings) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_expire_minutes)
-    payload = {"sub": username, "exp": expire}
+def create_access_token(user: User, settings: Settings) -> str:
+    if not user.subject_id:
+        raise ValueError("cannot mint access token for user without subject_id")
+    expire = datetime.now(UTC) + timedelta(minutes=settings.access_token_expire_minutes)
+    payload = {"sub": user.username, "sid": user.subject_id, "exp": expire}
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def create_refresh_token(username: str, settings: Settings) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
-    payload = {"sub": username, "exp": expire}
+def create_refresh_token(user: User, settings: Settings) -> str:
+    if not user.subject_id:
+        raise ValueError("cannot mint refresh token for user without subject_id")
+    expire = datetime.now(UTC) + timedelta(days=settings.refresh_token_expire_days)
+    payload = {"sub": user.username, "sid": user.subject_id, "exp": expire}
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
@@ -43,8 +47,8 @@ def decode_token(token: str, settings: Settings) -> dict:
 
 async def get_current_principal(
     token: str = Depends(oauth2_scheme),
-    settings: Settings = Depends(get_settings),
-    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Principal:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -64,31 +68,39 @@ async def get_current_principal(
         await touch_last_used(db, pat)
         return Principal(user=user, scope=pat.scopes)
 
-    # JWT path: unchanged behavior. Interactive sessions carry full write scope.
+    # JWT path: interactive sessions carry full write scope and bind ``sid`` to
+    # the non-reusable ``users.subject_id`` so deleted-and-recreated usernames
+    # never inherit pre-existing tokens.
     try:
         payload = decode_token(token, settings)
-        username: str | None = payload.get("sub")
-        if username is None:
+        username = payload.get("sub")
+        sid = payload.get("sid")
+        if (
+            not isinstance(username, str)
+            or not username
+            or not isinstance(sid, str)
+            or not sid
+        ):
             raise credentials_exception
     except jwt.PyJWTError:
         raise credentials_exception
 
     user = await get_user_by_username(db, username)
-    if user is None:
+    if user is None or not user.is_active:
         raise credentials_exception
-    if not user.is_active:
+    if not user.subject_id or user.subject_id != sid:
         raise credentials_exception
     return Principal(user=user, scope=WRITE_SCOPE)
 
 
 async def get_current_user(
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),  # noqa: B008
 ) -> User:
     return principal.user
 
 
 async def require_write(
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(get_current_principal),  # noqa: B008
 ) -> Principal:
     """Guard state-changing endpoints against read-only credentials."""
     if principal.scope != WRITE_SCOPE:

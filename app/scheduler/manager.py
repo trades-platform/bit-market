@@ -28,7 +28,7 @@ from app.core.database import async_session
 from app.models.scheduled_job import ScheduledJob
 from app.services import trend_agent
 from app.services.scheduler.agent_chain import chain_preset_ids
-from app.services.scheduler.runner import JobRuntime, ManualOrigin, run_job
+from app.services.scheduler.runner import IntentOrigin, JobRuntime, ManualOrigin, run_job
 from app.services.scheduler.triggers import AFTER_JOB_KIND, build_trigger, parse_after_job_parent
 
 logger = structlog.get_logger(__name__)
@@ -136,34 +136,82 @@ class SchedulerManager:
         )
         self._signatures[job_id] = _signature(job)
 
-    def _fire_now(self, job: ScheduledJob, origin: ManualOrigin | None = None) -> bool:
+    def _fire_now(
+        self,
+        job: ScheduledJob,
+        origin: ManualOrigin | IntentOrigin | None = None,
+    ) -> bool:
         """Schedule a one-shot run of ``job`` immediately; ``False`` (nothing scheduled) while an
-        earlier manual run of the same row is still queued or running -- the request is folded into
-        it, so repeated ``/run`` clicks never stack runs (or agent discussions) of one job.
+        earlier one-shot run (manual or retry intent) of the same row is still queued or running --
+        repeated requests never stack runs of one job.
 
         Reuses the job's own id so the run lands in its normal ``job_runs``
         history. A ``run-`` id namespace (with a unique token) keeps these
         one-shots out of the reconcile-managed ``job-`` space, so a reconcile
-        cycle never cancels an in-flight manual run.
+        cycle never cancels an in-flight one-shot run.
         """
         if job.id in self._manual_running or job.id in self._manual_queued:
             logger.info("scheduler.run_now.deduped", job_id=job.id, name=job.name)
             return False
+        if origin is None or isinstance(origin, ManualOrigin):
+            if not job.incarnation:
+                logger.warning(
+                    "scheduler.run_now.missing_incarnation",
+                    job_id=job.id,
+                    name=job.name,
+                )
+                return False
+            if origin is None:
+                effective_origin: ManualOrigin | IntentOrigin = ManualOrigin(
+                    None, None, incarnation=job.incarnation
+                )
+            elif origin.incarnation is None:
+                effective_origin = ManualOrigin(
+                    origin.user_id,
+                    origin.requested_by,
+                    incarnation=job.incarnation,
+                )
+            else:
+                effective_origin = origin
+        else:
+            effective_origin = origin
         shot_id = f"run-{job.id}-{uuid4().hex[:8]}"
         self._manual_queued[job.id] = shot_id
-        self._scheduler.add_job(
-            self._run_manual,
-            trigger=DateTrigger(run_date=datetime.now(self._scheduler.timezone)),
-            args=[job.id, origin if origin is not None else ManualOrigin(None)],
-            id=shot_id,
-            name=f"run-now-{job.id}",
-            max_instances=MAX_INSTANCES,
-            misfire_grace_time=MISFIRE_GRACE_SECONDS,
-            coalesce=True,
-        )
+        try:
+            self._scheduler.add_job(
+                self._run_manual,
+                trigger=DateTrigger(run_date=datetime.now(self._scheduler.timezone)),
+                args=[job.id, effective_origin],
+                id=shot_id,
+                name=f"run-now-{job.id}",
+                max_instances=MAX_INSTANCES,
+                misfire_grace_time=MISFIRE_GRACE_SECONDS,
+                coalesce=True,
+            )
+        except Exception:
+            if self._manual_queued.get(job.id) == shot_id:
+                self._manual_queued.pop(job.id, None)
+            raise
         return True
 
-    async def _run_manual(self, job_id: int, origin: ManualOrigin | None = None) -> None:
+    def run_now(
+        self,
+        job: ScheduledJob,
+        origin: ManualOrigin | IntentOrigin | None = None,
+    ) -> bool:
+        """Public one-shot entry point for manual or retry-intent dispatches.
+
+        Reuses the process-local dedupe (returns ``False`` if a one-shot for
+        ``job.id`` is already queued or running) and never touches
+        ``run_requested_at``.
+        """
+        return self._fire_now(job, origin)
+
+    async def _run_manual(
+        self,
+        job_id: int,
+        origin: ManualOrigin | IntentOrigin | None = None,
+    ) -> None:
         self._manual_queued.pop(job_id, None)
         self._manual_running.add(job_id)
         try:
@@ -180,32 +228,107 @@ class SchedulerManager:
             ).scalars().all()
 
             # Honor pending immediate-run requests before reschedule bookkeeping. The claim is a
-            # compare-and-set on the stamp seen (a newer request is never swallowed) and carries the
-            # stored requester along as the run's origin: whether that user may run a restricted
-            # agent preset is decided where the run uses it (``trend_insight_brief``), against the
-            # very preset object it runs. Only while the web presets cannot be read does a chain
-            # naming a web preset wait -- for every requester alike, admins included.
-            requested = [(job, job.run_requested_at, job.run_requested_by, job.run_requested_by_id)
-                         for job in rows if job.run_requested_at is not None]
+            # compare-and-set on (id, incarnation, run_requested_at) so a newer request or a
+            # recreated row on the same id is never touched. While a one-shot (e.g. a retry
+            # intent) is already queued/running for this row, leave the manual marker intact for
+            # a later reconcile; if another one-shot races in between claim and _fire_now,
+            # restore the marker with CAS (incarnation=:inc AND run_requested_at IS NULL).
+            requested = [
+                (
+                    job,
+                    job.run_requested_at,
+                    job.run_requested_by,
+                    job.run_requested_by_id,
+                    job.incarnation,
+                )
+                for job in rows
+                if job.run_requested_at is not None
+            ]
             config_ids = set(trend_agent.settings_agent_config().presets)
-            claimed: list[tuple[ScheduledJob, ManualOrigin]] = []
-            for job, seen, by, by_id in requested:
+            claimed: list[
+                tuple[ScheduledJob, ManualOrigin, datetime, str | None, int | None, str]
+            ] = []
+            for job, seen, by, by_id, inc in requested:
+                # Fail closed on persisted NULL incarnation: never construct an
+                # unfenced ManualOrigin(incarnation=None) from a DB row.
+                if not inc:
+                    logger.warning(
+                        "scheduler.run_now.missing_incarnation",
+                        job_id=job.id,
+                        name=job.name,
+                    )
+                    continue
+                if job.id in self._manual_running or job.id in self._manual_queued:
+                    logger.info("scheduler.run_now.busy_deferred", job_id=job.id, name=job.name)
+                    continue
                 if trend_agent.presets_unverified() and await chain_preset_ids(db, job) - config_ids:
                     logger.info("scheduler.run_now.deferred", job_id=job.id, name=job.name)
                     continue
                 result = await db.execute(
                     update(ScheduledJob)
-                    .where(ScheduledJob.id == job.id, ScheduledJob.run_requested_at == seen)
+                    .where(
+                        ScheduledJob.id == job.id,
+                        ScheduledJob.incarnation == inc,
+                        ScheduledJob.run_requested_at == seen,
+                    )
                     .values(run_requested_at=None, run_requested_by=None, run_requested_by_id=None)
                     .execution_options(synchronize_session=False)
                 )
                 if result.rowcount == 1:
-                    claimed.append((job, ManualOrigin(by_id if isinstance(by_id, int) else None, by)))
-            if requested:
+                    origin = ManualOrigin(
+                        by_id if isinstance(by_id, int) else None,
+                        by,
+                        incarnation=inc,
+                    )
+                    claimed.append((job, origin, seen, by, by_id, inc))
+            if claimed:
                 await db.commit()
-            for job, origin in claimed:
-                self._fire_now(job, origin)
-                logger.info("scheduler.run_now", job_id=job.id, name=job.name, requested_by=origin.requested_by)
+
+            to_restore: list[tuple[ScheduledJob, datetime, str | None, int | None, str]] = []
+            for job, origin, seen, by, by_id, inc in claimed:
+                try:
+                    fired = self._fire_now(job, origin)
+                except Exception as exc:  # noqa: BLE001 - restore committed marker on enqueue failure
+                    logger.error(
+                        "scheduler.run_now.enqueue_failed",
+                        job_id=job.id,
+                        name=job.name,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    fired = False
+                if fired:
+                    logger.info(
+                        "scheduler.run_now",
+                        job_id=job.id,
+                        name=job.name,
+                        requested_by=origin.requested_by,
+                    )
+                else:
+                    to_restore.append((job, seen, by, by_id, inc))
+
+            if to_restore:
+                for job, seen, by, by_id, inc in to_restore:
+                    restored = await db.execute(
+                        update(ScheduledJob)
+                        .where(
+                            ScheduledJob.id == job.id,
+                            ScheduledJob.incarnation == inc,
+                            ScheduledJob.run_requested_at.is_(None),
+                        )
+                        .values(
+                            run_requested_at=seen,
+                            run_requested_by=by,
+                            run_requested_by_id=by_id,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    logger.info(
+                        "scheduler.run_now.marker_restored",
+                        job_id=job.id,
+                        name=job.name,
+                        restored=restored.rowcount == 1,
+                    )
+                await db.commit()
 
         wanted: set[str] = set()
         for job in rows:
