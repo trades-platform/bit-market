@@ -84,12 +84,19 @@ def _tail_high_low(df: pd.DataFrame | None, need: int) -> tuple[np.ndarray, np.n
     return high, low
 
 
-def _has_flat_window(values: np.ndarray, n: int, m: int) -> bool:
-    # Exact test over the m fit windows behind the last z: a constant window such as
-    # 0.1 leaves a ~1e-17 float64 centring residual, so the scorer's ``sll > 0`` alone
-    # would return a spurious finite value.
+def has_flat_window(values: np.ndarray, n: int, m: int) -> bool:
+    """Return ``True`` if any of the trailing ``m`` fit windows of length ``n`` is constant.
+
+    A non-dyadic constant window such as ``0.1`` leaves a ~1e-17 float64 centring
+    residual, so ``rsrs_momentum_score``'s ``sll > 0`` alone would return a spurious
+    finite z-score. Kept outside ``scorers.py`` so the scorer kernel stays untouched.
+    """
     windows = sliding_window_view(values[-(n + m - 1) :], n)
     return bool((windows.max(axis=1) <= windows.min(axis=1)).any())
+
+
+# Backward-compatible private alias.
+_has_flat_window = has_flat_window
 
 
 class RsrsMomentumScreener:
@@ -139,7 +146,7 @@ class RsrsMomentumScreener:
         if tail is None:
             return None
         high, low = tail
-        if _has_flat_window(high, n, m) or _has_flat_window(low, n, m):
+        if has_flat_window(high, n, m) or has_flat_window(low, n, m):
             return None
 
         high_df = pd.DataFrame({"x": high})
