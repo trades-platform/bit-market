@@ -19,6 +19,7 @@ import structlog
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 
+from app.core.analytics_db import dispose_analytics_engine, init_analytics_db
 from app.core.config import get_settings
 from app.core.database import init_db
 from app.core.logging import init_logging
@@ -53,6 +54,9 @@ async def _run() -> None:
     configure_market_data(settings)
     Path("data").mkdir(exist_ok=True)
     await init_db()
+    # Analytics DB: alias errors refuse startup; other failures degrade gracefully.
+    # Batch 5 wires analytics_maintenance startup expiry & sweeper/prune loops here.
+    await init_analytics_db()
 
     bootstrap_jobs()
     bootstrap_channels()
@@ -136,6 +140,7 @@ async def _run() -> None:
     finally:
         logger.info("scheduler.stopping")
         scheduler.shutdown(wait=True)
+        await dispose_analytics_engine()
         # Reap the scan-jobs process pool (the web app tears down its own via
         # the lifespan; the scheduler is a separate process and must do it here).
         from app.core.parallel import shutdown_pool

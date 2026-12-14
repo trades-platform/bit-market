@@ -341,6 +341,29 @@ async def test_disabled_parent_starts_no_children():
     assert rec.calls == []
 
 
+async def test_missing_registry_entry_records_error_and_starts_no_children():
+    from app.core.database import async_session
+
+    parent = await _make_job(job_name="_definitely_unregistered_job_")
+    await _make_child(parent, name="child")
+
+    rec = _Recorder()
+    runtime = _runtime()
+    runtime.start_chained = rec
+    await run_job(parent, runtime)
+
+    assert rec.calls == []
+    async with async_session() as db:
+        job = await db.get(ScheduledJob, parent)
+        runs = (
+            await db.execute(select(JobRun).where(JobRun.job_id == parent))
+        ).scalars().all()
+    assert job.last_run_at is not None
+    assert len(runs) == 1
+    assert runs[0].status == "error"
+    assert "KeyError" in (runs[0].error or "")
+
+
 # --- the job's identity on a dispatched payload -----------------------------
 #
 # It used to be added by whichever channel wanted it: `log` read the context,

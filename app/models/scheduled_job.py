@@ -7,6 +7,7 @@ only a ``job_name`` reference into the code-side job registry.
 """
 
 from datetime import datetime
+from uuid import uuid4
 
 from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
@@ -49,6 +50,11 @@ class ScheduledJob(Base):
     #: checked against *that user id* where the run uses it (``jobs/trend_insight.py``).
     run_requested_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     run_requested_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Non-reusable RFC 4122 UUID4 row incarnation generated on insert and never
+    #: overwritten on update; fences manual requests and retry-intent fingerprints.
+    incarnation: Mapped[str | None] = mapped_column(
+        String(36), unique=True, index=True, nullable=True, default=lambda: str(uuid4())
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

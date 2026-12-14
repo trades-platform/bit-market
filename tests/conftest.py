@@ -38,6 +38,12 @@ os.environ["RATE_LIMIT_DB_PATH"] = _RATE_LIMIT_DB_PATH.as_posix()
 for _suffix in ("", "-wal", "-shm"):
     Path(f"{_RATE_LIMIT_DB_PATH}{_suffix}").unlink(missing_ok=True)
 
+# Isolate the dedicated analytics SQLite database per xdist worker as well.
+_ANALYTICS_DB_PATH = Path(f"data/test-analytics{('-' + _WORKER) if _WORKER else ''}.db")
+os.environ["ANALYTICS_DATABASE_URL"] = f"sqlite+aiosqlite:///./{_ANALYTICS_DB_PATH.as_posix()}"
+for _suffix in ("", "-wal", "-shm", ".migrate.lock"):
+    Path(f"{_ANALYTICS_DB_PATH}{_suffix}").unlink(missing_ok=True)
+
 # Start each test session from a clean database file.
 _TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 if _TEST_DB_PATH.exists():
@@ -74,9 +80,7 @@ def _is_local(host: object) -> bool:
     if isinstance(host, bytes):  # AF_UNIX paths may be bytes
         host = host.decode("utf-8", "replace")
     return isinstance(host, str) and (
-        host.startswith("127.")
-        or host.startswith("/")  # unix socket path
-        or host.startswith("\0")  # abstract unix socket
+        host.startswith(("127.", "/", "\0"))
         or host in ("localhost", "::1", "0.0.0.0")
     )
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from core_data import Frequency
@@ -55,7 +55,7 @@ def _validate(
     else:
         try:
             build_trigger(trigger_kind, trigger_params or {}, frequency=frequency)
-        except Exception as exc:  # noqa: BLE001 - surface as a 422 to the client
+        except Exception as exc:
             raise ValidationError(f"invalid trigger params: {exc}") from exc
     for channel in channels or []:
         if not channel_registry.has(channel):
@@ -116,7 +116,7 @@ def _validate(
             # The job's own words: it names the offending field and states what
             # it expected, which is more use than a generic complaint.
             raise ValidationError(str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001 - surface as a 422 to the client
+        except Exception as exc:
             # Deliberately broad, for the same reason the trigger params above
             # are: `params` is a free-form JSON column, so it reaches the
             # validator as whatever the client sent, and a validator written
@@ -199,6 +199,8 @@ async def get_job(session: AsyncSession, job_id: int) -> ScheduledJob | None:
 async def update_job(
     session: AsyncSession, job: ScheduledJob, **fields: Any
 ) -> ScheduledJob:
+    # ``incarnation`` is immutable once inserted; never let any update overwrite it.
+    fields.pop("incarnation", None)
     # An explicitly provided blank code clears it (a job may switch from per-code
     # to universe). Normalize it to ``None`` so it does not linger as "".
     if "code" in fields:
@@ -257,7 +259,7 @@ async def request_run(
     ``run_job`` once under this job's id (so the run lands in the same audit
     history), and clears the marker.
     """
-    job.run_requested_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    job.run_requested_at = datetime.now(UTC).replace(tzinfo=None)
     job.run_requested_by, job.run_requested_by_id = by, by_id
     await session.commit()
     await session.refresh(job)

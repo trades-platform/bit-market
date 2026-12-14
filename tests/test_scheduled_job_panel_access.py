@@ -129,6 +129,11 @@ async def _stamp(job_id: int):
         return (await db.get(ScheduledJob, job_id)).run_requested_at
 
 
+async def _incarnation(job_id: int) -> str | None:
+    async with async_session() as db:
+        return (await db.get(ScheduledJob, job_id)).incarnation
+
+
 def _scheduler():
     from zoneinfo import ZoneInfo
 
@@ -374,7 +379,9 @@ async def test_a_run_queued_before_a_preset_became_restricted_is_refused_where_i
         return
     assert [r.status for r in await _runs(root["id"])] == ["ok"] and chained == [child["id"]]
     origin = chained.origins[0]
-    assert origin == runner.ManualOrigin(await _user_id(WRITER[0]), WRITER[0])
+    assert origin == runner.ManualOrigin(
+        await _user_id(WRITER[0]), WRITER[0], incarnation=await _incarnation(child["id"])
+    )
     runtime = runner.JobRuntime(kline=None, settings=get_settings(), start_chained=lambda *a: None)
     await runner.run_job(child["id"], runtime, depth=1, origin=origin)
     assert await _refused(child["id"])
@@ -515,7 +522,9 @@ async def test_a_claimed_run_is_rechecked_before_it_runs_and_starts_no_children(
     await manager.reconcile()  # claims and queues the one-shot (the recorder: nothing has run)
     shots = [j for j in scheduler.get_jobs() if j.id.startswith(f"run-{job['id']}-")]
     assert len(shots) == 1 and await _stamp(job["id"]) is None
-    assert shots[0].args[1] == runner.ManualOrigin(await _user_id(WRITER[0]), WRITER[0])
+    assert shots[0].args[1] == runner.ManualOrigin(
+        await _user_id(WRITER[0]), WRITER[0], incarnation=await _incarnation(job["id"])
+    )
     _reload_config(monkeypatch, deep=PRESET, default=SOLO | {"restricted": True})
     await shots[0].func(*shots[0].args)
     runs = await _runs(job["id"])
@@ -535,7 +544,10 @@ async def test_the_chain_of_a_manual_run_carries_its_requester(monkeypatch):
                                 start_chained=lambda cid, depth, *origin: origins.append((cid, origin)))
     writer = runner.ManualOrigin(await _user_id(WRITER[0]), WRITER[0])
     await runner.run_job(parent["id"], runtime, origin=writer)
-    assert origins == [(child["id"], (writer,))]
+    expected_child_origin = runner.ManualOrigin(
+        writer.user_id, writer.requested_by, incarnation=await _incarnation(child["id"])
+    )
+    assert origins == [(child["id"], (expected_child_origin,))]
     _reload_config(monkeypatch, deep=PRESET, default=SOLO | {"restricted": True})
     await runner.run_job(child["id"], runtime, depth=1, origin=origins[0][1][0])
     assert await _refused(child["id"])

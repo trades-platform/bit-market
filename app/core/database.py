@@ -1,11 +1,37 @@
 from collections.abc import AsyncGenerator
+from uuid import uuid4
 
+import structlog
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import get_settings
+
+logger = structlog.get_logger(__name__)
+
+# Exact RFC 4122 UUID4 SQL expression (design D13): version nibble = '4',
+# variant nibble in {'8','9','a','b'} via (random() & 3) without abs(random()).
+_SQLITE_UUID4_EXPR = (
+    "lower(hex(randomblob(4))) || '-' || "
+    "lower(hex(randomblob(2))) || '-4' || "
+    "substr(lower(hex(randomblob(2))), 2) || '-' || "
+    "substr('89ab', 1 + (random() & 3), 1) || "
+    "substr(lower(hex(randomblob(2))), 2) || '-' || "
+    "lower(hex(randomblob(6)))"
+)
+
+_PRIMARY_IDENTITY_COLUMNS: tuple[tuple[str, str, str, str], ...] = (
+    ("users", "subject_id", "ix_users_subject_id", "trg_users_subject_id_fill"),
+    ("groups", "uuid", "ix_groups_uuid", "trg_groups_uuid_fill"),
+    (
+        "scheduled_jobs",
+        "incarnation",
+        "ix_scheduled_jobs_incarnation",
+        "trg_scheduled_jobs_incarnation_fill",
+    ),
+)
 
 _settings = get_settings()
 _is_sqlite = _settings.database_url.startswith("sqlite")
@@ -63,7 +89,7 @@ async def init_db() -> None:
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-    except Exception:
+    except Exception:  # noqa: BLE001 - retry once on multi-worker DDL race
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
     if _is_sqlite:
@@ -98,10 +124,17 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
     nullable ``ADD COLUMN`` guarded by a presence check, making it idempotent.
     """
     additions = {
+        "users": {
+            "subject_id": "VARCHAR(36)",
+        },
+        "groups": {
+            "uuid": "VARCHAR(36)",
+        },
         "scheduled_jobs": {
             "run_requested_at": "DATETIME",
             "run_requested_by": "VARCHAR(255)",
             "run_requested_by_id": "INTEGER",
+            "incarnation": "VARCHAR(36)",
         },
         "instruments": {"market": "VARCHAR(32)"},
         "strategies": {
@@ -121,22 +154,64 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
             "tool_wall_clock_seconds": "INTEGER NOT NULL DEFAULT 150",
         },
     }
+    newly_added: set[tuple[str, str]] = set()
     for table, columns in additions.items():
         existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+        if not existing:
+            continue
         for name, ddl_type in columns.items():
             if name not in existing:
                 try:
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+                    newly_added.add((table, name))
                 except OperationalError as exc:
                     # Another process starting at the same moment added it first.
                     if "duplicate column" not in str(exc):
                         raise
+
+    # Backfill non-reusable identity columns, ensure unique indexes, and install
+    # DB-level AFTER INSERT triggers so legacy/rollback writers also populate UUID4s.
+    for table, col, index_name, trigger_name in _PRIMARY_IDENTITY_COLUMNS:
+        existing_cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+        if col not in existing_cols:
+            continue
+        null_ids = [
+            row[0]
+            for row in conn.exec_driver_sql(f"SELECT id FROM {table} WHERE {col} IS NULL")
+        ]
+        if null_ids:
+            logger.warning(
+                "primary_db.identity_null_backfilled",
+                table=table,
+                column=col,
+                count=len(null_ids),
+                newly_added=(table, col) in newly_added,
+            )
+            for row_id in null_ids:
+                conn.exec_driver_sql(
+                    f"UPDATE {table} SET {col} = ? WHERE id = ? AND {col} IS NULL",
+                    (str(uuid4()), row_id),
+                )
+        conn.exec_driver_sql(
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} ON {table} ({col})"
+        )
+        conn.exec_driver_sql(
+            f"CREATE TRIGGER IF NOT EXISTS {trigger_name} "
+            f"AFTER INSERT ON {table} "
+            f"WHEN NEW.{col} IS NULL "
+            f"BEGIN "
+            f"UPDATE {table} SET {col} = ({_SQLITE_UUID4_EXPR}) WHERE id = NEW.id; "
+            f"END"
+        )
+
     # create_all builds a model's indexes only with a new table; an added column needs its own.
-    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_strategies_pool_id ON strategies (pool_id)")
-    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_alerts_created_at_id ON alerts (created_at, id)")
-    conn.exec_driver_sql(
-        "CREATE INDEX IF NOT EXISTS ix_alerts_read_at_created_at_id ON alerts (read_at, created_at, id)"
-    )
+    if conn.exec_driver_sql("PRAGMA table_info(strategies)").fetchall():
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_strategies_pool_id ON strategies (pool_id)")
+    if conn.exec_driver_sql("PRAGMA table_info(alerts)").fetchall():
+        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_alerts_created_at_id ON alerts (created_at, id)")
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_alerts_read_at_created_at_id ON alerts (read_at, created_at, id)"
+        )
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
