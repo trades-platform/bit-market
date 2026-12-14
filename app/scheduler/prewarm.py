@@ -30,6 +30,7 @@ from sqlalchemy import select
 from app.core.database import async_session
 from app.models.scheduled_job import ScheduledJob
 from app.services.scheduler.cache import KlineCache
+from app.services.scheduler.jobs.daily_indicators_scan import JOB_NAME as DAILY_INDICATORS_JOB
 from app.services.scheduler.jobs.trend_insight import JOB_NAME as TREND_INSIGHT_JOB
 from app.services.scheduler.triggers import DEFAULT_TZ, build_trigger
 from app.services.scheduler.universe import resolve_universe
@@ -45,8 +46,9 @@ PREWARM_BARS = 300
 #: ``d1_default``) -- deeper than ``PREWARM_BARS``, so a warmed entry never satisfies it and the job
 #: would fetch twice -- and enforces its 100-instrument ceiling only after resolving the universe,
 #: so warming an oversized group would spend the shared budget on a run that then refuses to
-#: analyse. Skipped until the warm protocol learns per-job depth and limits.
-_UNWARMED_JOBS = frozenset({TREND_INSIGHT_JOB})
+#: analyse. ``daily_indicators_scan`` never uses ``ctx.kline`` or the scheduler disk cache and
+#: runs strictly through its own scoped rate-limited transport.
+_UNWARMED_JOBS = frozenset({TREND_INSIGHT_JOB, DAILY_INDICATORS_JOB})
 
 
 def _bounded_target(job: ScheduledJob) -> dict[str, Any] | None:
@@ -127,7 +129,7 @@ class KlinePrewarmer:
                     trigger = build_trigger(
                         job.trigger_kind, job.trigger_params or {}, frequency=job.frequency
                     )
-                except Exception:  # noqa: BLE001 - a bad row must not block pre-warm
+                except Exception:  # noqa: BLE001, S112 - a bad row must not block pre-warm
                     continue
                 next_fire = trigger.get_next_fire_time(None, now)
                 if next_fire is None or next_fire > horizon:

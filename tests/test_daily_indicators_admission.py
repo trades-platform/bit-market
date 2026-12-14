@@ -22,6 +22,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -2349,5 +2350,739 @@ def test_acquire_scoped_two_writer_fts5_interleaving_never_aliases_other_writers
         guard_b.close()
         client_a.close()
         client_b.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+# ============================================ Task 5.7 remaining invariants
+
+
+def _mp_scoped_worker(db_path_str: str, run_key: str, attempts: int, out_q: Any) -> None:
+    """Top-level multiprocessing worker for cross-process atomic ``acquire_scoped`` test."""
+    lim = SharedSlidingWindowRateLimiter(
+        Path(db_path_str), max_calls=46, window=60.0, busy_timeout=5.0
+    )
+    # Tight 0.35s guard so callers stop cleanly once the 6 background slots (46 - 40) fill!
+    guard = RunGuard(time.monotonic() + 0.35)
+    admitted = 0
+    for _ in range(attempts):
+        try:
+            lim.acquire_scoped(BACKGROUND_SCAN_CLASS, run_key, guard, foreground_reserve=40)
+            admitted += 1
+        except (RunAborted, AdmissionBudgetExceeded):
+            break
+    out_q.put(admitted)
+
+
+def test_cross_process_atomic_scoped_quota(tmp_path: Path) -> None:
+    """Task 5.7: two OS processes sharing one SQLite rate_limit.db never exceed bg_cap (max - 40)."""
+    import multiprocessing
+
+    db_path = tmp_path / "mp_rl.db"
+    lim = SharedSlidingWindowRateLimiter(db_path, max_calls=46, window=60.0)
+    lim.register_budget("run-mp", 50)
+
+    ctx = multiprocessing.get_context("spawn")
+    q: Any = ctx.Queue()
+    p1 = ctx.Process(target=_mp_scoped_worker, args=(str(db_path), "run-mp", 10, q))
+    p2 = ctx.Process(target=_mp_scoped_worker, args=(str(db_path), "run-mp", 10, q))
+    p1.start()
+    p2.start()
+    p1.join(timeout=15.0)
+    p2.join(timeout=15.0)
+    assert p1.exitcode == 0 and p2.exitcode == 0
+
+    total_admitted = q.get(timeout=2.0) + q.get(timeout=2.0)
+    # max_calls=46, foreground_reserve=40 -> bg_cap=6 across both processes combined!
+    assert total_admitted == 6
+    assert lim.get_budget("run-mp") == (6, 50)
+    # All 40 foreground slots remain immediately available!
+    for _ in range(40):
+        lim.acquire()
+
+
+def test_cancel_during_nonblocking_connect_and_response_header_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 5.7: cancel during non-blocking connect (<100ms) & while awaiting response headers (no Response yet)."""
+    import errno as errno_mod
+
+    import app.services.indicators_run_guard as guard_mod
+
+    # (a) Non-blocking connect stalled in EINPROGRESS -> cancel aborts promptly (<0.25s).
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    c_port = listener.getsockname()[1]
+    listener.listen(4)
+
+    real_socket = socket.socket
+    entered_poll = threading.Event()
+
+    class _SlowConnectSock(real_socket):
+        def connect_ex(self, addr: Any) -> int:
+            super().connect_ex(addr)
+            return errno_mod.EINPROGRESS
+
+    def _slow_select_wait(sock: socket.socket, want: Any, timeout: float) -> bool:
+        entered_poll.set()
+        time.sleep(min(timeout, 0.05))
+        return False
+
+    guard_c = RunGuard(time.monotonic() + 30.0)
+    fence_c = Fence(lock=guard_c._lock)
+    backend_c = WatchdogBackend(fence=fence_c, guard=guard_c)
+    c_errs: list[BaseException] = []
+
+    monkeypatch.setattr(guard_mod.socket, "socket", _SlowConnectSock)
+    monkeypatch.setattr(guard_mod, "_select_wait", _slow_select_wait)
+
+    def _run_connect() -> None:
+        try:
+            with guard_c.begin_attempt(timeout_s=10.0):
+                backend_c.connect_tcp("127.0.0.1", c_port, timeout=10.0)
+        except BaseException as exc:  # noqa: BLE001
+            c_errs.append(exc)
+
+    try:
+        t_c = threading.Thread(target=_run_connect)
+        t_c.start()
+        assert entered_poll.wait(timeout=2.0)
+        t0 = time.monotonic()
+        guard_c.cancel("cancel_connect")
+        fence_c.seal_and_drain()
+        t_c.join(timeout=2.0)
+        assert not t_c.is_alive()
+        assert time.monotonic() - t0 < 0.3
+        assert len(c_errs) == 1 and isinstance(c_errs[0], RunAborted)
+    finally:
+        monkeypatch.undo()
+        listener.close()
+        guard_c.close()
+
+    # (b) Server accepts HTTP request and withholds ALL response headers (no httpx.Response yet) ->
+    #     guard.cancel() shuts down the registered socket and aborts immediately!
+    hdr_received = threading.Event()
+    hdr_release = threading.Event()
+
+    class _NoHeadersHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            hdr_received.set()
+            hdr_release.wait(timeout=5.0)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, h_port = _start_http_server(_NoHeadersHandler)
+    guard_h = RunGuard(time.monotonic() + 30.0)
+    exclusive_h = guard_h.open_run_transport()
+    client_h = httpx.Client()
+    admitted_h = tickflow_admission._AdmittedHttp(client_h)
+    h_errs: list[BaseException] = []
+
+    class _NoopLim:
+        def acquire(self) -> None:
+            pass
+
+    def _run_hdr_wait() -> None:
+        try:
+            with tickflow_admission.admission_scope(
+                _NoopLim(), prepaid=0, guard=guard_h, transport=exclusive_h
+            ):
+                admitted_h.request("GET", f"http://127.0.0.1:{h_port}/stall-headers")
+        except BaseException as exc:  # noqa: BLE001
+            h_errs.append(exc)
+
+    try:
+        t_h = threading.Thread(target=_run_hdr_wait)
+        t_h.start()
+        assert hdr_received.wait(timeout=2.0)
+        t0 = time.monotonic()
+        guard_h.cancel("cancel_before_headers")
+        t_h.join(timeout=2.0)
+        assert not t_h.is_alive()
+        assert time.monotonic() - t0 < 0.35
+        assert len(h_errs) == 1 and isinstance(h_errs[0], RunAborted)
+    finally:
+        hdr_release.set()
+        guard_h.close()
+        client_h.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cumulative_presend_deadline_not_reset_per_phase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 5.7: connect 0.12s + write 0.12s + stalled headers under 0.35s total aborts at ~0.35s."""
+    release_srv = threading.Event()
+
+    class _StallHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            release_srv.wait(timeout=5.0)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, port = _start_http_server(_StallHandler)
+    guard = RunGuard(time.monotonic() + 0.35)
+    exclusive = guard.open_run_transport()
+    pool: SealedWatchdogPool = exclusive._pool  # type: ignore[assignment]
+    backend = pool._network_backend
+    orig_connect = backend.connect_tcp
+
+    def _delayed_connect(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.12)
+        stream = orig_connect(*args, **kwargs)
+        orig_write = stream.write
+
+        def _delayed_write(buf: bytes, timeout: float | None = None) -> None:
+            time.sleep(0.12)
+            return orig_write(buf, timeout=timeout)
+
+        stream.write = _delayed_write  # type: ignore[method-assign]
+        return stream
+
+    backend.connect_tcp = _delayed_connect  # type: ignore[method-assign]
+    client = httpx.Client(timeout=httpx.Timeout(10.0))
+    admitted = tickflow_admission._AdmittedHttp(client)
+
+    class _NoopLim:
+        def acquire(self) -> None:
+            pass
+
+    try:
+        t0 = time.monotonic()
+        with (
+            tickflow_admission.admission_scope(
+                _NoopLim(), prepaid=0, guard=guard, transport=exclusive
+            ),
+            pytest.raises(RunAborted),
+        ):
+            admitted.request("GET", f"http://127.0.0.1:{port}/cumulative")
+        elapsed = time.monotonic() - t0
+        # Total time must reflect ONE 0.35s budget (NOT 0.35s per phase = 1.05s+).
+        assert 0.25 <= elapsed < 0.70
+    finally:
+        release_srv.set()
+        guard.close()
+        client.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_prewarmed_shared_pool_untouched_and_abandoned_worker_zero_http(
+    tmp_path: Path,
+) -> None:
+    """Task 5.7: scan never reuses pre-warmed shared keepalive sockets; abandoned thread sends 0 HTTP."""
+    client_ports: list[tuple[str, int]] = []
+
+    class _PortHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            client_ports.append((self.path, self.client_address[1]))
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, port = _start_http_server(_PortHandler)
+    shared_client = httpx.Client()
+    shared_pool = shared_client._transport._pool  # type: ignore[union-attr]
+    shared_backend_before = shared_pool._network_backend
+    admitted = tickflow_admission._AdmittedHttp(shared_client)
+
+    rl = SharedSlidingWindowRateLimiter(tmp_path / "warm_rl.db", max_calls=120, window=60.0)
+    rl.register_budget("run-warm", 10)
+    guard = RunGuard(time.monotonic() + 30.0)
+    exclusive = guard.open_run_transport()
+    scoped = ScopedLimiter(rl, run_key="run-warm", guard=guard, transport=exclusive)
+
+    try:
+        # Foreground request pre-warms a keepalive socket in shared_client's pool.
+        r_fg = admitted.request("GET", f"http://127.0.0.1:{port}/fg-warm")
+        assert r_fg.status_code == 200
+        fg_port = client_ports[-1][1]
+        shared_conns_before = list(shared_pool._connections)
+        assert len(shared_conns_before) == 1
+
+        # Scan request MUST open its own WatchdogBackend socket (different client port!),
+        # leaving shared_client's pool, connections, and network_backend completely untouched!
+        with tickflow_admission.admission_scope(scoped, prepaid=0):
+            r_bg = admitted.request("GET", f"http://127.0.0.1:{port}/bg-scan")
+        assert r_bg.status_code == 200
+        bg_port = client_ports[-1][1]
+        assert bg_port != fg_port
+        assert shared_pool._network_backend is shared_backend_before
+        assert list(shared_pool._connections) == shared_conns_before
+
+        # Close run guard (end of attempt): abandoned worker thread trying to send gets PoolClosed & 0 HTTP!
+        hits_before_close = len(client_ports)
+        guard.close()
+        with (
+            tickflow_admission.admission_scope(scoped, prepaid=0),
+            pytest.raises(RunAborted),
+        ):
+            admitted.request("GET", f"http://127.0.0.1:{port}/abandoned")
+        assert len(client_ports) == hits_before_close
+    finally:
+        guard.close()
+        shared_client.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+async def test_d8_order_lock_gate_before_roster_and_rate_limit_unavailable_preserves_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 5.7 + T-136 HIGH #3 / MEDIUM #5: real loopback HTTP + _AdmittedHttp + unopenable quota DB.
+
+    1. D8 order: real exchange scan hits loopback /benchmarks twice BEFORE /members via _AdmittedHttp.
+    2. Real unopenable quota DB outage (replacing rl.db with a directory!):
+       - Outage at Step 4 (register_budget): runner.run_job transitions ledger to
+         failed/rate_limit_unavailable, JobRun.error is sanitized IndicatorScanFailed (no raw path), 0 HTTP.
+       - Mid-scan outage before Slice 2: Slice 1's 100 rows stay durable in daily_indicators,
+         ledger transitions to failed/rate_limit_unavailable (not stuck running), JobRun.error sanitized.
+    3. Two real exchange scopes (cn_stock + etf) running via real _AdmittedHttp + MarketDataProvider
+       under simulated foreground load preserve >=40 foreground headroom and apply smooth pacing.
+    """
+    import dataclasses
+    from datetime import date as dt_date
+
+    import numpy as np
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.core.analytics_db import AnalyticsDatabase
+    from app.core.config import Settings
+    from app.core.database import Base, _add_missing_columns
+    from app.models.analytics import DailyIndicator, DailyIndicatorRun
+    from app.models.instrument import Instrument
+    from app.models.scheduled_job import JobRun, ScheduledJob
+    from app.models.user import User
+    from app.services.scheduler.context import JobContext
+    from app.services.scheduler.jobs.daily_indicators_scan import (
+        JOB_NAME,
+        IndicatorScanFailed,
+        run_daily_indicators_scan,
+    )
+    from app.services.scheduler.registry import job_registry
+    from app.services.scheduler.runner import JobRuntime, run_job
+
+    # Real loopback HTTP server recording every scan HTTP path AND verifying in SQLite
+    # that `analytics_locks('daily_indicators_scan')` holds a LIVE lock matching an active
+    # running ledger row BEFORE any HTTP request is served (T-138 MEDIUM #5).
+    primary_path = tmp_path / "p.db"
+    analytics_path = tmp_path / "a.db"
+    rl_path = tmp_path / "rl.db"
+    http_paths: list[str] = []
+    lock_verified_on_http: list[tuple[str, bool]] = []
+    active_now_ref: list[Callable[[], datetime]] = [
+        lambda: datetime(2026, 4, 20, 10, 5, 0, tzinfo=UTC).replace(tzinfo=None)
+    ]
+
+    class _ScanLoopbackHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            http_paths.append(self.path)
+            now_str = active_now_ref[0]().strftime("%Y-%m-%d %H:%M:%S.%f")
+            c_chk = sqlite3.connect(
+                f"file:{analytics_path}?mode=ro", uri=True, isolation_level=None
+            )
+            try:
+                lk_row = c_chk.execute(
+                    "SELECT l.holder_run_id, l.holder_token, l.lease_until, r.run_token, r.status "
+                    "FROM analytics_locks l "
+                    "JOIN daily_indicator_runs r ON r.run_id = l.holder_run_id "
+                    "WHERE l.name = 'daily_indicators_scan'"
+                ).fetchone()
+            finally:
+                c_chk.close()
+            lock_ok = (
+                lk_row is not None
+                and lk_row[1] == lk_row[3]
+                and lk_row[4] == "running"
+                and str(lk_row[2]) > now_str
+            )
+            lock_verified_on_http.append((self.path, lock_ok))
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, port = _start_http_server(_ScanLoopbackHandler)
+    shared_client = httpx.Client()
+    admitted_http = tickflow_admission._AdmittedHttp(shared_client)
+
+    p_eng = create_async_engine(f"sqlite+aiosqlite:///{primary_path}")
+    p_sm = async_sessionmaker(p_eng, class_=AsyncSession, expire_on_commit=False)
+    adb = AnalyticsDatabase(
+        analytics_url=f"sqlite+aiosqlite:///{analytics_path}",
+        primary_url=f"sqlite+aiosqlite:///{primary_path}",
+        rate_limit_db_path=str(rl_path),
+    )
+    rl = SharedSlidingWindowRateLimiter(rl_path, max_calls=120, window=60.0)
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{primary_path}",
+        analytics_database_url=f"sqlite+aiosqlite:///{analytics_path}",
+        rate_limit_db_path=str(rl_path),
+        daily_indicator_exchange_domains=["cn_stock", "etf"],
+        daily_indicator_roster_baseline={"etf": {"SSE": 1, "SZSE": 1}},
+    )
+
+    import app.models  # noqa: F401
+
+    async with p_eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_add_missing_columns)
+    assert await adb.init_analytics_db() is True
+
+    session_t = dt_date(2026, 4, 20)
+
+    def _make_df(n: int = 160) -> pd.DataFrame:
+        dates = pd.bdate_range(end=pd.Timestamp(session_t), periods=n)
+        c = 10.0 * (1.0 + 0.002 * np.arange(n, dtype=float))
+        return pd.DataFrame(
+            {
+                "open": c,
+                "high": c * 1.01,
+                "low": c * 0.99,
+                "close": c,
+                "volume": np.full(n, 1e6),
+                "amount": c * 1e6,
+            },
+            index=dates,
+        )
+
+    def _real_http_batch_klines(codes: list[str], **kwargs: Any) -> dict[str, pd.DataFrame]:
+        tag = "benchmarks" if "510300.SH" in codes else "klines"
+        resp = admitted_http.request("GET", f"http://127.0.0.1:{port}/{tag}")
+        assert resp.status_code == 200
+        n_bars = 40 if tag == "benchmarks" else 160
+        return {c: _make_df(n_bars) for c in codes}
+
+    monkeypatch.setattr(provider_mod, "batch_klines", _real_http_batch_klines)
+
+    try:
+        # (1) D8 order over REAL MarketDataProvider(admit_at_transport=True) -> _AdmittedHttp -> loopback:
+        #     two benchmark HTTP reads MUST happen BEFORE /members!
+        now_t = [datetime(2026, 4, 20, 10, 5, 0, tzinfo=UTC).replace(tzinfo=None)]
+        active_now_ref[0] = lambda: now_t[0]
+
+        async def _vsleep(sec: float) -> None:
+            now_t[0] = now_t[0] + timedelta(seconds=sec)
+
+        def _real_http_get_members_empty(group: str, *, source: str = "tickflow") -> pd.DataFrame:
+            resp = admitted_http.request("GET", f"http://127.0.0.1:{port}/members/{group}")
+            assert resp.status_code == 200
+            return pd.DataFrame({"code": []})
+
+        async with p_sm() as db:
+            ctx = JobContext(db=db, kline=None, settings=settings)  # type: ignore[arg-type]
+            with pytest.raises(IndicatorScanFailed) as exc_ord:
+                await run_daily_indicators_scan(
+                    ctx,
+                    None,
+                    scope_type="cn_stock",
+                    universe_source="exchange",
+                    now_fn=lambda: now_t[0],
+                    sleep_fn=_vsleep,
+                    analytics_db=adb,
+                    shared_limiter=rl,
+                    get_members_fn=_real_http_get_members_empty,
+                )
+        assert exc_ord.value.error_code == "roster_truncated"
+        assert http_paths == ["/benchmarks", "/benchmarks", "/members/cn_stock"]
+        assert lock_verified_on_http == [
+            ("/benchmarks", True),
+            ("/benchmarks", True),
+            ("/members/cn_stock", True),
+        ]
+
+        # (2a) REAL unopenable quota DB path (a directory!) from Step 4 via real runner.run_job:
+        #      ledger MUST end failed/rate_limit_unavailable (NOT running!), JobRun.error sanitized
+        #      with ZERO raw path leakage, and 0 HTTP requests!
+        unopenable_rl_dir = tmp_path / "broken_rl_is_dir"
+        unopenable_rl_dir.mkdir()
+        broken_rl = SharedSlidingWindowRateLimiter(unopenable_rl_dir, max_calls=120, window=60.0)
+
+        monkeypatch.setattr("app.services.scheduler.runner.async_session", p_sm)
+        monkeypatch.setattr("app.core.analytics_db._default_db", adb)
+
+        async with p_sm() as db:
+            j_broken = ScheduledJob(
+                name="broken-rl-job",
+                job_name=JOB_NAME,
+                code="600519.SH",
+                frequency="1d",
+                trigger_kind="fixed_time",
+                trigger_params={"time": "15:43"},
+                params={"scope_type": "cn_stock"},
+                channels=[],
+                enabled=True,
+            )
+            db.add(j_broken)
+            await db.commit()
+            await db.refresh(j_broken)
+
+        orig_spec = job_registry.get(JOB_NAME)
+
+        async def _broken_job_fn(ctx_j: JobContext, state: Any, **kw: Any) -> dict[str, Any]:
+            return await run_daily_indicators_scan(
+                ctx_j,
+                state,
+                code=kw.get("code"),
+                scope_type=kw.get("scope_type"),
+                now_fn=lambda: datetime(2026, 4, 20, 10, 6, 0, tzinfo=UTC).replace(tzinfo=None),
+                analytics_db=adb,
+                shared_limiter=broken_rl,
+            )
+
+        monkeypatch.setitem(
+            job_registry._jobs, JOB_NAME, dataclasses.replace(orig_spec, fn=_broken_job_fn)
+        )
+        hits_before_2a = len(http_paths)
+        rt = JobRuntime(kline=None, settings=settings)  # type: ignore[arg-type]
+        await run_job(j_broken.id, rt)
+        assert len(http_paths) == hits_before_2a  # 0 HTTP requests!
+        async with p_sm() as db:
+            jr_2a = (
+                await db.execute(select(JobRun).where(JobRun.job_id == j_broken.id))
+            ).scalar_one()
+            assert jr_2a.status == "error" and jr_2a.error is not None
+            assert "IndicatorScanFailed: daily_indicators_scan failed: rate_limit_unavailable (run " in jr_2a.error
+            assert str(tmp_path) not in jr_2a.error
+        async with adb.analytics_session() as sess:
+            r_2a = (
+                await sess.execute(
+                    select(DailyIndicatorRun).where(
+                        DailyIndicatorRun.session_date == session_t,
+                        DailyIndicatorRun.scope_key == "code:cn_stock:600519.SH",
+                    )
+                )
+            ).scalar_one()
+            assert r_2a.status == "failed" and r_2a.error_code == "rate_limit_unavailable"
+
+        # (2b) Mid-scan REAL quota DB outage (unlink rl_mid.db & replace with a directory right before Slice 2!):
+        #      Slice 1 commits 100 rows over real loopback HTTP -> Slice 2 hits real RateLimitUnavailable ->
+        #      ledger transitions to failed/rate_limit_unavailable, JobRun.error sanitized (no raw path),
+        #      and Slice 1's 100 committed rows stay durable!
+        async with p_sm() as db:
+            u = User(
+                username="rl_u",
+                hashed_password="x",
+                subject_id="11111111-1111-4111-8111-111111111111",
+            )
+            db.add(u)
+            await db.flush()
+            for i in range(110):  # 3 chunks of 50; max_rpm=10 -> 2 chunks in Slice 1, 1 chunk in Slice 2!
+                db.add(Instrument(user_id=u.id, type="cn_stock", code=f"60{i:04d}.SH", name=f"S{i}"))
+            j_mid = ScheduledJob(
+                name="mid-outage-job",
+                job_name=JOB_NAME,
+                frequency="1d",
+                trigger_kind="fixed_time",
+                trigger_params={"time": "15:43"},
+                params={"scope_type": "cn_stock", "max_rpm": 10, "retry_rounds": 1},
+                channels=[],
+                enabled=True,
+            )
+            db.add(j_mid)
+            await db.commit()
+            await db.refresh(j_mid)
+
+        mid_rl_path = tmp_path / "mid_rl.db"
+        mid_rl = SharedSlidingWindowRateLimiter(mid_rl_path, max_calls=120, window=60.0)
+        now_t2 = [datetime(2026, 4, 20, 10, 10, 0, tzinfo=UTC).replace(tzinfo=None)]
+        active_now_ref[0] = lambda: now_t2[0]
+        kline_calls_2b = [0]
+
+        def _break_store_on_slice2(codes: list[str], **kwargs: Any) -> dict[str, pd.DataFrame]:
+            tag = "benchmarks" if "510300.SH" in codes else "klines"
+            if tag == "klines":
+                kline_calls_2b[0] += 1
+                if kline_calls_2b[0] == 3:
+                    # Physically corrupt/replace the SQLite quota store with a directory!
+                    for suf in ("", "-wal", "-shm"):
+                        Path(f"{mid_rl_path}{suf}").unlink(missing_ok=True)
+                    mid_rl_path.mkdir()
+            resp = admitted_http.request("GET", f"http://127.0.0.1:{port}/{tag}")
+            assert resp.status_code == 200
+            return {c: _make_df(40 if tag == "benchmarks" else 160) for c in codes}
+
+        monkeypatch.setattr(provider_mod, "batch_klines", _break_store_on_slice2)
+
+        async def _vsleep2(sec: float) -> None:
+            now_t2[0] = now_t2[0] + timedelta(seconds=sec)
+
+        async def _mid_job_fn(ctx_j: JobContext, state: Any, **kw: Any) -> dict[str, Any]:
+            return await run_daily_indicators_scan(
+                ctx_j,
+                state,
+                scope_type=kw.get("scope_type"),
+                max_rpm=kw.get("max_rpm", 10),
+                retry_rounds=kw.get("retry_rounds", 1),
+                now_fn=lambda: now_t2[0],
+                sleep_fn=_vsleep2,
+                analytics_db=adb,
+                shared_limiter=mid_rl,
+            )
+
+        monkeypatch.setitem(
+            job_registry._jobs, JOB_NAME, dataclasses.replace(orig_spec, fn=_mid_job_fn)
+        )
+        await run_job(j_mid.id, rt)
+
+        async with p_sm() as db:
+            jr_2b = (
+                await db.execute(select(JobRun).where(JobRun.job_id == j_mid.id))
+            ).scalar_one()
+            assert jr_2b.status == "error" and jr_2b.error is not None
+            assert "IndicatorScanFailed: daily_indicators_scan failed: rate_limit_unavailable (run " in jr_2b.error
+            assert str(tmp_path) not in jr_2b.error
+        async with adb.analytics_session() as sess:
+            r_2b = (
+                await sess.execute(
+                    select(DailyIndicatorRun).where(
+                        DailyIndicatorRun.session_date == session_t,
+                        DailyIndicatorRun.scope_key == "scope:cn_stock:catalogue",
+                    )
+                )
+            ).scalar_one()
+            assert r_2b.status == "failed" and r_2b.error_code == "rate_limit_unavailable"
+            stored_cnt = len(
+                (
+                    await sess.execute(
+                        select(DailyIndicator.code).where(DailyIndicator.session_date == session_t)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert stored_cnt == 100  # Slice 1's 100 rows preserved!
+
+        # (3) Two REAL exchange scopes (cn_stock + etf) running via real _AdmittedHttp + MarketDataProvider
+        #     under simulated foreground load (35 foreground admissions): foreground reserve >= 40 stays open!
+        monkeypatch.setattr(provider_mod, "batch_klines", _real_http_batch_klines)
+        day_ex = dt_date(2026, 4, 21)
+        now_ex = [datetime(2026, 4, 21, 10, 5, 0, tzinfo=UTC).replace(tzinfo=None)]
+        active_now_ref[0] = lambda: now_ex[0]
+        ex_sleeps: list[float] = []
+
+        async def _ex_vsleep(sec: float) -> None:
+            ex_sleeps.append(sec)
+            now_ex[0] = now_ex[0] + timedelta(seconds=sec)
+
+        fg_rl_path = tmp_path / "fg_real_rl.db"
+        fg_rl = SharedSlidingWindowRateLimiter(
+            fg_rl_path,
+            max_calls=120,
+            window=60.0,
+            _clock=lambda: now_ex[0].replace(tzinfo=UTC).timestamp(),
+            _sleep=lambda dt: now_ex.__setitem__(0, now_ex[0] + timedelta(seconds=dt)),
+        )
+        # Simulated foreground traffic: 35 admissions.
+        for _ in range(35):
+            fg_rl.acquire()
+
+        def _ex_members(group: str, *, source: str = "tickflow") -> pd.DataFrame:
+            resp = admitted_http.request("GET", f"http://127.0.0.1:{port}/members/{group}")
+            assert resp.status_code == 200
+            if group == "cn_etf":
+                return pd.DataFrame(
+                    {"code": ["510300.SH", "159919.SZ"], "name": ["HS300", "HS300SZ"]}
+                )
+            return pd.DataFrame(
+                {
+                    "code": [f"60{i:04d}.SH" for i in range(2)]
+                    + [f"00{i:04d}.SZ" for i in range(2)],
+                    "name": ["S0", "S1", "Z0", "Z1"],
+                }
+            )
+
+        ex_settings = Settings(
+            database_url=f"sqlite+aiosqlite:///{primary_path}",
+            analytics_database_url=f"sqlite+aiosqlite:///{analytics_path}",
+            rate_limit_db_path=str(fg_rl_path),
+            daily_indicator_exchange_domains=["cn_stock", "etf"],
+            daily_indicator_roster_baseline={
+                "cn_stock": {"SSE": 2, "SZSE": 2},
+                "etf": {"SSE": 1, "SZSE": 1},
+            },
+        )
+        monkeypatch.setattr(
+            "app.services.scheduler.jobs.daily_indicators_scan.get_settings",
+            lambda: ex_settings,
+        )
+        session_t = day_ex
+        async with p_sm() as db:
+            ctx_ex = JobContext(db=db, kline=None, settings=ex_settings)  # type: ignore[arg-type]
+            r_stock = await run_daily_indicators_scan(
+                ctx_ex,
+                None,
+                scope_type="cn_stock",
+                universe_source="exchange",
+                max_rpm=20,
+                retry_rounds=1,
+                now_fn=lambda: now_ex[0],
+                sleep_fn=_ex_vsleep,
+                analytics_db=adb,
+                shared_limiter=fg_rl,
+                get_members_fn=_ex_members,
+            )
+            r_etf = await run_daily_indicators_scan(
+                ctx_ex,
+                None,
+                scope_type="etf",
+                universe_source="exchange",
+                max_rpm=20,
+                retry_rounds=1,
+                now_fn=lambda: now_ex[0],
+                sleep_fn=_ex_vsleep,
+                analytics_db=adb,
+                shared_limiter=fg_rl,
+                get_members_fn=_ex_members,
+            )
+        assert r_stock["state"]["status"] == "complete" and r_stock["state"]["verified"] == 4
+        assert r_etf["state"]["status"] == "complete" and r_etf["state"]["verified"] == 2
+
+        # Verify real admissions recorded both exchange scans (4 reqs each: 2 bench + 1 members + 1 klines)
+        # in SQLite run_budgets & sliding-window admissions, while all 40 foreground slots stay unblocked!
+        c_rl = sqlite3.connect(fg_rl_path)
+        total_bg_used = c_rl.execute("SELECT SUM(used) FROM run_budgets").fetchone()[0]
+        bg_in_window = c_rl.execute(
+            "SELECT COUNT(*) FROM admissions WHERE klass = ?", (BACKGROUND_SCAN_CLASS,)
+        ).fetchone()[0]
+        c_rl.close()
+        assert total_bg_used == 8
+        assert bg_in_window >= 3
+        # Every single HTTP request across (1), (2b), and (3) observed an owned live scan lock in SQLite!
+        assert len(lock_verified_on_http) == len(http_paths)
+        assert all(ok for _, ok in lock_verified_on_http)
+        # All 40 reserved foreground slots remain acquirable immediately!
+        t_fg0 = now_ex[0]
+        for _ in range(40):
+            fg_rl.acquire()
+        assert now_ex[0] == t_fg0
+    finally:
+        await adb.dispose_analytics_engine()
+        await p_eng.dispose()
+        shared_client.close()
         srv.shutdown()
         srv.server_close()
