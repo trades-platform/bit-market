@@ -37,9 +37,11 @@ Design invariants (openspec ``daily-indicator-snapshots`` D1):
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fcntl
 import inspect
 import os
+import queue
 import sqlite3
 import struct
 import threading
@@ -50,10 +52,12 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import numpy as np
 import structlog
 from fastapi import HTTPException, status
 from sqlalchemy import Engine as SyncEngine
@@ -74,7 +78,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.schema import CreateIndex, CreateTable
-from sqlalchemy.util import greenlet_spawn
+from sqlalchemy.util import await_only, greenlet_spawn
+from sqlalchemy.util.concurrency import in_greenlet
 
 from app.core.config import get_settings, sqlite_url_to_path, validate_analytics_database_url
 
@@ -187,6 +192,26 @@ def _clear_native_tx_tracking(info: dict[Any, Any] | None) -> None:
     info.pop(_REARM_SP_AFTER_RB_INFO_KEY, None)
 
 
+def _safe_raw_sqlite(raw_aio: Any) -> Any:
+    """Return the active native ``sqlite3.Connection`` for an ``aiosqlite`` handle, else ``None``.
+
+    ``aiosqlite.Connection._conn`` is a ``@property`` that raises
+    ``ValueError('no active connection')`` once closed, whereas ``_connection``
+    is the plain underlying attribute. Checking ``_connection`` first and
+    guarding the ``_conn`` fallback prevents closed handles from raising
+    unexpected ``ValueError``s inside pool ``checkin`` or ``connect`` error paths.
+    """
+    if raw_aio is None:
+        return None
+    conn = getattr(raw_aio, "_connection", None)
+    if conn is not None:
+        return conn
+    try:
+        return getattr(raw_aio, "_conn", None)
+    except Exception:  # noqa: BLE001 - closed aiosqlite handle raises ValueError
+        return None
+
+
 def sync_conn_raw_sqlite_in_tx(sync_conn: Any) -> bool:
     """Return True if ``sync_conn``'s underlying native ``sqlite3`` handle has an active tx.
 
@@ -207,11 +232,11 @@ def sync_conn_raw_sqlite_in_tx(sync_conn: Any) -> bool:
         drv = getattr(dbapi_conn, "driver_connection", None)
         if drv is None:
             drv = getattr(dbapi_conn, "dbapi_connection", None)
-        raw_sqlite = getattr(drv, "_conn", None) if drv is not None else None
+        raw_sqlite = _safe_raw_sqlite(drv)
         if raw_sqlite is None and drv is not None:
-            raw_sqlite = getattr(drv, "_connection", drv)
+            raw_sqlite = drv
         return bool(getattr(raw_sqlite, "in_transaction", False))
-    except (sqlite3.Error, AttributeError, RuntimeError, TypeError):
+    except (sqlite3.Error, AttributeError, RuntimeError, TypeError, ValueError):
         return False
 
 
@@ -284,7 +309,13 @@ async def prove_and_rollback_sqlite_sa_tx_atomic(sync_conn: Any) -> bool:
         drv = getattr(dbapi_conn, "dbapi_connection", None)
     if drv is None:
         return False
-    native = getattr(drv, "_conn", None)
+    native = _safe_raw_sqlite(drv)
+    # An aiosqlite driver whose native SQLite handle is already closed has no
+    # live transaction to prove or roll back; return early so we never fall
+    # through to the synchronous _atomic_on_worker branch (which would invoke
+    # async drv.execute() synchronously and drop an unawaited coroutine).
+    if hasattr(drv, "_execute") and native is None:
+        return False
     proven_owned = [False]
     rolled_back = [False]
     closed_on_fault = [False]
@@ -747,6 +778,214 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 _WAL_MAGIC_LE = 0x377F0682
 _WAL_MAGIC_BE = 0x377F0683
 _WAL_FORMAT_VERSION = 3007000
+_WAL_BATCH_FRAMES = 64
+
+
+class _DaemonPreflightPool:
+    """Bounded pool of daemon threads for off-loop read-only WAL preflight.
+
+    Using ``daemon=True`` workers ensures no-deadline preflights can never stall
+    interpreter exit while avoiding per-checkout thread creation overhead.
+    """
+
+    def __init__(self, max_workers: int = 4) -> None:
+        self._max_workers = max_workers
+        self._queue: queue.SimpleQueue[
+            tuple[Callable[..., Any], tuple[Any, ...], asyncio.AbstractEventLoop, asyncio.Future[Any]]
+        ] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._started = 0
+
+    def _worker_loop(self) -> None:
+        while True:
+            fn, args, loop, fut = self._queue.get()
+            if fut.done():
+                continue
+            try:
+                res = fn(*args)
+            except BaseException as exc:  # noqa: BLE001 - forwarded to caller Future
+                def _fail(f: asyncio.Future[Any] = fut, e: BaseException = exc) -> None:
+                    if not f.done():
+                        f.set_exception(e)
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_fail)
+            else:
+                def _ok(f: asyncio.Future[Any] = fut, r: Any = res) -> None:
+                    if not f.done():
+                        f.set_result(r)
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_ok)
+
+    def submit(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        fn: Callable[..., Any],
+        *args: Any,
+    ) -> asyncio.Future[Any]:
+        with self._lock:
+            if self._started < self._max_workers:
+                idx = self._started
+                self._started += 1
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"analytics-preflight-{idx}",
+                    daemon=True,
+                )
+                t.start()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._queue.put((fn, args, loop, fut))
+        return fut
+
+
+#: Dedicated daemon pool for cold-checkout read-only WAL preflight (never
+#: competes with AnyIO's default worker limiter and never blocks exit).
+_PREFLIGHT_POOL = _DaemonPreflightPool(max_workers=4)
+#: Thread-local cancellation context read by ``_inspect_sqlite_files_readonly``
+#: while preserving its 1-argument signature.
+_PREFLIGHT_STATE = threading.local()
+#: Per-coroutine checkout deadline propagated from ``analytics_session`` into ``do_connect``.
+_CURRENT_CHECKOUT_DEADLINE: contextvars.ContextVar[
+    tuple[float, Callable[[], float]] | None
+] = contextvars.ContextVar("_analytics_checkout_deadline", default=None)
+#: Per-coroutine availability deadline propagated into 0-arg ``ensure_available()``.
+_CURRENT_AVAIL_DEADLINE: contextvars.ContextVar[
+    tuple[float, Callable[[], float]] | None
+] = contextvars.ContextVar("_analytics_avail_deadline", default=None)
+
+
+@dataclass
+class _PreflightFlight:
+    fut: asyncio.Future[_SqliteFileInfo]
+    stop_event: threading.Event
+    waiters: int = 0
+
+
+#: Single-flight coalescing map per ``(event_loop, realpath)`` so concurrent cold
+#: checkouts share one off-loop preflight without caching stale results across calls.
+_ACTIVE_PREFLIGHTS: dict[tuple[asyncio.AbstractEventLoop, str], _PreflightFlight] = {}
+
+
+class _PreflightCancelledError(RuntimeError):
+    """Internal signal that a cold WAL preflight worker was cancelled."""
+
+
+def _check_preflight_bounds() -> None:
+    ctx = getattr(_PREFLIGHT_STATE, "ctx", None)
+    if ctx is None:
+        return
+    stop_event, deadline, clock = ctx
+    if stop_event is not None and stop_event.is_set():
+        raise _PreflightCancelledError("analytics DB WAL preflight cancelled")
+    if deadline is not None and clock() >= deadline:
+        raise AnalyticsDbUnavailable(
+            code="query_budget_exceeded",
+            detail="analytics DB WAL preflight exceeded request budget",
+        )
+
+
+def _run_preflight_in_worker(
+    db_path: Path,
+    stop_event: threading.Event,
+) -> _SqliteFileInfo:
+    _PREFLIGHT_STATE.ctx = (stop_event, None, time.monotonic)
+    try:
+        _check_preflight_bounds()
+        return _inspect_sqlite_files_readonly(db_path)
+    finally:
+        _PREFLIGHT_STATE.ctx = None
+
+
+async def _await_preflight_off_loop(
+    db_path: Path,
+    deadline_info: tuple[float, Callable[[], float]] | None,
+) -> _SqliteFileInfo:
+    dl = deadline_info[0] if deadline_info is not None else None
+    clk = deadline_info[1] if deadline_info is not None else time.monotonic
+    if dl is not None and clk() >= dl:
+        raise AnalyticsDbUnavailable(
+            code="query_budget_exceeded",
+            detail="analytics DB WAL preflight exceeded request budget",
+        )
+    loop = asyncio.get_running_loop()
+    key = (loop, str(db_path))
+    flight = _ACTIVE_PREFLIGHTS.get(key)
+    if flight is None or flight.stop_event.is_set() or flight.fut.done():
+        stop_event = threading.Event()
+        fut = _PREFLIGHT_POOL.submit(loop, _run_preflight_in_worker, db_path, stop_event)
+        flight = _PreflightFlight(fut=fut, stop_event=stop_event, waiters=0)
+        _ACTIVE_PREFLIGHTS[key] = flight
+
+        def _cleanup_flight(done_fut: asyncio.Future[_SqliteFileInfo], f: _PreflightFlight = flight) -> None:
+            if _ACTIVE_PREFLIGHTS.get(key) is f:
+                _ACTIVE_PREFLIGHTS.pop(key, None)
+            # Retrieve exception to avoid "Future exception was never retrieved" when
+            # all waiters already timed out and aborted the shared flight.
+            if not done_fut.cancelled():
+                with suppress(BaseException):
+                    done_fut.exception()
+
+        fut.add_done_callback(_cleanup_flight)
+
+    flight.waiters += 1
+    try:
+        if dl is not None:
+            rem = dl - clk()
+            if rem <= 0:
+                raise AnalyticsDbUnavailable(
+                    code="query_budget_exceeded",
+                    detail="analytics DB WAL preflight exceeded request budget",
+                )
+            async with asyncio.timeout(rem):
+                return await asyncio.shield(flight.fut)
+        return await asyncio.shield(flight.fut)
+    except TimeoutError as exc:
+        raise AnalyticsDbUnavailable(
+            code="query_budget_exceeded",
+            detail="analytics DB WAL preflight exceeded request budget",
+        ) from exc
+    finally:
+        flight.waiters -= 1
+        if flight.waiters <= 0 and not flight.fut.done():
+            flight.stop_event.set()
+            if _ACTIVE_PREFLIGHTS.get(key) is flight:
+                _ACTIVE_PREFLIGHTS.pop(key, None)
+
+
+@lru_cache(maxsize=16)
+def _wal_checksum_weights(
+    n_pairs: int,
+) -> tuple[tuple[int, int, int, int], np.ndarray, np.ndarray]:
+    """Precompute exact mod-2^32 linear recurrence weights for ``n_pairs`` WAL uint32 pairs.
+
+    Each pair ``(x, y)`` updates ``[s0, s1]^T`` by ``M * [s0, s1]^T + [x, x+y]^T``
+    where ``M = [[1, 1], [1, 2]] (mod 2^32)``. Precomputing ``M^j`` for
+    ``j = 0..n_pairs`` allows NumPy to evaluate the exact SQLite §4.1 checksum
+    for an entire batch of WAL pages in C while releasing the GIL.
+    """
+    mask = 0xFFFFFFFF
+    a, b, c, d = 1, 0, 0, 1
+    w0 = np.empty(2 * n_pairs, dtype=np.uint64)
+    w1 = np.empty(2 * n_pairs, dtype=np.uint64)
+    for j in range(n_pairs):
+        idx = 2 * (n_pairs - 1 - j)
+        w0[idx] = (a + b) & mask
+        w0[idx + 1] = b
+        w1[idx] = (c + d) & mask
+        w1[idx + 1] = d
+        a, b, c, d = (
+            (a + b) & mask,
+            (a + 2 * b) & mask,
+            (c + d) & mask,
+            (c + 2 * d) & mask,
+        )
+    return (a, b, c, d), w0, w1
+
+
+def _read_wal_batch(wf: Any, max_bytes: int) -> bytes:
+    """Read a batch of WAL bytes (isolated helper for clean disk-stall testing)."""
+    return wf.read(max_bytes)
 
 
 @dataclass(frozen=True)
@@ -803,6 +1042,7 @@ def _inspect_sqlite_files_readonly(db_path: Path) -> _SqliteFileInfo:
 
     wal_unrecognized = False
     wal_path = Path(f"{db_path}-wal")
+    _check_preflight_bounds()
     if wal_path.exists() and wal_path.stat().st_size >= 32:
         with wal_path.open("rb") as wf:
             whdr = wf.read(32)
@@ -818,29 +1058,72 @@ def _inspect_sqlite_files_readonly(db_path: Path) -> _SqliteFileInfo:
                     if (cs0, cs1) == (hs0, hs1):
                         pending_p1: tuple[int, int, int] | None = None
                         frame_size = 24 + page_size
-                        while True:
-                            frame = wf.read(frame_size)
-                            if len(frame) < frame_size:
+                        batch_bytes = _WAL_BATCH_FRAMES * frame_size
+                        (ma, mb, mc, md), w0, w1 = _wal_checksum_weights(page_size // 8)
+                        u32_dt = np.dtype(">u4" if be else "<u4")
+                        u32_mask = np.uint64(0xFFFFFFFF)
+                        stop_wal = False
+                        while not stop_wal:
+                            _check_preflight_bounds()
+                            chunk = _read_wal_batch(wf, batch_bytes)
+                            n_full = len(chunk) // frame_size
+                            if n_full == 0:
                                 break
-                            pgno, db_size, fs1, fs2, fcs0, fcs1 = struct.unpack(
-                                ">6I", frame[:24]
+                            # Trim any incomplete trailing frame bytes.
+                            valid_view = memoryview(chunk)[: n_full * frame_size]
+                            frames_u8 = np.frombuffer(valid_view, dtype=np.uint8).reshape(
+                                n_full, frame_size
                             )
-                            if (fs1, fs2) != (salt1, salt2):
-                                break
-                            cs0, cs1 = _wal_checksum(frame[:8], cs0, cs1, big_endian=be)
-                            cs0, cs1 = _wal_checksum(frame[24:], cs0, cs1, big_endian=be)
-                            if (cs0, cs1) != (fcs0, fcs1):
-                                break
-                            if pgno == 1:
-                                p1 = frame[24:124]
-                                pending_p1 = (
-                                    p1[18],
-                                    p1[19],
-                                    struct.unpack(">i", p1[60:64])[0],
+                            # Vectorized page checksum contributions in C (GIL released!).
+                            pages_u64 = (
+                                np.ascontiguousarray(frames_u8[:, 24:])
+                                .view(u32_dt)
+                                .astype(np.uint64)
+                            )
+                            p0_arr = ((pages_u64 * w0) & u32_mask).sum(axis=1)
+                            p1_arr = ((pages_u64 * w1) & u32_mask).sum(axis=1)
+                            # 8-byte frame header prefix interpreted in WAL checksum endianness.
+                            hdr8_u32 = (
+                                np.ascontiguousarray(frames_u8[:, :8]).view(u32_dt)
+                            )
+                            # Frame header metadata fields are always big-endian uint32.
+                            meta_be = (
+                                np.ascontiguousarray(frames_u8[:, :24]).view(">u4")
+                            )
+                            for idx in range(n_full):
+                                pgno = int(meta_be[idx, 0])
+                                db_size = int(meta_be[idx, 1])
+                                fs1 = int(meta_be[idx, 2])
+                                fs2 = int(meta_be[idx, 3])
+                                fcs0 = int(meta_be[idx, 4])
+                                fcs1 = int(meta_be[idx, 5])
+                                if (fs1, fs2) != (salt1, salt2):
+                                    stop_wal = True
+                                    break
+                                hx0 = int(hdr8_u32[idx, 0])
+                                hx1 = int(hdr8_u32[idx, 1])
+                                cs0 = (cs0 + hx0 + cs1) & 0xFFFFFFFF
+                                cs1 = (cs1 + hx1 + cs0) & 0xFFFFFFFF
+                                cs0, cs1 = (
+                                    (ma * cs0 + mb * cs1 + int(p0_arr[idx])) & 0xFFFFFFFF,
+                                    (mc * cs0 + md * cs1 + int(p1_arr[idx])) & 0xFFFFFFFF,
                                 )
-                            if db_size > 0 and pending_p1 is not None:
-                                write_ver, read_ver, user_version = pending_p1
-                                pending_p1 = None
+                                if (cs0, cs1) != (fcs0, fcs1):
+                                    stop_wal = True
+                                    break
+                                if pgno == 1:
+                                    off = idx * frame_size + 24
+                                    p1 = valid_view[off : off + 100]
+                                    pending_p1 = (
+                                        p1[18],
+                                        p1[19],
+                                        struct.unpack(">i", p1[60:64])[0],
+                                    )
+                                if db_size > 0 and pending_p1 is not None:
+                                    write_ver, read_ver, user_version = pending_p1
+                                    pending_p1 = None
+                            if len(chunk) < batch_bytes:
+                                break
 
     return _SqliteFileInfo(
         exists=True,
@@ -1220,7 +1503,7 @@ def _set_no_ckpt_on_close_dbapi(dbapi_connection: Any, enabled: bool) -> None:
     if not hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
         return
     raw_aio = getattr(dbapi_connection, "_connection", None)
-    raw_sqlite = getattr(raw_aio, "_conn", None) if raw_aio is not None else None
+    raw_sqlite = _safe_raw_sqlite(raw_aio)
     if raw_sqlite is not None and hasattr(raw_sqlite, "setconfig"):
         dbapi_connection.await_(
             raw_aio._execute(
@@ -1236,7 +1519,7 @@ def _set_no_ckpt_on_close_dbapi(dbapi_connection: Any, enabled: bool) -> None:
 def _clear_sqlite_hooks_dbapi(dbapi_connection: Any) -> None:
     """Clear connection-scoped SQLite progress handler & authorizer on a DBAPI handle."""
     raw_aio = getattr(dbapi_connection, "_connection", None)
-    raw_sqlite = getattr(raw_aio, "_conn", None) if raw_aio is not None else None
+    raw_sqlite = _safe_raw_sqlite(raw_aio)
     if raw_sqlite is not None and raw_aio is not None:
         with suppress(Exception):
             dbapi_connection.await_(
@@ -1628,6 +1911,7 @@ class AnalyticsDatabase:
         self._last_init_attempt: float | None = None
         self._init_in_progress: bool = False
         self._active_init_tasks: set[asyncio.Task[Any]] = set()
+        self._recovery_task: asyncio.Task[bool] | None = None
         self._migrate_state_lock: threading.Lock = threading.Lock()
         self._active_migrate_threads: set[threading.Thread] = set()
         self._active_migrate_conns: set[sqlite3.Connection] = set()
@@ -1636,6 +1920,7 @@ class AnalyticsDatabase:
         self._unclosed_aborted_dbapis: set[Any] = set()
         self._failed_aborted_dbapis: set[Any] = set()
         self._aborted_dbapi_tasks: dict[Any, asyncio.Task[Any]] = {}
+        self._exiting_dbapi_threads: set[threading.Thread] = set()
         self._deferred_checkin_cancels: weakref.WeakKeyDictionary[
             asyncio.Task[Any], BaseException
         ] = weakref.WeakKeyDictionary()
@@ -1667,8 +1952,36 @@ class AnalyticsDatabase:
                 self._active_migrate_threads.discard(t)
             return len(self._active_migrate_threads)
 
+    def _prune_dead_exiting_dbapi_threads(self) -> int:
+        """Discard finished ``aiosqlite`` worker threads once ``Thread.is_alive()`` is ``False``."""
+        dead = [t for t in self._exiting_dbapi_threads if not t.is_alive()]
+        for t in dead:
+            self._exiting_dbapi_threads.discard(t)
+        return len(self._exiting_dbapi_threads)
+
+    def _track_exiting_dbapi_worker(self, dbapi_connection: Any) -> None:
+        """Track an already-closed ``aiosqlite`` adapter's still-exiting worker thread."""
+        raw_aio = getattr(dbapi_connection, "_connection", None)
+        worker = getattr(raw_aio, "_thread", None) if raw_aio is not None else None
+        if isinstance(worker, threading.Thread) and worker.is_alive():
+            self._exiting_dbapi_threads.add(worker)
+
+    def _track_or_schedule_aborted_dbapi(self, dbapi_connection: Any) -> None:
+        """Close an open aborted handle, or track its exiting worker if native close already ran."""
+        if not _is_aborted_dbapi_still_alive(dbapi_connection):
+            return
+        raw_aio = getattr(dbapi_connection, "_connection", None)
+        if raw_aio is not None and _safe_raw_sqlite(raw_aio) is None:
+            # Native sqlite3 handle was already closed; only the aiosqlite worker
+            # thread is still exiting, so wait for thread exit without marking the
+            # adapter permanently failed.
+            self._track_exiting_dbapi_worker(dbapi_connection)
+            return
+        self._schedule_close_aborted_dbapi(dbapi_connection)
+
     def _has_active_work(self) -> bool:
         live_threads = self._prune_dead_migrate_threads()
+        live_exiting = self._prune_dead_exiting_dbapi_threads()
         return (
             bool(self._active_sessions)
             or bool(self._active_init_tasks)
@@ -1676,11 +1989,13 @@ class AnalyticsDatabase:
             or bool(self._failed_aborted_dbapis)
             or bool(self._aborted_dbapi_tasks)
             or live_threads > 0
+            or live_exiting > 0
         )
 
     def _has_waitable_work(self) -> bool:
         """Work that may still finish asynchronously (excludes permanently failed closes)."""
         live_threads = self._prune_dead_migrate_threads()
+        live_exiting = self._prune_dead_exiting_dbapi_threads()
         pending_aborted = self._unclosed_aborted_dbapis - self._failed_aborted_dbapis
         return (
             bool(self._active_sessions)
@@ -1688,6 +2003,7 @@ class AnalyticsDatabase:
             or bool(pending_aborted)
             or bool(self._aborted_dbapi_tasks)
             or live_threads > 0
+            or live_exiting > 0
         )
 
     async def _close_aborted_dbapi(self, dbapi_connection: Any) -> None:
@@ -1699,9 +2015,12 @@ class AnalyticsDatabase:
             if raw_aio is not None:
                 # A cleared aiosqlite adapter (_connection is None) cannot prove
                 # native sqlite3.Connection.close() succeeded on a retry.
-                if getattr(raw_aio, "_connection", None) is None:
+                raw_sql = getattr(raw_aio, "_connection", None)
+                if raw_sql is None:
                     self._failed_aborted_dbapis.add(dbapi_connection)
                     return
+                with suppress(Exception):
+                    raw_sql.interrupt()
                 await raw_aio.close()
                 while _is_aborted_dbapi_still_alive(dbapi_connection):
                     await asyncio.sleep(0.01)
@@ -1742,8 +2061,11 @@ class AnalyticsDatabase:
                 dbapi_connection.close()
                 if not _is_aborted_dbapi_still_alive(dbapi_connection):
                     self._unclosed_aborted_dbapis.discard(dbapi_connection)
-            except Exception:  # noqa: BLE001 - keep tracked as failed/unclosed
+            except BaseException as close_exc:
                 self._failed_aborted_dbapis.add(dbapi_connection)
+                self._track_exiting_dbapi_worker(dbapi_connection)
+                if not isinstance(close_exc, Exception):
+                    raise
             return
         task = loop.create_task(self._close_aborted_dbapi(dbapi_connection))
         self._aborted_dbapi_tasks[dbapi_connection] = task
@@ -1826,7 +2148,17 @@ class AnalyticsDatabase:
             # opens a R/W handle. Closing a R/W handle on a crash-left WAL DB
             # would checkpoint -wal into the main file and mutate/remove -wal/-shm;
             # checking here guarantees zero byte mutation on rejection.
-            info = _inspect_sqlite_files_readonly(abs_path)
+            # Run off the asyncio event loop inside a dedicated executor when
+            # invoked under AsyncEngine's greenlet so large WAL files never stall
+            # the event loop and strictly honor the caller's checkout deadline.
+            if in_greenlet():
+                info = await_only(
+                    _await_preflight_off_loop(
+                        abs_path, _CURRENT_CHECKOUT_DEADLINE.get()
+                    )
+                )
+            else:
+                info = _inspect_sqlite_files_readonly(abs_path)
             if info.wal_unrecognized:
                 raise AnalyticsIncompatibleError(
                     "analytics DB WAL uses an unrecognized format"
@@ -1853,9 +2185,10 @@ class AnalyticsDatabase:
             # while ``NO_CKPT_ON_CLOSE`` preserves main .db and -wal bytes even on a
             # preflight-to-open upgrade race (note: a racing writable open itself may
             # touch/recreate a missing -shm index; downtime-only upgrades prevent races).
-            _set_no_ckpt_on_close_dbapi(dbapi_connection, True)
-            cursor = dbapi_connection.cursor()
+            cursor = None
             try:
+                _set_no_ckpt_on_close_dbapi(dbapi_connection, True)
+                cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA user_version")
                 row = cursor.fetchone()
                 uv = int(row[0]) if row and row[0] is not None else 0
@@ -1875,11 +2208,54 @@ class AnalyticsDatabase:
                 cursor.execute("PRAGMA synchronous=NORMAL")
                 cursor.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
                 cursor.execute("PRAGMA foreign_keys=ON")
-            except Exception:
-                with suppress(Exception):
-                    cursor.close()
-                with suppress(Exception):
-                    dbapi_connection.close()
+            except BaseException as exc:
+                if isinstance(exc, Exception):
+                    if cursor is not None:
+                        try:
+                            with suppress(Exception):
+                                cursor.close()
+                        except BaseException:
+                            raw_aio = getattr(dbapi_connection, "_connection", None)
+                            raw_sql = _safe_raw_sqlite(raw_aio)
+                            if raw_sql is not None:
+                                with suppress(Exception):
+                                    raw_sql.interrupt()
+                            self._track_or_schedule_aborted_dbapi(dbapi_connection)
+                            raise
+                    close_err: BaseException | None = None
+                    try:
+                        dbapi_connection.close()
+                    except BaseException as close_exc:  # noqa: BLE001 - never suppress failed native close
+                        close_err = close_exc
+                    if close_err is not None:
+                        # Native close failed or was interrupted: aiosqlite may have
+                        # cleared _connection and stopped its worker without closing
+                        # the native sqlite3 handle, so record as failed/unclosed
+                        # BEFORE inferring anything from adapter/worker state.
+                        self._unclosed_aborted_dbapis.add(dbapi_connection)
+                        self._failed_aborted_dbapis.add(dbapi_connection)
+                        self._track_exiting_dbapi_worker(dbapi_connection)
+                        logger.error(
+                            "analytics_db.connect_cleanup_close_failed",
+                            error=f"{type(close_err).__name__}: {close_err}",
+                            original_error=f"{type(exc).__name__}: {exc}",
+                        )
+                        if not isinstance(close_err, Exception):
+                            raise close_err from None
+                    else:
+                        self._track_or_schedule_aborted_dbapi(dbapi_connection)
+                else:
+                    # CancelledError / GreenletExit (e.g. request 3s budget fired
+                    # while PRAGMA user_version blocked on an exclusive WAL lock):
+                    # interrupt the native sqlite3 handle and either drain the open
+                    # adapter or wait on its still-exiting worker thread if native
+                    # close already completed.
+                    raw_aio = getattr(dbapi_connection, "_connection", None)
+                    raw_sql = _safe_raw_sqlite(raw_aio)
+                    if raw_sql is not None:
+                        with suppress(Exception):
+                            raw_sql.interrupt()
+                    self._track_or_schedule_aborted_dbapi(dbapi_connection)
                 raise
             else:
                 cursor.close()
@@ -1893,6 +2269,13 @@ class AnalyticsDatabase:
             if guard is not None:
                 guard()
 
+        @event.listens_for(engine.sync_engine, "invalidate")
+        def _on_invalidate(dbapi_connection, _connection_record, _exception):
+            if dbapi_connection is not None:
+                raw_aio = getattr(dbapi_connection, "_connection", None)
+                if raw_aio is not None and _safe_raw_sqlite(raw_aio) is None:
+                    self._track_exiting_dbapi_worker(dbapi_connection)
+
         @event.listens_for(engine.sync_engine, "checkin")
         def _on_checkin(dbapi_connection, connection_record):
             # Clear per-attempt state and connection-scoped SQLite deadline hooks
@@ -1905,6 +2288,18 @@ class AnalyticsDatabase:
                 connection_record.info.pop(_COMMIT_GUARD_KEY, None)
                 _clear_native_tx_tracking(connection_record.info)
             if dbapi_connection is not None:
+                # If the underlying aiosqlite handle is already closed/dead, detach
+                # it from connection_record so the next borrower gets a fresh handle
+                # instead of failing with OperationalError('no active connection').
+                raw_aio = getattr(dbapi_connection, "_connection", None)
+                if raw_aio is not None and _safe_raw_sqlite(raw_aio) is None:
+                    if (
+                        connection_record is not None
+                        and connection_record.dbapi_connection is dbapi_connection
+                    ):
+                        connection_record.dbapi_connection = None
+                    self._track_exiting_dbapi_worker(dbapi_connection)
+                    return
                 try:
                     _clear_sqlite_hooks_dbapi(dbapi_connection)
                 except BaseException as cancel_exc:  # noqa: BLE001 - deferred re-raise after SQLAlchemy proxy finalization
@@ -2200,13 +2595,22 @@ class AnalyticsDatabase:
 
         Callers arriving during the 30s cooldown OR while a recovery attempt is
         already in progress get an immediate ``False`` (HTTP 503) rather than
-        blocking behind recovery.
+        blocking behind recovery. When called under a request deadline (via
+        ``_CURRENT_AVAIL_DEADLINE``), the triggering caller waits up to that
+        deadline on ``asyncio.shield(recovery_task)`` so a per-request timeout
+        NEVER aborts the shared recovery task or leaves ``_init_in_progress``
+        reset while migration is still running (T-188 M1).
         """
+        dl_info = _CURRENT_AVAIL_DEADLINE.get()
+        deadline = dl_info[0] if dl_info is not None else None
+        eff_clock = dl_info[1] if dl_info is not None else self._clock
         if self._closing:
             raise AnalyticsClosingError()
         if self._available and self._engine is not None:
             return True
-        if self._init_in_progress:
+        if self._init_in_progress or (
+            self._recovery_task is not None and not self._recovery_task.done()
+        ):
             return False
         now = self._clock()
         if (
@@ -2214,7 +2618,32 @@ class AnalyticsDatabase:
             and (now - self._last_init_attempt) < self._retry_cooldown_s
         ):
             return False
-        return await self.init_analytics_db()
+
+        recovery_task: asyncio.Task[bool] = asyncio.create_task(self.init_analytics_db())
+        self._recovery_task = recovery_task
+        self._active_init_tasks.add(recovery_task)
+
+        def _clear_recovery(done_task: asyncio.Task[bool]) -> None:
+            if self._recovery_task is done_task:
+                self._recovery_task = None
+            self._active_init_tasks.discard(done_task)
+            if not done_task.cancelled():
+                with suppress(BaseException):
+                    done_task.exception()
+            self._notify_drained_if_idle()
+
+        recovery_task.add_done_callback(_clear_recovery)
+
+        if deadline is not None:
+            rem = deadline - eff_clock()
+            if rem <= 0:
+                raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+            try:
+                async with asyncio.timeout(rem):
+                    return await asyncio.shield(recovery_task)
+            except TimeoutError as exc:
+                raise AnalyticsDbUnavailable(code="query_budget_exceeded") from exc
+        return await asyncio.shield(recovery_task)
 
     async def _cleanup_aborted_session(
         self,
@@ -2284,7 +2713,14 @@ class AnalyticsDatabase:
             raise AnalyticsClosingError()
         if deadline is not None and (deadline - eff_clock()) <= 0:
             raise AnalyticsDbUnavailable(code="query_budget_exceeded")
-        if not await self.ensure_available():
+        avail_token = _CURRENT_AVAIL_DEADLINE.set(
+            (deadline, eff_clock) if deadline is not None else None
+        )
+        try:
+            available = await self.ensure_available()
+        finally:
+            _CURRENT_AVAIL_DEADLINE.reset(avail_token)
+        if not available:
             if self._closing:
                 raise AnalyticsClosingError()
             raise AnalyticsDbUnavailable(
@@ -2294,13 +2730,23 @@ class AnalyticsDatabase:
             raise AnalyticsClosingError()
 
         checkout_timeout: float | None
+        checkout_deadline_info: tuple[float, Callable[[], float]] | None
         if deadline is not None:
             rem = deadline - eff_clock()
             if rem <= 0:
                 raise AnalyticsDbUnavailable(code="query_budget_exceeded")
             checkout_timeout = rem if pool_timeout is None else min(pool_timeout, rem)
+            checkout_deadline_info = (
+                min(deadline, eff_clock() + checkout_timeout),
+                eff_clock,
+            )
         else:
             checkout_timeout = pool_timeout
+            checkout_deadline_info = (
+                (eff_clock() + pool_timeout, eff_clock)
+                if pool_timeout is not None
+                else None
+            )
 
         token = object()
         self._active_sessions[token] = asyncio.current_task()
@@ -2309,6 +2755,7 @@ class AnalyticsDatabase:
         try:
             session = self._sessionmaker()
             if checkout_timeout is not None:
+                dl_token = _CURRENT_CHECKOUT_DEADLINE.set(checkout_deadline_info)
                 try:
                     async with asyncio.timeout(checkout_timeout):
                         await session.connection()
@@ -2317,6 +2764,8 @@ class AnalyticsDatabase:
                         code="query_budget_exceeded",
                         detail="analytics DB connection pool timeout",
                     ) from exc
+                finally:
+                    _CURRENT_CHECKOUT_DEADLINE.reset(dl_token)
             if deadline is not None:
                 if (deadline - eff_clock()) <= 0:
                     raise AnalyticsDbUnavailable(code="query_budget_exceeded")
@@ -2448,7 +2897,10 @@ class AnalyticsDatabase:
                 not self._active_sessions
                 and not self._active_init_tasks
                 and not self._aborted_dbapi_tasks
-                and self._prune_dead_migrate_threads() > 0
+                and (
+                    self._prune_dead_migrate_threads() > 0
+                    or self._prune_dead_exiting_dbapi_threads() > 0
+                )
             )
             slice_s = min(remaining, 0.01) if only_threads else remaining
             with suppress(TimeoutError):
@@ -2566,8 +3018,8 @@ class AnalyticsDatabase:
                                     _ms: int = rem_after_checkout_ms,
                                     _slice_dl: float = slice_deadline,
                                 ) -> tuple[str, tuple[int, int, int] | None]:
-                                    native: sqlite3.Connection | None = getattr(
-                                        _aio, "_conn", None
+                                    native: sqlite3.Connection | None = _safe_raw_sqlite(
+                                        _aio
                                     )
                                     if native is None:
                                         return ("aborted", None)
@@ -2644,7 +3096,22 @@ class AnalyticsDatabase:
                                         with suppress(Exception):
                                             ro_conn.close()
 
-                                status, res = await raw_aio._execute(_run_fenced_slice)
+                                if (
+                                    _safe_raw_sqlite(raw_aio) is None
+                                    or not getattr(raw_aio, "_running", True)
+                                ):
+                                    status, res = "aborted", None
+                                    with suppress(Exception):
+                                        await sa_conn.invalidate()
+                                else:
+                                    try:
+                                        status, res = await raw_aio._execute(
+                                            _run_fenced_slice
+                                        )
+                                    except ValueError:
+                                        status, res = "aborted", None
+                                        with suppress(Exception):
+                                            await sa_conn.invalidate()
                     except AnalyticsDbUnavailable as exc:
                         if exc.code == "query_budget_exceeded":
                             if clock() >= effective_deadline:
@@ -2701,11 +3168,13 @@ class AnalyticsDatabase:
 
                 if self._has_waitable_work():
                     live_threads = self._prune_dead_migrate_threads()
+                    live_exiting = self._prune_dead_exiting_dbapi_threads()
                     logger.warning(
                         "analytics_db.drain_timeout_cancelling",
                         active_sessions=len(self._active_sessions),
                         active_init_tasks=len(self._active_init_tasks),
                         active_migrate_threads=live_threads,
+                        exiting_dbapi_threads=live_exiting,
                         unclosed_aborted_dbapis=len(self._unclosed_aborted_dbapis),
                         failed_aborted_dbapis=len(self._failed_aborted_dbapis),
                     )
@@ -2724,11 +3193,13 @@ class AnalyticsDatabase:
 
         if self._has_active_work():
             live_threads = self._prune_dead_migrate_threads()
+            live_exiting = self._prune_dead_exiting_dbapi_threads()
             logger.error(
                 "analytics_db.dispose_skipped_active_sessions",
                 active_sessions=len(self._active_sessions),
                 active_init_tasks=len(self._active_init_tasks),
                 active_migrate_threads=live_threads,
+                exiting_dbapi_threads=live_exiting,
                 unclosed_aborted_dbapis=len(self._unclosed_aborted_dbapis),
                 failed_aborted_dbapis=len(self._failed_aborted_dbapis),
             )

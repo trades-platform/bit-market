@@ -11,6 +11,7 @@ from app.api.group import router as group_router
 from app.api.health import router as health_router
 from app.api.hk_connect import router as hk_connect_router
 from app.api.holding import router as holding_router
+from app.api.indicators import router as indicators_router
 from app.api.instrument import router as instrument_router
 from app.api.llm_provider import router as llm_provider_router
 from app.api.ma_proximity_state import router as ma_proximity_router
@@ -55,3 +56,4 @@ api_router.include_router(preferences_router)
 api_router.include_router(relative_strength_router)
 api_router.include_router(strategy_router)
 api_router.include_router(strategy_pool_router)
+api_router.include_router(indicators_router)

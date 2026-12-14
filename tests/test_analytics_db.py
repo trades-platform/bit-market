@@ -2393,6 +2393,749 @@ async def test_inaccessible_ancestor_permission_error_degrades_instead_of_crashi
         await db.dispose_analytics_engine()
 
 
+async def test_startup_log_default_path_runtime_connect_readonly_and_live_upgrade_rejection(
+    tmp_path: Path, monkeypatch
+):
+    """Task 6.4 audit: verify default analytics DB path, startup log containing
+    resolved absolute path + sqlite3.sqlite_version, runtime connect hook never
+    issuing DDL or journal_mode writes, and a running manager rejecting a live
+    external user_version upgrade without modifying file bytes."""
+    import app.core.analytics_db as adb_mod
+
+    # 1. Default Settings path (when ANALYTICS_DATABASE_URL is unset) is data/analytics.db.
+    assert Settings.model_fields["analytics_database_url"].default == (
+        "sqlite+aiosqlite:///./data/analytics.db"
+    )
+    monkeypatch.delenv("ANALYTICS_DATABASE_URL", raising=False)
+    assert Settings(_env_file=None).analytics_database_url.endswith("data/analytics.db")
+
+    # 2. Startup init_analytics_db() logs absolute path & sqlite3.sqlite_version.
+    info_logs: list[tuple[str, dict]] = []
+    orig_info = adb_mod.logger.info
+
+    def _capture_info(event_name, **kw):
+        info_logs.append((event_name, kw))
+        return orig_info(event_name, **kw)
+
+    monkeypatch.setattr(adb_mod.logger, "info", _capture_info)
+
+    db_path = tmp_path / "audit-analytics.db"
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(db_path),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db.init_analytics_db() is True
+    try:
+        init_entries = [kw for ev, kw in info_logs if ev == "analytics_db.init"]
+        assert init_entries
+        assert init_entries[-1]["path"] == os.path.realpath(db_path)
+        assert Path(init_entries[-1]["path"]).is_absolute()
+        assert init_entries[-1]["sqlite_version"] == sqlite3.sqlite_version
+
+        # 3. Runtime connect hook MUST NOT execute DDL or PRAGMA journal_mode=<val>.
+        #    Verify on a brand-new engine connection via SQLite authorizer.
+        pragma_calls: list[tuple[str | None, str | None]] = []
+        ddl_actions: list[int] = []
+        probe_eng = db._build_engine(db_path)
+        try:
+            from sqlalchemy import event as sa_event
+
+            @sa_event.listens_for(probe_eng.sync_engine, "connect", insert=True)
+            def _install_authorizer(dbapi_conn, _rec):
+                raw_aio = getattr(dbapi_conn, "_connection", None)
+                raw_sql = getattr(raw_aio, "_conn", None) if raw_aio is not None else dbapi_conn
+
+                def _auth(action, arg1, arg2, _db, _src):
+                    if action == sqlite3.SQLITE_PRAGMA:
+                        pragma_calls.append((arg1, arg2))
+                    elif action in (
+                        sqlite3.SQLITE_CREATE_TABLE,
+                        sqlite3.SQLITE_CREATE_INDEX,
+                        sqlite3.SQLITE_ALTER_TABLE,
+                        sqlite3.SQLITE_DROP_TABLE,
+                        sqlite3.SQLITE_DROP_INDEX,
+                    ):
+                        ddl_actions.append(action)
+                    return sqlite3.SQLITE_OK
+
+                if raw_aio is not None and raw_sql is not None:
+                    dbapi_conn.await_(raw_aio._execute(raw_sql.set_authorizer, _auth))
+                else:
+                    raw_sql.set_authorizer(_auth)
+
+            async with probe_eng.connect() as conn:
+                assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
+        finally:
+            await probe_eng.dispose()
+
+        assert ddl_actions == []
+        # journal_mode may ONLY be queried (arg2 is None), never written (arg2 non-None).
+        jm_writes = [
+            (p, v) for p, v in pragma_calls if (p or "").lower() == "journal_mode" and v is not None
+        ]
+        assert jm_writes == []
+        assert any((p or "").lower() == "journal_mode" and v is None for p, v in pragma_calls)
+        assert any((p or "").lower() == "user_version" and v is None for p, v in pragma_calls)
+
+        # 4. External user_version upgrade on disk: fresh runtime connection on a
+        #    running AnalyticsDatabase rejects with AnalyticsIncompatibleError (503)
+        #    and leaves file bytes untouched!
+        assert db.engine is not None
+        await db.engine.dispose()  # force next checkout to open a fresh runtime connection
+        ext = sqlite3.connect(str(db_path))
+        try:
+            ext.execute(f"PRAGMA user_version = {ANALYTICS_SCHEMA_VERSION + 1}")
+            ext.commit()
+        finally:
+            ext.close()
+        before_bytes = {
+            suf: (Path(f"{db_path}{suf}").read_bytes() if Path(f"{db_path}{suf}").exists() else None)
+            for suf in ("", "-wal", "-shm")
+        }
+        with pytest.raises(AnalyticsIncompatibleError) as inc_exc:
+            async with db.analytics_session() as s:
+                await s.execute(text("SELECT 1"))
+        assert inc_exc.value.status_code == 503
+        assert db.is_available is False
+        assert db.unavailable_code == "analytics_incompatible"
+        after_bytes = {
+            suf: (Path(f"{db_path}{suf}").read_bytes() if Path(f"{db_path}{suf}").exists() else None)
+            for suf in ("", "-wal", "-shm")
+        }
+        assert after_bytes == before_bytes
+    finally:
+        await db.dispose_analytics_engine()
+
+
+async def test_cold_wal_preflight_off_event_loop_cancellable_and_bytes_untouched(
+    tmp_path: Path, monkeypatch
+):
+    """T-185 HIGH & T-188 H1/L3: cold-checkout WAL preflight uses GIL-releasing
+    batched NumPy checksums + single-flight coalescing on daemon threads, stays
+    responsive under concurrent cold checkouts, aborts promptly on slow WAL
+    deadline with ``query_budget_exceeded``, leaks zero pool slots, and never
+    modifies ``.db`` / ``-wal`` bytes."""
+    import time
+
+    import app.core.analytics_db as adb_mod
+
+    db_path = tmp_path / "big-wal-preflight.db"
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(db_path),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=6,
+        max_overflow=0,
+    )
+    assert await db.init_analytics_db() is True
+    try:
+        assert db.engine is not None
+        await db.engine.dispose()  # cold pool
+
+        c_read = sqlite3.connect(str(db_path))
+        c_write = sqlite3.connect(str(db_path))
+        try:
+            c_read.execute("BEGIN")
+            c_read.execute("SELECT key FROM analytics_meta LIMIT 1").fetchall()
+            c_write.execute("PRAGMA wal_autocheckpoint = 0")
+            c_write.execute("BEGIN")
+            c_write.execute("CREATE TABLE _pad (id INTEGER PRIMARY KEY, body TEXT)")
+            blob = "p" * 3500
+            c_write.executemany("INSERT INTO _pad (body) VALUES (?)", [(blob,) for _ in range(6000)])
+            c_write.commit()
+            c_write.close()
+
+            wal_path = Path(f"{db_path}-wal")
+            assert wal_path.exists() and wal_path.stat().st_size > 15 * 1024 * 1024
+            before_db = db_path.read_bytes()
+            before_wal = wal_path.read_bytes()
+
+            # 1) 6 concurrent cold checkouts on a real >15 MiB WAL: single-flight +
+            #    GIL-releasing NumPy checksum complete cleanly with tiny event-loop gap!
+            stop_hb1 = asyncio.Event()
+            max_gap1 = [0.0]
+
+            async def _hb(stop_ev: asyncio.Event, out: list[float]) -> None:
+                last = time.monotonic()
+                while not stop_ev.is_set():
+                    await asyncio.sleep(0.01)
+                    now = time.monotonic()
+                    out[0] = max(out[0], now - last)
+                    last = now
+
+            async def _cold_read() -> int:
+                async with db.analytics_session(deadline=time.monotonic() + 3.0) as s:
+                    return int((await s.execute(text("SELECT 1"))).scalar_one())
+
+            hb1 = asyncio.create_task(_hb(stop_hb1, max_gap1))
+            try:
+                vals = await asyncio.gather(*[_cold_read() for _ in range(6)])
+            finally:
+                stop_hb1.set()
+                await hb1
+            assert vals == [1] * 6
+            assert max_gap1[0] < 0.08, f"event loop stalled under 6 concurrent cold WAL checkouts: {max_gap1[0]:.3f}s"
+
+            # Verify preflight worker threads are all daemon=True (L3).
+            preflight_threads = [
+                t for t in threading.enumerate() if t.name.startswith("analytics-preflight-")
+            ]
+            assert preflight_threads and all(t.daemon for t in preflight_threads)
+
+            # 2) Slow/huge WAL preflight exceeding caller deadline -> aborts promptly
+            #    at deadline with 503 query_budget_exceeded, zero loop stall, zero
+            #    pool leak, and .db / -wal bytes untouched!
+            await db.engine.dispose()
+            before_db = db_path.read_bytes()
+            before_wal = wal_path.read_bytes()
+
+            orig_read_batch = adb_mod._read_wal_batch
+            batch_reads = [0]
+
+            def _slow_read_batch(wf, max_bytes: int) -> bytes:
+                batch_reads[0] += 1
+                time.sleep(0.03)
+                return orig_read_batch(wf, max_bytes)
+
+            monkeypatch.setattr(adb_mod, "_read_wal_batch", _slow_read_batch)
+
+            stop_hb2 = asyncio.Event()
+            max_gap2 = [0.0]
+            hb2 = asyncio.create_task(_hb(stop_hb2, max_gap2))
+            try:
+                t0 = time.monotonic()
+                with pytest.raises(AnalyticsDbUnavailable) as exc_info:
+                    async with db.analytics_session(deadline=t0 + 0.12):
+                        pass
+                elapsed = time.monotonic() - t0
+            finally:
+                stop_hb2.set()
+                await hb2
+
+            assert exc_info.value.status_code == 503
+            assert exc_info.value.code == "query_budget_exceeded"
+            assert elapsed < 0.25, f"cold WAL preflight overran 0.12s deadline: {elapsed:.3f}s"
+            assert max_gap2[0] < 0.06, f"event loop stalled during slow WAL preflight: {max_gap2[0]:.3f}s"
+            assert db.engine.sync_engine.pool.checkedout() == 0
+            # Worker stopped promptly via stop_event (did not read all ~95 batches!).
+            reads_at_cancel = batch_reads[0]
+            await asyncio.sleep(0.08)
+            assert batch_reads[0] <= reads_at_cancel + 1
+            assert db.is_available is True
+            assert db_path.read_bytes() == before_db
+            assert wal_path.read_bytes() == before_wal
+        finally:
+            c_write.close()
+            c_read.close()
+    finally:
+        await db.dispose_analytics_engine()
+
+
+async def test_on_connect_cancellation_under_exclusive_wal_lock_drains_aiosqlite_worker(
+    tmp_path: Path,
+):
+    """T-187 HIGH #2: cancelling _on_connect's PRAGMA user_version while blocked
+    on a native exclusive WAL lock must interrupt & drain the newly opened
+    aiosqlite worker so dispose_analytics_engine() leaves zero live workers."""
+    import time
+
+    db_path = tmp_path / "excl-lock-connect.db"
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(db_path),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db.init_analytics_db() is True
+    try:
+        assert db.engine is not None
+        await db.engine.dispose()  # cold pool -> next checkout opens fresh aiosqlite worker
+
+        before_threads = set(threading.enumerate())
+        excl = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            excl.execute("PRAGMA locking_mode = EXCLUSIVE")
+            excl.execute("BEGIN EXCLUSIVE")
+            excl.execute("INSERT OR REPLACE INTO analytics_meta (key, value) VALUES ('excl', 1)")
+
+            t0 = time.monotonic()
+            with pytest.raises(AnalyticsDbUnavailable) as exc_info:
+                async with db.analytics_session(deadline=t0 + 0.15):
+                    pass
+            elapsed = time.monotonic() - t0
+            assert exc_info.value.status_code == 503
+            assert exc_info.value.code == "query_budget_exceeded"
+            assert elapsed < 0.45, f"_on_connect cancel overran 0.15s deadline: {elapsed:.3f}s"
+            assert db.engine.sync_engine.pool.checkedout() == 0
+        finally:
+            excl.execute("ROLLBACK")
+            excl.execute("PRAGMA locking_mode = NORMAL")
+            excl.execute("SELECT 1").fetchall()
+            excl.close()
+
+        assert await db.dispose_analytics_engine(drain_timeout_s=3.0) is True
+        # Every aiosqlite worker thread spawned during the cancelled _on_connect MUST have exited
+        # (without requiring gc.collect()).
+        leftover = [
+            t
+            for t in (set(threading.enumerate()) - before_threads)
+            if t.is_alive() and not t.name.startswith("analytics-preflight-")
+        ]
+        assert leftover == [], f"live worker threads leaked after dispose: {leftover}"
+    finally:
+        await db.dispose_analytics_engine()
+
+
+async def test_ensure_available_shielded_recovery_survives_caller_timeout(
+    tmp_path: Path, monkeypatch
+):
+    """T-188 M1: a caller timing out while awaiting ensure_available() must NOT
+    cancel the shared recovery task or leave _init_in_progress reset while
+    migration runs; recovery completes in the background and the next caller
+    immediately succeeds without another 30s cooldown."""
+    import time
+
+    locked_dir = tmp_path / "shielded-rec"
+    locked_dir.mkdir()
+    locked_dir.chmod(0o555)
+    now = [0.0]
+
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(locked_dir / "analytics.db"),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        retry_cooldown_s=30.0,
+        clock=lambda: now[0],
+    )
+    try:
+        assert await db.init_analytics_db() is False
+        locked_dir.chmod(0o755)
+        now[0] = 30.0
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_migrate = db._migrate_sync
+
+        def _slow_migrate(abs_path: Path) -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            orig_migrate(abs_path)
+
+        monkeypatch.setattr(db, "_migrate_sync", _slow_migrate)
+
+        # Caller 1 triggers recovery with a short deadline (0.08s) and times out -> 503.
+        t0 = time.monotonic()
+        with pytest.raises(AnalyticsDbUnavailable) as exc1:
+            async with db.analytics_session(deadline=t0 + 0.08, clock=time.monotonic):
+                pass
+        assert exc1.value.status_code == 503
+        assert exc1.value.code == "query_budget_exceeded"
+        assert entered.is_set()
+
+        # Recovery is STILL in progress (not aborted!), and Caller 2 gets immediate 503.
+        assert db._init_in_progress is True
+        with pytest.raises(AnalyticsDbUnavailable) as exc2:
+            async with asyncio.timeout(0.2):
+                async with db.analytics_session():
+                    pass
+        assert exc2.value.status_code == 503
+
+        # Release migration: shared recovery finishes cleanly in background!
+        release.set()
+        for _ in range(200):
+            if db.is_available:
+                break
+            await asyncio.sleep(0.01)
+        assert db.is_available is True
+        assert db._init_in_progress is False
+
+        # Caller 3 succeeds IMMEDIATELY at the SAME clock time (no 30s cooldown penalty!).
+        async with db.analytics_session() as s:
+            assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+    finally:
+        locked_dir.chmod(0o755)
+        await db.dispose_analytics_engine()
+
+
+def test_batched_numpy_wal_preflight_detects_late_newer_user_version(tmp_path: Path):
+    """Verify batched NumPy WAL preflight matches SQLite §4.1 bit-for-bit across
+    hundreds of committed frames and rejects a late page-1 user_version bump."""
+    import app.core.analytics_db as adb_mod
+
+    db_path = tmp_path / "late-bump.db"
+    c1 = sqlite3.connect(str(db_path))
+    c2 = sqlite3.connect(str(db_path))
+    try:
+        c1.execute("PRAGMA journal_mode=WAL")
+        c1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+        c1.execute(f"PRAGMA user_version = {ANALYTICS_SCHEMA_VERSION}")
+        c1.commit()
+        c2.execute("BEGIN")
+        c2.execute("SELECT * FROM t").fetchall()
+        c1.execute("PRAGMA wal_autocheckpoint = 0")
+        # Write > 200 WAL frames (multiple 64-frame batches) BEFORE bumping user_version on page 1!
+        c1.executemany("INSERT INTO t (body) VALUES (?)", [("a" * 3500,) for _ in range(250)])
+        c1.commit()
+        c1.execute(f"PRAGMA user_version = {ANALYTICS_SCHEMA_VERSION + 3}")
+        c1.commit()
+
+        info = adb_mod._inspect_sqlite_files_readonly(db_path)
+        assert info.exists and info.is_sqlite and info.is_wal and not info.wal_unrecognized
+        assert info.user_version == ANALYTICS_SCHEMA_VERSION + 3
+    finally:
+        c2.close()
+        c1.close()
+
+
+async def test_already_closed_analytics_driver_connect_cancel_checkin_savepoint_and_checkpoint(
+    tmp_path: Path, monkeypatch
+):
+    """T-193 MEDIUM & LOW regressions:
+    1. Cold _on_connect cancellation after the underlying aiosqlite driver is already
+       closed does NOT register a dead handle in _failed/_unclosed_aborted_dbapis,
+       so next checkouts succeed and dispose_analytics_engine() returns True.
+    2. Checking in an already-closed analytics driver detaches it from connection_record
+       so the next borrower gets a fresh live handle instead of OperationalError.
+    3. Direct closed-driver savepoint recovery returns False cleanly with zero
+       AttributeError or unawaited-coroutine warnings.
+    4. Closing the aiosqlite driver right before checkpoint_truncate_if_idle submits
+       its fenced slice returns cleanly without ValueError('Connection closed').
+    """
+    import warnings
+
+    from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_cursor
+    from sqlalchemy.util import await_only
+
+    from app.core.analytics_db import (
+        SA_OWN_SAVEPOINT_INFO_KEY,
+        prove_and_rollback_sqlite_sa_tx_atomic,
+    )
+
+    db_path = tmp_path / "closed-driver-analytics.db"
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(db_path),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db.init_analytics_db() is True
+    try:
+        assert db.engine is not None
+
+        # --- 1. Closed driver cancelled during cold _on_connect PRAGMA user_version ---
+        await db.engine.dispose()
+        orig_exec = AsyncAdapt_aiosqlite_cursor.execute
+        close_and_cancel_once = [True]
+
+        def _close_then_cancel(self, operation, parameters=None):
+            if (
+                close_and_cancel_once[0]
+                and isinstance(operation, str)
+                and "PRAGMA user_version" in operation
+            ):
+                close_and_cancel_once[0] = False
+                await_only(self._adapt_connection._connection.close())
+                raise asyncio.CancelledError("cancelled after driver already closed")
+            if parameters is None:
+                return orig_exec(self, operation)
+            return orig_exec(self, operation, parameters)
+
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", _close_then_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            async with db.analytics_session() as s:
+                await s.execute(text("SELECT 1"))
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", orig_exec)
+
+        assert db.engine.sync_engine.pool.checkedout() == 0
+        assert not db._unclosed_aborted_dbapis
+        assert not db._failed_aborted_dbapis
+        # Next checkout succeeds immediately.
+        async with db.analytics_session() as s:
+            assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+
+        # --- 2 & 3. Closed driver on direct pool checkin detaches cleanly + savepoint recovery safe ---
+        async with db.engine.connect() as conn:
+            sync_conn = conn.sync_connection
+            assert sync_conn is not None
+            sync_conn.info[SA_OWN_SAVEPOINT_INFO_KEY] = "_bm_sa_own_closed"
+            raw_fairy = await conn.get_raw_connection()
+            await raw_fairy.driver_connection.close()
+
+            # Direct closed-driver savepoint recovery: False, no AttributeError, no warning!
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                assert await prove_and_rollback_sqlite_sa_tx_atomic(sync_conn) is False
+            assert not [w for w in caught if "was never awaited" in str(w.message)]
+        assert db.engine.sync_engine.pool.checkedout() == 0
+        # Also test direct raw_connection checkin (bypassing ORM rollback) on a closed driver:
+        # _on_checkin MUST detach the dead handle so next checkout opens a fresh live handle!
+        raw_conn_proxy = await db.engine.raw_connection()
+        await raw_conn_proxy.driver_connection.close()
+        raw_conn_proxy.close()
+        assert db.engine.sync_engine.pool.checkedout() == 0
+        # Next borrower gets a brand-new working connection (NOT OperationalError: no active connection)!
+        async with db.analytics_session() as s:
+            assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+
+        # --- 4. Driver closed right before checkpoint_truncate_if_idle _execute ---
+        import aiosqlite
+
+        orig_aio_exec = aiosqlite.Connection._execute
+        close_before_ckpt = [True]
+
+        async def _close_before_ckpt_exec(self, fn, *a, **kw):
+            if close_before_ckpt[0] and getattr(fn, "__name__", "") == "_run_fenced_slice":
+                close_before_ckpt[0] = False
+                await self.close()
+            return await orig_aio_exec(self, fn, *a, **kw)
+
+        monkeypatch.setattr(aiosqlite.Connection, "_execute", _close_before_ckpt_exec)
+        res_ckpt = await db.checkpoint_truncate_if_idle(
+            datetime.now(UTC), budget_s=2.0
+        )
+        assert res_ckpt is None
+        monkeypatch.setattr(aiosqlite.Connection, "_execute", orig_aio_exec)
+
+        # Dispose MUST succeed cleanly (returns True, zero stuck aborted handles)!
+        assert await db.dispose_analytics_engine(drain_timeout_s=2.0) is True
+    finally:
+        await db.dispose_analytics_engine()
+
+
+async def test_already_closed_native_driver_with_still_exiting_worker_drains_cleanly(
+    tmp_path: Path, monkeypatch
+):
+    """T-196 MEDIUM regression: when native sqlite3.Connection.close() already
+    completed and aiosqlite acknowledged the stop sentinel, but its worker thread
+    has not yet returned from Thread.run(), both cold PRAGMA user_version
+    cancellation and closed-driver check-in must track the exiting worker thread
+    (not mark the adapter permanently failed), wait for it during drain, and let
+    dispose_analytics_engine() return True with 0 failed/unclosed handles."""
+    import aiosqlite.core as aiosqlite_core
+    from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_cursor
+    from sqlalchemy.util import await_only
+
+    orig_worker = aiosqlite_core._connection_worker_thread
+    pause_next = [False]
+    worker_paused = threading.Event()
+    release_worker = threading.Event()
+
+    def _pausing_worker(tx):
+        orig_worker(tx)
+        if pause_next[0]:
+            pause_next[0] = False
+            worker_paused.set()
+            release_worker.wait(timeout=10.0)
+
+    monkeypatch.setattr(aiosqlite_core, "_connection_worker_thread", _pausing_worker)
+
+    # --- Case 1: Cold PRAGMA user_version cancellation while worker is still exiting ---
+    db1 = AnalyticsDatabase(
+        analytics_url=_sqlite_url(tmp_path / "exiting-connect.db"),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db1.init_analytics_db() is True
+    try:
+        assert db1.engine is not None
+        await db1.engine.dispose()
+
+        orig_exec = AsyncAdapt_aiosqlite_cursor.execute
+        trigger_once = [True]
+        exiting_thread_ref: list[threading.Thread] = []
+
+        def _close_then_cancel(self, operation, parameters=None):
+            if (
+                trigger_once[0]
+                and isinstance(operation, str)
+                and "PRAGMA user_version" in operation
+            ):
+                trigger_once[0] = False
+                raw_aio = self._adapt_connection._connection
+                exiting_thread_ref.append(raw_aio._thread)
+                pause_next[0] = True
+                await_only(raw_aio.close())
+                assert worker_paused.wait(timeout=5.0)
+                assert raw_aio._connection is None
+                assert raw_aio._thread.is_alive() is True
+                raise asyncio.CancelledError("cancelled while worker still exiting")
+            if parameters is None:
+                return orig_exec(self, operation)
+            return orig_exec(self, operation, parameters)
+
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", _close_then_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            async with db1.analytics_session() as s:
+                await s.execute(text("SELECT 1"))
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", orig_exec)
+
+        assert db1.engine.sync_engine.pool.checkedout() == 0
+        assert len(db1._failed_aborted_dbapis) == 0
+        assert len(db1._unclosed_aborted_dbapis) == 0
+        assert len(db1._exiting_dbapi_threads) == 1
+
+        # Next checkout works even while old exiting worker is paused.
+        async with db1.analytics_session() as s:
+            assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+
+        # Dispose waits for the exiting worker thread, then returns True cleanly once released!
+        dispose_task1 = asyncio.create_task(db1.dispose_analytics_engine(drain_timeout_s=2.0))
+        await asyncio.sleep(0.05)
+        assert not dispose_task1.done()
+        release_worker.set()
+        assert await dispose_task1 is True
+        assert exiting_thread_ref[0].is_alive() is False
+        assert len(db1._failed_aborted_dbapis) == 0
+        assert len(db1._unclosed_aborted_dbapis) == 0
+        assert len(db1._exiting_dbapi_threads) == 0
+    finally:
+        release_worker.set()
+        await db1.dispose_analytics_engine()
+
+    # --- Case 2: Closed-driver check-in while worker is still exiting (direct _on_checkin) ---
+    worker_paused.clear()
+    release_worker.clear()
+    db2 = AnalyticsDatabase(
+        analytics_url=_sqlite_url(tmp_path / "exiting-checkin.db"),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db2.init_analytics_db() is True
+    try:
+        from sqlalchemy.util import greenlet_spawn
+
+        assert db2.engine is not None
+        raw_conn = await db2.engine.raw_connection()
+        conn_rec = raw_conn._connection_record
+        raw_aio2 = raw_conn.driver_connection
+        exiting_thread2 = raw_aio2._thread
+        pause_next[0] = True
+        await raw_aio2.close()
+        assert worker_paused.wait(timeout=5.0)
+        assert raw_aio2._connection is None
+        assert exiting_thread2.is_alive() is True
+        # Directly check in the connection record (bypassing ORM rollback) so _on_checkin
+        # observes the closed dbapi_connection with its still-exiting worker thread!
+        await greenlet_spawn(conn_rec.checkin)
+        raw_conn._connection_record = None
+        raw_conn.dbapi_connection = None
+
+        assert db2.engine.sync_engine.pool.checkedout() == 0
+        assert conn_rec.dbapi_connection is None  # detached by _on_checkin!
+        assert len(db2._failed_aborted_dbapis) == 0
+        assert len(db2._unclosed_aborted_dbapis) == 0
+        assert len(db2._exiting_dbapi_threads) == 1
+
+        # Next checkout gets a fresh live handle and succeeds!
+        async with db2.analytics_session() as s:
+            assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+
+        dispose_task2 = asyncio.create_task(db2.dispose_analytics_engine(drain_timeout_s=2.0))
+        await asyncio.sleep(0.05)
+        assert not dispose_task2.done()
+        release_worker.set()
+        assert await dispose_task2 is True
+        assert exiting_thread2.is_alive() is False
+        assert len(db2._failed_aborted_dbapis) == 0
+        assert len(db2._unclosed_aborted_dbapis) == 0
+        assert len(db2._exiting_dbapi_threads) == 0
+    finally:
+        release_worker.set()
+        await db2.dispose_analytics_engine()
+
+
+async def test_cold_connect_validation_error_with_failing_close_keeps_dispose_false(
+    tmp_path: Path, monkeypatch
+):
+    """T-198 MEDIUM regression: when an ordinary cold validation error occurs in
+    ``_on_connect`` and ``dbapi_connection.close()`` fails on the worker BEFORE
+    native ``sqlite3.Connection.close()`` (while aiosqlite clears ``_connection``
+    and stops its worker), the close failure MUST be recorded in
+    ``_failed_aborted_dbapis`` / ``_unclosed_aborted_dbapis`` so
+    ``dispose_analytics_engine()`` returns ``False`` repeatedly."""
+    from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_cursor
+    from sqlalchemy.exc import OperationalError as SaOperationalError
+
+    db_path = tmp_path / "cold-close-fail.db"
+    db = AnalyticsDatabase(
+        analytics_url=_sqlite_url(db_path),
+        primary_url=_sqlite_url(tmp_path / "primary.db"),
+        rate_limit_db_path=str(tmp_path / "rate.db"),
+        pool_size=1,
+        max_overflow=0,
+    )
+    assert await db.init_analytics_db() is True
+    retained_native: list[sqlite3.Connection] = []
+    detached_aio: list[object] = []
+    try:
+        assert db.engine is not None
+        await db.engine.dispose()  # cold pool
+
+        orig_exec = AsyncAdapt_aiosqlite_cursor.execute
+        inject_once = [True]
+
+        def _fail_validation_and_close(self, operation, parameters=None):
+            if (
+                inject_once[0]
+                and isinstance(operation, str)
+                and "PRAGMA user_version" in operation
+            ):
+                inject_once[0] = False
+                raw_aio = self._adapt_connection._connection
+                raw_sql = raw_aio._connection
+                assert raw_sql is not None
+                detached_aio.append(raw_aio)
+                retained_native.append(raw_sql)
+                orig_aio_exec = raw_aio._execute
+
+                async def _failing_worker_close(fn, *a, **kw):
+                    if fn == raw_sql.close:
+                        def _boom():
+                            raise sqlite3.OperationalError("injected native close failure")
+
+                        return await orig_aio_exec(_boom)
+                    return await orig_aio_exec(fn, *a, **kw)
+
+                raw_aio._execute = _failing_worker_close  # type: ignore[method-assign]
+                raise sqlite3.OperationalError("injected PRAGMA user_version error")
+            if parameters is None:
+                return orig_exec(self, operation)
+            return orig_exec(self, operation, parameters)
+
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", _fail_validation_and_close)
+        with pytest.raises((sqlite3.OperationalError, SaOperationalError), match="PRAGMA user_version"):
+            async with db.analytics_session() as s:
+                await s.execute(text("SELECT 1"))
+        monkeypatch.setattr(AsyncAdapt_aiosqlite_cursor, "execute", orig_exec)
+
+        # Wait for aiosqlite's worker thread to stop after clearing _connection = None.
+        raw_aio = detached_aio[0]
+        for _ in range(100):
+            if not raw_aio._thread.is_alive():  # type: ignore[attr-defined]
+                break
+            await asyncio.sleep(0.01)
+        assert raw_aio._connection is None  # type: ignore[attr-defined]
+        assert raw_aio._thread.is_alive() is False  # type: ignore[attr-defined]
+        assert db.engine.sync_engine.pool.checkedout() == 0
+
+        # Close failure MUST be recorded (NOT masked as clean exit) and dispose MUST return False!
+        assert len(db._failed_aborted_dbapis) == 1
+        assert len(db._unclosed_aborted_dbapis) == 1
+        assert await db.dispose_analytics_engine(drain_timeout_s=0.2, cancel_wait_s=0.1) is False
+        assert await db.dispose_analytics_engine(drain_timeout_s=0.1, cancel_wait_s=0.1) is False
+    finally:
+        retained_native.clear()
+
+
 async def test_maintenance_truncate_checkpoint(tmp_path: Path):
     db_path = tmp_path / "wal-trunc.db"
     db = AnalyticsDatabase(
@@ -2557,7 +3300,8 @@ def test_primary_db_diff_only_three_identity_columns_indexes_triggers_and_5000_u
             ("scheduled_jobs", "incarnation"),
         }
 
-        # Verify all 3 indexes are UNIQUE.
+        # Verify all 3 indexes are UNIQUE and trigger SQL obeys RFC 4122 UUID4 rules
+        # (never formats raw randomblob(16), never uses abs(random())).
         for tbl, idx_name in (
             ("users", "ix_users_subject_id"),
             ("groups", "ix_groups_uuid"),
@@ -2565,6 +3309,27 @@ def test_primary_db_diff_only_three_identity_columns_indexes_triggers_and_5000_u
         ):
             idx_list = {r[1]: r[2] for r in raw.execute(f"PRAGMA index_list({tbl})").fetchall()}
             assert idx_list[idx_name] == 1  # unique == 1
+
+        for trg_name in (
+            "trg_users_subject_id_fill",
+            "trg_groups_uuid_fill",
+            "trg_scheduled_jobs_incarnation_fill",
+        ):
+            trg_sql = raw.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                (trg_name,),
+            ).fetchone()[0]
+            low = trg_sql.lower()
+            assert "abs(" not in low
+            assert "randomblob(16)" not in low
+            assert "random() & 3" in low
+
+        # Verify legacy market-wide tables stayed in primary DB and were NOT migrated.
+        from app.core.analytics_db import AnalyticsBase
+
+        for kept_tbl in ("trend_state", "ma_proximity_state", "relative_strength_map"):
+            assert kept_tbl in after_objs["table"]
+            assert kept_tbl not in AnalyticsBase.metadata.tables
 
         # 2. Pre-existing rows were backfilled with distinct valid UUID4s.
         for tbl, col in (
