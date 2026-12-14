@@ -10,25 +10,30 @@ from __future__ import annotations
 import math
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
-from typing import Callable, Protocol
+from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
 import pandas as pd
 import structlog
-
 from core_data import Adjust, Frequency, batch_klines, get_kline
 from core_data.config import config as core_data_config
 from core_data.errors import BackendError, CodeNotFoundError, CoreDataError, NoAvailableBackendError
 from core_data.registry import BackendRegistry, backend_domains
 from core_data.resolver import symbol_resolver
 
-from app.core.markets import SECTOR_DOMAINS
 from app.core import tickflow_admission
-from app.core.rate_limit import RateLimiterRegistry, RateLimitUnavailable, get_rate_limiter_registry
+from app.core.markets import SECTOR_DOMAINS
+from app.core.rate_limit import (
+    AdmissionBudgetExceeded,
+    RateLimiterRegistry,
+    RateLimitUnavailable,
+    get_rate_limiter_registry,
+)
 from app.core.tickflow_admission import admission_scope
 from app.core.timing import log_timing
+from app.services.indicators_run_guard import ResponseTooLarge, RunAborted
 from app.services.kline.cache import CacheKey, KlineDiskCache
 
 logger = structlog.get_logger(__name__)
@@ -185,6 +190,8 @@ class MarketDataProvider:
         cache: KlineDiskCache | None = None,
         rate_limiters: RateLimiterRegistry | None = None,
         strict_rate_limit: bool = False,
+        allow_fallback: bool = True,
+        admit_at_transport: bool = False,
     ) -> None:
         self._source = source
         # ``strict_rate_limit``: when the shared admission store is unavailable,
@@ -192,6 +199,13 @@ class MarketDataProvider:
         # codes as skipped. Strategy runs need the failure; screening keeps its
         # per-code failure path (the default).
         self._strict_rate_limit = strict_rate_limit
+        # ``allow_fallback``: False disables the CN-equity tdx fallback (used by
+        # exchange-mode daily indicator snapshots; design D8).
+        self._allow_fallback = allow_fallback
+        # ``admit_at_transport``: True skips prepaid per-chunk acquire() and opens
+        # admission_scope(limiter, prepaid=0) so every actual HTTP attempt is
+        # admitted at transport send time (design D8).
+        self._admit_at_transport = admit_at_transport
         self._adjust = adjust
         self._freq = freq
         self._fetch: _BatchFetch | Callable = fetch or _default_batch_fetch
@@ -209,7 +223,8 @@ class MarketDataProvider:
     def _lookback_start(self, min_bars: int, freq: str) -> datetime:
         per_bar = _CALENDAR_DAYS_PER_BAR.get(freq, _CALENDAR_DAYS_PER_BAR[Frequency.DAILY.value])
         days = max(_MIN_LOOKBACK_DAYS, math.ceil(min_bars * per_bar * _LOOKBACK_SLACK))
-        return datetime.now() - timedelta(days=days)
+        # Preserve naive local datetime expected by core-data and KlineDiskCache.
+        return datetime.now(UTC).astimezone().replace(tzinfo=None) - timedelta(days=days)
 
     def _source_for_market(self, market: str | None) -> str | None:
         """Route a market domain to its backend source, or ``None`` to auto-route.
@@ -239,6 +254,8 @@ class MarketDataProvider:
         instruments (e.g. some LOF funds) that the tickflow backend cannot serve.
         Futures, sector boards, and auto-routed HK/US domains have no fallback.
         """
+        if not self._allow_fallback:
+            return None
         if self._source_for_market(market) != self._source:
             return None
         if _CN_EQUITY_FALLBACK_SOURCE == self._source:
@@ -326,6 +343,8 @@ class MarketDataProvider:
         for source in self._one_code_sources(code, market):
             try:
                 df = self._get_one(code, freq, start, source, market, strict_market)
+            except (RunAborted, AdmissionBudgetExceeded):
+                raise
             except RateLimitUnavailable as exc:
                 failures.append(f"{source or 'auto'}: {exc}")
                 continue
@@ -385,9 +404,21 @@ class MarketDataProvider:
         limiter = self._rate_limiters.get(source) if source else None
         if limiter is None:
             return call()
+        if self._admit_at_transport:
+            with admission_scope(limiter, prepaid=0) as scope:
+                df = call()
+            if scope.fatal_error is not None:
+                raise scope.fatal_error
+            if scope.oversized is not None:
+                raise scope.oversized
+            if scope.unavailable is not None:
+                raise scope.unavailable
+            return df
         limiter.acquire()
         with admission_scope(limiter) as scope:
             df = call()
+        if scope.fatal_error is not None:
+            raise scope.fatal_error
         if scope.unavailable is not None:
             raise scope.unavailable
         return df
@@ -491,6 +522,52 @@ class MarketDataProvider:
             # stalls the event loop.
             limiter = self._rate_limiters.get(source)
             if limiter is not None:
+                if self._admit_at_transport:
+                    # Transport-time admission (design D8): no prepaid acquire before
+                    # calling core-data; every real HTTP send (including the first)
+                    # acquires via tickflow_admission._AdmittedHttp.
+                    try:
+                        with admission_scope(limiter, prepaid=0) as scope:
+                            out = self._fetch(
+                                list(chunk),
+                                freq=freq,
+                                start=start,
+                                adjust=self._adjust,
+                                source=source,
+                                market=market,
+                            )
+                    except ResponseTooLarge as exc:
+                        logger.warning(
+                            "provider.response_too_large",
+                            source=source,
+                            codes=len(chunk),
+                            error=str(exc),
+                        )
+                        return {}
+                    except RateLimitUnavailable:
+                        if self._strict_rate_limit:
+                            raise
+                        logger.warning(
+                            "provider.rate_limit_unavailable", source=source, codes=len(chunk)
+                        )
+                        return {}
+                    if scope.fatal_error is not None:
+                        raise scope.fatal_error
+                    if scope.oversized is not None:
+                        logger.warning(
+                            "provider.response_too_large",
+                            source=source,
+                            codes=len(chunk),
+                            error=str(scope.oversized),
+                        )
+                        return {}
+                    if scope.unavailable is not None:
+                        if self._strict_rate_limit:
+                            raise scope.unavailable
+                        logger.warning(
+                            "provider.rate_limit_unavailable", source=source, codes=len(chunk)
+                        )
+                    return out
                 try:
                     limiter.acquire()
                 except RateLimitUnavailable:
@@ -558,14 +635,15 @@ class MarketDataProvider:
             warnings.simplefilter("ignore")
             with log_timing("core_data.fetch", threshold_ms=0, codes=len(codes), freq=freq):
                 data.update(_run_tasks(tasks))
-                # Retry codes the primary backend could not serve against their
-                # backup backend (CN equity -> tdx). Recovered series merge in
-                # under the same result/cache key as the primary route. Empty /
-                # missing frames count as "not served" (same as fetch()).
-                misses = [
-                    code
-                    for code in codes
-                    if (df := data.get(code)) is None or df.empty
-                ]
-                data.update(_run_tasks(_fallback_tasks(misses)))
+                if self._allow_fallback:
+                    # Retry codes the primary backend could not serve against their
+                    # backup backend (CN equity -> tdx). Recovered series merge in
+                    # under the same result/cache key as the primary route. Empty /
+                    # missing frames count as "not served" (same as fetch()).
+                    misses = [
+                        code
+                        for code in codes
+                        if (df := data.get(code)) is None or df.empty
+                    ]
+                    data.update(_run_tasks(_fallback_tasks(misses)))
         return data
