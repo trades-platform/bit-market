@@ -86,6 +86,32 @@ Type slash-commands in the bottom input: `/etf`, `/stock`, `/group <name|id>`,
 invalid, revoked or expired, the client shows an error and exits — fix the config
 and restart.
 
+## CI
+
+`.github/workflows/ci.yml` runs on pull requests and pushes to `main`:
+
+- **lint** — `ruff check` (blocking on syntax errors / undefined names; the full
+  rule set is reported but advisory until it is clean)
+- **test** — `uv sync --locked` + `pytest` (a few live-data tests in
+  `tests/test_market_kline.py` are deselected, see the workflow)
+- **frontend** — `pnpm install --frozen-lockfile` + `pnpm run build` (vue-tsc + vite)
+
+The **test** job needs one repository secret, `PRIVATE_DEPS_TOKEN`: the lockfile
+fetches `core-data` and its private dependencies `nanhua` and `tdx` from
+`ssh://git@github.com/trades-platform/...`, which the workflow's own token cannot
+read. Create a fine-grained personal access token (resource owner
+`trades-platform`, *Only select repositories*: `core-data`, `nanhua`, `tdx`,
+permission *Contents: Read-only*; an org admin may need to approve it), then:
+
+```bash
+gh secret set PRIVATE_DEPS_TOKEN --repo trades-platform/bit-market
+```
+
+CI rewrites `ssh://git@github.com/` to authenticated HTTPS with it, so
+`pyproject.toml` and `uv.lock` are unchanged. When the token expires or a new private
+git dependency is added, update its repository list. Dependabot PRs read secrets
+from the Dependabot store (`gh secret set --app dependabot ...`).
+
 ## Project layout
 
 ```

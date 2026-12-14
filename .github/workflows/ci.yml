@@ -1,0 +1,146 @@
+# Lint, test and build on every pull request and every push to main.
+#
+# Private git dependencies: uv.lock pins core-data (private) and, through it,
+# nanhua and tdx (private) plus baidu-finance / tencent-finance (public), all as
+# ssh://git@github.com/... URLs. The workflow GITHUB_TOKEN cannot read other
+# repositories, so the `test` job needs one repository secret:
+#
+#   PRIVATE_DEPS_TOKEN  read-only token for trades-platform/{core-data,nanhua,tdx}
+#
+# It is used only to rewrite those URLs to authenticated HTTPS (git `insteadOf`)
+# for `uv sync`, and is deleted from the git config before the tests run, so
+# pyproject.toml and uv.lock keep their ssh:// URLs. See README.md, "CI".
+# The `lint` and `frontend` jobs need no secret.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Supersede stale PR runs; let every main commit finish so each gets a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "22"
+  PNPM_VERSION: "12"
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          cache-suffix: lint
+
+      # The dev group alone (locked ruff) -- no project dependencies, so no git fetch.
+      - run: uv sync --locked --only-group dev
+
+      # Blocking: syntax errors, invalid comparisons and undefined names.
+      - name: Ruff (errors)
+        run: uv run --no-sync ruff check --select E9,F63,F7,F82 --output-format=github .
+
+      # Advisory: the full default rule set of the locked ruff still has a backlog
+      # on main. Make this blocking once `uv run ruff check .` is clean.
+      - name: Ruff (full rule set, advisory)
+        run: uv run --no-sync ruff check --exit-zero --statistics .
+
+  test:
+    name: Tests (pytest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Route git dependencies through authenticated HTTPS
+        env:
+          PRIVATE_DEPS_TOKEN: ${{ secrets.PRIVATE_DEPS_TOKEN }}
+        run: |
+          if [ -z "$PRIVATE_DEPS_TOKEN" ]; then
+            echo "::error title=Missing secret PRIVATE_DEPS_TOKEN::A read-only token for trades-platform/core-data, nanhua and tdx is required to install dependencies. See README.md, section CI."
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${PRIVATE_DEPS_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          cache-suffix: test
+
+      - run: uv sync --locked
+
+      # Only the install needs the token: drop it from disk before any test runs.
+      - name: Remove git credentials
+        env:
+          PRIVATE_DEPS_TOKEN: ${{ secrets.PRIVATE_DEPS_TOKEN }}
+        run: git config --global --remove-section "url.https://x-access-token:${PRIVATE_DEPS_TOKEN}@github.com/"
+
+      # The deselected tests fetch live K-lines through the real backends, which
+      # tests/conftest.py refuses (no outbound network); they have no data on a
+      # hosted runner. Drop each from this list once it stubs its fetch.
+      - name: Pytest
+        run: >-
+          uv run --no-sync pytest -rfE
+          --deselect tests/test_market_kline.py::test_kline_payloads_default
+          --deselect tests/test_market_kline.py::test_kline_payload_with_indicators
+          --deselect tests/test_market_kline.py::test_kline_indicators_only
+          --deselect tests/test_market_kline.py::test_kline_analysis
+          --deselect tests/test_market_kline.py::test_kline_analysis_empty_range
+          --deselect tests/test_market_kline.py::test_kline_image_png
+
+      # Backstop for a failed or cancelled install (the step above did not run),
+      # so a persistent runner never keeps the token.
+      - name: Remove git credentials (always)
+        if: always()
+        env:
+          PRIVATE_DEPS_TOKEN: ${{ secrets.PRIVATE_DEPS_TOKEN }}
+        run: git config --global --remove-section "url.https://x-access-token:${PRIVATE_DEPS_TOKEN}@github.com/" 2>/dev/null || true
+
+  frontend:
+    name: Frontend (type-check + build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          package_json_file: frontend/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+
+      # `build` = `vue-tsc -b && vite build`: type-check, then bundle.
+      - run: pnpm run build
