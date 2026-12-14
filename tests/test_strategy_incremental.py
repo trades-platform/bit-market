@@ -74,6 +74,10 @@ def comparable(day: StrategyDay) -> tuple:
     return (day.date, day.nav, day.cash, day.portfolio_value, json.dumps(day.state, sort_keys=True))
 
 
+def comparable_history(day: StrategyDay) -> tuple:
+    return (day.date, day.nav, day.cash, day.portfolio_value)
+
+
 # --------------------------------------------------------------------------- bootstrap / advance
 
 
@@ -94,7 +98,15 @@ async def test_first_run_bootstraps_then_next_day_advances_like_a_full_replay(ga
 
     b = await insert_strategy(name="B")
     await run_on(b, day2)
-    assert [comparable(d) for d in await stored_days(a)] == [comparable(d) for d in await stored_days(b)]
+    days_a, days_b = await stored_days(a), await stored_days(b)
+    assert [comparable(d) for d in days_a] == [comparable(d) for d in days_b]
+    assert all(d.state == {} for d in days_a[:-1]) and days_a[-1].state.get("version") == 1
+    assert all(d.view.get("v") == 2 for d in days_a[:-1]) and "v" not in days_a[-1].view
+    from app.services.strategy.presentation import build_history_view
+
+    hist_a = build_history_view(a, [d.view for d in days_a])
+    hist_b = build_history_view(b, [d.view for d in days_b])
+    assert {**hist_a, "strategy_id": 0} == {**hist_b, "strategy_id": 0}
 
 
 async def test_same_day_rerun_stores_nothing_and_presents_the_committed_day():
@@ -160,7 +172,8 @@ async def test_next_day_continues_from_the_live_cutoff_fill():
     await run_on(sid, tomorrow, moment=at(tomorrow, 14, 50, 20),
                  data=FakeMarketData(until(tomorrow, official), tomorrow_minutes), trigger="schedule")
     days = await stored_days(sid)
-    assert comparable(days[-2]) == comparable(live), "yesterday's live day is kept as committed"
+    assert comparable_history(days[-2]) == comparable_history(live), "yesterday's live day is kept as committed"
+    assert days[-2].state == {} and days[-2].view.get("v") == 2, "yesterday's state is cleared and view slimmed"
     assert days[-1].date == tomorrow and days[-1].state["counter"] == live.state["counter"] + 1
     assert days[-1].state["prev_nav"] == days[-1].nav
     assert all(r["date"] < TODAY.isoformat() for r in live.state["refs"].values()), "a live day refers to official closes"
@@ -479,26 +492,42 @@ async def test_live_cutoff_reference_is_official_and_raises_no_false_adjustment(
 
 
 async def test_every_stored_view_uses_that_days_average_cost():
-    sid = await insert_strategy(preset="dual_slope_rsrs_top2",
-                                start_date=(pd.Timestamp(TODAY) - pd.offsets.BDay(90)).date())
+    from app.services.strategy.momentum import CostModel, get_preset, replay
+    from app.services.strategy.presentation import build_history_view
+
+    start = (pd.Timestamp(TODAY) - pd.offsets.BDay(90)).date()
+    sid = await insert_strategy(preset="dual_slope_rsrs_top2", start_date=start)
     await run_on(sid, DATES[-6])
     await run_on(sid, DATES[-1])  # catch-up of 5 days
     days = await stored_days(sid)
+    assert all(d.state == {} for d in days[:-1]) and days[-1].state.get("version") == 1
+    full = replay(
+        get_preset("dual_slope_rsrs_top2"),
+        until(DATES[-1]),
+        list(CODES),
+        start_date=start,
+        capital=100_000.0,
+        costs=CostModel(0.000085, 0.0, 0.001, 100),
+    )
+    assert len(days) == len(full.days)
+    history = build_history_view(sid, [d.view for d in days])
     held_history: dict[str, list[bool]] = {}
-    for day in days:
-        rows = {r["code"]: r for r in day.view["rows"]}
-        for code, row in rows.items():
-            qty = day.state["qty"].get(code, 0)
+    for i, (day, ref_day) in enumerate(zip(days, full.days, strict=True)):
+        for code in CODES:
+            qty = ref_day.book.qty.get(code, 0)
             held_history.setdefault(code, []).append(bool(qty))
+            avg_cost = history["series"][code]["average_cost"][i]
+            shares = history["series"][code]["shares"][i]
             if qty:
-                assert row["average_cost"] == pytest.approx(day.state["cost_basis"][code] / qty, abs=1e-4), day.date
-                assert row["shares"] == qty
+                assert avg_cost == pytest.approx(ref_day.book.cost_basis[code] / qty, abs=1e-4), day.date
+                assert shares == qty
             else:
-                assert row["average_cost"] is None
+                assert avg_cost is None
+                assert shares == 0
     reentered = [c for c, h in held_history.items() if any(not a and b for a, b in pairwise(h[1:]))]
     assert reentered, "the panel should exercise exit and re-entry"
-    sells = [t for d in days for t in d.view["trades"] if t["side"] == "sell"]
-    assert any(t["code"] in {c for d in days for c, q in d.state["qty"].items() if q} for t in sells)
+    sells = [t for t in history["trades"] if t["side"] == "sell"]
+    assert any(t["code"] in {c for d in full.days for c, q in d.book.qty.items() if q} for t in sells)
 
 
 async def test_fractional_adjusted_shares_are_kept_in_views_and_history():

@@ -41,6 +41,7 @@ from app.services.strategy.presentation import (
     committed_views,
     latest_view,
     order_count,
+    slim_day_view,
 )
 from app.services.strategy.runtime import (
     MINUTE_REREAD_DELAY,
@@ -188,20 +189,22 @@ class StrategyRunner:
             run.target_cash_weight = view["target_cash_weight"]
             run.actual_cash_weight = view["actual_cash_weight"]
             run.order_count = order_count(ev)
+            run.headline = view["headline"]
             if ev.committed:
-                views = committed_views(ev)
-                for day, day_view_json, refs in zip(ev.result.days, views, ev.refs, strict=False):
+                views = committed_views(ev, slim_historical=False)
+                last_idx = len(views) - 1
+                for i, (day, full_view, refs) in enumerate(zip(ev.result.days, views, ev.refs, strict=False)):
                     day_rows.append(
                         StrategyDay(
                             strategy_id=strategy_id,
                             date=day.date.date(),
                             book_key=ev.book_key,
-                            synthesized=bool(day_view_json["synthesized"]),
+                            synthesized=bool(full_view.get("synthesized", False)),
                             nav=day.nav,
                             portfolio_value=day.portfolio_value,
                             cash=day.cash,
-                            state=book_to_json(day.book, members=ev.members, refs=refs),
-                            view=day_view_json,
+                            state=book_to_json(day.book, members=ev.members, refs=refs) if i == last_idx else {},
+                            view=full_view if i == last_idx else slim_day_view(full_view),
                         )
                     )
                 run.days_committed = len(day_rows)
@@ -213,6 +216,8 @@ class StrategyRunner:
                            **build_payload(ev)}
         elif ev is not None:
             run.result = build_run_result(ev)
+            hl = run.result.get("headline") if isinstance(run.result, dict) else None
+            run.headline = hl if isinstance(hl, str) else None
         run.alert_status = "dispatching" if will_dispatch else "not_requested"
         run.finished_at = _utcnow()
         run.duration_ms = int((time.perf_counter() - perf) * 1000)
@@ -251,6 +256,18 @@ class StrategyRunner:
                 )
             if day_rows:
                 await db.flush()
+                if stored is not None and not ev.reset:
+                    if stored.row_id is not None:
+                        await db.execute(
+                            update(StrategyDay)
+                            .where(StrategyDay.id == stored.row_id)
+                            .values(state={}, view=slim_day_view(dict(stored.view)))
+                        )
+                    await db.execute(
+                        update(StrategyDay)
+                        .where(StrategyDay.strategy_id == strategy_id, StrategyDay.date < day_rows[0].date)
+                        .values(state={})
+                    )
                 for day_row in day_rows:
                     day_row.run_id = run.id
                     db.add(day_row)
@@ -272,7 +289,56 @@ class StrategyRunner:
                     .values(alert_status=alert_status_of(results), alert_channels=results)
                 )
                 await db.commit()
+
+        # Best-effort post-dispatch housekeeping: must never fail the run or stall alert dispatch.
+        # WAL size is already bounded by PRAGMA journal_size_limit + wal_autocheckpoint without blocking
+        # readers/writers via wal_checkpoint(TRUNCATE).
+        try:
+            async with self._session_factory() as db:
+                await _prune_old_runs(db, strategy_id, keep=self.settings.strategy_runs_keep_per_strategy)
+        except Exception as exc:  # noqa: BLE001 - housekeeping must never break a completed run
+            logger.warning("strategy.run.prune_failed", strategy_id=strategy_id, run_id=run_id, error=str(exc))
         return run_id
+
+
+async def _prune_old_runs(db, strategy_id: int, *, keep: int) -> int:
+    """Delete excess ``strategy_runs`` for ``strategy_id`` beyond ``keep``, always sparing the
+    newest run and the newest manual run with ``served_request_at``."""
+    if keep <= 0:
+        return 0
+    keep_ids = set(
+        (
+            await db.execute(
+                select(StrategyRun.id)
+                .where(StrategyRun.strategy_id == strategy_id)
+                .order_by(StrategyRun.id.desc())
+                .limit(keep)
+            )
+        ).scalars()
+    )
+    if not keep_ids:
+        return 0
+    latest_manual = await db.scalar(
+        select(StrategyRun.id)
+        .where(
+            StrategyRun.strategy_id == strategy_id,
+            StrategyRun.trigger == "manual",
+            StrategyRun.served_request_at.is_not(None),
+        )
+        .order_by(StrategyRun.id.desc())
+        .limit(1)
+    )
+    if latest_manual is not None:
+        keep_ids.add(latest_manual)
+    res = await db.execute(
+        delete(StrategyRun).where(
+            StrategyRun.strategy_id == strategy_id,
+            StrategyRun.id.not_in(keep_ids),
+        )
+    )
+    if res.rowcount:
+        await db.commit()
+    return int(res.rowcount or 0)
 
 
 async def _checkpoint_changed_impl(db, current: Strategy, ev, stored) -> bool:

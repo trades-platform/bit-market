@@ -220,7 +220,7 @@ async def test_runs_pagination_and_trigger_filter(owner):
         for i in range(5):
             db.add(StrategyRun(strategy_id=sid, trigger="manual" if i % 2 else "schedule",
                                served_request_at=at(7, i) if i % 2 else None,
-                               started_at=at(8, i), status="ok", result={"headline": f"h{i}"}))
+                               started_at=at(8, i), status="ok", headline=f"h{i}", result={"headline": f"h{i}"}))
         await db.commit()
     page = client.get(f"/api/v1/strategies/{sid}/runs?limit=2", headers=owner).json()
     assert [r["headline"] for r in page["runs"]] == ["h4", "h3"] and page["next_before"] is not None
@@ -386,7 +386,7 @@ async def test_strategy_rows_count_pool_members_and_name_the_last_run(owner):
     async with async_session() as db:
         for i in range(2):
             db.add(StrategyRun(strategy_id=a, trigger="manual", started_at=at(8, i), status="ok",
-                               result={"headline": f"a{i}"}))
+                               headline=f"a{i}", result={"headline": f"a{i}"}))
         await db.commit()
     rows = {r["id"]: r for r in client.get("/api/v1/strategies", headers=owner).json()}
     assert {k: (rows[k]["pool_name"], rows[k]["pool_size"]) for k in (a, b, c, d)} == {
@@ -412,7 +412,7 @@ async def test_strategy_rows_flag_a_deleted_pool_and_take_the_highest_run_id(own
         # Same started_at: the newest is the highest id, not whichever the database meets first.
         for i in range(3):
             db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=at(8), status="ok",
-                               result={"headline": f"e{i}"}))
+                               headline=f"e{i}", result={"headline": f"e{i}"}))
         # A pool strategy whose pool is gone (the FK restricts deletes, so: a hand/legacy-edited row).
         await db.execute(update(Strategy).where(Strategy.id == sid).values(pool_id=None))
         await db.commit()
@@ -427,30 +427,29 @@ async def test_strategy_rows_flag_a_deleted_pool_and_take_the_highest_run_id(own
 
 async def test_run_list_headline_is_read_without_the_result(owner):
     sid = await insert_strategy()
-    from sqlalchemy import inspect, update
+    from sqlalchemy import inspect, text
 
     from app.crud.strategy import last_runs, list_runs
 
-    results = [None, {}, {"headline": None}, {"headline": "目标 510300"}, {"headline": 7},
-               {"headline": True}, {"headline": False}, {"headline": "true"}, [],
-               {"headline": {"a": [1]}}, {"headline": ["x"]}]
+    entries = [(None, None), (None, {}), (None, {"headline": None}), ("目标 510300", {"headline": "目标 510300"}),
+               ("true", {"headline": "true"})]
     async with async_session() as db:
-        for i, result in enumerate(results):
-            db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=at(8, i), status="ok", result=result))
+        for i, (hl, result) in enumerate(entries):
+            db.add(StrategyRun(strategy_id=sid, trigger="manual", started_at=at(8, i), status="ok",
+                               headline=hl, result=result))
         await db.commit()
     runs = client.get(f"/api/v1/strategies/{sid}/runs", headers=owner).json()["runs"]
-    expected = [(r or {}).get("headline") for r in results]
+    expected = [hl for hl, _ in entries]
     assert [r["headline"] for r in reversed(runs)] == expected
-    assert [type(r["headline"]) for r in reversed(runs)] == [type(h) for h in expected]
     assert all("result" not in r for r in runs)
 
-    # A result hand-edited into text that is not JSON: no headline, the page still loads.
+    # A result hand-edited into invalid bytes/text never breaks the list page (result is deferred).
     async with async_session() as db:
-        await db.execute(update(StrategyRun.__table__).where(StrategyRun.id == runs[0]["id"])
-                         .values(result="{not json"))
+        await db.execute(text("UPDATE strategy_runs SET result = :raw WHERE id = :id"),
+                         {"raw": b"{not zlib or json", "id": runs[0]["id"]})
         await db.commit()
     resp = client.get(f"/api/v1/strategies/{sid}/runs", headers=owner)
-    assert resp.status_code == 200 and resp.json()["runs"][0]["headline"] is None
+    assert resp.status_code == 200 and resp.json()["runs"][0]["headline"] == "true"
     assert [r["headline"] for r in resp.json()["runs"][1:]] == [r["headline"] for r in runs[1:]]
 
     async with async_session() as db:

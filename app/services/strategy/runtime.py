@@ -636,6 +636,11 @@ class StoredBook:
 def stored_book(row) -> StoredBook:
     """From a ``StrategyDay`` row (or anything with ``date``, ``book_key``, ``state``, ``view``)."""
     st = row.state
+    if not isinstance(st, Mapping) or not st or "date" not in st:
+        day_label = getattr(row, "date", None)
+        raise StrategyRunError(
+            f"已保存的策略状态不完整或已被裁剪 (date={day_label}): 请重置或重新回放策略"
+        )
     book = BookState(
         date=pd.Timestamp(st["date"]),
         codes=tuple(st["codes"]),

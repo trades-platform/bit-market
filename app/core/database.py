@@ -44,6 +44,7 @@ if _is_sqlite:
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA journal_size_limit=4194304")
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=30000")
             cursor.execute("PRAGMA foreign_keys=ON")
@@ -111,6 +112,7 @@ def _add_missing_columns(conn) -> None:  # pragma: no cover - additive DDL glue
             "run_kind": "VARCHAR(16)",
             "days_committed": "INTEGER",
             "committed_through": "DATE",
+            "headline": "TEXT",
         },
         "ai_settings": {
             "max_tokens": "INTEGER NOT NULL DEFAULT 4096",

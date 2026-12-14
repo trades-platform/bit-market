@@ -197,6 +197,10 @@ class Settings(BaseSettings):
     # compute is GIL-bound, so a process pool is the only way to use the cores.
     # ``0`` = auto (min(cpu, 8)), ``1`` = disable (compute inline, single core).
     scan_max_workers: int = 0
+    # Max stored ``strategy_runs`` rows kept per strategy after each run commits
+    # (<= 0 disables automatic pruning). The newest run and the newest manual run
+    # with ``served_request_at`` are always spared.
+    strategy_runs_keep_per_strategy: int = 100
     # SMTP for the scheduler's `email` notification channel is configured in the
     # database via the admin 邮件通知 settings page (app/crud/email_config.py),
     # not through env vars.

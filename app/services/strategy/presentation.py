@@ -12,6 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.compressed_json import loads_compressed_json
 from app.services.scheduler.channels.presentation import register_presentation
 from app.services.scheduler.registry import HitField
 from app.services.strategy.momentum import CodeState, DayState, Order, code_states, get_preset
@@ -417,11 +418,20 @@ def latest_view(ev: Evaluation) -> dict | None:
     return dict(ev.stored_view) if ev.stored_view is not None else None
 
 
-def committed_views(ev: Evaluation) -> list[dict]:
-    """The views of the days this evaluation may store; adjustments go on the first of them."""
+def committed_views(ev: Evaluation, *, slim_historical: bool = False) -> list[dict]:
+    """The views of the days this evaluation may store; adjustments go on the first of them.
+
+    When ``slim_historical=True``, every day except the latest is reduced to the slim v2 history
+    representation (the latest day always keeps the full ``day_view``).
+    """
     out = []
-    for i, day in enumerate(ev.result.days[: ev.committed]):
-        out.append(day_view(ev, day, adjustments=ev.adjustments if i == 0 else ()))
+    days = ev.result.days[: ev.committed]
+    last_idx = len(days) - 1
+    for i, day in enumerate(days):
+        view = day_view(ev, day, adjustments=ev.adjustments if i == 0 else ())
+        if slim_historical and i < last_idx:
+            view = slim_day_view(view)
+        out.append(view)
     return out
 
 
@@ -516,6 +526,77 @@ _SERIES_KEYS = (
     "shares", "actual_weight", "target_weight", "score", "rank", "eligible", "target", "protected", "held",
     "average_cost",
 )
+_SLIM_BOOL_KEYS = frozenset({"eligible", "target", "protected", "held"})
+_SLIM_ZERO_INT_KEYS = frozenset({"shares"})
+_SLIM_ZERO_FLOAT_KEYS = frozenset({"actual_weight", "target_weight"})
+_SLIM_ROW_DEFAULTS: dict[str, Any] = {
+    "shares": 0,
+    "actual_weight": 0.0,
+    "target_weight": 0.0,
+    "score": None,
+    "rank": None,
+    "eligible": False,
+    "target": False,
+    "protected": False,
+    "held": False,
+    "average_cost": None,
+}
+
+
+def slim_day_view(view: dict) -> dict:
+    """Compact v2 historical representation of a ``day_view`` (non-latest days only).
+
+    Keeps every field needed by :func:`build_history_view` and omits default values (``None`` for
+    nullable fields, ``False`` for booleans, and ``0``/``0.0`` for share/weight defaults). When a
+    share/weight/boolean key is explicitly ``None`` (e.g. non-finite ``_num``), it is kept as
+    ``None`` so decoding preserves ``None`` instead of turning it into ``0``/``0.0``/``False``.
+    Already-slim v2 views are returned as-is.
+    """
+    if view.get("v") == 2:
+        return view
+    roles = list(view.get("roles") or ["primary"])
+    role_keys = tuple(key for r in roles for key in (f"{r}_raw", f"{r}_gate"))
+    slim_rows = []
+    for row in view.get("rows") or ():
+        sr: dict[str, Any] = {
+            "code": row["code"],
+            "type": row.get("type", ""),
+            "name": row.get("name", ""),
+        }
+        for key in _SERIES_KEYS:
+            val = row.get(key)
+            default = _SLIM_ROW_DEFAULTS[key]
+            if val is None:
+                # Nullable keys default to None (omit); non-nullable default keys (0/0.0/False)
+                # must preserve an explicit None so restoration does not coerce None -> 0/False.
+                if default is not None:
+                    sr[key] = None
+                continue
+            if key in _SLIM_BOOL_KEYS and val is False:
+                continue
+            if key in _SLIM_ZERO_INT_KEYS and val == 0:
+                continue
+            if key in _SLIM_ZERO_FLOAT_KEYS and val == 0:
+                continue
+            sr[key] = val
+        for key in role_keys:
+            val = row.get(key)
+            if val is not None:
+                sr[key] = val
+        slim_rows.append(sr)
+    out: dict[str, Any] = {
+        "v": 2,
+        "date": view["date"],
+        "nav": view["nav"],
+        "portfolio_value": view["portfolio_value"],
+        "cash": view["cash"],
+        "target_cash_weight": view["target_cash_weight"],
+        "actual_cash_weight": view["actual_cash_weight"],
+        "rows": slim_rows,
+    }
+    if view.get("trades"):
+        out["trades"] = view["trades"]
+    return out
 
 
 def build_history_view(strategy_id: int, views: list[dict], *, normalize: bool = True) -> dict | None:
@@ -539,12 +620,18 @@ def build_history_view(strategy_id: int, views: list[dict], *, normalize: bool =
     series = {c: {k: [] for k in (*_SERIES_KEYS, *(f"{r}_raw" for r in roles), *(f"{r}_gate" for r in roles))}
               for c in codes}
     for view in views:
+        is_slim = view.get("v") == 2
         by_code = {row["code"]: row for row in view["rows"]}
         for code in codes:
             row = by_code.get(code)
             target = series[code]
             for key in _SERIES_KEYS:
-                target[key].append(None if row is None else row.get(key))
+                if row is None:
+                    target[key].append(None)
+                elif is_slim:
+                    target[key].append(row.get(key, _SLIM_ROW_DEFAULTS[key]))
+                else:
+                    target[key].append(row.get(key))
             for r in roles:
                 target[f"{r}_raw"].append(None if row is None else row.get(f"{r}_raw"))
                 target[f"{r}_gate"].append(None if row is None else row.get(f"{r}_gate"))
@@ -567,7 +654,7 @@ def build_history_view(strategy_id: int, views: list[dict], *, normalize: bool =
         "members": [members[c] for c in codes],
         "roles": roles,
         "series": series,
-        "trades": [t for v in views for t in v["trades"]],
+        "trades": [t for v in views for t in v.get("trades") or ()],
         "summary": {
             "headline": last["headline"],
             "notes": last["notes"],
@@ -584,13 +671,14 @@ def build_history_view(strategy_id: int, views: list[dict], *, normalize: bool =
 
 
 def history_json(strategy_id: int, raw_views: list[Any]) -> bytes:
-    """The ``/history`` response body from the stored ``view`` column as read (JSON text, or an
-    already decoded mapping): decode, build, encode — CPU-bound, so the API runs it in a thread.
+    """The ``/history`` response body from the stored ``view`` column as read (zlib BLOB, JSON text,
+    or an already decoded mapping): decompress/decode, build, encode — CPU-bound, so the API runs it
+    in a thread.
 
     Strict JSON is attempted first; a stored non-finite float (only a hand-edited row can hold one)
     falls back to the :func:`to_jsonable` pass, which turns it into ``null`` as before.
     """
-    views = [json.loads(v) if isinstance(v, (str, bytes, bytearray)) else v for v in raw_views]
+    views = [loads_compressed_json(v) for v in raw_views]
     out = build_history_view(strategy_id, views, normalize=False)
     if out is None:
         return b"null"
