@@ -43,6 +43,7 @@ import sqlite3
 import struct
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -86,6 +87,54 @@ DRAIN_CANCEL_WAIT_SECONDS = 5.0
 #: Connection-scoped PRAGMA defaults (never alter persistent DB file state).
 DEFAULT_BUSY_TIMEOUT_MS = 30_000
 JOURNAL_SIZE_LIMIT_BYTES = 4_194_304
+
+#: Keys in SQLAlchemy ``connection_record.info`` for per-attempt deadline hooks.
+_DEADLINE_HOOKS_FLAG_KEY = "_analytics_deadline_hooks_flag"
+_COMMIT_GUARD_KEY = "_analytics_commit_deadline_guard"
+
+#: Weak registry mapping each analytics ``sync_engine`` to its owning manager.
+_ENGINE_MANAGERS: weakref.WeakKeyDictionary[Any, AnalyticsDatabase] = weakref.WeakKeyDictionary()
+
+
+def raise_if_checkin_cancelled(session: AsyncSession) -> None:
+    """Re-raise any ``CancelledError`` deferred by ``_on_checkin`` after proxy finalization."""
+    cur_task = asyncio.current_task()
+    if cur_task is None:
+        return
+    bind = session.sync_session.get_bind()
+    sync_engine = getattr(bind, "engine", bind)
+    mgr = _ENGINE_MANAGERS.get(sync_engine) if sync_engine is not None else None
+    if mgr is None:
+        return
+    deferred = mgr._deferred_checkin_cancels.pop(cur_task, None)
+    if deferred is not None:
+        raise deferred
+
+
+class _AnalyticsAsyncSession(AsyncSession):
+    """``AsyncSession`` subclass that surfaces deferred ``_on_checkin`` cancellations
+    immediately after ``commit()`` and ``rollback()`` once proxy finalization finishes."""
+
+    async def commit(self) -> None:
+        await super().commit()
+        raise_if_checkin_cancelled(self)
+
+    async def rollback(self) -> None:
+        await super().rollback()
+        raise_if_checkin_cancelled(self)
+
+
+def _is_aborted_dbapi_still_alive(dbapi_connection: Any) -> bool:
+    """Return ``True`` while a detached DBAPI handle or its aiosqlite worker is still open."""
+    raw_aio = getattr(dbapi_connection, "_connection", None)
+    if raw_aio is None:
+        return False
+    if getattr(raw_aio, "_connection", None) is not None:
+        return True
+    if getattr(raw_aio, "_running", False):
+        return True
+    worker = getattr(raw_aio, "_thread", None)
+    return isinstance(worker, threading.Thread) and worker.is_alive()
 
 
 class AnalyticsBase(DeclarativeBase):
@@ -383,6 +432,26 @@ def _set_no_ckpt_on_close_dbapi(dbapi_connection: Any, enabled: bool) -> None:
         )
     elif hasattr(dbapi_connection, "setconfig"):
         dbapi_connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, enabled)
+
+
+def _clear_sqlite_hooks_dbapi(dbapi_connection: Any) -> None:
+    """Clear connection-scoped SQLite progress handler & authorizer on a DBAPI handle."""
+    raw_aio = getattr(dbapi_connection, "_connection", None)
+    raw_sqlite = getattr(raw_aio, "_conn", None) if raw_aio is not None else None
+    if raw_sqlite is not None and raw_aio is not None:
+        with suppress(Exception):
+            dbapi_connection.await_(
+                raw_aio._execute(raw_sqlite.set_progress_handler, None, 0)
+            )
+        with suppress(Exception):
+            dbapi_connection.await_(raw_aio._execute(raw_sqlite.set_authorizer, None))
+        return
+    if hasattr(dbapi_connection, "set_progress_handler"):
+        with suppress(Exception):
+            dbapi_connection.set_progress_handler(None, 0)
+    if hasattr(dbapi_connection, "set_authorizer"):
+        with suppress(Exception):
+            dbapi_connection.set_authorizer(None)
 
 
 #: Maximum time to complete ``PRAGMA journal_mode=WAL`` after ``COMMIT`` already
@@ -765,6 +834,12 @@ class AnalyticsDatabase:
         self._active_migrate_conns: set[sqlite3.Connection] = set()
         self._cancel_migrate_event: threading.Event = threading.Event()
         self._active_sessions: dict[object, asyncio.Task[Any] | None] = {}
+        self._unclosed_aborted_dbapis: set[Any] = set()
+        self._failed_aborted_dbapis: set[Any] = set()
+        self._aborted_dbapi_tasks: dict[Any, asyncio.Task[Any]] = {}
+        self._deferred_checkin_cancels: weakref.WeakKeyDictionary[
+            asyncio.Task[Any], BaseException
+        ] = weakref.WeakKeyDictionary()
         self._drain_waiters: list[asyncio.Event] = []
 
     @property
@@ -795,10 +870,87 @@ class AnalyticsDatabase:
 
     def _has_active_work(self) -> bool:
         live_threads = self._prune_dead_migrate_threads()
-        return bool(self._active_sessions) or bool(self._active_init_tasks) or live_threads > 0
+        return (
+            bool(self._active_sessions)
+            or bool(self._active_init_tasks)
+            or bool(self._unclosed_aborted_dbapis)
+            or bool(self._failed_aborted_dbapis)
+            or bool(self._aborted_dbapi_tasks)
+            or live_threads > 0
+        )
+
+    def _has_waitable_work(self) -> bool:
+        """Work that may still finish asynchronously (excludes permanently failed closes)."""
+        live_threads = self._prune_dead_migrate_threads()
+        pending_aborted = self._unclosed_aborted_dbapis - self._failed_aborted_dbapis
+        return (
+            bool(self._active_sessions)
+            or bool(self._active_init_tasks)
+            or bool(pending_aborted)
+            or bool(self._aborted_dbapi_tasks)
+            or live_threads > 0
+        )
+
+    async def _close_aborted_dbapi(self, dbapi_connection: Any) -> None:
+        raw_aio = getattr(dbapi_connection, "_connection", None)
+        closed_ok = False
+        try:
+            if dbapi_connection in self._failed_aborted_dbapis:
+                return
+            if raw_aio is not None:
+                # A cleared aiosqlite adapter (_connection is None) cannot prove
+                # native sqlite3.Connection.close() succeeded on a retry.
+                if getattr(raw_aio, "_connection", None) is None:
+                    self._failed_aborted_dbapis.add(dbapi_connection)
+                    return
+                await raw_aio.close()
+                while _is_aborted_dbapi_still_alive(dbapi_connection):
+                    await asyncio.sleep(0.01)
+                closed_ok = True
+            elif hasattr(dbapi_connection, "close"):
+                dbapi_connection.close()
+                closed_ok = True
+        except BaseException as exc:
+            self._failed_aborted_dbapis.add(dbapi_connection)
+            logger.error(
+                "analytics_db.aborted_dbapi_close_failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            if closed_ok and not _is_aborted_dbapi_still_alive(dbapi_connection):
+                self._unclosed_aborted_dbapis.discard(dbapi_connection)
+                self._failed_aborted_dbapis.discard(dbapi_connection)
+            else:
+                self._failed_aborted_dbapis.add(dbapi_connection)
+            cur = asyncio.current_task()
+            if self._aborted_dbapi_tasks.get(dbapi_connection) is cur:
+                self._aborted_dbapi_tasks.pop(dbapi_connection, None)
+            self._notify_drained_if_idle()
+
+    def _schedule_close_aborted_dbapi(self, dbapi_connection: Any) -> None:
+        self._unclosed_aborted_dbapis.add(dbapi_connection)
+        if dbapi_connection in self._failed_aborted_dbapis:
+            return
+        existing = self._aborted_dbapi_tasks.get(dbapi_connection)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                dbapi_connection.close()
+                if not _is_aborted_dbapi_still_alive(dbapi_connection):
+                    self._unclosed_aborted_dbapis.discard(dbapi_connection)
+            except Exception:  # noqa: BLE001 - keep tracked as failed/unclosed
+                self._failed_aborted_dbapis.add(dbapi_connection)
+            return
+        task = loop.create_task(self._close_aborted_dbapi(dbapi_connection))
+        self._aborted_dbapi_tasks[dbapi_connection] = task
 
     def _notify_drained_if_idle(self) -> None:
-        if not self._has_active_work():
+        if not self._has_waitable_work():
             for waiter in list(self._drain_waiters):
                 waiter.set()
 
@@ -865,6 +1017,7 @@ class AnalyticsDatabase:
             pool_size=self._pool_size,
             max_overflow=self._max_overflow,
         )
+        _ENGINE_MANAGERS[engine.sync_engine] = self
 
         @event.listens_for(engine.sync_engine, "do_connect")
         def _before_connect(_dialect, _conn_rec, _cargs, _cparams):
@@ -930,10 +1083,55 @@ class AnalyticsDatabase:
             else:
                 cursor.close()
 
+        @event.listens_for(engine.sync_engine, "commit")
+        def _on_commit(sync_connection):
+            # Permanent engine-level commit guard (never mutated per attempt).
+            if sync_connection.closed or sync_connection.invalidated:
+                return
+            guard = sync_connection.info.get(_COMMIT_GUARD_KEY)
+            if guard is not None:
+                guard()
+
+        @event.listens_for(engine.sync_engine, "checkin")
+        def _on_checkin(dbapi_connection, connection_record):
+            # Clear per-attempt state and connection-scoped SQLite deadline hooks
+            # BEFORE the handle returns to the pool so no waiting borrower can
+            # inherit them and the previous attempt's finally never touches it.
+            if connection_record is not None:
+                flag = connection_record.info.pop(_DEADLINE_HOOKS_FLAG_KEY, None)
+                if flag is not None:
+                    flag[0] = False
+                connection_record.info.pop(_COMMIT_GUARD_KEY, None)
+            if dbapi_connection is not None:
+                try:
+                    _clear_sqlite_hooks_dbapi(dbapi_connection)
+                except BaseException as cancel_exc:  # noqa: BLE001 - deferred re-raise after SQLAlchemy proxy finalization
+                    # Do NOT raise out of pool.dispatch.checkin (which would skip
+                    # SQLAlchemy's native pool._return_conn and _finalize_fairy
+                    # proxy unlinking!). Instead, detach the aborted DBAPI handle
+                    # so the next borrower gets a fresh SQLite handle, track &
+                    # drive its real close(), record the BaseException for
+                    # immediate re-raise right after proxy finalization finishes,
+                    # and let SQLAlchemy finish checkin/finalization natively.
+                    if (
+                        connection_record is not None
+                        and connection_record.dbapi_connection is dbapi_connection
+                    ):
+                        connection_record.dbapi_connection = None
+                    self._schedule_close_aborted_dbapi(dbapi_connection)
+                    cur_task = asyncio.current_task()
+                    if cur_task is not None:
+                        self._deferred_checkin_cancels[cur_task] = cancel_exc
+
         @event.listens_for(engine.sync_engine, "checkout")
-        def _on_checkout(dbapi_connection, _record, _proxy):
-            # Reset connection-scoped busy_timeout so a prior deadline-tightened
-            # session never leaks a short timeout onto a subsequent caller.
+        def _on_checkout(dbapi_connection, connection_record, _proxy):
+            # Defense-in-depth: clear any leftover state/hooks before resetting busy_timeout.
+            if connection_record is not None:
+                flag = connection_record.info.pop(_DEADLINE_HOOKS_FLAG_KEY, None)
+                if flag is not None:
+                    flag[0] = False
+                connection_record.info.pop(_COMMIT_GUARD_KEY, None)
+            _clear_sqlite_hooks_dbapi(dbapi_connection)
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
@@ -1162,7 +1360,7 @@ class AnalyticsDatabase:
                     await self._engine.dispose()
                 self._engine = new_engine
                 self._sessionmaker = async_sessionmaker(
-                    self._engine, class_=AsyncSession, expire_on_commit=False
+                    self._engine, class_=_AnalyticsAsyncSession, expire_on_commit=False
                 )
                 self._engine_path = abs_path
 
@@ -1250,10 +1448,14 @@ class AnalyticsDatabase:
         *,
         deadline: float | None = None,
         pool_timeout: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> AsyncIterator[AsyncSession]:
         """Yield an analytics :class:`AsyncSession` tracked for graceful shutdown drain."""
+        eff_clock = self._clock if clock is None else clock
         if self._closing:
             raise AnalyticsClosingError()
+        if deadline is not None and (deadline - eff_clock()) <= 0:
+            raise AnalyticsDbUnavailable(code="query_budget_exceeded")
         if not await self.ensure_available():
             if self._closing:
                 raise AnalyticsClosingError()
@@ -1265,7 +1467,7 @@ class AnalyticsDatabase:
 
         checkout_timeout: float | None
         if deadline is not None:
-            rem = deadline - self._clock()
+            rem = deadline - eff_clock()
             if rem <= 0:
                 raise AnalyticsDbUnavailable(code="query_budget_exceeded")
             checkout_timeout = rem if pool_timeout is None else min(pool_timeout, rem)
@@ -1287,7 +1489,11 @@ class AnalyticsDatabase:
                         detail="analytics DB connection pool timeout",
                     ) from exc
             if deadline is not None:
-                await set_busy_timeout(session, deadline, clock=self._clock)
+                if (deadline - eff_clock()) <= 0:
+                    raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+                await set_busy_timeout(session, deadline, clock=eff_clock)
+                if (deadline - eff_clock()) <= 0:
+                    raise AnalyticsDbUnavailable(code="query_budget_exceeded")
             yield session
         except AnalyticsIncompatibleError:
             self._available = False
@@ -1335,27 +1541,36 @@ class AnalyticsDatabase:
                     if closed:
                         self._active_sessions.pop(token, None)
                         self._notify_drained_if_idle()
+                        cur_task = asyncio.current_task()
+                        deferred_cancel = (
+                            self._deferred_checkin_cancels.pop(cur_task, None)
+                            if cur_task is not None
+                            else None
+                        )
+                        if deferred_cancel is not None:
+                            raise deferred_cancel
 
     async def _wait_until_drained(self, waiter: asyncio.Event, timeout_s: float) -> bool:
-        """Wait up to ``timeout_s`` until sessions, init tasks, AND worker threads exit."""
+        """Wait up to ``timeout_s`` until sessions, init tasks, close tasks, AND threads exit."""
         deadline = time.monotonic() + timeout_s
-        while self._has_active_work():
+        while self._has_waitable_work():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             waiter.clear()
-            if not self._has_active_work():
-                return True
+            if not self._has_waitable_work():
+                return not self._has_active_work()
             only_threads = (
                 not self._active_sessions
                 and not self._active_init_tasks
+                and not self._aborted_dbapi_tasks
                 and self._prune_dead_migrate_threads() > 0
             )
             slice_s = min(remaining, 0.01) if only_threads else remaining
             with suppress(TimeoutError):
                 async with asyncio.timeout(slice_s):
                     await waiter.wait()
-        return True
+        return not self._has_active_work()
 
     async def checkpoint_truncate(
         self,
@@ -1392,22 +1607,30 @@ class AnalyticsDatabase:
         self._closing = True
         self._cancel_migrate_event.set()
         self._interrupt_active_migrations()
-        if self._has_active_work():
+        # Ensure every non-failed unclosed detached DBAPI handle has an active close task.
+        for aborted_conn in list(self._unclosed_aborted_dbapis):
+            if aborted_conn not in self._failed_aborted_dbapis:
+                self._schedule_close_aborted_dbapi(aborted_conn)
+        if self._has_waitable_work():
             waiter = asyncio.Event()
             self._drain_waiters.append(waiter)
             try:
                 await self._wait_until_drained(waiter, drain_timeout_s)
 
-                if self._has_active_work():
+                if self._has_waitable_work():
                     live_threads = self._prune_dead_migrate_threads()
                     logger.warning(
                         "analytics_db.drain_timeout_cancelling",
                         active_sessions=len(self._active_sessions),
                         active_init_tasks=len(self._active_init_tasks),
                         active_migrate_threads=live_threads,
+                        unclosed_aborted_dbapis=len(self._unclosed_aborted_dbapis),
+                        failed_aborted_dbapis=len(self._failed_aborted_dbapis),
                     )
                     self._interrupt_active_migrations()
                     current = asyncio.current_task()
+                    # Do NOT cancel _aborted_dbapi_tasks: those tasks drive raw_aio.close()
+                    # on detached handles so they close cleanly once their workers unblock.
                     targets = set(self._active_sessions.values()) | set(self._active_init_tasks)
                     for task in targets:
                         if task is not None and task is not current and not task.done():
@@ -1424,6 +1647,8 @@ class AnalyticsDatabase:
                 active_sessions=len(self._active_sessions),
                 active_init_tasks=len(self._active_init_tasks),
                 active_migrate_threads=live_threads,
+                unclosed_aborted_dbapis=len(self._unclosed_aborted_dbapis),
+                failed_aborted_dbapis=len(self._failed_aborted_dbapis),
             )
             return False
 
@@ -1458,9 +1683,10 @@ async def analytics_session(
     *,
     deadline: float | None = None,
     pool_timeout: float | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> AsyncIterator[AsyncSession]:
     async with _default_db.analytics_session(
-        deadline=deadline, pool_timeout=pool_timeout
+        deadline=deadline, pool_timeout=pool_timeout, clock=clock
     ) as session:
         yield session
 
