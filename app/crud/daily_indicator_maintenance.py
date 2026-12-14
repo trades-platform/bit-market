@@ -125,7 +125,7 @@ async def _discover_expired_dates(
     """Collect distinct ``session_date < cutoff`` across analytics tables via index SEARCH."""
     async with _session_scope(db=db, session=session, deadline=deadline, clock=clock) as sess:
         found: set[date] = set()
-        queries = (
+        queries = [
             select(DailyIndicator.session_date)
             .distinct()
             .where(DailyIndicator.session_date < cutoff),
@@ -135,19 +135,27 @@ async def _discover_expired_dates(
             select(DailyIndicatorRun.session_date)
             .distinct()
             .where(DailyIndicatorRun.session_date < cutoff),
-            select(DailyIndicatorSettledCovered.session_date)
-            .distinct()
-            .where(
-                DailyIndicatorSettledCovered.type.in_(_ALL_VENUE_TYPES),
-                DailyIndicatorSettledCovered.session_date < cutoff,
-            ),
-            select(DailyIndicatorRetryIntent.session_date)
-            .distinct()
-            .where(
-                DailyIndicatorRetryIntent.state.in_(_ALL_INTENT_STATES),
-                DailyIndicatorRetryIntent.session_date < cutoff,
-            ),
-        )
+        ]
+        # Single-equality probes on leading index columns guarantee B-tree SEARCH
+        # (never an IN-list full index SCAN) even after ANALYZE.
+        for inst_type in _ALL_VENUE_TYPES:
+            queries.append(
+                select(DailyIndicatorSettledCovered.session_date)
+                .distinct()
+                .where(
+                    DailyIndicatorSettledCovered.type == inst_type,
+                    DailyIndicatorSettledCovered.session_date < cutoff,
+                )
+            )
+        for st in _ALL_INTENT_STATES:
+            queries.append(
+                select(DailyIndicatorRetryIntent.session_date)
+                .distinct()
+                .where(
+                    DailyIndicatorRetryIntent.state == st,
+                    DailyIndicatorRetryIntent.session_date < cutoff,
+                )
+            )
         for q in queries:
             rows = (await sess.execute(q)).scalars().all()
             found.update(rows)
@@ -485,20 +493,26 @@ async def prune_expired(
             async def _intent_batch(sess: AsyncSession, d: date = target_date) -> Any:
                 if await _has_active_lease_in_tx(sess, d, tx_now()):
                     raise _RollbackReturn(_SKIP_ACTIVE_LEASE)
-                ids = list(
-                    (
-                        await sess.execute(
-                            select(DailyIndicatorRetryIntent.intent_id)
-                            .where(
-                                DailyIndicatorRetryIntent.state.in_(_ALL_INTENT_STATES),
-                                DailyIndicatorRetryIntent.session_date == d,
+                ids: list[int] = []
+                for st in _ALL_INTENT_STATES:
+                    rem_slot = _PRUNE_BATCH_LIMIT - len(ids)
+                    if rem_slot <= 0:
+                        break
+                    state_ids = list(
+                        (
+                            await sess.execute(
+                                select(DailyIndicatorRetryIntent.intent_id)
+                                .where(
+                                    DailyIndicatorRetryIntent.state == st,
+                                    DailyIndicatorRetryIntent.session_date == d,
+                                )
+                                .limit(rem_slot)
                             )
-                            .limit(_PRUNE_BATCH_LIMIT)
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
+                    ids.extend(int(i) for i in state_ids)
                 if not ids:
                     return (0, 0)
                 res = await sess.execute(

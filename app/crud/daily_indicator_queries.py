@@ -25,11 +25,13 @@ D10, D11):
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
@@ -38,7 +40,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, literal_column, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.analytics_db import (
@@ -317,13 +319,21 @@ def _cursor_hmac_key(secret: str | None = None) -> bytes:
     ).digest()
 
 
+_B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+
+
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def _b64url_decode(data: str) -> bytes:
+    if not _B64URL_RE.match(data) or len(data) % 4 == 1:
+        raise ValueError("invalid base64url encoding")
     pad = "=" * (-len(data) % 4)
-    return base64.urlsafe_b64decode((data + pad).encode("ascii"))
+    raw = base64.urlsafe_b64decode((data + pad).encode("ascii"))
+    if _b64url_encode(raw) != data:
+        raise ValueError("non-canonical base64url encoding")
+    return raw
 
 
 def codes_hash(codes: Sequence[str] | None) -> str:
@@ -501,6 +511,14 @@ def is_analytics_admin(
     return bool(principal.user and principal.user.username in admins)
 
 
+def _check_deadline(
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> None:
+    if deadline is not None and clock() >= deadline:
+        raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+
+
 async def _run_read_tx[T](
     fn: Callable[[AsyncSession], Awaitable[T]],
     *,
@@ -520,14 +538,15 @@ async def _run_read_tx[T](
             "caller-supplied AsyncSession is already inside an active transaction; "
             "cannot start an isolated BEGIN read snapshot"
         )
-    if deadline is not None and deadline - clock() <= 0:
-        raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+    _check_deadline(deadline, clock)
 
     async with _session_scope(
         db=db, session=session, deadline=deadline, clock=clock, is_read=True
     ) as sess:
         if deadline is not None:
+            _check_deadline(deadline, clock)
             await set_busy_timeout(sess, deadline, clock=clock)
+            _check_deadline(deadline, clock)
 
         aio_driver: Any = None
         if deadline is not None:
@@ -543,13 +562,34 @@ async def _run_read_tx[T](
         started_tx = False
         try:
             if explicit_begin:
-                await sess.execute(text("BEGIN"))
+                if deadline is not None:
+                    rem = deadline - clock()
+                    if rem <= 0.0:
+                        raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+                    async with asyncio.timeout(rem):
+                        await sess.execute(text("BEGIN"))
+                else:
+                    await sess.execute(text("BEGIN"))
                 started_tx = True
+            if deadline is not None:
+                rem = deadline - clock()
+                if rem <= 0.0:
+                    raise AnalyticsDbUnavailable(code="query_budget_exceeded")
+                async with asyncio.timeout(rem):
+                    return await fn(sess)
             return await fn(sess)
+        except TimeoutError as exc:
+            raise AnalyticsDbUnavailable(code="query_budget_exceeded") from exc
+        except (AnalyticsDbUnavailable, DailyIndicatorCrudError):
+            raise
         except Exception as exc:
             orig = getattr(exc, "orig", exc)
+            msg = str(orig).lower()
             if deadline is not None and (
-                "interrupted" in str(orig).lower() or clock() >= deadline
+                "interrupted" in msg
+                or "locked" in msg
+                or "busy" in msg
+                or clock() >= deadline
             ):
                 raise AnalyticsDbUnavailable(code="query_budget_exceeded") from exc
             raise
@@ -981,6 +1021,18 @@ async def _load_full_scope_coverage_in_tx(
     session_date: date,
     instrument_type: str,
 ) -> CoverageSummary | None:
+    sc_scope = (
+        await sess.execute(
+            select(DailyIndicatorSettledCovered.scope_key).where(
+                DailyIndicatorSettledCovered.type == instrument_type,
+                DailyIndicatorSettledCovered.session_date == session_date,
+            )
+        )
+    ).scalar_one_or_none()
+    if sc_scope is not None:
+        cov = await _load_coverage_for_scope_in_tx(sess, session_date, str(sc_scope))
+        if cov is not None:
+            return cov
     for source in ("exchange", "catalogue"):
         cov = await _load_coverage_for_scope_in_tx(
             sess, session_date, f"scope:{instrument_type}:{source}"
@@ -1055,6 +1107,7 @@ async def snapshot_page(
             raise CursorMismatchError("cursor_mismatch")
 
     async def _op(sess: AsyncSession) -> SnapshotPageResult:
+        _check_deadline(deadline, clock)
         rev_raw = (
             await sess.execute(
                 select(AnalyticsMeta.value).where(AnalyticsMeta.key == "snapshot_revision")
@@ -1065,6 +1118,7 @@ async def snapshot_page(
         if cp is not None and cp.revision != revision:
             raise SnapshotChangedError("snapshot_changed")
 
+        _check_deadline(deadline, clock)
         coverage: CoverageSummary | None = None
         if session_date is None:
             if cp is not None:
@@ -1079,6 +1133,7 @@ async def snapshot_page(
                     )
                 ).scalar_one_or_none()
                 if sc_scope is not None:
+                    _check_deadline(deadline, clock)
                     coverage = await _load_coverage_for_scope_in_tx(
                         sess, target_date, str(sc_scope)
                     )
@@ -1087,12 +1142,14 @@ async def snapshot_page(
                 target_date = lcd.session_date
                 stored_date = lcd.session_date
                 if target_date is not None and lcd.scope_key is not None:
+                    _check_deadline(deadline, clock)
                     coverage = await _load_coverage_for_scope_in_tx(
                         sess, target_date, lcd.scope_key
                     )
         else:
             target_date = session_date
             stored_date = (await _latest_covered_date_in_tx(sess, instrument_type)).session_date
+            _check_deadline(deadline, clock)
             coverage = await _load_full_scope_coverage_in_tx(
                 sess, target_date, instrument_type
             )
@@ -1119,6 +1176,7 @@ async def snapshot_page(
         if norm_codes is not None:
             base_clauses.append(DailyIndicator.code.in_(norm_codes))
 
+        _check_deadline(deadline, clock)
         total = int(
             (
                 await sess.execute(
@@ -1141,6 +1199,7 @@ async def snapshot_page(
                 DailyIndicator.code.asc(),
             ]
 
+        _check_deadline(deadline, clock)
         fetched = list(
             (
                 await sess.execute(
@@ -1271,15 +1330,16 @@ async def list_runs(
         raise AnalyticsForbiddenError("include_error requires analytics admin with write scope")
 
     caller_sid = getattr(principal.user, "subject_id", None) if principal.user else None
-    if not admin and scope_key is not None:
-        if scope_key.startswith(("code:", "codes:")):
-            return []
-        if scope_key.startswith("group:") and not caller_sid:
-            return []
-
     eff_cutoff = cutoff if cutoff is not None else retention_cutoff(now)
 
     async def _op(sess: AsyncSession) -> list[RunLedgerItem]:
+        _check_deadline(deadline, clock)
+        if not admin and scope_key is not None:
+            if scope_key.startswith(("code:", "codes:")):
+                return []
+            if scope_key.startswith("group:") and not caller_sid:
+                return []
+
         clauses = []
         if scope_key is not None:
             clauses.append(DailyIndicatorRun.scope_key == scope_key)
@@ -1298,14 +1358,26 @@ async def list_runs(
             else:
                 clauses.append(is_public)
 
+        # When scoped by scope_key, SQLite's unary `+` on ORDER BY session_date
+        # preserves exact TEXT date order while disqualifying a full index SCAN
+        # of uq_daily_indicator_runs_date_scope after ANALYZE, ensuring SEARCH
+        # via ix_daily_indicator_runs_scope_status_date (scope_key=?).
+        order_by = (
+            (
+                literal_column("+daily_indicator_runs.session_date").desc(),
+                DailyIndicatorRun.scope_key.asc(),
+            )
+            if scope_key is not None
+            else (
+                DailyIndicatorRun.session_date.desc(),
+                DailyIndicatorRun.scope_key.asc(),
+            )
+        )
         rows = (
             await sess.execute(
                 select(DailyIndicatorRun)
                 .where(*clauses)
-                .order_by(
-                    DailyIndicatorRun.session_date.desc(),
-                    DailyIndicatorRun.scope_key.asc(),
-                )
+                .order_by(*order_by)
                 .limit(limit)
             )
         ).scalars().all()
