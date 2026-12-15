@@ -55,6 +55,14 @@ def configure_market_data(settings: Settings) -> None:
     for domain in ("cn_future", "cn_future_index", "cn_future_continuous", "cn_future_main"):
         core_data_config.set_route(domain, ["nanhua"])
 
+    # Cap the TDX pools on small boxes only (``0`` keeps core-data's defaults):
+    # see the ``tdx_pool_size`` field comment in app/core/config.py.
+    if settings.tdx_pool_size > 0:
+        core_data_config.set_backend_options(
+            "tdx",
+            {"main_pool_size": settings.tdx_pool_size, "mac_pool_size": settings.tdx_pool_size},
+        )
+
     if not settings.tickflow_api_key:
         return
 

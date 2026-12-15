@@ -521,6 +521,14 @@ class Settings(BaseSettings):
     # (<= 0 disables automatic pruning). The newest run and the newest manual run
     # with ``served_request_at`` are always spared.
     strategy_runs_keep_per_strategy: int = 100
+    # TDX quote-backend concurrency. core-data defaults (main=8, mac=8) size each
+    # client's ThreadPoolExecutor to 8 threads — and executor threads never exit
+    # once spawned — which piles up idle threads in every process that touches
+    # tdx (api workers + scheduler). ``0`` = keep core-data's defaults (right for
+    # a bigger box); a small box should set this to its core count
+    # (``TDX_POOL_SIZE=2`` in .env), which also paces requests gentler on the
+    # free TDX servers.
+    tdx_pool_size: int = 0
     # SMTP for the scheduler's `email` notification channel is configured in the
     # database via the admin 邮件通知 settings page (app/crud/email_config.py),
     # not through env vars.

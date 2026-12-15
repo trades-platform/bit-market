@@ -18,6 +18,18 @@ Environment=DEBUG=false
 # background work and must not hold a second copy of the pool's memory, nor
 # steal cores from an interactive screen. Raise SCAN_POOL to fan them out.
 Environment=SCAN_MAX_WORKERS=__SCAN_POOL__
+# Long-lived numpy/pandas processes with many threads fragment glibc malloc
+# arenas; capping the arena count keeps RSS flat instead of creeping up over
+# weeks of uptime.
+Environment=MALLOC_ARENA_MAX=2
+# Rendered by deploy.sh as a fraction of installed RAM (env overrides:
+# SCHED_MEM_HIGH / SCHED_MEM_MAX, "1G" style or "infinity" to drop one): past
+# MemoryHigh the kernel reclaims THIS service first instead of pushing the box
+# into swap; an inline scan that spikes only slows down (reclaim), never dies.
+# MemoryMax is the runaway backstop (SIGKILL, then Restart=always brings it
+# back in ~3s).
+MemoryHigh=__SCHED_MEM_HIGH__
+MemoryMax=__SCHED_MEM_MAX__
 ExecStart=__ROOT__/.venv/bin/python -m app.scheduler
 Restart=always
 RestartSec=3
