@@ -3325,7 +3325,12 @@ async def test_checkpoint_trace_hook_acquire_run_serializes_without_truncating_u
     # Install trace on every existing & newly checked-out pooled connection.
     event.listen(env.analytics_db.engine.sync_engine, "checkout", _attach_trace_a)
     try:
-        res_a = await env.analytics_db.checkpoint_truncate_if_idle(t_now, budget_s=1.5)
+        # Part A injects a synchronous 30ms sleep + thread spawn inside the SQL
+        # trace callback; use slice_ms=500 so Slice 1 doesn't expire its default
+        # 50ms slice budget under CI xdist CPU load before OP_Checkpoint finishes.
+        res_a = await env.analytics_db.checkpoint_truncate_if_idle(
+            t_now, budget_s=1.5, slice_ms=500
+        )
         events_a.append("checkpoint_returned")
     finally:
         event.remove(env.analytics_db.engine.sync_engine, "checkout", _attach_trace_a)
