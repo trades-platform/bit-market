@@ -108,12 +108,23 @@ def test_screen_request_accepts_sector_market():
     from app.api.screening import ScreenBatchRequest
 
     req = ScreenBatchRequest(
-        codes=["半导体"], market="cn_sw_l1", jobs=[{"screener": "momentum"}]
+        codes=["881319"], market="cn_sw_l1", jobs=[{"screener": "momentum"}]
     )
     assert req.market == "cn_sw_l1"
 
 
-# --- API: unsupported market -> 422 --------------------------------------
+def test_screen_request_accepts_empty_jobs_for_sector_and_constituent():
+    from app.api.screening import ScreenBatchRequest
+
+    sector_req = ScreenBatchRequest(codes=["881319"], market="cn_industry", jobs=[])
+    assert sector_req.jobs == []
+    assert sector_req.market == "cn_industry"
+
+    constituent_req = ScreenBatchRequest(codes=["600519", "000001"])
+    assert constituent_req.jobs == []
+
+
+# --- API: unsupported market -> 422, empty jobs -> 200 -------------------
 
 
 async def test_screening_api_rejects_unknown_market():
@@ -141,3 +152,27 @@ async def test_screening_api_rejects_unknown_market():
         headers=headers,
     )
     assert resp.status_code == 422
+
+
+async def test_screening_api_accepts_empty_jobs_for_sector():
+    from app.core.database import async_session, init_db
+    from app.crud.user import create_user, get_user_by_username
+
+    await init_db()
+    async with async_session() as session:
+        if not await get_user_by_username(session, "secuser"):
+            await create_user(session, "secuser", "secpass123")
+
+    client = TestClient(app)
+    tok = client.post(
+        "/api/v1/auth/login", data={"username": "secuser", "password": "secpass123"}
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    resp = client.post(
+        "/api/v1/screening/run-batch",
+        json={"codes": ["881319"], "market": "cn_industry", "jobs": []},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"items": []}

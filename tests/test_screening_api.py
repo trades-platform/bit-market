@@ -23,8 +23,10 @@ def _df(closes: list[float]) -> pd.DataFrame:
 class _FakeProvider:
     def __init__(self, data):
         self._data = data
+        self.fetch_calls = 0
 
     def fetch(self, codes, min_bars=60, freq=None, *, markets=None):
+        self.fetch_calls += 1
         data = {c: df for c, df in self._data.items() if c in codes}
         skipped = [c for c in codes if c not in data]
         return data, skipped
@@ -65,9 +67,11 @@ def auth_headers(creds=USER) -> dict[str, str]:
 @pytest.fixture
 def fake_service(monkeypatch):
     def _install(data):
+        provider = _FakeProvider(data)
         monkeypatch.setattr(
-            screening_api, "_service", ScreeningService(provider=_FakeProvider(data))
+            screening_api, "_service", ScreeningService(provider=provider)
         )
+        return provider
 
     return _install
 
@@ -263,11 +267,22 @@ def test_run_batch_requires_scope(seed, fake_service):
     assert resp.status_code == 422
 
 
-def test_run_batch_requires_jobs(seed, fake_service):
-    fake_service({})
-    resp = client.post(
-        "/api/v1/screening/run-batch",
-        json={"group_ids": [seed[USER[0]]["group_id"]], "jobs": []},
-        headers=auth_headers(),
-    )
-    assert resp.status_code == 422
+def test_run_batch_allows_empty_jobs(seed, fake_service):
+    # 0-indicator screening is allowed for groups, sector boards, and constituent
+    # lists; it returns an empty items list without fetching any K-lines.
+    provider = fake_service({"588000": _df(list(range(1, 330)))})
+    payloads = [
+        {"group_ids": [seed[USER[0]]["group_id"]], "jobs": []},
+        {"codes": ["881319", "881320"], "market": "cn_industry", "jobs": []},
+        {"codes": ["600519", "000001"], "jobs": []},
+        {"codes": ["01801"], "market": "hk_stock", "jobs": []},
+    ]
+    for payload in payloads:
+        resp = client.post(
+            "/api/v1/screening/run-batch",
+            json=payload,
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"items": []}
+    assert provider.fetch_calls == 0

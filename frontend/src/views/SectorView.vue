@@ -3,11 +3,13 @@
 //
 // Lists A-share 板块 by category and adds 筛选 (screening) + 分析 (trend quadrant
 // / momentum) over the boards themselves — "which sectors are strongest?".
-// Data flows through core_data via two endpoints:
-//   * board list / 成分股 -> GET /market/members/{code}  (getMembers)
-//   * 筛选 / 分析          -> POST /screening/run-batch   (runScreenBatch / runAnalysis)
-// Boards are addressed by NAME and routed to tdx via market=<sector domain>; the
-// screening provider resolves the name → numeric board code internally.
+// Data flows through core_data via three endpoints:
+//   * board list           -> GET /sector/boards        (getSectorBoards, DB)
+//   * 成分股                -> GET /market/members/{code} (getMembers)
+//   * 筛选 / 分析 / 行情    -> POST /screening/run-batch, GET /market/quote
+// Boards are addressed by their numeric TDX code (from sector_sync) and routed
+// to tdx via market=<sector domain>, avoiding cross-category name collisions
+// and matching core_data's batch quote alignment directly.
 // 筛选 uses the shared condition builder composable; 分析 mirrors FuturesView's
 // quadrant + momentum tabs. Board / constituent K-lines open in KlineModal.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
@@ -29,6 +31,10 @@ import { useResponsiveTable } from "../composables/useResponsiveTable"
 import { useConditionBuilder } from "../composables/useConditionBuilder"
 import { useViewportTier } from "../composables/useViewportTier"
 import { useRowSelection } from "../composables/useRowSelection"
+import { useLiveQuoteToggle } from "../composables/useLiveQuoteToggle"
+import { useLiveQuoteRefetch } from "../composables/useLiveQuoteRefetch"
+import { useLiveQuotes } from "../composables/useLiveQuotes"
+import { useQuoteSortGuard } from "../composables/useQuoteSortGuard"
 import { andFilterLeafHits, type LeafOutcome } from "../utils/screenRows"
 import {
   compareScreenScores,
@@ -67,9 +73,14 @@ const filteredBoards = computed(() => {
   if (!q) return boards.value
   return boards.value.filter((b) => b.name.includes(q) || b.code.includes(q))
 })
-// Board codes are the board NAMES (getMembers returns code=name); used as the
-// screening/analysis scope.
-const boardCodes = computed(() => boards.value.map((b) => b.name))
+// Numeric board codes from sector_sync; used as the screening/analysis/quote
+// scope so TDX routes unambiguously and batch quotes align by code.
+const boardCodes = computed(() => boards.value.map((b) => b.code))
+const boardNameByCode = computed(() => {
+  const m = new Map<string, string>()
+  for (const b of boards.value) m.set(b.code, b.name)
+  return m
+})
 
 // Page mode: plain board list, 筛选 results, or 分析 results.
 type View = "list" | "screen" | "analyze"
@@ -80,9 +91,16 @@ let boardReqId = 0
 
 async function loadBoards(cat: Category) {
   const reqId = ++boardReqId
+  screenReqId++
+  analysisReqId++
   loadingBoards.value = true
   boardsError.value = ""
   boards.value = []
+  rows.value = []
+  columnGroups.value = []
+  hasRun.value = false
+  loadingKeys.value = []
+  loading.value = false
   filter.value = ""
   view.value = "list"
   try {
@@ -108,7 +126,6 @@ const {
   screenerParams,
   isMultiFreq,
   multiFreqLabel,
-  makeCondition,
   addCondition,
   removeCondition,
   changeScreener,
@@ -139,6 +156,9 @@ interface ScoreRow {
   scores: Record<string, number>
   // Per-leaf hit snapshots (e.g. dual_slope_gate's 滤-window score rides here).
   snapshots: Record<string, Record<string, unknown>>
+  // Folded in after the screen completes, when the shared live-quote toggle is on.
+  price?: number | null
+  changePct?: number | null
 }
 interface LeafColumn {
   key: string
@@ -164,6 +184,11 @@ const groupStartKeys = computed(
 )
 const rows = ref<ScoreRow[]>([])
 const hasRun = ref(false)
+// Shared live-quote toggle (default on, persisted). When on, the latest-price /
+// 涨跌幅 columns are shown and fetched for both screened results and the
+// 0-indicator listing; when off, no columns and no quote requests.
+const { enabled: liveQuotes, showChange, showPrice } = useLiveQuoteToggle()
+const { loadQuotes } = useLiveQuotes()
 
 // Batch K-line navigation: click any board name → traverse the current list with ←/→.
 interface BatchItem { code: string; name: string }
@@ -182,17 +207,17 @@ function openBoardKline(code: string): void {
   if (index >= 0) {
     batch.value = { list, index }
   } else {
-    batch.value = { list: [{ code, name: code }], index: 0 }
+    batch.value = { list: [{ code, name: boardNameByCode.value.get(code) ?? code }], index: 0 }
   }
 }
 // Open from board list (uses filteredBoards as the batch source).
-function openBoardKlineFromList(name: string): void {
+function openBoardKlineFromList(code: string): void {
   const list = filteredBoards.value
-  const index = list.findIndex((b) => b.name === name)
+  const index = list.findIndex((b) => b.code === code)
   if (index >= 0) {
-    batch.value = { list: list.map((b) => ({ code: b.name, name: b.name })), index }
+    batch.value = { list: list.map((b) => ({ code: b.code, name: b.name })), index }
   } else {
-    batch.value = { list: [{ code: name, name }], index: 0 }
+    batch.value = { list: [{ code, name: boardNameByCode.value.get(code) ?? code }], index: 0 }
   }
 }
 // Open from analysis quadrant (traverse the group's rows).
@@ -213,11 +238,24 @@ function openMomentumKline(code: string): void {
 const loadingKeys = ref<string[]>([])
 const sortKey = ref<string>("")
 const sortDir = ref<"desc" | "asc">("desc")
+useQuoteSortGuard(sortKey, sortDir, leafColumns)
+useLiveQuoteRefetch(rows, () => category.value, loading)
 
 const sortedRows = computed<ScoreRow[]>(() => {
   const key = sortKey.value
   if (!key) return rows.value
   const sign = sortDir.value === "desc" ? 1 : -1
+  // Quote columns (涨跌幅/价格) sort by their own row fields, not the score grid.
+  if (key === "__chg" || key === "__price") {
+    const pick = (r: ScoreRow) => (key === "__chg" ? r.changePct : r.price)
+    return [...rows.value].sort((a, b) => {
+      const av = pick(a)
+      const bv = pick(b)
+      if (av == null) return bv == null ? 0 : 1
+      if (bv == null) return -1
+      return (bv - av) * sign
+    })
+  }
   return [...rows.value].sort((a, b) => {
     const av = a.scores[key]
     const bv = b.scores[key]
@@ -249,6 +287,14 @@ const { isSelected, toggle, allSelected, toggleAll, clear: clearSelection, selec
 function formatScore(v: number): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(2)
 }
+function formatPct(v: number): string {
+  // The server reports change_pct as a fraction (0.05 = 5%); scale to percent.
+  const pct = v * 100
+  return `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`
+}
+function formatPrice(v: number): string {
+  return v.toFixed(v >= 100 ? 2 : 3)
+}
 function scoreColor(v: number): string {
   if (v > 0) return "text-red-600"
   if (v < 0) return "text-green-600"
@@ -276,18 +322,29 @@ let screenReqId = 0
 async function run() {
   if (!canRun.value) return
   loading.value = true
+  const reqId = ++screenReqId
   error.value = ""
   view.value = "screen"
+  sortKey.value = ""
+  sortDir.value = "desc"
 
   const codes = boardCodes.value
+  const market = category.value
 
-  // No conditions: just list all boards without screening.
+  // No conditions: just list all boards without screening, enriched with quotes.
   if (conditions.value.length === 0) {
     rows.value = boards.value.map((b) => ({ code: b.code, name: b.name, scores: {}, snapshots: {} }))
     columnGroups.value = []
+    loadingKeys.value = []
     hasRun.value = true
     showDialog.value = false
-    loading.value = false
+    try {
+      if (liveQuotes.value && reqId === screenReqId) {
+        await loadQuotes(rows, market)
+      }
+    } finally {
+      if (reqId === screenReqId) loading.value = false
+    }
     return
   }
 
@@ -344,8 +401,6 @@ async function run() {
     ? defaultScreenSortDirection(leaves[0].screener, leaves[0].params)
     : "desc"
 
-  const reqId = ++screenReqId
-
   // Per-leaf outcomes; the visible rows are the AND of every completed leaf,
   // with skipped codes excused (see andFilterLeafHits).
   const outcomes = new Map<
@@ -360,11 +415,11 @@ async function run() {
     ).map(({ code, hits }) => {
       const scores: Record<string, number> = {}
       const snapshots: Record<string, Record<string, unknown>> = {}
-      let name = code
+      let name = boardNameByCode.value.get(code) ?? code
       for (const [key, hit] of Object.entries(hits)) {
         scores[key] = hit.score
         snapshots[key] = hit.snapshot
-        name = hit.name
+        if (name === code && hit.name) name = hit.name
       }
       return { code, name, scores, snapshots }
     })
@@ -374,8 +429,8 @@ async function run() {
   // first-finishing frequency renders progressively. A merged run_batch is atomic
   // (one response for every frequency), so it blocks the faster frequency behind
   // the slower; per-frequency requests return independently. Same-frequency
-  // columns still share one request. ``market: category.value`` routes the 板块
-  // board names to the tdx backend.
+  // columns still share one request. ``market`` routes the 板块 board codes to
+  // the tdx backend.
   const freqGroups = new Map<string, typeof leaves>()
   for (const l of leaves) {
     const group = freqGroups.get(l.freq)
@@ -388,7 +443,7 @@ async function run() {
         runScreenBatch({
           group_ids: [],
           codes,
-          market: category.value,
+          market,
           jobs: groupLeaves.map((l) => ({
             key: l.key,
             screener: l.screener,
@@ -428,6 +483,11 @@ async function run() {
           }),
       ),
     )
+    // Quotes go last: every rebuild() above replaces the row objects, so folding
+    // them in earlier would be discarded when the next frequency group lands.
+    if (liveQuotes.value && reqId === screenReqId) {
+      await loadQuotes(rows, market)
+    }
   } finally {
     // Stale guard: if a newer run superseded this one (screenReqId moved on),
     // leave its loading state intact — only the current run owns the teardown.
@@ -531,8 +591,12 @@ async function analyze(tab: "quadrant" | "momentum") {
     try {
       const res = await runAnalysis(scope)
       if (reqId !== analysisReqId) return
-      analysisRows.value = res.results
-      analysisSkipped.value = res.skipped
+      // Ad-hoc codes come back with name=code; enrich from the loaded boards.
+      analysisRows.value = res.results.map((r) => ({
+        ...r,
+        name: boardNameByCode.value.get(r.code) ?? r.name,
+      }))
+      analysisSkipped.value = res.skipped.map((c) => boardNameByCode.value.get(c) ?? c)
     } catch (e: unknown) {
       if (reqId !== analysisReqId) return
       const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
@@ -549,7 +613,7 @@ async function analyze(tab: "quadrant" | "momentum") {
       if (reqId !== analysisReqId) return
       momentumRows.value = res.results.map((r) => ({
         code: r.code,
-        name: r.name,
+        name: boardNameByCode.value.get(r.code) ?? r.name,
         score: r.score,
         tier: (r.snapshot.tier as number) ?? 0,
         signal: (r.snapshot.signal as string) ?? "weak",
@@ -559,7 +623,7 @@ async function analyze(tab: "quadrant" | "momentum") {
         momentum_126d: (r.snapshot.momentum_126d as number | null) ?? null,
         return_126d: (r.snapshot.return_126d as number | null) ?? null,
       }))
-      momentumSkipped.value = res.skipped
+      momentumSkipped.value = res.skipped.map((c) => boardNameByCode.value.get(c) ?? c)
     } catch (e: unknown) {
       if (reqId !== analysisReqId) return
       const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
@@ -577,6 +641,7 @@ function pickAnalysis(tab: "quadrant" | "momentum") {
 }
 
 function clearResults() {
+  screenReqId++
   view.value = "list"
   rows.value = []
   columnGroups.value = []
@@ -590,8 +655,8 @@ function clearResults() {
 
 // --- 成分股 explorer (shared ConstituentDialog; market routes the board load) ---
 const constituentBoard = ref<{ code: string; name: string } | null>(null)
-function openConstituents(name: string) {
-  constituentBoard.value = { code: name, name }
+function openConstituents(code: string, name?: string) {
+  constituentBoard.value = { code, name: name ?? boardNameByCode.value.get(code) ?? code }
 }
 
 // 成分股 button inside the K-line modal. ConstituentDialog renders at z-60
@@ -600,7 +665,7 @@ function openConstituents(name: string) {
 // to the chart (cover-return), the same way constituents' own child charts do.
 function openConstituentsFromKline() {
   if (!batchCurrent.value) return
-  openConstituents(batchCurrent.value.name)
+  openConstituents(batchCurrent.value.code, batchCurrent.value.name)
 }
 
 // 图片墙 (batch K-line grid): shows the screened boards when a 筛选 has run,
@@ -635,7 +700,6 @@ onMounted(async () => {
     const catalog = await getScreeners()
     screeners.value = catalog.screeners
     frequencies.value = catalog.frequencies
-    if (catalog.screeners.length) conditions.value = [makeCondition(catalog.screeners[0].name)]
     await loadPresets()
   } catch {
     // 筛选/分析 will be unavailable; board list still loads.
@@ -775,7 +839,7 @@ watch(category, (cat) => loadBoards(cat))
                   type="button"
                   class="font-medium text-blue-600 hover:text-blue-800 hover:underline"
                   :title="`查看 ${b.name} K线`"
-                  @click="openBoardKlineFromList(b.name)"
+                  @click="openBoardKlineFromList(b.code)"
                 >
                   {{ b.name }}
                 </button>
@@ -783,7 +847,7 @@ watch(category, (cat) => loadBoards(cat))
                   type="button"
                   class="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
                   :title="`查看 ${b.name} 成分股`"
-                  @click="openConstituents(b.name)"
+                  @click="openConstituents(b.code, b.name)"
                 >
                   成分股
                 </button>
@@ -816,6 +880,18 @@ watch(category, (cat) => loadBoards(cat))
                 <input type="checkbox" class="cursor-pointer" :checked="allSelected" title="全选 / 取消全选" @change="toggleAll" />
               </th>
               <th rowspan="2" class="whitespace-nowrap px-2 py-3 font-medium sm:px-4" :class="firstColHeadClass">板块</th>
+              <th v-if="showChange" rowspan="2" class="px-2 py-3 text-right font-medium sm:px-4">
+                <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__chg')">
+                  涨跌幅
+                  <span v-if="sortKey === '__chg'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                </button>
+              </th>
+              <th v-if="showPrice" rowspan="2" class="px-2 py-3 text-right font-medium sm:px-4">
+                <button type="button" class="inline-flex items-center gap-1 uppercase hover:text-gray-700" @click="toggleSort('__price')">
+                  价格
+                  <span v-if="sortKey === '__price'" class="text-gray-400">{{ sortDir === "desc" ? "↓" : "↑" }}</span>
+                </button>
+              </th>
               <th v-for="g in columnGroups" :key="g.screener" :colspan="g.leaves.length" class="border-l px-2 py-2 text-center font-medium sm:px-4" :class="groupStartKeys.has(g.leaves[0]?.key) ? 'border-l-gray-200' : ''">
                 {{ g.label }}
               </th>
@@ -840,8 +916,16 @@ watch(category, (cat) => loadBoards(cat))
               <td class="px-2 py-2 sm:px-4" :class="firstColCellClass">
                 <div class="flex items-center gap-2">
                   <button type="button" class="text-blue-600 hover:text-blue-800 hover:underline" @click="openBoardKline(row.code)">{{ row.name }}</button>
-                  <button type="button" class="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50" :title="`查看 ${row.name} 成分股`" @click="openConstituents(row.code)">成分股</button>
+                  <button type="button" class="rounded-md border border-gray-300 bg-white px-2 py-0.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50" :title="`查看 ${row.name} 成分股`" @click="openConstituents(row.code, row.name)">成分股</button>
                 </div>
+              </td>
+              <td v-if="showChange" class="px-2 py-2 text-right font-medium sm:px-4">
+                <span v-if="row.changePct != null" :class="scoreColor(row.changePct)">{{ formatPct(row.changePct) }}</span>
+                <span v-else class="text-gray-300">—</span>
+              </td>
+              <td v-if="showPrice" class="px-2 py-2 text-right tabular-nums text-gray-900 sm:px-4">
+                <span v-if="row.price != null">{{ formatPrice(row.price) }}</span>
+                <span v-else class="text-gray-300">—</span>
               </td>
               <td v-for="leaf in leafColumns" :key="leaf.key" class="px-2 py-2 text-center sm:px-4" :class="groupStartKeys.has(leaf.key) ? 'border-l border-l-gray-200' : ''">
                 <span v-if="row.scores[leaf.key] !== undefined" :class="scoreColor(displayScore(leaf, row.scores[leaf.key]))" class="font-medium">{{ formatScore(displayScore(leaf, row.scores[leaf.key])) }}<span v-if="secondaryText(leaf, row)" class="text-xs font-normal text-gray-400">{{ secondaryText(leaf, row) }}</span></span>
@@ -850,7 +934,7 @@ watch(category, (cat) => loadBoards(cat))
               </td>
             </tr>
             <tr v-if="!rows.length">
-              <td :colspan="leafColumns.length + (showBatch ? 2 : 1)" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有命中的板块。" }}</td>
+              <td :colspan="leafColumns.length + (showBatch ? 2 : 1) + (showChange ? 1 : 0) + (showPrice ? 1 : 0)" class="px-4 py-10 text-center text-sm text-gray-400">{{ loadingKeys.length ? "加载中…" : "没有命中的板块。" }}</td>
             </tr>
           </tbody>
         </table>
@@ -996,6 +1080,7 @@ watch(category, (cat) => loadBoards(cat))
             :can-run="canRun"
             :preset-warnings="presetWarnings"
             :preset-fully-invalid="presetFullyInvalid"
+            :show-live-quotes="true"
             :screener-params="screenerParams"
             :is-multi-freq="isMultiFreq"
             :multi-freq-label="multiFreqLabel"
@@ -1010,7 +1095,7 @@ watch(category, (cat) => loadBoards(cat))
             @dismiss="dismissPresetBanner"
           >
             <template #hint>
-              <p class="mt-2 text-xs text-gray-400">对当前 {{ boards.length }} 个板块运行；列表只显示同时满足所有条件的。</p>
+              <p class="mt-2 text-xs text-gray-400">对当前 {{ boards.length }} 个板块运行；不选指标则列出全部板块，多个条件取交集。</p>
             </template>
           </ScreenConditionDialog>
         </div>
@@ -1070,7 +1155,7 @@ watch(category, (cat) => loadBoards(cat))
       :show-constituents="true"
       :overlay-open="!!constituentBoard"
       @close="showGrid = false"
-      @constituents="(it) => openConstituents(it.name)"
+      @constituents="(it) => openConstituents(it.code, it.name)"
     />
   </div>
 </template>

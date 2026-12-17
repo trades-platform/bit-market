@@ -71,10 +71,12 @@ class ScreenBatchRequest(BaseModel):
     futures_category: Literal["index", "continuous", "main"] | None = None
     codes: list[str] = Field(default_factory=list)
     # Routing domain for ``codes`` — A-share 板块 domains (TDX-only) or equity
-    # markets. Lets 板块 boards (e.g. 半导体) resolve to the tdx backend instead
-    # of the default chain. Mirrors ``ScreenRequest.market``.
+    # markets. Lets 板块 boards (e.g. 881319 / 半导体) resolve to the tdx backend
+    # instead of the default chain. Mirrors ``ScreenRequest.market``.
     market: str | None = None
-    jobs: list[ScreenJobRequest] = Field(min_length=1)
+    # Empty ``jobs`` is allowed (0-indicator run): returns ``items: []`` with no
+    # market-data fetch.
+    jobs: list[ScreenJobRequest] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _require_scope(self) -> "ScreenBatchRequest":

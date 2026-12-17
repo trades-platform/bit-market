@@ -242,6 +242,104 @@ def test_quote_missing_not_recovered_when_no_backend_serves(monkeypatch):
     assert "999999.SZ" not in quotes
 
 
+def test_quote_sector_domain_accepted_and_pinned_to_tdx(monkeypatch):
+    # Sector domains (cn_industry ... cn_sw_l3) must be accepted by /market/quote,
+    # pinned to the tdx backend, and normalize TDX MAC quote rows (close + change_pct).
+    seen: list[tuple[object, str | None, object]] = []
+
+    def fake(symbols, market=None, source=None):
+        seen.append((symbols, market, source))
+        return pd.DataFrame(
+            [
+                {"code": "881319", "name": "半导体", "close": 1025.5, "change": 25.5, "change_pct": 0.0255, "prev_close": 1000.0},
+                {"code": "881320", "name": "银行", "close": 1980.0, "change": -20.0, "change_pct": -0.01, "prev_close": 2000.0},
+            ]
+        ).set_index("code")
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params=[("symbols", "881319"), ("symbols", "881320"), ("market", "cn_industry")],
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quotes = res.json()["quotes"]
+    assert quotes["881319"]["price"] == 1025.5
+    assert quotes["881319"]["change_pct"] == 0.0255
+    assert quotes["881320"]["price"] == 1980.0
+    assert quotes["881320"]["change_pct"] == -0.01
+    assert seen == [(["881319", "881320"], "cn_industry", "tdx")]
+
+
+def test_quote_sector_board_names_fallback_to_single(monkeypatch):
+    # TDX resolves board names to numeric codes internally, so core_data's batch
+    # alignment discards name-keyed rows (returning an empty DataFrame). The
+    # endpoint must fall back to single-symbol quotes and never re-fetch missing
+    # names a second time.
+    calls: list[object] = []
+
+    def fake(symbols, market=None, source=None):
+        calls.append(symbols)
+        if isinstance(symbols, list):
+            return pd.DataFrame()
+        if symbols == "半导体":
+            return pd.Series({"code": "881319", "name": "半导体", "close": 1025.0, "change_pct": 0.025})
+        return pd.Series(dtype=object)
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params=[("symbols", "半导体"), ("symbols", "不存在板块"), ("market", "cn_sw_l1")],
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quotes = res.json()["quotes"]
+    assert quotes["半导体"]["price"] == 1025.0
+    assert quotes["半导体"]["change_pct"] == 0.025
+    assert "不存在板块" not in quotes
+    # One batch attempt plus one single-symbol call per name (no duplicate retry).
+    assert calls == [["半导体", "不存在板块"], "半导体", "不存在板块"]
+
+
+def test_quote_sector_mixed_numeric_and_name(monkeypatch):
+    # When a sector request mixes numeric codes (served by batch) and board names
+    # (missed by batch alignment), only the non-numeric name is recovered via
+    # single-symbol fetch.
+    calls: list[object] = []
+
+    def fake(symbols, market=None, source=None):
+        calls.append(symbols)
+        if isinstance(symbols, list):
+            return pd.DataFrame(
+                [{"code": "881319", "name": "半导体", "close": 1025.0, "change_pct": 0.025}]
+            ).set_index("code")
+        if symbols == "银行":
+            return pd.Series({"code": "881320", "name": "银行", "close": 1980.0, "change_pct": -0.01})
+        return pd.Series(dtype=object)
+
+    monkeypatch.setattr("app.api.market.fetch_quote", fake)
+    res = client.get(
+        "/api/v1/market/quote",
+        params=[("symbols", "881319"), ("symbols", "881999"), ("symbols", "银行"), ("market", "cn_industry")],
+        headers=auth_headers(),
+    )
+    assert res.status_code == 200, res.text
+    quotes = res.json()["quotes"]
+    assert quotes["881319"]["price"] == 1025.0
+    assert quotes["银行"]["price"] == 1980.0
+    assert "881999" not in quotes
+    assert calls == [["881319", "881999", "银行"], "银行"]
+
+
+def test_quote_unknown_market_rejected():
+    res = client.get(
+        "/api/v1/market/quote",
+        params={"symbols": "881319", "market": "cn_bogus"},
+        headers=auth_headers(),
+    )
+    assert res.status_code == 422
+
+
 def test_quote_requires_auth():
     res = client.get("/api/v1/market/quote", params={"symbols": "600000.SH"})
     assert res.status_code == 401

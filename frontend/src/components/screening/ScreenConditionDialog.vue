@@ -53,7 +53,7 @@ defineEmits<{
 }>()
 
 // Shared live-quote column choices (module singletons). Rendered inside the
-// dialog only when `showLiveQuotes` is set (equities/futures, not sector).
+// dialog only when `showLiveQuotes` is set.
 const { showChange, showPrice } = useLiveQuoteToggle()
 
 function frequencyOptions(screener: string): FrequencyOption[] {
