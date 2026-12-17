@@ -537,6 +537,18 @@ def _fill_missing_quotes(
         remaining = [s for s in remaining if s not in quotes]
 
 
+def _fetch_quote_call(
+    symbols: str | list[str],
+    market: str | None,
+    source: str | list[str] | None,
+):
+    """Call ``core_data.get_quote``, gating sector batches on the TDX semaphore."""
+    if market in _SECTOR_DOMAINS:
+        with _tdx_fetch_gate():
+            return fetch_quote(symbols, market=market, source=source)
+    return fetch_quote(symbols, market=market, source=source)
+
+
 @router.get("/quote", response_model=QuoteResponse)
 async def get_quote_snapshot(
     symbols: list[str] = Query(..., description="Web-coded symbols to snapshot"),
@@ -550,10 +562,14 @@ async def get_quote_snapshot(
     a quote. Symbols that cannot be resolved or have no available backend are
     omitted from the result rather than failing the whole request.
     """
-    if market and market not in _VALID_MARKETS:
+    if market and market not in _VALID_MARKETS and market not in _SECTOR_DOMAINS:
         raise HTTPException(status_code=422, detail=f"unsupported market '{market}'")
     if market and market.startswith("cn_future"):
         source = "nanhua"
+    elif market in _SECTOR_DOMAINS:
+        # Sector boards are TDX-only; pinning avoids replaying the route chain
+        # in _fill_missing_quotes when a board has no live quote.
+        source = "tdx"
     elif market in ("hk_stock", "us_stock"):
         # tencent is the only free backend that serves a usable hk/us quote
         # (name + last close); tdx returns nothing for these domains on quote, so
@@ -566,32 +582,35 @@ async def get_quote_snapshot(
 
     quotes: dict[str, QuoteSnapshot] = {}
 
+    def fetch_one(symbol: str) -> QuoteSnapshot | None:
+        try:
+            series = _fetch_quote_call(symbol, market=market, source=source)
+        except Exception:
+            logger.debug("market.quote.fetch_failed", symbol=symbol, exc_info=True)
+            return None
+        snap = _series_to_snapshot(symbol, series)
+        if snap.price is None:
+            return None
+        return snap
+
     # Prefer core-data's batch path: newer versions route by domain and use
     # backend batch capabilities when available.
     try:
-        batch = await asyncio.to_thread(fetch_quote, symbols, market=market, source=source)
+        batch = await asyncio.to_thread(_fetch_quote_call, symbols, market, source)
     except Exception:
         logger.debug("market.quote.batch_failed", symbols=symbols, exc_info=True)
         batch = None
 
-    if isinstance(batch, pd.DataFrame) and not batch.empty:
+    used_batch = isinstance(batch, pd.DataFrame) and not batch.empty
+    if used_batch:
         for symbol in symbols:
             snap = _snapshot_from_frame(symbol, batch)
             if snap is not None:
                 quotes[symbol] = snap
     else:
-        # Fallback for older/partial core-data behavior.
-        def fetch_one(symbol: str) -> QuoteSnapshot | None:
-            try:
-                series = fetch_quote(symbol, market=market, source=source)
-            except Exception:
-                logger.debug("market.quote.fetch_failed", symbol=symbol, exc_info=True)
-                return None
-            snap = _series_to_snapshot(symbol, series)
-            if snap.price is None:
-                return None
-            return snap
-
+        # Fallback for older/partial core-data behavior (and sector board names,
+        # which TDX resolves to numeric codes internally so core-data's batch
+        # alignment discards them).
         results = await asyncio.gather(
             *(asyncio.to_thread(fetch_one, s) for s in symbols)
         )
@@ -599,10 +618,23 @@ async def get_quote_snapshot(
 
     # Recover symbols the primary fetch missed by replaying the route chain one
     # backend at a time (core-data stops at the first non-erroring backend even
-    # when it only served part of the batch).
+    # when it only served part of the batch). For sector domains, TDX's batch
+    # alignment only matches numeric board codes, so when the batch path served
+    # some symbols, recover any non-numeric board names individually.
     missing = [s for s in symbols if s not in quotes]
     if missing:
-        await asyncio.to_thread(_fill_missing_quotes, missing, market, source, quotes)
+        if market in _SECTOR_DOMAINS:
+            if used_batch:
+                named = [s for s in missing if not s.isdigit()]
+                if named:
+                    named_results = await asyncio.gather(
+                        *(asyncio.to_thread(fetch_one, s) for s in named)
+                    )
+                    for s, snap in zip(named, named_results):
+                        if snap is not None:
+                            quotes[s] = snap
+        else:
+            await asyncio.to_thread(_fill_missing_quotes, missing, market, source, quotes)
         recovered = sum(1 for s in missing if s in quotes)
     else:
         recovered = 0

@@ -101,7 +101,6 @@ const {
   screenerParams,
   isMultiFreq,
   multiFreqLabel,
-  makeCondition,
   addCondition,
   removeCondition,
   changeScreener,
@@ -111,7 +110,12 @@ const {
 
 // Constituents are individual stocks, so they share the 个股 quick-select
 // presets — saving a 指标 combo here is reusable on the A股 page and vice versa.
-const canRun = computed(() => conditions.value.every((c) => c.periods.length > 0))
+const canRun = computed(
+  () =>
+    members.value.length > 0 &&
+    (conditions.value.length === 0 || conditions.value.every((c) => c.periods.length > 0)) &&
+    !running.value,
+)
 const presetsApi = useScreenPresets("stock", screeners, frequencies, nextId)
 const { presets, loadError: presetLoadError, load: loadPresets } = presetsApi
 const {
@@ -289,12 +293,36 @@ function secondaryText(leaf: LeafColumn, row: ScoreRow): string {
   return v === undefined ? "" : ` / ${formatScore(v)}`
 }
 
+let screenReqId = 0
 async function run() {
-  if (running.value) return
-  if (!conditions.value.length || conditions.value.some((c) => !c.periods.length)) return
+  if (!canRun.value) return
   running.value = true
+  const reqId = ++screenReqId
   runError.value = ""
   view.value = "screen"
+  sortKey.value = ""
+  sortDir.value = "desc"
+
+  // No conditions: list all constituents without screening, enriched with quotes.
+  if (conditions.value.length === 0) {
+    rows.value = members.value.map((m) => ({
+      code: m.code,
+      name: m.name,
+      scores: {},
+      snapshots: {},
+    }))
+    columnGroups.value = []
+    loadingKeys.value = []
+    showFilter.value = false
+    try {
+      if (liveQuotes.value && reqId === screenReqId) {
+        await loadQuotes(rows, constituentMarket.value)
+      }
+    } finally {
+      if (reqId === screenReqId) running.value = false
+    }
+    return
+  }
 
   interface Leaf {
     key: string
@@ -381,51 +409,63 @@ async function run() {
     if (group) group.push(l)
     else freqGroups.set(l.freq, [l])
   }
-  await Promise.all(
-    [...freqGroups.values()].map((groupLeaves) =>
-      runScreenBatch({
-        codes,
-        group_ids: [],
-        market: screenMarket.value,
-        jobs: groupLeaves.map((l) => ({
-          key: l.key,
-          screener: l.screener,
-          frequency: l.freq,
-          params: l.params,
-        })),
-      })
-        .then(({ items }) => {
-          for (const item of items) {
-            const leaf = groupLeaves.find((l) => l.key === item.key)
-            if (!leaf) continue
-            if (item.run) {
-              const m = new Map<string, { score: number; snapshot: Record<string, unknown> }>()
-              for (const r of item.run.results)
-                m.set(r.code, { score: r.score, snapshot: r.snapshot })
-              outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
-            } else if (item.error) {
-              runError.value = runError.value || item.error || "部分条件筛选失败"
+  try {
+    await Promise.all(
+      [...freqGroups.values()].map((groupLeaves) =>
+        runScreenBatch({
+          codes,
+          group_ids: [],
+          market: screenMarket.value,
+          jobs: groupLeaves.map((l) => ({
+            key: l.key,
+            screener: l.screener,
+            frequency: l.freq,
+            params: l.params,
+          })),
+        })
+          .then(({ items }) => {
+            if (reqId !== screenReqId) return
+            for (const item of items) {
+              const leaf = groupLeaves.find((l) => l.key === item.key)
+              if (!leaf) continue
+              if (item.run) {
+                const m = new Map<string, { score: number; snapshot: Record<string, unknown> }>()
+                for (const r of item.run.results)
+                  m.set(r.code, { score: r.score, snapshot: r.snapshot })
+                outcomes.set(leaf.key, { hits: m, skipped: new Set(item.run.skipped) })
+              } else if (item.error) {
+                runError.value = runError.value || item.error || "部分条件筛选失败"
+              }
             }
-          }
-          rebuild()
-        })
-        .catch((e: unknown) => {
-          const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-          runError.value = runError.value || detail || "部分条件筛选失败"
-        })
-        .finally(() => {
-          const done = new Set(groupLeaves.map((l) => l.key))
-          loadingKeys.value = loadingKeys.value.filter((v) => !done.has(v))
-        }),
-    ),
-  )
-  // Quotes go last: every rebuild() above replaces the row objects, so folding
-  // them in earlier would be discarded when the next frequency group lands.
-  if (liveQuotes.value) await loadQuotes(rows, constituentMarket.value)
-  running.value = false
+            rebuild()
+          })
+          .catch((e: unknown) => {
+            if (reqId !== screenReqId) return
+            const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+            runError.value = runError.value || detail || "部分条件筛选失败"
+          })
+          .finally(() => {
+            if (reqId !== screenReqId) return
+            const done = new Set(groupLeaves.map((l) => l.key))
+            loadingKeys.value = loadingKeys.value.filter((v) => !done.has(v))
+          }),
+      ),
+    )
+    // Quotes go last: every rebuild() above replaces the row objects, so folding
+    // them in earlier would be discarded when the next frequency group lands.
+    if (liveQuotes.value && reqId === screenReqId) {
+      await loadQuotes(rows, constituentMarket.value)
+    }
+  } finally {
+    if (reqId === screenReqId) {
+      loadingKeys.value = []
+      running.value = false
+    }
+  }
 }
 
 function clearResults() {
+  screenReqId++
   view.value = "list"
   rows.value = []
   columnGroups.value = []
@@ -545,7 +585,6 @@ onMounted(async () => {
     members.value = m.members
     screeners.value = cat.screeners
     frequencies.value = cat.frequencies
-    if (cat.screeners.length) conditions.value = [makeCondition(cat.screeners[0].name)]
     void loadPresets()
   } catch {
     error.value = "加载失败"
@@ -585,7 +624,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
       <section v-else-if="view === 'screen'" class="p-3 md:p-4">
         <p v-if="runError" class="mb-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{{ runError }}</p>
         <div class="flex items-baseline gap-2 pb-2 text-sm text-gray-500">
-          <span>命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只 · {{ columnGroups.length }} 指标 · {{ leafColumns.length }} 条件</span>
+          <span>
+            命中 <strong class="text-gray-900">{{ rows.length }}</strong> 只
+            <template v-if="leafColumns.length"> · {{ columnGroups.length }} 指标 · {{ leafColumns.length }} 条件</template>
+          </span>
           <span v-if="loadingKeys.length">· 加载中…</span>
         </div>
         <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white shadow-sm">
@@ -767,14 +809,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onEsc))
             @dismiss="dismissPresetBanner"
           >
             <template #hint>
-              <p class="mt-2 text-xs text-gray-400">对当前 {{ members.length }} 只成分股运行；列表只显示同时满足所有条件的。</p>
+              <p class="mt-2 text-xs text-gray-400">对当前 {{ members.length }} 只成分股运行；不选指标则列出全部成分股，多个条件取交集。</p>
             </template>
           </ScreenConditionDialog>
         </div>
 
         <footer class="flex justify-end gap-2 border-t border-gray-100 px-5 py-3">
           <button type="button" class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50" @click="showFilter = false">取消</button>
-          <button type="button" :disabled="running" class="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300" @click="run">{{ running ? "筛选中..." : "运行筛选" }}</button>
+          <button type="button" :disabled="!canRun" class="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300" @click="run">{{ running ? "筛选中..." : "运行筛选" }}</button>
         </footer>
       </div>
     </div>
