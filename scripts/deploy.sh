@@ -30,7 +30,10 @@
 #
 # Pool sizing (env only): SCREENING_POOL (default: nproc) and SCAN_POOL
 # (default: 1) are rendered into the unit files as SCREENING_MAX_WORKERS /
-# SCAN_MAX_WORKERS. See the comment block above ``render``.
+# SCAN_MAX_WORKERS. Memory caps (env only): API_MEM_HIGH/API_MEM_MAX and
+# SCHED_MEM_HIGH/SCHED_MEM_MAX default to a fraction of installed RAM and may
+# be overridden ("1G" style, or "infinity" to drop one). See the sizing block
+# above ``render``.
 #
 # Examples:
 #   scripts/deploy.sh bootstrap --domain market.example.com
@@ -137,6 +140,18 @@ SCAN_POOL="${SCAN_POOL:-1}"
 if (( SCREENING_POOL < 1 )); then SCREENING_POOL=1; fi
 if (( SCAN_POOL < 1 )); then SCAN_POOL=1; fi
 
+# systemd memory caps, rendered as a fraction of INSTALLED RAM so they protect
+# a small box without constraining a big one: past MemoryHigh the kernel
+# reclaims just that service instead of pushing the box into swap; MemoryMax is
+# the runaway backstop (SIGKILL, then Restart=always recovers in ~3s). On a big
+# host the fractions land far above real usage, so the caps only ever bind on a
+# runaway -- set any of them ("1G" style, or "infinity" to drop) to override.
+MEM_TOTAL_MB="$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo)"
+API_MEM_HIGH="${API_MEM_HIGH:-$((MEM_TOTAL_MB * 40 / 100))}M"
+API_MEM_MAX="${API_MEM_MAX:-$((MEM_TOTAL_MB * 60 / 100))}M"
+SCHED_MEM_HIGH="${SCHED_MEM_HIGH:-$((MEM_TOTAL_MB * 25 / 100))}M"
+SCHED_MEM_MAX="${SCHED_MEM_MAX:-$((MEM_TOTAL_MB * 45 / 100))}M"
+
 render() {
   # Substitute __PLACEHOLDERS__ in a template read from stdin.
   sed \
@@ -147,7 +162,11 @@ render() {
     -e "s|__API_PORT__|$API_PORT|g" \
     -e "s|__SCREENING_POOL__|$SCREENING_POOL|g" \
     -e "s|__SCAN_POOL__|$SCAN_POOL|g" \
-    -e "s|__WORKERS__|$WORKERS|g"
+    -e "s|__WORKERS__|$WORKERS|g" \
+    -e "s|__API_MEM_HIGH__|$API_MEM_HIGH|g" \
+    -e "s|__API_MEM_MAX__|$API_MEM_MAX|g" \
+    -e "s|__SCHED_MEM_HIGH__|$SCHED_MEM_HIGH|g" \
+    -e "s|__SCHED_MEM_MAX__|$SCHED_MEM_MAX|g"
 }
 
 # --- Steps ---------------------------------------------------------------

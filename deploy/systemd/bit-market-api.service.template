@@ -28,6 +28,18 @@ Environment=DEBUG=false
 # this pool would be sized to the whole box ONCE PER uvicorn worker (~187MB
 # each), which is why WORKERS is kept low rather than this.
 Environment=SCREENING_MAX_WORKERS=__SCREENING_POOL__
+# Long-lived numpy/pandas processes with many threads fragment glibc malloc
+# arenas; capping the arena count keeps RSS flat instead of creeping up over
+# weeks of uptime.
+Environment=MALLOC_ARENA_MAX=2
+# Rendered by deploy.sh as a fraction of installed RAM (env overrides:
+# API_MEM_HIGH / API_MEM_MAX, "1G" style or "infinity" to drop one): past
+# MemoryHigh the kernel reclaims THIS service first instead of pushing the box
+# into swap; MemoryMax is the runaway backstop (SIGKILL, then Restart=always
+# brings it back in ~3s). The defaults cover a warm worker (~275MB) plus its
+# full screening pool (SCREENING_POOL * ~187MB) with headroom on any box.
+MemoryHigh=__API_MEM_HIGH__
+MemoryMax=__API_MEM_MAX__
 # --timeout-keep-alive 75: nginx reuses its connections to uvicorn (the
 # `upstream bit_market_api` block in deploy/nginx/bit-market.conf.template) and
 # drops an idle one after 60s. With uvicorn's default 5s uvicorn would close it
